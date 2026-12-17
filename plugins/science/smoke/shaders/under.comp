@@ -1,0 +1,26 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "light.glsl"
+// Diffuse light on the ground under the smoke, next to that under a clear sky.
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=14,std430) buffer Sums { vec4 sums[]; };
+layout(push_constant) uniform Push { int pass; uint seed; int walks; } g;
+
+void main() {
+    ivec2 c = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(c,s.sky_size.xy))) return;
+    seed = uvec3(c.y*s.sky_size.x+c.x,g.pass,g.seed);
+    vec4 dim = vec4(0), clear = vec4(0);
+    for (int k=0; k<g.walks; ++k) {
+        vec3 u = random(), v = random();
+        vec2 p = s.field.xy+(vec2(c)+u.xy)*s.field.w*vec2(s.field_size.xy)/vec2(s.sky_size.xy);
+        float strata = (k+v.x)/g.walks;
+        vec3 d = turn(vec3(0,0,1),sqrt(1-strata),2*pi*v.y);
+        float z = textureLod(relief,field_uv(p),0).x+.05;
+        clear += sky_light(d);
+        dim += walk(vec3(p,z),d,vec4(1),vec4(1),k&3,false);
+    }
+    int i = 2*(c.y*s.sky_size.x+c.x);
+    sums[i] += dim;
+    sums[i+1] += clear;
+}

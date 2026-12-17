@@ -1,0 +1,25 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "grid.glsl"
+// Keeps the skipped blocks next to the active ones in step with the parent, so
+// that smoke moves into air that fits the flow around it.
+layout(local_size_x=8,local_size_y=8,local_size_z=4) in;
+layout(binding=0,rgba16f) uniform restrict writeonly image3D flow;
+layout(binding=1,rgba16f) uniform restrict writeonly image3D gas;
+#include "outer.glsl"
+layout(binding=8,std430) readonly buffer Work { uint across, down, deep, count, blocks[]; } work;
+
+void main() {
+    uint bi = gl_WorkGroupID.y*block_row+gl_WorkGroupID.x;
+    if (bi>=work.count) return;
+    ivec3 b = ivec3(work.blocks[bi]&2047,work.blocks[bi]>>11&2047,work.blocks[bi]>>22), bs = block_grid();
+    if (marks_dil[(b.z*bs.y+b.y)*bs.x+b.x]!=0u) return;
+    ivec3 c = b*ivec3(8,8,4)+ivec3(gl_LocalInvocationID);
+    if (any(greaterThanEqual(c,g.n))) return;
+    vec3 p = g.origin+(c+.5)*g.h;
+    int s = int(surface[column(c.xy)].x);
+    bvec3 closed = lessThan(ivec3(c.z),ivec3(max(s,int(surface[column(c.xy-ivec2(1,0))].x)),
+                                             max(s,int(surface[column(c.xy-ivec2(0,1))].x)),s+1));
+    imageStore(flow,c+ghost,vec4(mix(outer_velocity(p,true).xyz,vec3(0),closed),0));
+    imageStore(gas,c+ghost,outer_air(p));
+}

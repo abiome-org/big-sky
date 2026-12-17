@@ -1,0 +1,36 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "grid.glsl"
+// Aerosol above every column in g/m2 with its mean height and motion, and the
+// box that holds it all.
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(binding=0) uniform sampler3D gas;
+layout(binding=1) uniform sampler3D flow;
+layout(binding=2,std430) readonly buffer Surface { vec4 surface[]; };
+struct Column { float organic, black, height, velocity[3]; };
+layout(binding=3,std430) writeonly buffer Columns { Column columns[]; };
+layout(binding=4,std430) buffer Extent { int low[4], high[4]; } extent;
+
+void main() {
+    ivec2 c = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(c,g.n.xy))) return;
+    vec2 sum = vec2(0);
+    vec4 mean = vec4(0); // Motion and height
+    float weight = 1e-12;
+    int bottom = 1<<30, top = -1;
+    for (int k=int(surface[column(c)].x); k<g.n.z; ++k) {
+        vec4 q = texelFetch(gas,ivec3(c,k)+ghost,0);
+        sum += q.zw;
+        // Black carbon extinguishes green light 2.4 times as well.
+        float w = q.z+2.4*q.w;
+        mean += w*vec4(texelFetch(flow,ivec3(c,k)+ghost,0).xyz,g.origin.z+(k+.5)*g.h);
+        weight += w;
+        if (q.z+q.w+q.y>2e-4) { bottom = min(bottom,k); top = k; }
+    }
+    mean /= weight;
+    columns[c.y*g.n.x+c.x] = Column(sum.x*g.h,sum.y*g.h,mean.w,float[3](mean.x,mean.y,mean.z));
+    if (top<0) return;
+    atomicMin(extent.low[0],c.x); atomicMax(extent.high[0],c.x);
+    atomicMin(extent.low[1],c.y); atomicMax(extent.high[1],c.y);
+    atomicMin(extent.low[2],bottom); atomicMax(extent.high[2],top);
+}

@@ -1,0 +1,88 @@
+#version 460
+// Projects the active fire release raster onto a smoke level's 2D `fuel` grid
+// on the GPU, applying multi-scale `vigour` patchiness (identical gradient
+// noise to `sierra::gradient_noise`) with zero atomics and exact area-averaged
+// conservation across nested levels.
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(binding=0,std430) readonly buffer FireRaster { vec4 fire_cells[]; };
+layout(binding=1,std430) writeonly buffer Fuel { vec4 fuel_out[]; };
+layout(push_constant) uniform BurnPush {
+    ivec2 n;          // Level XY dimensions
+    ivec2 fire_size;  // Fire raster (cols, rows)
+    vec2 frame_orig;  // World origin of wind-aligned frame
+    vec2 frame_ex;
+    vec2 frame_ey;
+    vec2 fire_min;    // World SW corner of fire raster
+    vec2 fire_inv;    // 1 / fire.spacing
+    vec2 l_origin;    // Local XY origin of level
+    float h;          // Level spacing
+    float seconds;    // Record timestamp
+    float enthalpy;   // Air enthalpy in kJ/m3
+    int split;        // Sub-samples per axis inside each smoke cell
+} b;
+
+uint hash_mix(uint x) {
+    x = ((x>>16)^x)*0x45d9f3bu;
+    x = ((x>>16)^x)*0x45d9f3bu;
+    return (x>>16)^x;
+}
+
+uint lattice(uvec3 c) {
+    return hash_mix(c.x*0x8da6b343u+c.y*0xd8163841u+c.z*0xcb1ab31fu+0x976ab375u);
+}
+
+float fade(float t) { return t*t*t*(t*(6.0*t-15.0)+10.0); }
+
+const vec3 dirs[12] = vec3[](
+    vec3(1,1,0), vec3(1,-1,0), vec3(-1,1,0), vec3(-1,-1,0),
+    vec3(1,0,1), vec3(1,0,-1), vec3(-1,0,1), vec3(-1,0,-1),
+    vec3(0,1,1), vec3(0,1,-1), vec3(0,-1,1), vec3(0,-1,-1));
+
+float grad_sample(uvec3 base, vec3 f, int x, int y, int z) {
+    uint h = lattice(base+uvec3(uint(x),uint(y),uint(z)));
+    return dot(dirs[h%12u],f-vec3(x,y,z));
+}
+
+float gradient_noise(vec3 p) {
+    vec3 fl = floor(p);
+    uvec3 base = uvec3(ivec3(fl));
+    vec3 f = p-fl;
+    float u = fade(f.x), v = fade(f.y), w = fade(f.z);
+    float z0 = mix(mix(grad_sample(base,f,0,0,0),grad_sample(base,f,1,0,0),u),
+                   mix(grad_sample(base,f,0,1,0),grad_sample(base,f,1,1,0),u),v);
+    float z1 = mix(mix(grad_sample(base,f,0,0,1),grad_sample(base,f,1,0,1),u),
+                   mix(grad_sample(base,f,0,1,1),grad_sample(base,f,1,1,1),u),v);
+    return mix(z0,z1,w);
+}
+
+float vigour(vec2 p, float seconds, float heat_kw_m2) {
+    float contrast = mix(1.8,1.0,smoothstep(5.0,60.0,heat_kw_m2));
+    vec3 q = vec3(p.x/7.0,p.y/7.0,seconds/20.0);
+    float n = 3.2*(gradient_noise(q)+0.6*gradient_noise(q*2.6+vec3(31.0)));
+    return exp(contrast*n-0.5*contrast*contrast);
+}
+
+void main() {
+    ivec2 c = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(c,b.n))) return;
+    vec4 acc = vec4(0.0);
+    float inv_split = 1.0/float(b.split);
+    float inv_n2 = inv_split*inv_split;
+    for (int sy=0; sy<b.split; ++sy) {
+        for (int sx=0; sx<b.split; ++sx) {
+            vec2 q = b.l_origin+(vec2(c)+(vec2(sx,sy)+0.5)*inv_split)*b.h;
+            vec2 p = b.frame_orig+b.frame_ex*q.x+b.frame_ey*q.y;
+            ivec2 fc = ivec2(floor((p-b.fire_min)*b.fire_inv));
+            if (fc.x<0 || fc.y<0 || fc.x>=b.fire_size.x || fc.y>=b.fire_size.y) continue;
+            vec4 r = fire_cells[fc.y*b.fire_size.x+fc.x];
+            if (r.x+r.y+r.z<=0.0) continue;
+            float w = inv_n2*vigour(p,b.seconds,r.x);
+            float heat = w*r.x/b.enthalpy;
+            acc.x += heat;
+            acc.y += w*r.y;
+            acc.z += w*r.z;
+            acc.w += heat*r.w;
+        }
+    }
+    fuel_out[c.y*b.n.x+c.x] = acc;
+}

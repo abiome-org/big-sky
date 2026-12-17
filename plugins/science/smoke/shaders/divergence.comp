@@ -1,0 +1,87 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "grid.glsl"
+// op == 0: computes fine divergence on active `work_div` blocks, packs adjacent
+// X pairs into FP16 `f0`, and averages 2x2x2 cells into the `k=1` `f_coarse`.
+// op == 1: builds the `k=1` openness bits `a_coarse` from the columns.
+layout(local_size_x=8,local_size_y=8,local_size_z=4) in;
+layout(constant_id=0) const int op = 0;
+layout(binding=0) uniform sampler3D flow;
+layout(binding=1) uniform sampler3D gas;
+layout(binding=2,std430) readonly buffer Surface { vec4 surface[]; };
+layout(binding=3,std430) writeonly buffer F0 { uint f0[]; };
+layout(binding=4,std430) writeonly buffer FCoarse { float fc[]; };
+layout(binding=5,std430) readonly buffer WorkDiv { uint across, down, deep, count, blocks[]; } work;
+layout(binding=6,std430) writeonly buffer ACoarse { uint ac[]; };
+
+shared float sf[4][8][8];
+
+int solid(ivec2 c) { return int(surface[column(c)].x); }
+
+uint face_bits(ivec3 c) {
+    int s = solid(c.xy);
+    if (c.z<s) return 0u;
+    uint bits = 0u;
+    if (c.x>0 && c.z>=solid(c.xy-ivec2(1,0))) bits |= 15u;
+    uint side = g.level>0 ? 0u : 30u; // Sides of a nested level are walls with the wind of its parent
+    if (c.x+1==g.n.x) bits |= side<<5;
+    else if (c.z>=solid(c.xy+ivec2(1,0))) bits |= 15u<<5;
+    if (c.y==0) bits |= side<<10;
+    else if (c.z>=solid(c.xy-ivec2(0,1))) bits |= 15u<<10;
+    if (c.y+1==g.n.y) bits |= side<<15;
+    else if (c.z>=solid(c.xy+ivec2(0,1))) bits |= 15u<<15;
+    if (c.z>s) bits |= 15u<<20;
+    bits |= (c.z+1==g.n.z ? 30u : 15u)<<25;
+    return bits;
+}
+
+void main() {
+    if (op==1) {
+        ivec3 m = g.n/2;
+        ivec3 c = ivec3(gl_GlobalInvocationID);
+        if (any(greaterThanEqual(c,m))) return;
+        uint total[6] = uint[6](0,0,0,0,0,0);
+        [[unroll]] for (int k=0; k<8; ++k) {
+            ivec3 o = ivec3(k&1,k>>1&1,k>>2);
+            uint bits = face_bits(2*c+o);
+            [[unroll]] for (int d=0; d<3; ++d) total[2*d+o[d]] += bits>>(5*(2*d+o[d]))&31u;
+        }
+        uint bits = 0;
+        [[unroll]] for (int d=0; d<6; ++d) bits |= (total[d]+2)/4<<(5*d);
+        ac[(c.z*m.y+c.y)*m.x+c.x] = bits;
+        return;
+    }
+
+    uint bi = gl_WorkGroupID.y*block_row+gl_WorkGroupID.x;
+    if (bi>=work.count) return;
+    ivec3 b = ivec3(work.blocks[bi]&2047,work.blocks[bi]>>11&2047,work.blocks[bi]>>22);
+    ivec3 l = ivec3(gl_LocalInvocationID);
+    ivec3 c = b*ivec3(8,8,4)+l;
+
+    float val = 0;
+    if (all(lessThan(c,g.n)) && c.z>=solid(c.xy)) {
+        ivec3 t = c+ghost;
+        vec3 lo = texelFetch(flow,t,0).xyz;
+        vec3 hi = vec3(texelFetch(flow,t+ivec3(1,0,0),0).x,
+                       texelFetch(flow,t+ivec3(0,1,0),0).y,
+                       texelFetch(flow,t+ivec3(0,0,1),0).z);
+        vec4 q = texelFetch(gas,t,0);
+        val = (dot(hi-lo,vec3(1))/g.h-(1-chi)*burning(q.y,1.0+q.x))/g.dt;
+    }
+    sf[l.z][l.y][l.x] = val;
+    barrier();
+
+    if ((l.x&1)==0 && all(lessThan(c,g.n))) {
+        int i = (c.z*g.n.y+c.y)*g.n.x+c.x;
+        vec2 pair = clamp(vec2(sf[l.z][l.y][l.x],sf[l.z][l.y][l.x+1]),vec2(-60000.),vec2(60000.));
+        f0[i>>1] = packHalf2x16(pair);
+    }
+    if (((l.x|l.y|l.z)&1)==0 && all(lessThan(c,g.n))) {
+        float sum = sf[l.z][l.y][l.x]     + sf[l.z][l.y][l.x+1]
+                  + sf[l.z][l.y+1][l.x]   + sf[l.z][l.y+1][l.x+1]
+                  + sf[l.z+1][l.y][l.x]   + sf[l.z+1][l.y][l.x+1]
+                  + sf[l.z+1][l.y+1][l.x] + sf[l.z+1][l.y+1][l.x+1];
+        ivec3 m = g.n/2, q = c/2;
+        fc[(q.z*m.y+q.y)*m.x+q.x] = sum*.125;
+    }
+}

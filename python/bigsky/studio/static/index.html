@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Big Sky</title>
+  <link rel="stylesheet" href="/static/studio.css">
+</head>
+<body>
+  <aside id="explorer" aria-label="Workspace">
+    <header class="brand">Big Sky</header>
+    <input id="filter" type="search" placeholder="Filter" autocomplete="off" spellcheck="false">
+    <nav id="items"></nav>
+  </aside>
+
+  <main>
+    <header id="bar">
+      <button id="menu" class="icon" aria-label="Workspace">&#9776;</button>
+      <div class="heading">
+        <h1 id="title"></h1>
+        <span id="subtitle"></span>
+      </div>
+      <div id="modes" role="tablist"></div>
+      <button id="info" class="icon" aria-label="Details" aria-pressed="false">i</button>
+    </header>
+
+    <section id="stage">
+      <canvas id="gl"></canvas>
+      <canvas id="image"></canvas>
+      <div id="labels"><span id="label-a"></span><span id="label-b"></span></div>
+      <div id="progress"></div>
+      <p id="empty">Select a render, sequence, tile or asset.</p>
+      <pre id="text"></pre>
+    </section>
+
+    <footer id="tray">
+      <div id="strip"></div>
+      <div id="timeline" hidden>
+        <button id="play" class="icon" aria-label="Play">&#9654;</button>
+        <input id="scrub" type="range" min="0" max="0" value="0" aria-label="Frame">
+        <span id="clock"></span>
+      </div>
+      <div id="compare" hidden>
+        <label>A <select id="pick-a"></select></label>
+        <label>B <select id="pick-b"></select></label>
+      </div>
+      <div id="tracer" hidden>
+        <div class="segmented" role="radiogroup" aria-label="Quality">
+          <button data-quality="draft" aria-pressed="true">Draft</button>
+          <button data-quality="final" aria-pressed="false">Final</button>
+        </div>
+        <select id="sky" aria-label="Sky" title="Atmosphere for the path trace">
+          <option value="">Default sky</option>
+          <option value="alpine">alpine</option>
+          <option value="rural">rural</option>
+          <option value="golden">golden</option>
+          <option value="humilis">humilis</option>
+          <option value="mediocris">mediocris</option>
+          <option value="congestus">congestus</option>
+          <option value="incus">incus</option>
+          <option value="sc">stratocumulus</option>
+          <option value="wave">lenticularis</option>
+          <option value="uncinus">cirrus uncinus</option>
+          <option value="smoke">smoke</option>
+        </select>
+        <button id="trace" class="primary">Path trace this view</button>
+        <button id="orbit" hidden>Back to orbit</button>
+        <button id="pose" class="quiet" title="Copy as sierra sculpt camera flags"></button>
+      </div>
+      <div class="row">
+        <div id="channels"></div>
+        <span id="readout"></span>
+        <span id="status"></span>
+      </div>
+    </footer>
+  </main>
+
+  <aside id="details" hidden aria-label="Details"></aside>
+
+  <script type="module" src="/static/studio.js"></script>
+</body>
+</html>

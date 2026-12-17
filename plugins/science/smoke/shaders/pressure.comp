@@ -1,0 +1,112 @@
+#version 460
+// Coarse multigrid levels (k >= 1) for the Poisson equation of the pressure.
+// `p` holds all levels (offset = g.n.w / g.m.w). `fc` and `ac` hold only
+// levels k >= 1 (subtracting `coarse_base` = level-0 cell count).
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x=8,local_size_y=8,local_size_z=4) in;
+layout(constant_id=0) const int op = 0;
+const int smoothing = 0, coarsen = 1, refine = 2, openness = 3, coarsen_zero = 4, refine_set = 5;
+
+layout(binding=0,std430) restrict buffer P { float p[]; };
+layout(binding=1,std430) restrict buffer F { float fc[]; };
+layout(binding=2,std430) restrict buffer A { uint ac[]; };
+layout(push_constant) uniform Push {
+    ivec4 n, m;       // Fine and coarse cells, and their offsets inside `p`
+    float h2;         // Squared spacing of the fine level
+    float relax;
+    int colour;
+    int base;         // Offset of k=1 inside `p` (subtracted for `fc` and `ac`)
+} g;
+
+int fine_p(ivec3 c) { return g.n.w+(c.z*g.n.y+c.y)*g.n.x+c.x; }
+int coarse_p(ivec3 c) { return g.m.w+(c.z*g.m.y+c.y)*g.m.x+c.x; }
+
+void faces(uint bits, out vec3 lo, out vec3 hi) {
+    lo = vec3(bits&31u,bits>>10&31u,bits>>20&31u)/15;
+    hi = vec3(bits>>5&31u,bits>>15&31u,bits>>25&31u)/15;
+}
+
+float neighbours(ivec3 c, int i, vec3 lo, vec3 hi) {
+    int y = g.n.x, z = g.n.x*g.n.y;
+    float s = 0;
+    if (c.x>0) s += lo.x*p[i-1];
+    if (c.y>0) s += lo.y*p[i-y];
+    if (c.z>0) s += lo.z*p[i-z];
+    if (c.x+1<g.n.x) s += hi.x*p[i+1];
+    if (c.y+1<g.n.y) s += hi.y*p[i+y];
+    if (c.z+1<g.n.z) s += hi.z*p[i+z];
+    return s;
+}
+
+void main() {
+    ivec3 c = ivec3(gl_GlobalInvocationID);
+    if (op==smoothing) {
+        c.x = 2*c.x+(c.y+c.z+g.colour&1);
+        if (any(greaterThanEqual(c,g.n.xyz))) return;
+        int ip = fine_p(c), ic = ip-g.base;
+        uint bits = ac[ic];
+        if (bits==0) return;
+        vec3 lo, hi;
+        faces(bits,lo,hi);
+        float weight = dot(lo+hi,vec3(1));
+        p[ip] += g.relax*((neighbours(c,ip,lo,hi)-g.h2*fc[ic])/weight-p[ip]);
+        return;
+    }
+    if (op==refine || op==refine_set) {
+        if (any(greaterThanEqual(c,g.n.xyz))) return;
+        int ip = fine_p(c);
+        if (ac[ip-g.base]==0) { if (op==refine_set) p[ip] = 0; return; }
+        ivec3 base = c/2, side = 2*(c&1)-1;
+        float sum = 0, weight = 0;
+        [[unroll]] for (int k=0; k<8; ++k) {
+            ivec3 pick = ivec3(k&1,k>>1&1,k>>2), q = base+side*pick;
+            if (any(lessThan(q,ivec3(0))) || any(greaterThanEqual(q,g.m.xyz))) continue;
+            int jp = coarse_p(q);
+            if (ac[jp-g.base]==0) continue;
+            float w = (pick.x==0 ? 3 : 1)*(pick.y==0 ? 3 : 1)*(pick.z==0 ? 3 : 1);
+            sum += w*p[jp];
+            weight += w;
+        }
+        float val = weight>0 ? sum/weight : 0;
+        if (op==refine_set) p[ip] = val; else if (weight>0) p[ip] += val;
+        return;
+    }
+    if (any(greaterThanEqual(c,g.m.xyz))) return;
+    if (op==coarsen_zero) {
+        // Fast restriction from k=1 when p[1] == 0 (no pre-smooth): pure 8-point average of fc.
+        float sum = 0;
+        [[unroll]] for (int k=0; k<8; ++k) {
+            ivec3 q = 2*c+ivec3(k&1,k>>1&1,k>>2);
+            sum += fc[fine_p(q)-g.base];
+        }
+        int jp = coarse_p(c);
+        fc[jp-g.base] = sum*0.125;
+        p[jp] = 0;
+        return;
+    }
+    if (op==openness) {
+        uint total[6] = uint[6](0,0,0,0,0,0);
+        for (int k=0; k<8; ++k) {
+            ivec3 o = ivec3(k&1,k>>1&1,k>>2);
+            uint bits = ac[fine_p(2*c+o)-g.base];
+            for (int d=0; d<3; ++d) total[2*d+o[d]] += bits>>(5*(2*d+o[d]))&31u;
+        }
+        uint bits = 0;
+        for (int d=0; d<6; ++d) bits |= (total[d]+2)/4<<(5*d);
+        ac[coarse_p(c)-g.base] = bits;
+        return;
+    }
+    float sum = 0;
+    for (int k=0; k<8; ++k) {
+        ivec3 q = 2*c+ivec3(k&1,k>>1&1,k>>2);
+        int ip = fine_p(q), ic = ip-g.base;
+        uint bits = ac[ic];
+        if (bits==0) continue;
+        vec3 lo, hi;
+        faces(bits,lo,hi);
+        sum += fc[ic]-(neighbours(q,ip,lo,hi)-dot(lo+hi,vec3(1))*p[ip])/g.h2;
+    }
+    int jp = coarse_p(c);
+    fc[jp-g.base] = sum/8;
+    p[jp] = 0;
+}

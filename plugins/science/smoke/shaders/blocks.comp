@@ -1,0 +1,30 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "volume.glsl"
+// The largest extinction in every block, over the bands and the levels.
+layout(local_size_x=4,local_size_y=4,local_size_z=4) in;
+layout(binding=5,r32f) uniform writeonly image3D blocks;
+
+float highest(int i, ivec3 c) {
+    vec3 a = s.blocks.xyz+vec3(c)*s.blocks.w, h = vec3(s.low[i].w);
+    ivec3 n = ivec3(round((s.high[i].xyz-s.low[i].xyz)/h));
+    // Trilinear lookups reach one cell beyond the block.
+    ivec3 lo = max(ivec3(floor((a-s.low[i].xyz)/h-.51)),ivec3(0));
+    ivec3 hi = min(ivec3(floor((a+s.blocks.w-s.low[i].xyz)/h+.51)),n-1);
+    float m = 0;
+    for (int z=lo.z; z<=hi.z; ++z) for (int y=lo.y; y<=hi.y; ++y) for (int x=lo.x; x<=hi.x; ++x) {
+        ivec3 t = ivec3(x,y,z);
+        vec4 e = extinction(i==0 ? texelFetch(v0,t,0) : i==1 ? texelFetch(v1,t,0)
+                          : i==2 ? texelFetch(v2,t,0) : texelFetch(v3,t,0));
+        m = max(m,max(max(e.x,e.y),max(e.z,e.w)));
+    }
+    return m;
+}
+
+void main() {
+    ivec3 c = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(c,s.block_count.xyz))) return;
+    float m = 0;
+    for (int i=0; i<s.block_count.w; ++i) m = max(m,highest(i,c));
+    imageStore(blocks,c,vec4(m<2e-5 ? 0 : m*1.002));
+}

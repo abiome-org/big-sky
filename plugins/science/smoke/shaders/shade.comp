@@ -1,0 +1,59 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "volume.glsl"
+// Aerosol between a point and the sun, in g/m2: for every cell of a level, or
+// for the rays that cross the plane z = 0.
+layout(local_size_x=8,local_size_y=8,local_size_z=4) in;
+layout(constant_id=0) const bool plane = false;
+layout(binding=5) uniform sampler3D blocks;
+layout(binding=6,rg16f) uniform writeonly image3D volume;
+layout(binding=7,std430) writeonly buffer Plane { vec2 rays[]; };
+layout(push_constant) uniform Push { int which; } g;
+
+vec2 march(vec3 p) {
+    vec2 sum = vec2(0);
+    vec3 d = s.sun.xyz, inv = 1/d, size = vec3(s.block_count.xyz)*s.blocks.w;
+    for (int i=0; i<4000; ++i) {
+        vec3 x = p-s.blocks.xyz;
+        if (x.z>=size.z || any(lessThan(x.xy,vec2(0))) || any(greaterThanEqual(x.xy,size.xy))) break;
+        ivec3 c = ivec3(x/s.blocks.w);
+        if (x.z>=0 && texelFetch(blocks,c,0).x>0) {
+            float h;
+            vec4 v = smoke(p+d*.5*s.low[s.block_count.w-1].w,h);
+            // Steps of one cell, taken at their middle.
+            if (h>s.low[s.block_count.w-1].w) v = smoke(p+d*.5*h,h);
+            sum += v.xy*h;
+            p += d*h;
+            // Transmittance below ~6e-6 in all bands (including 850 nm NIR).
+            if (dot(sum,vec2(1.55,6.1))>12.0) break;
+            continue;
+        }
+        vec3 wall = (vec3(c)+step(0,d))*s.blocks.w;
+        vec3 t = mix((wall-x)*inv,vec3(1e9),equal(d,vec3(0)));
+        p += d*(max(0,min(min(t.x,t.y),t.z))+1e-3*s.blocks.w);
+    }
+    return sum;
+}
+
+void main() {
+    ivec3 c = ivec3(gl_GlobalInvocationID);
+    if (plane) {
+        if (c.z>0 || any(greaterThanEqual(c.xy,s.shade_size.xy))) return;
+        // The ground hides nothing here: rays start below it, where no smoke is.
+        rays[c.y*s.shade_size.x+c.x] = march(vec3(s.shade.xy+(vec2(c.xy)+.5)*s.shade.w,0));
+        return;
+    }
+    vec3 h = vec3(s.low[g.which].w);
+    ivec3 n = ivec3(round((s.high[g.which].xyz-s.low[g.which].xyz)/h));
+    if (any(greaterThanEqual(c,n))) return;
+    vec3 p = s.low[g.which].xyz+(vec3(c)+.5)*h;
+    ivec3 b = clamp(ivec3((p-s.blocks.xyz)/s.blocks.w),ivec3(0),s.block_count.xyz-1);
+    // Only smoke scatters, so only its own cells and their neighbours matter.
+    bool needed = false;
+    for (int k=0; k<8 && !needed; ++k) {
+        vec3 q = p+(vec3(k&1,k>>1&1,k>>2)*2-1)*h;
+        b = clamp(ivec3((q-s.blocks.xyz)/s.blocks.w),ivec3(0),s.block_count.xyz-1);
+        needed = texelFetch(blocks,b,0).x>0;
+    }
+    imageStore(volume,c,vec4(needed ? march(p) : vec2(0),0,0));
+}

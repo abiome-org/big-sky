@@ -1,0 +1,140 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "grid.glsl"
+// Lists active blocks for advection (`work`), divergence/fine-smooth
+// (`work_div`), velocity projection (`work_proj`), and fine prolongation
+// (`work_press`), clipped to the camera-visible footprint stored in `surface.w`.
+layout(local_size_x=8,local_size_y=8,local_size_z=4) in;
+layout(constant_id=0) const int stage = 0; // 0 mark, 1 dilate+work, 2 div_flag+work_div, 3 work_proj+work_press, 4 list_all
+layout(binding=0) uniform sampler3D gas;
+layout(binding=1,std430) readonly buffer Surface { vec4 surface[]; };
+layout(binding=2,std430) readonly buffer Fuel { vec4 fuels[]; };
+layout(binding=3,std430) buffer Marks { uint marks[]; };
+layout(binding=4,std430) buffer MarksDil { uint marks_dil[]; };
+layout(binding=5,std430) buffer Work { uint across, down, deep, count, blocks[]; } work;
+layout(binding=6,std430) buffer WorkDiv { uint across, down, deep, count, blocks[]; } work_div;
+layout(binding=7,std430) buffer WorkProj { uint across, down, deep, count, blocks[]; } work_proj;
+layout(binding=8,std430) buffer WorkPress { uint across, down, deep, count, blocks[]; } work_press;
+shared uint found;
+
+int block_idx(ivec3 b, ivec3 size) { return (b.z*size.y+b.y)*size.x+b.x; }
+
+void main() {
+    ivec3 size = block_grid();
+    if (stage==0) {
+        if (gl_LocalInvocationIndex==0) found = 0;
+        barrier();
+        ivec3 c = ivec3(gl_GlobalInvocationID);
+        if (all(lessThan(c,g.n))) {
+            vec4 surf = surface[column(c.xy)];
+            int above = c.z-int(surf.x);
+            if (surf.w>0.0 && above>=0) {
+                bool burning = false;
+                if (above<32) {
+                    vec4 fuel = fuels[c.y*g.n.x+c.x];
+                    burning = fuel.x+fuel.y+fuel.z>0 && above<int(fuel.w/max(fuel.x,1e-9)/g.h)+3;
+                }
+                if (burning) {
+                    atomicOr(found,1);
+                } else {
+                    vec4 q = texelFetch(gas,c+ghost,0);
+                    if (q.y+q.z+q.w>2e-5 || abs((1.0+q.x)-ambient(g.origin.z+(c.z+.5)*g.h))>.003)
+                        atomicOr(found,1);
+                }
+            }
+        }
+        barrier();
+        if (gl_LocalInvocationIndex==0) {
+            ivec3 b = ivec3(gl_WorkGroupID);
+            marks[block_idx(b,size)] = found;
+        }
+        return;
+    }
+    ivec3 b = ivec3(gl_GlobalInvocationID);
+    if (b==ivec3(0)) {
+        if (stage==1 || stage==4) { work.across = block_row; work.deep = 1; }
+        if (stage==2 || stage==4) { work_div.across = block_row; work_div.deep = 1; }
+        if (stage==3 || stage==4) {
+            work_proj.across = block_row; work_proj.deep = 1;
+            work_press.across = block_row; work_press.deep = 1;
+        }
+    }
+    if (any(greaterThanEqual(b,size))) return;
+    int idx = block_idx(b,size);
+    uint pack = uint(b.x)|(uint(b.y)<<11)|(uint(b.z)<<22);
+    if (stage==4) {
+        marks_dil[idx] = 1;
+        uint i = atomicAdd(work.count,1);
+        work.blocks[i] = pack;
+        atomicMax(work.down,i/block_row+1);
+        uint k = atomicAdd(work_proj.count,1);
+        work_proj.blocks[k] = pack;
+        atomicMax(work_proj.down,k/block_row+1);
+        if (all(lessThan(b*ivec3(8,8,4),g.n))) {
+            uint j = atomicAdd(work_div.count,1);
+            work_div.blocks[j] = pack;
+            atomicMax(work_div.down,j/block_row+1);
+            uint m = atomicAdd(work_press.count,1);
+            work_press.blocks[m] = pack;
+            atomicMax(work_press.down,m/block_row+1);
+        }
+        return;
+    }
+    if (stage==1) {
+        uint near = 0;
+        for (int k=0; k<27 && near==0; ++k) {
+            ivec3 o = b+ivec3(k%3,k/3%3,k/9)-1;
+            if (all(greaterThanEqual(o,ivec3(0))) && all(lessThan(o,size))) near |= marks[block_idx(o,size)];
+        }
+        marks_dil[idx] = near;
+        if (near==0) return;
+        uint i = atomicAdd(work.count,1);
+        work.blocks[i] = pack;
+        atomicMax(work.down,i/block_row+1);
+        return;
+    }
+    if (stage==2) {
+        // work_div: interior blocks whose divergence depends on `marks_dil`
+        // (marks_dil at b or b+X/Y/Z). Saved into `marks` (reused as div_flag).
+        uint div_need = 0;
+        if (all(lessThan(b*ivec3(8,8,4),g.n))) {
+            div_need = marks_dil[idx];
+            if (div_need==0 && b.x+1<size.x) div_need |= marks_dil[block_idx(b+ivec3(1,0,0),size)];
+            if (div_need==0 && b.y+1<size.y) div_need |= marks_dil[block_idx(b+ivec3(0,1,0),size)];
+            if (div_need==0 && b.z+1<size.z) div_need |= marks_dil[block_idx(b+ivec3(0,0,1),size)];
+        }
+        marks[idx] = div_need;
+        if (div_need!=0) {
+            uint j = atomicAdd(work_div.count,1);
+            work_div.blocks[j] = pack;
+            atomicMax(work_div.down,j/block_row+1);
+        }
+        return;
+    }
+    // stage == 3:
+    // - work_proj: blocks touching a `div_flag` cell across a face (div_flag at b or b-X/Y/Z)
+    //              plus any `marks_dil` boundary block.
+    // - work_press: 27-neighbor around `div_flag`, guaranteed to cover EVERY p[0]
+    //               read by smooth_fine(work_div) and project(work_proj).
+    uint proj_need = marks[idx] | marks_dil[idx];
+    if (proj_need==0 && b.x>0) proj_need |= marks[block_idx(b-ivec3(1,0,0),size)];
+    if (proj_need==0 && b.y>0) proj_need |= marks[block_idx(b-ivec3(0,1,0),size)];
+    if (proj_need==0 && b.z>0) proj_need |= marks[block_idx(b-ivec3(0,0,1),size)];
+    if (proj_need!=0) {
+        uint k = atomicAdd(work_proj.count,1);
+        work_proj.blocks[k] = pack;
+        atomicMax(work_proj.down,k/block_row+1);
+    }
+    if (all(lessThan(b*ivec3(8,8,4),g.n))) {
+        uint press_need = marks[idx];
+        for (int k=0; k<27 && press_need==0; ++k) {
+            ivec3 o = b+ivec3(k%3,k/3%3,k/9)-1;
+            if (all(greaterThanEqual(o,ivec3(0))) && all(lessThan(o,size))) press_need |= marks[block_idx(o,size)];
+        }
+        if (press_need!=0) {
+            uint m = atomicAdd(work_press.count,1);
+            work_press.blocks[m] = pack;
+            atomicMax(work_press.down,m/block_row+1);
+        }
+    }
+}

@@ -1,0 +1,55 @@
+#version 460
+// Single-workgroup shared-memory SOR solve (24 red-black sweeps) for the
+// coarsest multigrid level (<= 2048 cells). Kept in its own shader module so
+// `pressure.comp` stays at 0 bytes of shared memory (full occupancy on k >= 1).
+layout(local_size_x=8,local_size_y=8,local_size_z=4) in;
+
+layout(binding=0,std430) restrict buffer P { float p[]; };
+layout(binding=1,std430) readonly buffer F { float fc[]; };
+layout(binding=2,std430) readonly buffer A { uint ac[]; };
+layout(push_constant) uniform Push {
+    ivec4 n, m;
+    float h2;
+    float relax;
+    int colour;
+    int base;
+} g;
+
+shared float sp[2048];
+shared float sfc[2048];
+shared uint sac[2048];
+
+void main() {
+    int nx = g.n.x, ny = g.n.y, nz = g.n.z;
+    int xy = nx*ny, total = xy*nz;
+    int cbase = g.n.w-g.base;
+    uint tid = gl_LocalInvocationIndex;
+    for (int i=int(tid); i<total; i+=256) {
+        sp[i] = 0.0;
+        sfc[i] = fc[cbase+i];
+        sac[i] = ac[cbase+i];
+    }
+    barrier();
+    for (int s=0; s<48; ++s) {
+        int col = s&1;
+        for (int i=int(tid); i<total; i+=256) {
+            int cx = i%nx, cy = (i/nx)%ny, cz = i/xy;
+            if (((cx+cy+cz+col)&1)!=0) continue;
+            uint bits = sac[i];
+            if (bits==0u) continue;
+            vec3 lo = vec3(bits&31u,bits>>10&31u,bits>>20&31u)/15.0;
+            vec3 hi = vec3(bits>>5&31u,bits>>15&31u,bits>>25&31u)/15.0;
+            float sum = 0.0;
+            if (cx>0) sum += lo.x*sp[i-1];
+            if (cy>0) sum += lo.y*sp[i-nx];
+            if (cz>0) sum += lo.z*sp[i-xy];
+            if (cx+1<nx) sum += hi.x*sp[i+1];
+            if (cy+1<ny) sum += hi.y*sp[i+nx];
+            if (cz+1<nz) sum += hi.z*sp[i+xy];
+            float weight = dot(lo+hi,vec3(1.0));
+            sp[i] += g.relax*((sum-g.h2*sfc[i])/weight-sp[i]);
+        }
+        barrier();
+    }
+    for (int i=int(tid); i<total; i+=256) p[g.n.w+i] = sp[i];
+}

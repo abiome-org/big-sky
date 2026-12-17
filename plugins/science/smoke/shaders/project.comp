@@ -1,0 +1,64 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "grid.glsl"
+// Subtracts the pressure gradient on active `work_proj` blocks and
+// records the fastest cell for this level.
+layout(local_size_x=8,local_size_y=8,local_size_z=4) in;
+layout(binding=0,rgba16f) uniform restrict image3D flow;
+layout(binding=1,std430) readonly buffer P { float p[]; };
+layout(binding=2,std430) readonly buffer Surface { vec4 surface[]; };
+layout(binding=3,std430) buffer Stats { uint fastest[4]; } stats;
+layout(binding=4,std430) readonly buffer WorkProj { uint across, down, deep, count, blocks[]; } work;
+shared float speak[256];
+shared int ssolid[81]; // 9 x 9 cached solid heights
+
+float at(ivec3 c) { return p[(c.z*g.n.y+c.y)*g.n.x+c.x]; }
+
+void main() {
+    uint bi = gl_WorkGroupID.y*block_row+gl_WorkGroupID.x;
+    if (bi>=work.count) return;
+    ivec3 b = ivec3(work.blocks[bi]&2047,work.blocks[bi]>>11&2047,work.blocks[bi]>>22);
+    ivec3 base_c = b*ivec3(8,8,4);
+    uint tid = gl_LocalInvocationIndex;
+    if (tid<81u) {
+        int sx = int(tid%9u), sy = int(tid/9u);
+        ssolid[tid] = int(surface[column(base_c.xy+ivec2(sx-1,sy-1))].x);
+    }
+    barrier();
+    ivec3 l = ivec3(gl_LocalInvocationID);
+    ivec3 c = base_c+l;
+    bvec3 past = greaterThanEqual(c,g.n);
+    float speed = 0.0;
+    if (all(lessThanEqual(c,g.n)) && int(past.x)+int(past.y)+int(past.z)<2) {
+        ivec3 t = c+ghost;
+        vec4 u = imageLoad(flow,t);
+        float k = g.dt/g.h;
+        int si = (l.y+1)*9+(l.x+1);
+        int s = ssolid[si];
+        bvec3 open = greaterThanEqual(ivec3(c.z),ivec3(max(s,ssolid[si-1]),max(s,ssolid[si-9]),s+1));
+        if (any(past)) {
+            for (int d=g.level>0 ? 2 : 0; d<3; ++d) if (past[d] && open[d]) {
+                ivec3 q = c;
+                --q[d];
+                u[d] += 2*k*at(q);
+            }
+        } else {
+            int idx = (c.z*g.n.y+c.y)*g.n.x+c.x;
+            float here = p[idx];
+            if (open.x && c.x>0) u.x -= k*(here-at(c-ivec3(1,0,0)));
+            if (open.y && (c.y>0 || g.level==0)) u.y -= k*(c.y>0 ? here-at(c-ivec3(0,1,0)) : 2*here);
+            if (open.z) u.z -= k*(here-at(c-ivec3(0,0,1)));
+            vec3 au = abs(u.xyz);
+            speed = max(au.x,max(au.y,au.z));
+            if (isnan(speed) || isinf(speed)) speed = 1e30;
+        }
+        imageStore(flow,t,vec4(u.xyz,0.0));
+    }
+    speak[tid] = speed;
+    barrier();
+    for (uint stride=128u; stride>0u; stride>>=1u) {
+        if (tid<stride) speak[tid] = max(speak[tid],speak[tid+stride]);
+        barrier();
+    }
+    if (tid==0u && speak[0]>0.0) atomicMax(stats.fastest[g.level],floatBitsToUint(speak[0]));
+}

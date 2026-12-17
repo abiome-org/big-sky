@@ -1,0 +1,70 @@
+#version 460
+// Finest-level (k=0) multigrid prolongation sparse over `work_press`, using a
+// shared-memory 6x6x4 coarse brick so each 8x8x4 fine block reads `p[1]` once.
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x=8,local_size_y=8,local_size_z=4) in;
+const int ghost = 2;
+const uint block_row = 256;
+
+layout(binding=0,std430) restrict buffer P { float p[]; };
+layout(binding=1,std430) readonly buffer F0 { uint f0[]; };
+layout(binding=2,std430) readonly buffer ACoarse { uint ac[]; };
+layout(binding=3,std430) readonly buffer Surface { vec4 surface[]; };
+layout(binding=4,std430) readonly buffer Work { uint across, down, deep, count, blocks[]; } work;
+layout(push_constant) uniform Push {
+    ivec4 n, m;       // Fine and k=1 coarse dimensions, and offsets in `p`
+    float h2;
+    float relax;
+    int colour;
+    int base;         // k=1 offset in `p`
+} g;
+
+shared float sp[144];
+shared uint sopen[144];
+
+int column(ivec2 c) {
+    c = clamp(c,ivec2(-ghost),g.n.xy+ghost-1)+ghost;
+    return c.y*(g.n.x+2*ghost)+c.x;
+}
+int solid(ivec2 c) { return int(surface[column(c)].x); }
+
+void main() {
+    uint bi = gl_WorkGroupID.y*block_row+gl_WorkGroupID.x;
+    if (bi>=work.count) return;
+    ivec3 b = ivec3(work.blocks[bi]&2047,work.blocks[bi]>>11&2047,work.blocks[bi]>>22);
+    ivec3 base_c = b*ivec3(8,8,4);
+
+    ivec3 cbase = b*ivec3(4,4,2)-1;
+    uint tid = gl_LocalInvocationIndex;
+    if (tid<144u) {
+        int lx = int(tid%6u), ly = int((tid/6u)%6u), lz = int(tid/36u);
+        ivec3 q = cbase+ivec3(lx,ly,lz);
+        if (all(greaterThanEqual(q,ivec3(0))) && all(lessThan(q,g.m.xyz))) {
+            int jp = g.m.w+(q.z*g.m.y+q.y)*g.m.x+q.x;
+            uint a = ac[jp-g.base];
+            sopen[tid] = a!=0u ? 1u : 0u;
+            sp[tid] = a!=0u ? p[jp] : 0.0;
+        } else {
+            sopen[tid] = 0u;
+            sp[tid] = 0.0;
+        }
+    }
+    barrier();
+
+    ivec3 c = base_c+ivec3(gl_LocalInvocationID);
+    if (any(greaterThanEqual(c,g.n.xyz))) return;
+    int ip = (c.z*g.n.y+c.y)*g.n.x+c.x;
+    if (c.z<solid(c.xy)) { p[ip] = 0.0; return; }
+
+    ivec3 base = c/2-cbase, side = 2*(c&1)-1;
+    float sum = 0.0, weight = 0.0;
+    [[unroll]] for (int k=0; k<8; ++k) {
+        ivec3 pick = ivec3(k&1,k>>1&1,k>>2), q = base+side*pick;
+        int si = (q.z*6+q.y)*6+q.x;
+        if (sopen[si]==0u) continue;
+        float w = (pick.x==0 ? 3.0 : 1.0)*(pick.y==0 ? 3.0 : 1.0)*(pick.z==0 ? 3.0 : 1.0);
+        sum += w*sp[si];
+        weight += w;
+    }
+    p[ip] = weight>0.0 ? sum/weight : 0.0;
+}

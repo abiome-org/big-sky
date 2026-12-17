@@ -1,0 +1,202 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "grid.glsl"
+// Semi-Lagrangian advection, one axis at a time, by quintic interpolation along
+// the axis. It stays stable when the wind crosses several cells per step. Smoke
+// and air stay within the values around the point they come from, so no step can
+// make smoke out of nothing.
+layout(local_size_x=8,local_size_y=8,local_size_z=4) in;
+layout(constant_id=0) const int pass_id = 0; // 0: X, 1: Y, 2: Z and forces, 3: copy back
+layout(binding=0) uniform sampler3D vel_src;  // The velocity that carries everything
+layout(binding=1) uniform sampler3D flow_src;
+layout(binding=2) uniform sampler3D gas_src;
+layout(binding=3) uniform sampler3D flow_base;// Stand in for the sources in skipped blocks
+layout(binding=4) uniform sampler3D gas_base;
+layout(binding=5,rgba16f) uniform restrict writeonly image3D flow_dst;
+layout(binding=6,rgba16f) uniform restrict writeonly image3D gas_dst;
+layout(binding=7,std430) readonly buffer Surface { vec4 surface[]; };
+layout(binding=8,std430) readonly buffer Fuel { vec4 fuels[]; };
+layout(binding=9,std430) readonly buffer MarksDil { uint marks_dil[]; };
+layout(binding=10,std430) readonly buffer Work { uint across, down, deep, count, blocks[]; } work;
+
+ivec3 clamp_t(ivec3 c) { return clamp(c+ghost,ivec3(0),g.n+2*ghost-1); }
+
+bool block_active(ivec3 c) {
+    ivec3 cc = (any(lessThan(c,ivec3(0))) || any(greaterThanEqual(c,g.n))) ? clamp(c,ivec3(0),g.n-1) : c;
+    ivec3 b = cc/ivec3(8,8,4);
+    ivec3 bs = block_grid();
+    return marks_dil[(b.z*bs.y+b.y)*bs.x+b.x]!=0u;
+}
+
+vec3 fetch_vel(ivec3 c) { return texelFetch(vel_src,clamp_t(c),0).xyz; }
+
+vec3 fetch_flow(ivec3 c) {
+    ivec3 t = clamp_t(c);
+    if (pass_id==0 || block_active(c)) return texelFetch(flow_src,t,0).xyz;
+    return texelFetch(flow_base,t,0).xyz;
+}
+
+vec4 fetch_gas(ivec3 c) {
+    int s_col = int(surface[column(c.xy)].x);
+    if (c.z<s_col) c.z = min(s_col,g.n.z-1);
+    ivec3 t = clamp_t(c);
+    if (pass_id==0 || block_active(c)) return texelFetch(gas_src,t,0);
+    return texelFetch(gas_base,t,0);
+}
+
+vec4 fetch_gas_z(ivec3 c, int solid) {
+    if (c.z<solid) c.z = min(solid,g.n.z-1);
+    ivec3 t = clamp_t(c);
+    if (block_active(c)) return texelFetch(gas_src,t,0);
+    return texelFetch(gas_base,t,0);
+}
+
+// Weights of the points at -2 to 3 for a value at t in [0, 1].
+void quintic(float t, out vec3 a, out vec3 b) {
+    float t2 = t+2, t1 = t+1, m1 = t-1, m2 = t-2, m3 = t-3;
+    a = vec3(-t1*t*m1*m2*m3/120,t2*t*m1*m2*m3/24,-t2*t1*m1*m2*m3/12);
+    b = vec3(t2*t1*t*m2*m3/12,-t2*t1*t*m1*m3/24,t2*t1*t*m1*m2/120);
+}
+
+// Velocities `q` at seven points from -3 on, with a little room for new peaks.
+vec3 interpolate(vec3 q[8], int at, float t) {
+    vec3 a, b;
+    quintic(t,a,b);
+    vec3 v = a.x*q[at-2]+a.y*q[at-1]+a.z*q[at]+b.x*q[at+1]+b.y*q[at+2]+b.z*q[at+3];
+    vec3 lo = min(min(min(q[at-2],q[at-1]),min(q[at],q[at+1])),min(q[at+2],q[at+3]));
+    vec3 hi = max(max(max(q[at-2],q[at-1]),max(q[at],q[at+1])),max(q[at+2],q[at+3]));
+    vec3 room = .25*(hi-lo);
+    return clamp(v,lo-room,hi+room);
+}
+
+// Isotropic 4-mode solenoidal stochastic backscatter (Mason & Thomson 1992).
+const int waves = 4;
+const vec3 turn[waves] = vec3[](
+    vec3(0.16,-0.42,1.20), vec3(-0.39,0.19,0.60), vec3(0.58,0.17,0.57), vec3(-0.40,-0.65,0.52));
+const vec3 push_dir[waves] = vec3[](
+    vec3(-0.98,0.13,0.17), vec3(0.70,0.68,0.23), vec3(-0.47,0.85,0.22), vec3(-0.78,0.61,0.17));
+vec3 stir(vec3 p, float feed) {
+    float reach = 8*g.h;
+    float wind = g.friction/.4*log(10/g.roughness), pace = pow(feed/(reach*reach),1/3.);
+    p.x -= wind*g.seconds;
+    vec3 sum = vec3(0);
+    [[unroll]] for (int i=0; i<waves; ++i)
+        sum += push_dir[i]*sin(6.2832/reach*dot(turn[i],p)+pace*g.seconds*(i-1.5)+2.4*i*i);
+    return sum*sqrt(6./waves)*pow(feed*feed/reach,1/3.);
+}
+
+void main() {
+    uint bi = gl_WorkGroupID.y*block_row+gl_WorkGroupID.x;
+    if (bi>=work.count) return;
+    ivec3 b = ivec3(work.blocks[bi]&2047,work.blocks[bi]>>11&2047,work.blocks[bi]>>22);
+    ivec3 c = b*ivec3(8,8,4)+ivec3(gl_LocalInvocationID);
+    bvec3 past = greaterThanEqual(c,g.n);
+    if (any(greaterThan(c,g.n)) || int(past.x)+int(past.y)+int(past.z)>1) return;
+
+    ivec3 t = c+ghost;
+    if (pass_id==3) {
+        imageStore(flow_dst,t,texelFetch(flow_src,t,0));
+        if (!any(past)) imageStore(gas_dst,t,texelFetch(gas_src,t,0));
+        return;
+    }
+
+    vec4 surf = surface[column(c.xy)];
+    int solid = int(surf.x);
+    ivec3 top = ivec3(max(surf.x,surface[column(c.xy-ivec2(1,0))].x),
+                      max(surf.x,surface[column(c.xy-ivec2(0,1))].x),surf.x+1);
+    bvec3 open = greaterThanEqual(ivec3(c.z),top);
+    float dth = g.dt/g.h;
+    // Component-wise spec-constant select avoids OpSpecConstantOp OpSelect on
+    // vectors, which Mesa spirv_to_nir (RADV) mis-lowers.
+    ivec3 E = ivec3(pass_id==0 ? 1 : 0,pass_id==1 ? 1 : 0,pass_id==2 ? 1 : 0);
+    vec3 u0 = fetch_vel(c);
+    if (any(past)) {
+        // Faces on the far sides of the grid only carry their own component.
+        vec3 v = pass_id==0 ? u0 : fetch_flow(c);
+        if (any(open) && past[pass_id]) {
+            float from = -u0[pass_id]*dth;
+            int i = int(floor(from));
+            v[pass_id] = mix(fetch_flow(c+i*E)[pass_id],fetch_flow(c+(i+1)*E)[pass_id],from-i);
+        }
+        imageStore(flow_dst,t,vec4(mix(vec3(0),v,open),0));
+        return;
+    }
+
+    // Midpoint rule: the faces along the axis come from `face`, all else from `mid`.
+    vec3 u1 = fetch_vel(c+E), inv_size = 1.0/vec3(g.n+2*ghost);
+    float mid = .5*(u0[pass_id]+u1[pass_id])*dth, face = u0[pass_id]*dth;
+    vec3 x = vec3(c+ghost)+.5;
+    if (abs(mid)>.35) mid = textureLod(vel_src,(x+vec3(E)*(.5-.5*mid))*inv_size,0)[pass_id]*dth;
+    if (abs(face)>.35) face = textureLod(vel_src,(x-vec3(E)*(.5*face))*inv_size,0)[pass_id]*dth;
+    int im = int(floor(-mid)), shift = clamp(int(floor(-face))-im,-1,1);
+    float fm = -mid-im, ff = clamp(-face-im-shift,0,1);
+
+    vec3 next_v = vec3(0);
+    if (any(open)) {
+        vec3 q[8];
+        [[unroll]] for (int k=0; k<8; ++k) {
+            if (k==0 ? shift<0 : k<7 || shift>0) q[k] = fetch_flow(c+(im+k-3)*E);
+            else q[k] = vec3(0);
+        }
+        next_v = interpolate(q,3,fm);
+        vec3 own = shift<0 ? interpolate(q,2,ff) : shift>0 ? interpolate(q,4,ff) : interpolate(q,3,ff);
+        next_v[pass_id] = own[pass_id];
+    }
+
+    vec4 gas = vec4(0);
+    if (c.z>=solid) {
+        vec4 q[6];
+        [[unroll]] for (int k=0; k<6; ++k) {
+            ivec3 p = c+(im+k-2)*E;
+            q[k] = pass_id==2 ? fetch_gas_z(p,solid) : fetch_gas(p);
+        }
+        vec3 wa, wb;
+        quintic(fm,wa,wb);
+        gas = wa.x*q[0]+wa.y*q[1]+wa.z*q[2]+wb.x*q[3]+wb.y*q[4]+wb.z*q[5];
+        // Eddies below the grid mix neighbours at a rate set by their relative motion.
+        float mixing = min(.14*dth*.5*length(u1-fetch_vel(c-E)),.25);
+        gas += mixing*mix(q[1]-2*q[2]+q[3],q[2]-2*q[3]+q[4],fm);
+        gas = clamp(gas,min(min(q[1],q[2]),min(q[3],q[4])),max(max(q[1],q[2]),max(q[3],q[4])));
+    }
+
+    if (pass_id==2) {
+        vec4 here = fetch_gas_z(c,solid);
+        if (any(open)) {
+            float dr = .5*(here.x+fetch_gas_z(c-E,solid).x), air_dr = ambient(g.origin.z+c.z*g.h)-1;
+            vec3 force = vec3(0,0,2*gravity*(air_dr-dr)/(2+air_dr+dr));
+            float above = (c.z-surf.x+.5)*g.h, drag = 0;
+            if (above<surf.y) drag = surf.z;
+            if (c.z==solid) {
+                float law = .4/log(max(2.,(.5*g.h+g.roughness)/g.roughness));
+                drag += law*law/g.h;
+            }
+            if (above>0 && above<g.mixing) {
+                float feed = above<100 ? pow(g.friction,3)/(.4*max(above,g.h))*smoothstep(100,60,above) : 0;
+                if (here.z+here.w>1e-4 || abs(dr-air_dr)>.02) {
+                    ivec3 ex = ivec3(1,0,0), ey = ivec3(0,1,0);
+                    float shear = min((length(fetch_vel(c+ex)-fetch_vel(c-ex))+length(fetch_vel(c+ey)-fetch_vel(c-ey))
+                                      +length(u1-fetch_vel(c-E)))/(6*g.h),5);
+                    feed += .002*g.h*g.h*shear*shear*shear;
+                }
+                if (feed>1e-6) force += stir(g.origin+(vec3(c)+.5)*g.h,feed);
+            }
+            next_v += g.dt*force;
+            if (drag>0) next_v *= exp(-drag*length(u0)*g.dt);
+        }
+        if (c.z>=solid) {
+            // Burning heats the air, which expands and thins what it carries.
+            float burnt = gas.y*(1-exp(-burning(1,max(1+gas.x,.12))*g.dt)), thinner = exp(-(1-chi)*burnt);
+            gas.y -= burnt;
+            gas.x = max(1+gas.x,.12)*thinner-1;
+            gas.zw *= thinner;
+            vec4 fuel = fuels[c.y*g.n.x+c.x];
+            if (fuel.x+fuel.y+fuel.z>0) {
+                float depth = max(fuel.x>0 ? fuel.w/fuel.x : 0,2*g.h);
+                gas.yzw += g.dt*fuel.xyz*clamp(depth/g.h-float(c.z-solid),0,1)/depth;
+            }
+            gas = vec4(clamp(gas.x,-.88,.30),max(gas.yzw,vec3(0)));
+        }
+    }
+    imageStore(flow_dst,t,vec4(mix(vec3(0),next_v,open),0));
+    if (c.z>=solid) imageStore(gas_dst,t,gas);
+}

@@ -1,0 +1,71 @@
+#version 460
+// Finest-level (k=0) true global red-black Gauss-Seidel smoothing sparse over
+// `work_div` with 4x8x4 = 128 active threads and cached 10x10 solid heights.
+layout(local_size_x=4,local_size_y=8,local_size_z=4) in;
+const int ghost = 2;
+const uint block_row = 256;
+
+layout(binding=0,std430) restrict buffer P { float p[]; };
+layout(binding=1,std430) readonly buffer F0 { uint f0[]; };
+layout(binding=2,std430) readonly buffer ACoarse { uint ac[]; };
+layout(binding=3,std430) readonly buffer Surface { vec4 surface[]; };
+layout(binding=4,std430) readonly buffer Work { uint across, down, deep, count, blocks[]; } work;
+layout(push_constant) uniform Push {
+    ivec4 n, m;       // Fine and k=1 coarse dimensions, and offsets in `p`
+    float h2;
+    float relax;
+    int colour;       // And 2 for a nested level, whose sides are walls
+    int base;         // k=1 offset in `p`
+} g;
+
+shared int ssolid[100]; // 10 x 10 cached solid heights
+
+int column(ivec2 c) {
+    c = clamp(c,ivec2(-ghost),g.n.xy+ghost-1)+ghost;
+    return c.y*(g.n.x+2*ghost)+c.x;
+}
+int solid(ivec2 c) { return int(surface[column(c)].x); }
+
+void main() {
+    uint bi = gl_WorkGroupID.y*block_row+gl_WorkGroupID.x;
+    if (bi>=work.count) return;
+    ivec3 b = ivec3(work.blocks[bi]&2047,work.blocks[bi]>>11&2047,work.blocks[bi]>>22);
+    ivec3 base_c = b*ivec3(8,8,4);
+
+    uint tid = gl_LocalInvocationIndex;
+    if (tid<100u) {
+        int sx = int(tid%10u), sy = int(tid/10u);
+        ssolid[tid] = solid(base_c.xy+ivec2(sx-1,sy-1));
+    }
+    barrier();
+
+    ivec3 l = ivec3(gl_LocalInvocationID);
+    int cy = base_c.y+l.y, cz = base_c.z+l.z;
+    int lx = 2*l.x+((cy+cz+g.colour)&1);
+    int cx = base_c.x+lx;
+    ivec3 c = ivec3(cx,cy,cz);
+    if (any(greaterThanEqual(c,g.n.xyz))) return;
+
+    int si = (l.y+1)*10+(lx+1);
+    int s = ssolid[si];
+    if (c.z<s) return;
+    int i = (c.z*g.n.y+c.y)*g.n.x+c.x;
+    int sy = g.n.x, sz = g.n.x*g.n.y;
+
+    float sum = 0.0, weight = 0.0, side = (g.colour&2)!=0 ? 0.0 : 2.0;
+    if (c.x>0 && c.z>=ssolid[si-1]) { sum += p[i-1]; weight += 1.0; }
+    if (c.x+1==g.n.x) { weight += side; }
+    else if (c.z>=ssolid[si+1]) { sum += p[i+1]; weight += 1.0; }
+    if (c.y==0) { weight += side; }
+    else if (c.z>=ssolid[si-10]) { sum += p[i-sy]; weight += 1.0; }
+    if (c.y+1==g.n.y) { weight += side; }
+    else if (c.z>=ssolid[si+10]) { sum += p[i+sy]; weight += 1.0; }
+    if (c.z>s) { sum += p[i-sz]; weight += 1.0; }
+    if (c.z+1==g.n.z) { weight += 2.0; }
+    else { sum += p[i+sz]; weight += 1.0; }
+    if (weight==0.0) return;
+
+    vec2 fpair = unpackHalf2x16(f0[i>>1]);
+    float fv = (c.x&1)==0 ? fpair.x : fpair.y;
+    p[i] += g.relax*((sum-g.h2*fv)/weight-p[i]);
+}

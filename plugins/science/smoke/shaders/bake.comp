@@ -1,0 +1,23 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "grid.glsl"
+layout(local_size_x=8,local_size_y=8,local_size_z=4) in;
+layout(binding=0) uniform sampler3D gas;
+layout(binding=1,rgba16f) uniform writeonly image3D volume;
+layout(binding=2,std430) readonly buffer Surface { vec4 surface[]; };
+
+void main() {
+    ivec3 c = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(c,g.n))) return;
+    vec4 q = texelFetch(gas,c+ghost,0);
+    float r = max(1.0+q.x,.12);
+    float kelvin = 293.0/r;
+    // Organic vapours condense once the gas has cooled.
+    float organic = q.z*(1-smoothstep(450,650,kelvin));
+    // Flames shine with the heat they do not give to the air. Dividing it by
+    // the emission of a black body at 1450 K, 4 sigma T^4, gives the
+    // absorption of their soot. dt carries the enthalpy of air in kJ/m3.
+    float flame = chi*burning(q.y,r)*g.dt/1003;
+    if (c.z<int(surface[column(c.xy)].x)) { organic = flame = q.w = 0; kelvin = 293; }
+    imageStore(volume,c,vec4(organic,q.w,flame,kelvin/1000));
+}

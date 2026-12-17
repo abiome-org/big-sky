@@ -1,0 +1,134 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "light.glsl"
+// Smoke between a camera and the surfaces. Each pass aims one ray per pixel,
+// measures the smoke along it, and starts walks where the ray would scatter.
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=14,std430) readonly buffer Rays { float data[]; } rays; // Corners, then reaches
+layout(binding=15,std430) buffer Sums { vec4 sums[]; };
+layout(push_constant) uniform Push {
+    ivec2 size;
+    ivec2 base;
+    int pass;
+    uint seed;
+    int walks;
+} g;
+
+void corner(ivec2 c, out vec3 o, out vec3 d) {
+    int i = 6*(c.y*(g.size.x+1)+c.x);
+    o = vec3(rays.data[i],rays.data[i+1],rays.data[i+2]);
+    d = vec3(rays.data[i+3],rays.data[i+4],rays.data[i+5]);
+}
+
+bool clip(vec3 o, vec3 d, inout float near, inout float far) {
+    vec3 a = (s.blocks.xyz-o)/d, b = (s.blocks.xyz+vec3(s.block_count.xyz)*s.blocks.w-o)/d;
+    vec3 lo = min(a,b), hi = max(a,b);
+    near = max(near,max(max(lo.x,lo.y),lo.z));
+    far = min(far,min(min(hi.x,hi.y),hi.z));
+    return near<far;
+}
+
+// Moves t past empty blocks. False at the end of the ray.
+bool advance(vec3 o, vec3 d, inout float t, float far) {
+    for (int i=0; i<1000; ++i) {
+        if (t>=far) return false;
+        vec3 x = o+d*t-s.blocks.xyz;
+        ivec3 c = clamp(ivec3(x/s.blocks.w),ivec3(0),s.block_count.xyz-1);
+        if (texelFetch(blocks,c,0).x>0) return true;
+        vec3 wall = (vec3(c)+step(0,d))*s.blocks.w;
+        vec3 w = mix((wall-x)/d,vec3(1e9),equal(d,vec3(0)));
+        t += max(0,min(min(w.x,w.y),w.z))+1e-3*s.blocks.w;
+    }
+    return false;
+}
+
+void main() {
+    ivec2 c = ivec2(gl_GlobalInvocationID.xy)+g.base;
+    if (any(greaterThanEqual(c,g.size))) return;
+    seed = uvec3(c.y*g.size.x+c.x,g.pass,g.seed);
+    vec3 u = random();
+    // A low-discrepancy sequence over the pixel, shifted per pixel.
+    uvec3 keep = seed;
+    seed = uvec3(c.y*g.size.x+c.x,0x7fffffff,g.seed);
+    vec2 j = fract(random().xy+vec2(g.pass+1)*vec2(.7548776662,.5698402910));
+    seed = keep;
+    vec3 o[4], e[4];
+    for (int k=0; k<4; ++k) corner(c+ivec2(k&1,k>>1),o[k],e[k]);
+    vec3 from = mix(mix(o[0],o[1],j.x),mix(o[2],o[3],j.x),j.y);
+    vec3 d = normalize(mix(mix(e[0],e[1],j.x),mix(e[2],e[3],j.x),j.y));
+    d = mix(d,vec3(1e-7),lessThan(abs(d),vec3(1e-7)));
+    int reach = 6*(g.size.x+1)*(g.size.y+1)+4*(c.y*g.size.x+c.x)+int(j.x>=.5)+2*int(j.y>=.5);
+    float near = 0, far = rays.data[reach];
+    int at = 3*(c.y*g.size.x+c.x);
+    vec4 light = vec4(0), through = vec4(1), extra = vec4(0,0,0,1);
+
+    if (clip(from,d,near,far)) {
+        // The optical depth of the ray decides where its walks begin.
+        vec4 column = vec4(0);
+        float t = near, h, cold = 0;
+        while (advance(from,d,t,far)) {
+            vec4 v = smoke(from+d*(t+u.x*s.low[s.block_count.w-1].w),h);
+            float ds = min(h,far-t);
+            if (h>s.low[s.block_count.w-1].w) v = smoke(from+d*(t+u.x*ds),h);
+            vec4 e = extinction(v);
+            vec4 mid = exp(-column-.5*e*ds);
+            if (v.z>0) light += mid*(v.z*ds)*flames_at(from+d*(t+u.x*ds));
+            float warm = dot(v.xy,s.window.xy)+v.z;
+            // Planck's law at 11 um, as the renderer encodes it.
+            float emitted = 1/(exp(1.308/max(v.z>1e-4 ? 1.45 : v.w,.15))-1);
+            extra.z += exp(-cold-.5*warm*ds)*warm*ds*emitted;
+            cold += warm*ds;
+            float green = (v.x*s.organic.y+v.y*s.black.y)*ds;
+            extra.x += green;
+            extra.y += green*(t+.5*ds);
+            column += e*ds;
+            t += ds;
+        }
+        through = exp(-column);
+        float total = dot(column,vec4(.25)), caught = total<1e-3 ? total-.5*total*total : 1-exp(-total);
+        extra.w = exp(-cold);
+        if (total>1e-5) {
+            // Stratified in the share of light that the ray loses.
+            float next = 0, done = 0;
+            vec3 start[16];
+            vec4 weight[16];
+            int n = 0;
+            column = vec4(0);
+            t = near;
+            float shift = random().x;
+            float goal = -log(1-(n+shift)/g.walks*caught);
+            while (n<g.walks && advance(from,d,t,far)) {
+                vec4 v = smoke(from+d*(t+u.x*s.low[s.block_count.w-1].w),h);
+                float ds = min(h,far-t);
+                if (h>s.low[s.block_count.w-1].w) v = smoke(from+d*(t+u.x*ds),h);
+                vec4 e = extinction(v);
+                float mean = dot(e,vec4(.25));
+                while (n<g.walks && done+mean*ds>=goal) {
+                    float part = (goal-done)/mean;
+                    start[n] = from+d*(t+part);
+                    // Scattering over the density of the sampled distance.
+                    weight[n] = exp(goal-column-e*part)*caught
+                              *(v.x*s.organic*s.organic_albedo+v.y*s.black*s.black_albedo)/mean;
+                    ++n;
+                    goal = -log(1-min((n+shift)/g.walks,.9999999)*caught);
+                }
+                done += mean*ds;
+                column += e*ds;
+                t += ds;
+            }
+            vec4 sum = vec4(0);
+            for (int k=0; k<n; ++k) {
+                int band = (k+g.pass)&3;
+                vec3 p = start[k], way = d;
+                vec4 v = smoke(p,h), f = weight[k], pdf = vec4(1);
+                if (v.x+v.y<=0) continue;
+                scatter(p,v,way,f,pdf,band,sum);
+                sum += walk(p,way,f,pdf,band,true);
+            }
+            light += sum/g.walks;
+        }
+    }
+    sums[at] += light;
+    sums[at+1] += through;
+    sums[at+2] += extra;
+}

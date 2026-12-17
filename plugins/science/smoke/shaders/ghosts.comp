@@ -1,0 +1,75 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "grid.glsl"
+// Fills the ghost cells around a level (`ghost = 2`), or initializes the grid.
+// Between the axes of advection (`sparse == true`) it only writes next to active
+// blocks, as the scratch images hold nothing elsewhere.
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(constant_id=1) const bool everywhere = false;
+layout(constant_id=2) const bool sparse = false;
+layout(binding=0,rgba16f) uniform restrict image3D flow;
+layout(binding=1,rgba16f) uniform restrict image3D gas;
+#include "outer.glsl"
+
+bool is_active(ivec3 c) {
+    ivec3 b = clamp(c,ivec3(0),g.n)/ivec3(8,8,4);
+    ivec3 bs = block_grid();
+    return marks_dil[(b.z*bs.y+b.y)*bs.x+b.x]!=0u;
+}
+
+void main() {
+    ivec3 c = ivec3(gl_GlobalInvocationID);
+    if (everywhere) {
+        if (any(greaterThanEqual(c,g.n+2*ghost))) return;
+        c -= ghost;
+        vec3 p = g.origin+(c+.5)*g.h;
+        vec4 u = outer_velocity(p,true);
+        int s = int(surface[column(c.xy)].x);
+        bvec3 closed = lessThan(ivec3(c.z),ivec3(max(s,int(surface[column(c.xy-ivec2(1,0))].x)),
+                                                 max(s,int(surface[column(c.xy-ivec2(0,1))].x)),s+1));
+        imageStore(flow,c+ghost,vec4(mix(u.xyz,vec3(0),closed),0));
+        imageStore(gas,c+ghost,outer_air(p));
+        return;
+    }
+    int side = int(gl_WorkGroupID.z);
+    ivec3 size = nest.extent[side].xyz;
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    ivec3 o;
+    if (side<2) o = ivec3(id.y%size.x,id.x,id.y/size.x);
+    else o = ivec3(id.x,id.y%size.y,id.y/size.y);
+    if (any(greaterThanEqual(o,size))) return;
+    c = nest.base[side].xyz+o;
+    ivec3 inside = clamp(c,ivec3(1,0,0),g.n-1);
+    if (sparse && !is_active(inside)) return;
+    vec3 p = g.origin+(c+.5)*g.h;
+    int axis = side/2;
+    bool high = (side&1)==1;
+
+    vec4 near = imageLoad(flow,inside+ghost), air = imageLoad(gas,inside+ghost);
+    bool wall = nested && side<4, face = high && c[axis]==g.n[axis] && (!sparse || is_active(c));
+    vec4 wind = outer_velocity(p,false);
+    float out_speed = (wall ? wind[axis] : near[axis])*(high ? 1 : -1);
+    bool inflow = side==0 || out_speed<=0;
+    if (nested && inflow) wind = outer_velocity(p,true);
+    vec4 u = inflow ? wind : near;
+    if (side==4) { u = vec4(0); inflow = false; }
+    if (wall) u[axis] = wind[axis];
+    else if (face) u[axis] = imageLoad(flow,c+ghost)[axis];
+    int s = int(surface[column(c.xy)].x);
+    bvec3 closed = lessThan(ivec3(c.z),ivec3(max(s,int(surface[column(c.xy-ivec2(1,0))].x)),
+                                             max(s,int(surface[column(c.xy-ivec2(0,1))].x)),s+1));
+    imageStore(flow,c+ghost,vec4(mix(u.xyz,vec3(0),closed),0));
+    imageStore(gas,c+ghost,inflow ? outer_air(p) : air);
+    // The lowest faces belong to the first cells.
+    if ((side==0 || (wall && side==2)) && c[axis]==-1) {
+        ivec3 first = c;
+        first[axis] = 0;
+        if (all(greaterThanEqual(first,ivec3(0))) && all(lessThan(first,g.n)) && (!sparse || is_active(first))) {
+            ivec3 back = ivec3(axis==0,axis==1,0);
+            vec4 v = imageLoad(flow,first+ghost);
+            v[axis] = first.z<max(int(surface[column(first.xy)].x),int(surface[column(first.xy-back.xy)].x)) ? 0
+                : outer_velocity(g.origin+(first+.5)*g.h,inflow)[axis];
+            imageStore(flow,first+ghost,v);
+        }
+    }
+}
