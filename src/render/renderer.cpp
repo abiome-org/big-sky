@@ -159,6 +159,23 @@ struct Projection {
     }
 };
 
+// What the denoiser is told about a pixel. Water and glass have hardly any features of their own, so there it follows
+// the light to the first surface that scatters it. The labels in RenderResult keep describing the interface.
+struct Guide {
+    Vec3 albedo, normal;
+};
+
+// A film of bubbles on water, which scatters light like wet paint.
+void show_foam(EvaluatedSurface& s) {
+    s.mat_class = MaterialClass::OpaqueDielectric;
+    s.albedo = Vec3{1,.992f,.968f}*s.coat_roughness;
+    s.nir_reflectance = .62f*s.coat_roughness;
+    s.transmittance = {};
+    s.nir_transmittance = 0;
+    s.coat_weight = s.subsurface = 0;
+    s.roughness = .42f; // wet bubbles glisten, far more softly than the water between them
+}
+
 struct Foreground {
     Light radiance;
     float transmittance = 0;
@@ -175,6 +192,7 @@ struct Tracer {
     const SmokeLayer* smoke;
     Foreground* foreground;
     CloudGuide* guides;
+    std::vector<Guide>* seen;
     uint64_t rays = 0;
     std::vector<uint32_t> ids{};
     std::unordered_map<uint32_t, uint32_t> projected{};
@@ -241,14 +259,25 @@ struct Tracer {
 
     // Thermal is returned as window radiance.
     Light trace(Vec3 origin, Vec3 dir, Vec3 eye, float skipped, Rng& rng, Vec3& albedo, Vec3& normal,
-                float& depth, uint32_t& part, uint32_t& instance, float& thermal, bool& mirror) {
+                float& depth, uint32_t& part, uint32_t& instance, float& thermal, bool& mirror,
+                Guide& guide, float stratum) {
         Light result, weight(1);
+        Vec3 clarity(1); // share of the guide still to be found further along the path
+        bool guided = false;
+        // The samples of a pixel divide the first surface evenly between the light it mirrors and the light it passes.
+        auto choose = [&](float p) {
+            float u = stratum>=0 ? stratum : rng.uniform();
+            bool yes = u<p;
+            // What is left of the number is again uniform, for the next decision at the same surface.
+            if (stratum>=0) stratum = yes ? u/p : (u-p)/std::max(1e-6f,1-p);
+            return yes;
+        };
         float previous_pdf = 0;
         bool underwater = false;
         int water_entry = -1;
         Light water_albedo, water_transmission, sediment;
         Vec3 water_surface, water_normal;
-        float water_ior = 1;
+        float water_ior = 1, water_silt = 0;
         for (int bounce=0; bounce<=opts.max_bounces; ++bounce) {
             bool camera = bounce == 0;
             Hit hit;
@@ -273,14 +302,19 @@ struct Tracer {
                     Light light = skylight(water_surface,diffuse,rng);
                     if (sun.z>0) light += sunlight(water_surface,sun)*(sun.z*kInvPi);
                     result += weight*water_albedo*light*square(water_ior);
+                    if (!guided) guide = {guide.albedo+clarity*water_albedo.rgb,guide.normal+water_normal};
                     break;
                 }
                 Light trans = transmission(water_transmission,hit.distance);
-                if constexpr (flood) {
+                if (flood || water_silt>0) {
                     if (bounce == water_entry + 1)
                         sediment = downwelling(water_surface,water_normal,water_ior,rng)
-                                   * water_albedo * (.65f*square(water_ior));
+                                   * water_albedo * ((water_silt>0 ? 1 : .65f)*square(water_ior));
                     result += weight*(Light(1)-trans)*sediment;
+                }
+                if (!guided) {
+                    guide.albedo += clarity*(Vec3(1)-trans.rgb)*water_albedo.rgb;
+                    clarity *= trans.rgb;
                 }
                 weight *= trans;
             } else if (!found) {
@@ -303,19 +337,29 @@ struct Tracer {
                 Light airlight, through(1);
                 if (camera && sensor) sky.sensor_segment(hit.position,dir,airlight,through,&rng);
                 else sky.segment(camera ? eye : origin,hit.position,dir,airlight,through,&rng);
+                if (camera && !sensor && airlight.peak()>0)
+                    airlight = airlight*air_exposure(origin,dir,hit.distance,rng);
                 result += weight*airlight;
                 if (media && media->stormy())
                     through = through*media->storm(origin,dir,hit.distance,result,weight*through);
                 weight *= through;
             }
-            const auto& s = hit.surface;
+            auto& s = hit.surface;
+            if (s.mat_class == MaterialClass::Water && s.coat_weight>0 && choose(s.coat_weight)) show_foam(s);
+            if (!guided && s.mat_class != MaterialClass::Water && s.mat_class != MaterialClass::ThinGlass) {
+                guide.albedo += clarity*s.albedo;
+                guide.normal += s.bump_normal;
+                guided = true;
+            }
             result += weight*Light{s.emission,s.nir_emission};
             if (weight.peak()<=0) break;
             Vec3 view = -dir;
             origin = hit.position;
             if (s.mat_class == MaterialClass::ThinGlass || s.mat_class == MaterialClass::Water) {
                 auto boundary = interface(hit,view);
-                if (rng.chance(boundary.reflection)) {
+                bool mirrored = choose(boundary.reflection);
+                stratum = -1;
+                if (mirrored) {
                     dir = boundary.reflected;
                     weight *= boundary.reflection_filter;
                     previous_pdf = 0;
@@ -328,6 +372,17 @@ struct Tracer {
                             water_entry = bounce;
                             water_albedo = {s.albedo,s.nir_reflectance};
                             water_transmission = {s.transmittance,s.nir_transmittance};
+                            water_silt = s.subsurface;
+                            if (water_silt>0) {
+                                // Silt scatters light out of the way and water absorbs it. Of the light that is lost,
+                                // the share that silt took comes back with its colour. In the near infrared water
+                                // takes nearly all of it, so even muddy water stays dark there.
+                                float clear = std::exp(-water_silt);
+                                auto share = [&](float t) { return water_silt/(water_silt-std::log(std::max(1e-9f,t))); };
+                                for (int i=0; i<3; ++i) water_albedo.rgb[i] *= share(water_transmission.rgb[i]);
+                                water_albedo.nir *= share(water_transmission.nir);
+                                water_transmission *= Light(clear);
+                            }
                             water_surface = origin+hit.normal*hit.offset;
                             water_normal = s.bump_normal;
                             water_ior = s.ior;
@@ -339,6 +394,13 @@ struct Tracer {
                     }
                 }
             } else {
+                if (s.mat_class == MaterialClass::ThinFoliage) {
+                    // Leaf spectra are measured in an integrating sphere and already contain the shine of the cuticle.
+                    float shine = square((s.ior-1)/(s.ior+1))+.04f*s.coat_weight;
+                    auto matte = [&](float reflectance) { return std::max(.5f*reflectance,reflectance-shine); };
+                    s.albedo = {matte(s.albedo.x),matte(s.albedo.y),matte(s.albedo.z)};
+                    s.nir_reflectance = matte(s.nir_reflectance);
+                }
                 if (media && !underwater)
                     result += weight*local_lighting(hit,view,rng);
                 Bsdf bsdf(hit,view,energy);
@@ -384,6 +446,7 @@ struct Tracer {
                 if (!rng.chance(survive)) break;
                 weight = weight*(1/survive);
             }
+            stratum = -1;
             float side = dot(dir,hit.normal) > 0 ? 1 : -1;
             origin += hit.normal*(side*hit.offset);
         }
@@ -393,15 +456,27 @@ struct Tracer {
         return result;
     }
 
+    // The sky solves for air in the open. Under trees and behind hills the haze gets no more light than the ground
+    // does, and a closed forest would look full of fog without its shade. One point on the way stands for the rest.
+    float air_exposure(Vec3 from, Vec3 dir, float distance, Rng& rng) {
+        constexpr float solar = .75f; // share of the light in haze that comes straight from the sun
+        Vec3 spot = from+dir*(distance*rng.uniform()), sun = sky.sample(rng);
+        float z = rng.uniform(), phi = kTwoPi*rng.uniform(), r = std::sqrt(1-z*z);
+        rays += 2;
+        return (sun.z>0 && world.occluded(spot,sun,infinity) ? 0 : solar)
+               + (world.occluded(spot,{r*std::cos(phi),r*std::sin(phi),z},infinity) ? 0 : 1-solar);
+    }
+
     void pixel(int x, int y, const CameraSpec& camera, const Projection& projection, RenderResult& out,
                float* rse) {
         size_t i = size_t(y)*camera.width+x;
         Seed seed = Seed::from_u64(opts.seed).child("pixel",i);
         Rng jitter(seed);
-        float shift_x = jitter.uniform(), shift_y = jitter.uniform();
+        float shift_x = jitter.uniform(), shift_y = jitter.uniform(), shift = jitter.uniform();
         Light sum;
         float thermal_sum = 0;
         Vec3 albedo, normal;
+        Guide guide;
         double lum_sum = 0, lum_sq = 0;
         bool mirror = false;
         float best = 2;
@@ -417,7 +492,8 @@ struct Tracer {
             auto [origin,dir,eye,skipped,falloff] = projection.aim(camera,x,y,u,v,lens);
             float depth = 0, thermal = 0;
             uint32_t part = 0, instance = 0;
-            Light sample = trace(origin,dir,eye,skipped,rng,albedo,normal,depth,part,instance,thermal,mirror)*falloff;
+            Light sample = trace(origin,dir,eye,skipped,rng,albedo,normal,depth,part,instance,thermal,mirror,
+                                 guide,shift+.61803399f*j-std::floor(shift+.61803399f*j))*falloff;
             if constexpr (particles) {
                 Light radiance;
                 float trans = 1, reach = depth>0 ? depth-skipped : infinity;
@@ -461,6 +537,7 @@ struct Tracer {
         out.albedo[i] = albedo*inv;
         Vec3 n = normal*inv;
         out.normal[i] = length_sq(n) > 1e-8f ? normalize(n) : Vec3{};
+        if (seen) (*seen)[i] = {guide.albedo*inv,guide.normal*inv};
         if (opts.render_nir) out.nir_850[i] = sum.nir*inv;
         if (opts.render_thermal) out.thermal_k[i] = lwir_kelvin(thermal_sum*inv);
         if (rse) {
@@ -473,15 +550,18 @@ struct Tracer {
             }
             double mean = lum_sum*inv;
             double var = std::max(0., lum_sq*inv - mean*mean);
-            double se = std::sqrt(var/std::max(1,opts.spp-1));
-            rse[i] = float(se/(mean+0.03));
+            rse[i] = float(std::sqrt(var/std::max(1,opts.spp-1)));
         }
     }
 };
 
-// Filters a colour image, and an infrared one that shares its guides.
+// Filters a colour image, and an infrared one that shares its guides. The albedo holds noise of its own where leaves or
+// ripples are finer than a pixel. Filtering it first lets the network trust its edges, or it would have to guess at
+// foliage and draw it in strokes. The normals stay as traced: filtered as well, they lose the leaves of sunlit crowns.
+// Only clouds, whose opacity `cloud` holds when there are any, have normals too noisy to trust.
 void denoise(int width, int height, int threads, std::vector<Vec3>& color, std::vector<Vec3>& output,
-             std::vector<float>& nir, std::vector<Vec3>& albedo, std::vector<Vec3>& normal) {
+             std::vector<float>& nir, std::vector<Vec3>& albedo, std::vector<Vec3>& normal,
+             const std::vector<float>& cloud) {
     auto device = oidn::newDevice(oidn::DeviceType::CPU);
     auto check = [&] {
         const char* message = nullptr;
@@ -492,9 +572,22 @@ void denoise(int width, int height, int threads, std::vector<Vec3>& color, std::
     if (threads) device.set("numThreads",threads);
     device.commit();
     check();
+    static_assert(sizeof(Vec3) == 3*sizeof(float));
+    auto clean = [&](const char* name, std::vector<Vec3>& data) {
+        auto filter = device.newFilter("RT");
+        for (auto image : {name,"output"}) filter.setImage(image,data.data(),oidn::Format::Float3,width,height);
+        filter.commit();
+        filter.execute();
+        check();
+    };
+    clean("albedo",albedo);
+    if (!cloud.empty()) {
+        auto smooth = normal;
+        clean("normal",smooth);
+        for (size_t i=0; i<normal.size(); ++i) normal[i] = lerp(normal[i],smooth[i],cloud[i]);
+    }
     auto filter = device.newFilter("RT");
     check();
-    static_assert(sizeof(Vec3) == 3*sizeof(float));
     auto bind = [&](const char* name, std::vector<Vec3>& data) {
         filter.setImage(name,data.data(),oidn::Format::Float3,width,height);
     };
@@ -503,7 +596,7 @@ void denoise(int width, int height, int threads, std::vector<Vec3>& color, std::
     bind("normal",normal);
     bind("output",output);
     filter.set("hdr",true);
-    filter.set("cleanAux",false);
+    filter.set("cleanAux",true);
     filter.commit();
     check();
     filter.execute();
@@ -635,11 +728,20 @@ bool save_composite(const std::string& path, const SatelliteImage& image, Channe
         Vec3 white = vmax(channels(image.panel_reflectance)*ref,Vec3(.15f));
         Vec3 black = channels(s.display_black_dn)/255.f;
         Vec3 gamma = channels(s.display_gamma);
+        // Mosaics are printed with their shadows opened up, or a forest would be black between its lit crowns. A
+        // display that was calibrated against a real mosaic already contains that. This curve is the same for every
+        // frame, like the exposure. It follows the brightest band, which keeps the colours, black and white.
+        const SatelliteSensorSpec standard;
+        auto differs = [](Vec4 a, Vec4 b) { return a.x!=b.x || a.y!=b.y || a.z!=b.z || a.w!=b.w; };
+        bool calibrated = differs(s.display_gamma,standard.display_gamma) ||
+                          differs(s.display_black_dn,standard.display_black_dn);
+        constexpr float toe = .3f;
         for (int b=0; b<3; ++b)
             if (!(black[b]>=0 && black[b]<1 && gamma[b]>0 && std::isfinite(gamma[b]))) return false;
         return write_png(path,image.width,image.height,n,[&](size_t i) {
             Vec3 c = clamp((pixel(i)-offset)/white,0,1);
             if (s.profile==SensorProfile::Naip) {
+                if (!calibrated) c = vmin(c*((1+toe)/(max_component(c)+toe)),Vec3(1));
                 // The delivered mosaic's black point belongs to its display
                 // encoding. Linear detector values and NDVI stay untouched.
                 Vec3 encoded{std::pow(c.x,1/gamma.x),std::pow(c.y,1/gamma.y),std::pow(c.z,1/gamma.z)};
@@ -743,18 +845,22 @@ RenderResult render_scene(const RenderScene& scene, const CameraSpec& camera, co
     out.instance_id.resize(count);
     if (opts.render_nir) out.nir_850.resize(count);
     if (opts.render_thermal) out.thermal_k.resize(count);
-    std::vector<float> rse;
+    std::vector<float> rse; // standard error of each pixel's luminance
     std::vector<Foreground> foreground;
     std::vector<CloudGuide> guides;
+    std::vector<Guide> seen;
     std::vector<std::pair<Light,Light>> cover; // What the smoke adds, and what it leaves of the surface
     if (opts.denoise && scene.sky.atmosphere.has_clouds())
         guides.resize(count);
+    if (opts.denoise) seen.resize(count);
     if (opts.denoise && opts.spp >= 24) rse.resize(count);
 
     {
         World world(scene,projection.anchor,opts.measure_visibility);
         AABB bounds = world.bounds();
-        Sky sky(scene.sky,camera,bounds,projection.anchor,opts.num_threads,&world,opts.render_nir);
+        AABB land = bounds;
+        land.expand(world.backdrop_bounds());
+        Sky sky(scene.sky,camera,land,projection.anchor,opts.num_threads,&world,opts.render_nir);
         std::optional<Media> media;
         std::optional<SmokeLayer> smoke;
         if (!scene.volumes.empty()) {
@@ -772,6 +878,8 @@ RenderResult render_scene(const RenderScene& scene, const CameraSpec& camera, co
                           opts.seed);
             bounds.expand(smoke->bounds);
         }
+        // Rays have to start in front of hills that stand taller than the scene.
+        bounds.expand(world.backdrop_bounds());
         projection.set_plane(camera,bounds,!scene.sky.atmosphere.legacy_turbidity);
         if (camera.orthographic)
             out.depth_offset_m = length(camera.position-projection.anchor)-projection.standoff;
@@ -782,6 +890,9 @@ RenderResult render_scene(const RenderScene& scene, const CameraSpec& camera, co
             float pitch = projection.scale.y;
             if (!camera.orthographic) pitch *= float(length(delta));
             sky.sensor_metadata(projection.axes.normal,pitch,out);
+        } else {
+            Light card = sky.incident((camera.position-projection.anchor).to_float());
+            out.panel_radiance = {card.rgb,card.nir};
         }
         if (sky.sun.z > 0) {
             Light factor = Light(kPi/sky.sun.z)/sky.source;
@@ -800,7 +911,7 @@ RenderResult render_scene(const RenderScene& scene, const CameraSpec& camera, co
         auto worker = [&]<bool flood, bool particles>(int t, std::bool_constant<flood>, std::bool_constant<particles>) {
             Tracer<flood,particles> tracer{world,sky,opts,energy,sensor,media ? &*media : nullptr,
                                            smoke ? &*smoke : nullptr,foreground.data(),
-                                           guides.empty() ? nullptr : guides.data()};
+                                           guides.empty() ? nullptr : guides.data(),seen.empty() ? nullptr : &seen};
             for (;;) {
                 int index = next.fetch_add(1,std::memory_order_relaxed);
                 if (index >= tiles) break;
@@ -861,26 +972,40 @@ RenderResult render_scene(const RenderScene& scene, const CameraSpec& camera, co
         out.denoised_hdr.resize(count);
         std::vector<float> raw_nir;
         if (!rse.empty() && !out.nir_850.empty()) raw_nir = out.nir_850;
-        std::vector<Vec3> albedo = out.albedo, normal = out.normal;
+        std::vector<Vec3> albedo(count), normal(count);
+        for (size_t i=0; i<count; ++i) {
+            albedo[i] = seen[i].albedo;
+            normal[i] = seen[i].normal;
+        }
+        std::vector<float> cloud(guides.size());
         for (size_t i=0; i<guides.size(); ++i) {
             const auto& g = guides[i];
+            cloud[i] = saturate(g.opacity);
             albedo[i] = albedo[i]*(1-g.opacity)+g.albedo;
             normal[i] = normal[i]*(1-g.opacity)+g.normal;
         }
-        denoise(w,h,opts.num_threads,out.beauty_hdr,out.denoised_hdr,out.nir_850,albedo,normal);
+        denoise(w,h,opts.num_threads,out.beauty_hdr,out.denoised_hdr,out.nir_850,albedo,normal,cloud);
         if (!rse.empty()) {
             float weight = camera.orthographic
                                ? smoothstep(12.f,32.f,float(opts.spp))*.94f
                                : smoothstep(20.f,44.f,float(opts.spp))*.45f;
             float rse_lo = camera.orthographic ? .18f : .03f;
             float rse_hi = camera.orthographic ? .42f : .12f;
+            // What counts as dark follows the light in the frame. Next to a value meant for open daylight, all the
+            // noise under a closed canopy would look small and return as speckle.
+            float level = 1;
+            if (!camera.orthographic) {
+                double sum = 0;
+                for (auto color : out.denoised_hdr) sum += std::log(std::max(1e-5f,luminance(color)));
+                level = std::min(1.f,float(std::exp(sum/double(count)))/.15f);
+            }
             for (size_t i=0; i<count; ++i) {
                 if (!guides.empty() && out.depth[i]==0) continue;
-                float keep = weight*(1.f-smoothstep(rse_lo,rse_hi,rse[i]));
-                Vec3 raw = vmin(out.beauty_hdr[i],vmax(out.denoised_hdr[i]*2.5f,Vec3(.15f)));
+                float keep = weight*(1.f-smoothstep(rse_lo,rse_hi,rse[i]/(luminance(out.beauty_hdr[i])+.03f*level)));
+                Vec3 raw = vmin(out.beauty_hdr[i],vmax(out.denoised_hdr[i]*2.5f,Vec3(.15f*level)));
                 out.denoised_hdr[i] = lerp(out.denoised_hdr[i],raw,keep);
                 if (!raw_nir.empty()) {
-                    float rn = std::min(raw_nir[i],std::max(out.nir_850[i]*2.5f,.15f));
+                    float rn = std::min(raw_nir[i],std::max(out.nir_850[i]*2.5f,.15f*level));
                     out.nir_850[i] = lerpf(out.nir_850[i],rn,keep);
                 }
             }
@@ -926,9 +1051,17 @@ bool save_satellite_cir_png(const std::string& path, const SatelliteImage& image
 
 bool save_ndvi_png(const std::string& path, const SatelliteImage& image) {
     if (!valid_bands(image)) return false;
+    // The index describes the ground, so it is taken from surface reflectance. Haze adds the same light to both bands
+    // and would pull dark water and shadows towards zero. Where hardly any light is left, `noise` keeps the grain of the
+    // detector from swinging the ratio between its ends.
+    constexpr float noise = .005f;
+    Vec4 path_light = image.path_reflectance, panel = image.panel_reflectance;
+    bool lit = panel.x>0 && panel.w>0;
+    float red_gain = lit ? 1/panel.x : 1, nir_gain = lit ? 1/panel.w : 1;
     return write_png(path,image.width,image.height,image.rgb.size(),[&](size_t i) {
-        float red = image.rgb[i].x, nir = image.nir_850[i];
-        return Vec3(nir+red>0 ? nir/(nir+red) : 0.5f);
+        float red = std::max(0.f,image.rgb[i].x-path_light.x)*red_gain;
+        float nir = std::max(0.f,image.nir_850[i]-path_light.w)*nir_gain;
+        return Vec3(.5f+.5f*(nir-red)/(nir+red+noise));
     });
 }
 

@@ -3,11 +3,14 @@
 #include "sierra/rng.hpp"
 #include "../src/render/sky.hpp"
 
+#include <charconv>
 #include <filesystem>
 #include <fstream>
 #include <sys/resource.h>
 #include <iostream>
 #include <stdexcept>
+
+#include "../src/cli/lens.hpp"
 
 using namespace sierra;
 namespace {
@@ -842,9 +845,29 @@ void check_smoke() {
                        [](Vec3 a, Vec3 b) { return length(a-b)==0; }),"smoke repeats for a seed");
 }
 
+void exposure() {
+    // Forest, meadow and sand with the reflectance of each, a tenth of the frame in sky
+    auto frame = [](float reflectance, float sun) {
+        std::vector<Vec3> hdr;
+        for (int i=0; i<4000; ++i) hdr.push_back(Vec3(i%10 ? sun*reflectance*std::exp2(((i*37)%200)/50.f-2) : sun*.9f));
+        return hdr;
+    };
+    auto shown = [](std::vector<Vec3> hdr, float ev) {
+        std::nth_element(hdr.begin(),hdr.begin()+hdr.size()/2,hdr.end(),[](Vec3 a, Vec3 b) { return a.x<b.x; });
+        return hdr[hdr.size()/2].x*std::exp2(ev);
+    };
+    float forest = shown(frame(.02f,1),metered_exposure(frame(.02f,1),1));
+    float meadow = shown(frame(.10f,1),metered_exposure(frame(.10f,1),1));
+    float sand = shown(frame(.35f,1),metered_exposure(frame(.35f,1),1));
+    require(.089f<forest && forest<meadow && meadow<sand && sand<.29f,"Metering keeps dark land darker than bright land");
+    float dim = metered_exposure(frame(.10f,.1f),.1f)-metered_exposure(frame(.10f,1),1);
+    require(std::abs(dim-std::log2(10.f))<1e-3f,"Metering follows the light");
+}
+
 } // namespace
 
 int main() try {
+    exposure();
     check_smoke();
     check_shared_assets();
     check_orbital_projection();

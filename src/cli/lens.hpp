@@ -73,12 +73,9 @@ inline bool load_lens_profile(CameraSpec& camera, const std::filesystem::path& p
     return lens.find("vfov_deg") || lens.find("focal_length_px");
 }
 
-inline float metered_exposure(const std::vector<Vec3>& hdr) {
-    // A single photographic exposure per frame. The log average limits the
-    // influence of glints and the solar disk without clipping highlights.
-    // A frame of smoke, snow or cloud has no shadows to weigh against its
-    // whites, and the average alone would turn them grey. The exposure
-    // therefore never leaves the brightest hundredth of the frame below white.
+// One photographic exposure for the whole frame, in stops. `incident` is the luminance of a white card in the open
+// under the same sun and sky, or 0 when it is not known.
+inline float metered_exposure(const std::vector<Vec3>& hdr, float incident = 0) {
     if (hdr.empty()) return 0;
     std::vector<float> luminance;
     luminance.reserve(hdr.size());
@@ -87,9 +84,26 @@ inline float metered_exposure(const std::vector<Vec3>& hdr) {
         luminance.push_back(std::max(1e-5f, dot(color, {.2126f, .7152f, .0722f})));
         sum += std::log2(luminance.back());
     }
-    auto high = luminance.begin() + ptrdiff_t(.99 * double(hdr.size() - 1));
-    std::nth_element(luminance.begin(), high, luminance.end());
-    return std::max(float(std::log2(.18) - sum / hdr.size()), -std::log2(*high));
+    // Stops that bring a quantile of the frame to a scene luminance
+    auto bring = [&](double quantile, float to) {
+        auto at = luminance.begin() + ptrdiff_t(quantile * double(luminance.size() - 1));
+        std::nth_element(luminance.begin(), at, luminance.end());
+        return std::log2(to / *at);
+    };
+    // The log average limits the influence of glints and the solar disk without clipping highlights.
+    float reflected = float(std::log2(.18) - sum / hdr.size());
+    // A frame of smoke, snow or cloud has no shadows to weigh against its whites, and the average alone would turn
+    // them grey. The exposure therefore never leaves the brightest hundredth of the frame below white.
+    if (!(incident > 0)) return std::max(reflected, bring(.99, 1));
+    // The average also turns a dark forest and pale sand into the same grey. An incident reading keeps them apart,
+    // within what the display can hold: the AgX curve shows .09, .28 and 2.2 as .38, .58 and .89, and .0085 as .055.
+    float open = -std::log2(incident), reading = lerpf(reflected, open, .4f);
+    // Whites come out white: clouds and paint in the sun reach the shoulder of the curve, and a white card just does.
+    float whites = std::min(bring(.995, 2.2f), open + 1.1f);
+    float ev = std::max({reading, bring(.5, .09f), whites, bring(.04, .0085f)});
+    // Under a closed canopy the shade has to stay dark, or whatever the sun still reaches would bleach. No photographer
+    // opens up by more than a stop and a half over the reading.
+    return std::min({ev, bring(.5, .28f), reading + 1.5f});
 }
 
 } // namespace sierra

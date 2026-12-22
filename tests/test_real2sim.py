@@ -1,6 +1,5 @@
 """Run with an installed bigsky wheel. SIERRA_LIVE=1 enables the Boulder download."""
 
-import json
 import os
 import subprocess
 import tempfile
@@ -19,6 +18,7 @@ from bigsky.analysis import _facade, _species, analyze, solar, spectral
 from bigsky.analysis.roof_fit import fit_roof, roof_light, roof_units
 from bigsky.analysis.spectral import tree_crowns
 from bigsky.analysis.tiles import apply_observations, compile_tiles
+from bigsky.procgen.contract import RegionContract
 from bigsky.ingest import ingest, stac
 from bigsky.ingest.street_level import VisibilityIndex
 from bigsky.plugins.science import optics
@@ -440,6 +440,15 @@ class WorkspaceTests(unittest.TestCase):
             self.assertGreaterEqual(tree["health"], 0.82)
         tile = load_json(compile_tiles(p, (0, 0))[0])
         self.assertIn(crowns[-1]["instance_id"], [t["instance_id"] for t in tile["vegetation"]])
+        chosen = str(crowns[-1]["instance_id"])
+        lean = {"form": "sapling", "lean_deg": 12, "lean_azimuth_deg": -40}
+        apply_observations(p, {"vegetation": {chosen: lean}})
+        tile = load_json(compile_tiles(p, (0, 0))[0])
+        (tree,) = [t for t in tile["vegetation"] if str(t["instance_id"]) == chosen]
+        self.assertEqual({k: tree[k] for k in lean}, lean)
+        for bad in ({"form": "bush"}, {"lean_deg": 60, "lean_azimuth_deg": 0}):
+            with self.assertRaises(ValueError):
+                apply_observations(p, {"vegetation": {chosen: bad}})
 
     def test_native_texture_roads_and_roof_reassignment(self):
         p = self.project
@@ -598,6 +607,33 @@ class WorkspaceTests(unittest.TestCase):
             apply_observations(p, {"power_lines": [{"points_xy": [[1, 2], [1, 2]]}]})
         apply_observations(p, {"power_lines": []})
         self.assertEqual(load_json(compile_tiles(p, (0, 0))[0])["power_lines"], first["power_lines"])
+
+    def test_country_around_tiles(self):
+        p = self.project
+        analyze(p)
+        self.assertNotIn("region", load_json(compile_tiles(p, (0, 0))[0]))
+        x, y = p.origin
+        count, cell = 200, 30
+        with rasterio.open(
+            p.ingested / "regional_dem.tif", "w", driver="GTiff", dtype="float32", count=1, crs=p.crs, width=count, height=count,
+            transform=from_origin(x - count * cell / 2, y + count * cell / 2, cell, cell),
+        ) as dst:
+            dst.write(np.full((1, count, count), 1650, "float32"))
+        path = compile_tiles(p, (1, 0))[0]
+        tile = load_json(path)
+        self.assertNotIn("regional_dem", tile)
+        region = RegionContract.from_json(tile["region"], "region", path.parent)
+        self.assertEqual(len(region.levels), 2)
+        near, far = region.levels
+        self.assertLess(near.half_extent_m, far.half_extent_m)
+        # The survey sits 50 m above the regional DEM, and the step between them fades out.
+        middle = near.dem.shape[0] // 2
+        self.assertGreater(near.dem[middle, middle], 1680)
+        self.assertAlmostEqual(float(far.dem[0, 0]), 1650, delta=1)
+        self.assertLess(np.abs(np.diff(near.dem, axis=0)).max(), 1.5)
+        # The house of the next tile, which this one does not hold
+        self.assertEqual(tile["buildings"], [])
+        self.assertEqual([(s.roof, round(s.x), round(s.y)) for s in region.structures], [("flat", -60, 0)])
 
     def test_residual_ranking(self):
         p = self.project

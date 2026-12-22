@@ -54,6 +54,8 @@ struct TerrainRaster {
     std::vector<Vec4> albedo_rgbnir;
     std::vector<uint8_t> landcover;
     std::array<MaterialId, 15> materials{};
+    std::vector<float> moisture; // 0 dry .. 1 saturated, empty where unmapped
+    int moisture_rows = 0, moisture_cols = 0;
 };
 
 struct Mesh {

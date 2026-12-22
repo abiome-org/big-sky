@@ -69,6 +69,15 @@ struct PlacedAsset {
     InstanceState state{};
 };
 
+// The country beyond the scene. Rays see it, and its pixels keep their semantic class with instance_id 0. Scene
+// bounds, placement counts, silhouettes and physics leave it out.
+struct Backdrop {
+    std::vector<PlacedAsset> assets;
+    std::vector<Prototype> prototypes;
+    std::vector<InstanceGroup> instances; // of `prototypes`, in world space
+    bool empty() const { return assets.empty() && instances.empty(); }
+};
+
 struct RenderScene {
     std::vector<PlacedAsset> assets;
     Mesh terrain;
@@ -78,6 +87,7 @@ struct RenderScene {
     MaterialLibrary materials = MaterialLibrary::default_library();
     SunSkySpec sky{};
     EventVolumes volumes{};
+    Backdrop backdrop;
 };
 
 struct RenderResult {

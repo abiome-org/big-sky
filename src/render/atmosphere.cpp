@@ -883,5 +883,20 @@ void Sky::sensor_metadata(Vec3 dir, float pitch, RenderResult& out) const {
     if (pitch>0) out.adjacency_sigma_pixels = transport->p.adjacency_radius_m/pitch;
 }
 
+Light Sky::incident(Vec3 pos) const {
+    constexpr int samples = 128;
+    constexpr float neighbourhood = 400; // wide enough that the shadow of one cloud does not set the reading
+    Rng rng(uint64_t{7});
+    Light card;
+    for (int i=0; i<samples; ++i) {
+        float r2 = (i+.5f)/samples, phi = i*2.39996323f;
+        Vec3 spot = pos+Vec3{std::cos(phi*1.7f),std::sin(phi*1.7f),0}*(neighbourhood*std::sqrt(r2));
+        Vec3 d{std::sqrt(r2)*std::cos(phi),std::sqrt(r2)*std::sin(phi),std::sqrt(1-r2)};
+        card += dome(spot,d,&rng)*(1.f/samples);
+        if (sun.z>0) card += direct(spot,sun)*(sun.z*kInvPi/samples);
+    }
+    return card;
+}
+
 } // namespace render
 } // namespace sierra

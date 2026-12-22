@@ -62,15 +62,16 @@ struct Redwood {
         : out(out), seed(seed), env(env) {
         Rng r(seed.child("habit"));
         height = clampf(params.get_float("height", r.range(33, 41) * (.61f + .6f * env.age)), 8, 116);
-        radius = .5f * clampf(params.get_float("dbh", r.range(1.66f, 2.32f) * (.35f + env.age)), .15f, 8);
+        radius = .5f * clampf(params.get_float("dbh", r.range(1.48f, 2.55f) * (.35f + env.age)), .15f, 8);
         float ratio = params.get_float("crown_ratio", r.range(.49f, .57f) + .15f * (.65f - env.age));
         crown = height * (1 - clampf(ratio, .2f, .85f));
         phase = r.uniform() * kTwoPi;
         lean = radial(phase) * height * (.017f + env.wind_damage * .058f);
         tree.name = "Sequoia sempervirens";
         auto& library = out.custom_materials;
-        auto m = library.get(mat_id(B::PonderosaBarkOuter));
+        auto m = library.get(mat_id(B::PonderosaBarkFissure));
         m.name = "Redwood fibre";
+        m.micro_detail = MicroDetailType::BarkFissure;
         m.density_kg_m3 = 360;
         m.roughness = .94f;
         m.bump_scale = 201;
@@ -87,7 +88,7 @@ struct Redwood {
         m.weathering_tint = {.014f, .012f, .011f};
         charred = library.register_material(m);
         m.name = "Redwood shoot";
-        m.micro_detail = MicroDetailType::WoodGrain;
+        m.micro_detail = MicroDetailType::BarkFissure;
         m.reflectance = Spectrum12::from_rgb_and_nir({.14f, .071f, .023f}, .23f);
         wood = library.register_material(m);
         m = library.get(mat_id(B::PonderosaNeedleLive));
@@ -288,12 +289,13 @@ struct Redwood {
 
     void bole() {
         float top = height - .55f;
+        float taper_power = Rng(seed.child("taper")).range(.48f, .72f);
         for (float z = -.58f;;) {
             float t = std::max(z, 0.f) / top;
             Vec3 center =
                 up * z + lean * (t * (.6f + .4f * t)) + radial(phase + 1.57f) * (.13f * t * std::sin(t * 10));
             float taper = (1 - t) / (1 - 1.37f / top);
-            float size = radius * std::pow(taper, .59f + .23f * smoothstep(.41f, .91f, t)) *
+            float size = radius * std::pow(taper, taper_power + .23f * smoothstep(.41f, .91f, t)) *
                          (1 + .27f * std::exp(-2.8f * std::max(z, 0.f)));
             leader = tree.add_node(
                 {center, std::max(.012f, size), int(tree.nodes.size()) - 1, bark, stem, 0, env.age * (1 - t)});
@@ -325,14 +327,14 @@ struct Redwood {
         node = tree.add_node({p, 1.36f * width, node, channel, dead, 1, 1});
         int steps = 3 + int(reach * 3);
         for (int j = 1; j <= steps; ++j) {
-            d = normalize(d + r.unit_sphere() * .25f);
+            d = normalize(d + r.unit_sphere() * .48f - up * .085f);
             p += d * (reach / steps);
             float size = width * (1 - .62f * j / steps);
-            node = tree.add_node({p, size, node, r.chance(env.weathering) ? timber : channel, dead, 1, 1});
+            node = tree.add_node({p, size, node, r.chance(.65f) ? bark : channel, dead, 1, 1});
             if (reach > .7f && j < steps && r.chance(.54f)) {
                 Vec3 side = normalize(d + r.unit_sphere() * 1.46f);
-                int fork = tree.add_node({p + side * .12f, size * .47f, node, timber, dead, 2, 1});
-                tree.add_node({p + side * r.range(.19f, .66f) + up * .05f, .005f, fork, timber, dead, 2, 1});
+                int fork = tree.add_node({p + side * .12f, size * .47f, node, channel, dead, 2, 1});
+                tree.add_node({p + side * r.range(.19f, .66f) + up * .05f, .005f, fork, channel, dead, 2, 1});
             }
         }
     }
@@ -396,13 +398,15 @@ struct Redwood {
     }
 
     void canopy() {
-        int stubs = int(crown * 1.34f);
+        int stubs = int(crown * .72f);
         for (int j = 0; j < stubs; ++j) {
             Seed key = seed.child("snag", j);
             Rng r(key);
             float t = (j + r.uniform()) / stubs;
-            snag(key, at_height(crown * (.23f + .84f * t)), phase + golden * j,
-                 radius * .24f + r.range(.18f, 2.4f) * t * t * t, r.range(.06f, .15f) * radius);
+            float reach = radius * .32f + r.range(.12f, 2.6f) * t * t;
+            float width = r.range(.045f, .13f) * radius;
+            float bearing = phase + golden * j + r.range(-.71f, .71f);
+            snag(key, at_height(crown * (.23f + .84f * t)), bearing, reach, width);
         }
         float span = height - crown - .54f;
         float width = std::min({height * .149f, radius * 6.3f, 6.f});
@@ -455,7 +459,7 @@ struct Redwood {
         m.indices.clear();
         m.face_materials.clear();
         auto face = [&](uint32_t a, uint32_t b, uint32_t c, MaterialId mat) {
-            if (env.burn_severity > 0 && m.vertex_albedo[a].w + m.vertex_albedo[b].w + m.vertex_albedo[c].w < .19f)
+            if (m.vertex_albedo[a].w + m.vertex_albedo[b].w + m.vertex_albedo[c].w < .19f)
                 mat = charred;
             m.indices.insert(m.indices.end(), {a, b, c});
             m.face_materials.push_back(mat);
@@ -487,7 +491,11 @@ struct Redwood {
     void flutes(Mesh& m) const {
         std::vector<float> relief;
         Vec3 offset = Rng(seed.child("grain")).unit_sphere() * 17;
-        m.albedo_blend = .83f;
+        m.albedo_blend = .9f;
+        Rng history(seed.child("old wounds"));
+        float fire = std::max(env.burn_severity, history.range(.12f, .48f) * env.age);
+        Vec3 knot = radial(history.range(0, kTwoPi));
+        float knot_z = history.range(.65f, 3.4f) * radius;
         for (size_t i = 0; i < m.positions.size(); ++i) {
             Vec3& p = m.positions[i];
             int k = std::max(1, at_height(p.z));
@@ -504,23 +512,28 @@ struct Redwood {
             float warp = gradient_noise(q * 4 + offset);
             float lobe = .5f + .5f * std::cos(8 * angle + warp * 1.47f);
             float flare = (1.02f * lobe * lobe + .14f) * std::exp(-h * 1.79f);
-            float fold = std::sin(27 * angle + warp * 4 + gradient_noise(q * 13));
+            // Grain bends around a burl. Shorter seams fork and die out
+            // across the larger ridges as bark is shed.
+            float burl = std::exp(-length_sq((d - knot) * 3.7f) - std::pow((p.z - knot_z) / (.54f * radius), 2.f));
+            float twist = fbm(q * Vec3{7, 7, 9} + offset, 3);
+            float grain = angle + .09f * warp + .065f * twist + .13f * burl;
+            float fold = .78f * std::sin(27 * grain + gradient_noise(q * 13)) +
+                         .49f * gradient_noise(q * Vec3{19, 19, 18} + offset);
             float fine = fbm(q * Vec3{39, 39, 16} + offset, 3);
             float fibre = gradient_noise(q * Vec3{124, 124, 28} + offset);
             float thread = gradient_noise(q * Vec3{213, 213, 49} + offset);
-            float strand = .5f + .5f * std::sin(131 * angle + 4 * fine + 2 * fibre);
+            float strand = .5f + .5f * std::sin(131 * grain + 4 * fine + 2 * fibre);
             float split = smoothstep(.38f, 1.06f, fold - .47f * fine + .14f * fibre);
             float shade =
                 saturate(.81f - .77f * split + .64f * fine + .38f * fibre + .39f * thread + .44f * (strand - .5f));
             // A fire cavity follows a sheltered flute. Its margins converge
             // upwards as the intact cambium rolls over the burned wood.
             float scar = std::abs(std::sin(.5f * (angle - .393f + .09f * warp)));
-            float fire = env.burn_severity;
             float margin = fire * (.54f + .067f * fine) - scar - .075f * h;
             float hollow = smoothstep(0, .158f, margin) * smoothstep(.06f, .62f, fire);
             float lip = smoothstep(-.09f, .01f, margin) * (1 - hollow) * fire;
             float relief_scale = std::min(.19f, b.radius * .21f) * old;
-            p += v * (flare + .058f * lobe * old + lip * .15f - hollow * (.46f + .92f * flare)) +
+            p += v * (flare + .27f * burl + .058f * lobe * old + lip * .15f - hollow * (.46f + .92f * flare)) +
                  d * (relief_scale * (.31f * fine + .12f * fibre - .51f * split + .12f * strand + .086f * thread));
             SurfaceAttrs& s = m.attrs[i];
             s.height_above_ground = p.z;
@@ -533,7 +546,7 @@ struct Redwood {
             s.moisture = env.moisture * (1 - smoothstep(.2f, 1.6f, p.z));
             float bleach = smoothstep(.65f, 1.36f, shade + .49f * warp + .42f * fibre) * env.weathering;
             Vec3 rgb = lerp({.064f, .016f, .013f}, {.168f, .037f, .016f}, shade);
-            rgb = lerp(rgb, {.317f, .129f, .065f}, bleach);
+            rgb = lerp(rgb, {.212f, .067f, .032f}, bleach);
             float moss = smoothstep(.18f, .61f, .34f * d.y + .85f * warp + fine + env.moisture * .46f) *
                          (1 - smoothstep(.12f, 1.9f, p.z)) * (1 - .44f * shade);
             rgb = lerp(rgb, {.051f, .083f, .016f}, moss);

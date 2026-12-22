@@ -210,8 +210,9 @@ int run(int argc, char** argv) {
         if (edited_scene)
             ground(tile, 2 * asset.terrain_hint.patch_radius, n, &asset, seed.child("terrain"));
         else if (render && output.include_terrain && asset.terrain_hint.enabled) {
-            auto patch =
-                geom_ops::build_terrain_patch(asset.terrain_hint, asset.cutouts, bounds, seed.child("terrain"));
+            GroundObstacle obstacle{&asset, {}};
+            auto patch = geom_ops::build_terrain_patch(asset.terrain_hint, asset.cutouts, bounds,
+                                                       seed.child("terrain"), &scene.materials, {&obstacle, 1});
             scene.terrain = std::move(patch.terrain_mesh);
             scene.terrain_curves = std::move(patch.ground_curves);
             scene.terrain_prototypes = std::move(patch.scatter_prototypes);

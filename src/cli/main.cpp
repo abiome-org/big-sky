@@ -350,6 +350,7 @@ void run(const Settings& s) {
     Vec3d origin = s.assets.empty() ? Vec3d{} : s.assets.front().pos;
     AABB bounds;
     std::vector<CutoutVolume> cutouts;
+    std::vector<GroundObstacle> obstacles;
     for (size_t i=0; i<s.assets.size(); ++i) {
         const auto& input = s.assets[i];
         auto plugin = LoadedAssetPlugin::load(fs::absolute(input.path).string());
@@ -369,6 +370,7 @@ void run(const Settings& s) {
         scene.assets.push_back({&asset,world,state});
         Mat4 local = world.relative_to(origin);
         bounds.expand(asset.bounds.transformed(local));
+        obstacles.push_back({&asset,local});
         for (auto volume : asset.cutouts) {
             volume.center = local.transform_point(volume.center);
             volume.axis_x = local.transform_vector(volume.axis_x);
@@ -383,7 +385,8 @@ void run(const Settings& s) {
         // Keep terrain and its cutouts in the first asset's local metre frame.
         if (bounds.valid()) hint.patch_radius = std::max(hint.patch_radius,
             1.25f*max_component(vmax(abs_v(bounds.min),abs_v(bounds.max))*Vec3{1,1,0}));
-        auto patch = geom_ops::build_terrain_patch(hint,cutouts,bounds,root.child("terrain"));
+        auto patch = geom_ops::build_terrain_patch(hint,cutouts,bounds,root.child("terrain"),
+                                                   &ground.custom_materials,obstacles);
         ground.meshes.push_back(std::move(patch.terrain_mesh));
         ground.curves = std::move(patch.ground_curves);
         ground.prototypes = std::move(patch.scatter_prototypes);

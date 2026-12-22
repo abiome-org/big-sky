@@ -12,7 +12,6 @@ from .ingest import SOURCES, ingest
 from .native import NativeError, RenderSettings, Source
 from .project import ProjectWorkspace, load_json
 
-
 NEGATIVE_LIST = re.compile(r"^-[\d.][^,]*(,[^,]+)+$")
 
 
@@ -48,6 +47,13 @@ def _tile(value):
     if len(parts) != 2:
         raise argparse.ArgumentTypeError("Expected tx,ty")
     return parts
+
+
+def _density(value):
+    try:
+        return float(value)
+    except ValueError:
+        return value
 
 
 def _source(value):
@@ -292,6 +298,42 @@ def build_parser():
     _sky_options(trip)
     _json_option(trip)
 
+    procgen = commands.add_parser("procgen", help="Compose settlements, wild landscapes and forest clearings.")
+    procgen.add_argument("--mode", choices=["camp", "forest", "hybrid", "place"], help="Defaults to hybrid for camps and place for --place or other presets")
+    places = procgen.add_mutually_exclusive_group()
+    places.add_argument("--place", metavar="NAME", help="Place preset from --list-presets")
+    places.add_argument("--camp-type", default="forward_ops_base", metavar="NAME", help="Place to build in camp or hybrid mode")
+    procgen.add_argument("--biome", default="montane_conifer", help="Wild biome from --list-presets")
+    procgen.add_argument("--no-region", action="store_true", help="Use local terrain without an 8 km backdrop")
+    procgen.add_argument("--no-life", action="store_true", help="Omit people and animals")
+    procgen.add_argument("--ground-detail-density", type=float, default=1.0, help="3D ground cover multiplier, 0 for bare ground")
+    procgen.add_argument("--views", type=_csv, default=["orbital", "oblique"], help="Comma-separated orbital, oblique or street views")
+    procgen.add_argument(
+        "--density", type=_density, default="medium", metavar="D", help="dense, medium, light, sparse or a value from 0 to 1"
+    )
+    procgen.add_argument("--camp-density", type=_density, metavar="D", help="Overrides --density for the camp")
+    procgen.add_argument("--forest-density", type=_density, metavar="D", help="Overrides --density for the forest")
+    procgen.add_argument("--size", type=float, metavar="M", help="Tile width in metres, defaults to the preset size")
+    procgen.add_argument("--seed", type=int, default=42)
+    procgen.add_argument(
+        "--terrain",
+        metavar="NAME|TILE.json",
+        help="valley_bench, mountain_ridge, rolling_hills, arid_basin, coastal_terrace or flat_plain, "
+        "or a compiled tile whose DEM and waterways to build on. By default the tile is part of a wider region",
+    )
+    procgen.add_argument("--camp-extent", type=float, metavar="M", help="Half width of the camp")
+    procgen.add_argument("--buffer", type=float, default=6, metavar="M", help="Firebreak between camp and forest")
+    output = procgen.add_mutually_exclusive_group(required=True)
+    output.add_argument("--out", type=Path)
+    output.add_argument("--list-presets", action="store_true", help="List places, biomes and sky settings")
+    procgen.add_argument("--time-of-day", metavar="NAME", help="golden_hour, morning, midday or afternoon")
+    procgen.add_argument("--weather", metavar="NAME", help="clear, scattered_cumulus, overcast and others from procgen/sky.py")
+    procgen.add_argument("--render", action="store_true", help="Render orbital RGB, CIR and NDVI and an oblique view")
+    procgen.add_argument("--exposure", type=float, metavar="EV", help="Fixed exposure of the oblique view, which is metered by default")
+    procgen.add_argument("--width", type=int, default=768)
+    procgen.add_argument("--spp", type=int, default=16)
+    _json_option(procgen)
+
     view = commands.add_parser(
         "view", aliases=["studio"], help="Open renders, sequences, tiles and assets in a local viewer."
     )
@@ -455,11 +497,60 @@ def _view(args):
     serve(args.paths or [Path.cwd()], host=args.host, port=args.port, open_browser=args.open)
 
 
+def _procgen(args):
+    from .procgen import BIOMES, PRESETS, Terrain, compose_scene, render_scene
+    from .procgen.sky import TIMES, WEATHER
+
+    if args.list_presets:
+        places = {k: {"size_m": v["default_size"], "description": v["description"]} for k, v in PRESETS.items()}
+        report = {"places": places, "biomes": list(BIOMES), "weather": list(WEATHER), "time_of_day": list(TIMES)}
+        return _emit(args, report, "Places", *(f"  {k} ({v['size_m']:g} m)  {v['description']}" for k, v in places.items()),
+                     "Biomes", *BIOMES, "Weather", *WEATHER, "Time of day", *TIMES)
+    if set(args.views) - {"orbital", "oblique", "street"}:
+        raise ValueError("Views must be orbital, oblique or street")
+
+    terrain = args.terrain
+    if terrain and terrain.endswith(".json"):
+        terrain = Terrain.from_tile(terrain)
+    scene = compose_scene(
+        args.mode,
+        place=args.place,
+        camp_type=args.camp_type,
+        region=not args.no_region,
+        include_life=not args.no_life,
+        ground_detail_density=args.ground_detail_density,
+        biome=args.biome,
+        density=args.density,
+        camp_density=args.camp_density,
+        forest_density=args.forest_density,
+        size=args.size,
+        seed=args.seed,
+        terrain=terrain,
+        camp_extent=args.camp_extent,
+        buffer=args.buffer,
+        time_of_day=args.time_of_day,
+        weather=args.weather,
+    )
+    tile = scene.write(args.out)
+    images = {}
+    if args.render:
+        images = render_scene(tile, args.out / "render", views=args.views, width=args.width, spp=args.spp, exposure=args.exposure)
+    totals = scene.summary["totals"]
+    _emit(
+        args,
+        {"tile": tile, "images": images, **scene.summary},
+        f"{tile}  |  {totals['props']} assets from {totals['prototypes']} prototypes, "
+        f"{totals['vegetation']} native plants, {totals['roads']} roads",
+        *map(str, images.values()),
+    )
+
+
 SCENE_COMMANDS = {
     "sculpt": _sculpt,
     "simulate": _simulate,
     "inspect": _inspect,
     "blender": _blender,
+    "procgen": _procgen,
     "view": _view,
     "studio": _view,
 }

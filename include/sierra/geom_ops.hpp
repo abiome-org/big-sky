@@ -87,6 +87,12 @@ struct TerrainBuildResult {
     std::vector<InstanceGroup> scatter_instances;
 };
 
+// An asset standing on a terrain patch, in the patch's frame.
+struct GroundObstacle {
+    const AssetGeometry* asset = nullptr;
+    Mat4 transform;
+};
+
 namespace geom_ops {
 
 void compute_normals(Mesh& mesh);
@@ -133,10 +139,17 @@ AssetStats compute_asset_stats(const AssetGeometry& asset);
 
 // Build a natural Sierra terrain patch around an asset, applying cutouts/berms/pads and
 // scattering local grass/litter/pebbles so contact seams look photographic.
+//
+// With a material library, the scatter comes from sierra::ground and registers its materials there.
+// The scatter must then be rendered with that library, or a copy made after this call. It keeps clear
+// of whatever the obstacles rest on the ground. Without obstacles it keeps clear of asset_bounds,
+// except under a tree (pine duff accent).
 TerrainBuildResult build_terrain_patch(const TerrainHint& hint,
                                        const std::vector<CutoutVolume>& cutouts,
                                        const AABB& asset_bounds,
-                                       Seed seed);
+                                       Seed seed,
+                                       MaterialLibrary* materials = nullptr,
+                                       std::span<const GroundObstacle> obstacles = {});
 
 // Query ground height at (x, y) under the same TerrainHint + CutoutVolume fields.
 float sample_terrain_height(float x, float y, const TerrainHint& hint,

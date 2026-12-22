@@ -1,8 +1,12 @@
 #include "sierra/geom_ops.hpp"
+#include "sierra/ground_gen.hpp"
 
 #include <embree4/rtcore.h>
 
 #include <atomic>
+#include <bit>
+#include <future>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <thread>
@@ -870,7 +874,7 @@ AssetStats compute_asset_stats(const AssetGeometry& a) {
                   m.vertex_albedo);
             if (auto r = m.terrain_raster.get(); r && rasters.insert(r).second) {
                 stats.memory_bytes += sizeof(*r);
-                count(r->albedo_rgbnir, r->landcover);
+                count(r->albedo_rgbnir, r->landcover, r->moisture);
             }
             stats.unique_vertices += m.positions.size();
             stats.unique_triangles += m.triangle_count();
@@ -1307,6 +1311,407 @@ void scatter(TerrainBuildResult& result, const TerrainField& field, Vec3 center,
             result.scatter_instances.push_back(std::move(groups[i]));
         }
 }
+
+// The near patch as rendered: a regular grid of triangles with alternating diagonals.
+struct PatchSurface {
+    std::vector<float> axis; // Shared by x and y
+    std::vector<float> z;
+
+    float height(float x, float y) const {
+        auto locate = [&](float v, float& f) {
+            int last = int(axis.size()) - 2;
+            int i = std::clamp(int(std::upper_bound(axis.begin(), axis.end(), v) - axis.begin()) - 1, 0, last);
+            f = saturate((v - axis[i]) / (axis[i + 1] - axis[i]));
+            return i;
+        };
+        float u, v;
+        int i = locate(x, u), j = locate(y, v);
+        const float* row = z.data() + size_t(j) * axis.size() + i;
+        float a = row[0], b = row[1], d = row[axis.size()], c = row[axis.size() + 1];
+        if ((i + j) % 2) return u > v ? a + u * (b - a) + v * (c - b) : a + v * (d - a) + u * (c - d);
+        return u + v < 1 ? a + u * (b - a) + v * (d - a) : c + (1 - u) * (d - c) + (1 - v) * (b - c);
+    }
+};
+
+// Plan-view distance to everything that rests on the ground, from the assets' own triangles. Bounding boxes
+// would clear the whole area under a pylon, a crane jib or a tree crown.
+class ContactMap {
+    static constexpr float kReach = .6f;  // Metres above grade that the ground cover can touch
+    static constexpr float kSunk = .05f;  // Depth below grade at which a surface is out of the way
+    static constexpr float kGap = .6f;    // Half width of the doorways and wheel gaps that count as closed
+    static constexpr float kMargin = 3;   // Distances are exact up to here
+    const PatchSurface& surface;
+    Vec2 lo;
+    float cell = .06f, lowest = 0, highest = 0; // Terrain range below the assets
+    int nx = 0, ny = 0;
+    std::vector<float> distance;
+
+    float* find(float x, float y) {
+        int i = int(std::floor((x - lo.x) / cell)), j = int(std::floor((y - lo.y) / cell));
+        return i < 0 || j < 0 || i >= nx || j >= ny ? nullptr : &distance[size_t(j) * nx + i];
+    }
+
+    void mark(float x, float y) {
+        if (float* at = find(x, y)) std::atomic_ref(*at).store(0, std::memory_order_relaxed);
+    }
+
+    void split(Vec3 a, Vec3 b, Vec3 c) {
+        if (std::min({a.z, b.z, c.z}) > highest + kReach || std::max({a.z, b.z, c.z}) < lowest) return;
+        if (std::max({a.x, b.x, c.x}) < lo.x || std::max({a.y, b.y, c.y}) < lo.y ||
+            std::min({a.x, b.x, c.x}) > lo.x + nx * cell || std::min({a.y, b.y, c.y}) > lo.y + ny * cell)
+            return;
+        float ab = length_sq(b - a), bc = length_sq(c - b), ca = length_sq(a - c);
+        if (std::max({ab, bc, ca}) > cell * cell) {
+            if (ab >= bc && ab >= ca) {
+                Vec3 m = (a + b) * .5f;
+                split(a, m, c);
+                split(m, b, c);
+            } else if (bc >= ca) {
+                Vec3 m = (b + c) * .5f;
+                split(a, b, m);
+                split(a, m, c);
+            } else {
+                Vec3 m = (c + a) * .5f;
+                split(a, b, m);
+                split(m, b, c);
+            }
+            return;
+        }
+        Vec3 p = (a + b + c) / 3;
+        float* at = find(p.x, p.y);
+        if (!at || std::atomic_ref(*at).load(std::memory_order_relaxed) == 0) return;
+        float above = p.z - surface.height(p.x, p.y);
+        if (above > -kSunk && above < kReach) std::atomic_ref(*at).store(0, std::memory_order_relaxed);
+    }
+
+    struct Piece {
+        const Mesh* mesh;
+        AABB box;
+        Mat4 xf;
+        size_t first, last; // Range of triangles
+    };
+
+    // Several threads may clear the same cell.
+    void rasterize(const Piece& piece) {
+        const Mesh& m = *piece.mesh;
+        const Mat4& xf = piece.xf;
+        const float ceiling = highest + kReach;
+        const AABB& box = piece.box;
+        if (box.min.z > ceiling || box.max.z < lowest) return;
+        if (std::max(box.max.x - box.min.x, box.max.y - box.min.y) < cell) {
+            // Pebbles and leaves
+            Vec3 p = box.center();
+            float grade = surface.height(p.x, p.y);
+            if (box.max.z > grade - kSunk && box.min.z < grade + kReach) mark(p.x, p.y);
+            return;
+        }
+        auto level = [&](uint32_t i) {
+            Vec3 p = m.positions[i];
+            return xf.m[8] * p.x + xf.m[9] * p.y + xf.m[10] * p.z + xf.m[11];
+        };
+        for (size_t k = 3 * piece.first; k < 3 * piece.last; k += 3) {
+            uint32_t a = m.indices[k], b = m.indices[k + 1], c = m.indices[k + 2];
+            if (std::min({level(a), level(b), level(c)}) > ceiling) continue;
+            split(xf.transform_point(m.positions[a]), xf.transform_point(m.positions[b]), xf.transform_point(m.positions[c]));
+        }
+    }
+
+    // Chamfer transform of a field that is zero at its sources, in metres. Overestimates by at most 8%.
+    void spread(std::vector<float>& d) const {
+        const float side = cell, diagonal = cell * 1.41421356f;
+        auto relax = [&](int i, int j, int di, int dj, float step) {
+            if (i + di >= 0 && i + di < nx && j + dj >= 0 && j + dj < ny)
+                d[size_t(j) * nx + i] = std::min(d[size_t(j) * nx + i], d[size_t(j + dj) * nx + i + di] + step);
+        };
+        for (int sign : {1, -1})
+            for (int row = 0; row < ny; ++row)
+                for (int column = 0; column < nx; ++column) {
+                    int i = sign > 0 ? column : nx - 1 - column, j = sign > 0 ? row : ny - 1 - row;
+                    relax(i, j, -sign, 0, side);
+                    relax(i, j, 0, -sign, side);
+                    relax(i, j, -sign, -sign, diagonal);
+                    relax(i, j, sign, -sign, diagonal);
+                }
+    }
+
+    // Floors without geometry, such as the inside of a tent, are contact too: close narrow openings, then
+    // keep only what the outside can reach.
+    void enclose() {
+        constexpr float far = std::numeric_limits<float>::infinity();
+        std::vector<float> open(distance.size(), far);
+        std::vector<size_t> stack;
+        auto visit = [&](int i, int j) {
+            size_t k = size_t(j) * nx + i;
+            if (i < 0 || j < 0 || i >= nx || j >= ny || open[k] == 0 || distance[k] <= kGap) return;
+            open[k] = 0;
+            stack.push_back(k);
+        };
+        for (int i = 0; i < nx; ++i) visit(i, 0), visit(i, ny - 1);
+        for (int j = 0; j < ny; ++j) visit(0, j), visit(nx - 1, j);
+        while (!stack.empty()) {
+            int i = int(stack.back() % nx), j = int(stack.back() / nx);
+            stack.pop_back();
+            visit(i - 1, j), visit(i + 1, j), visit(i, j - 1), visit(i, j + 1);
+        }
+        spread(open);
+        for (size_t k = 0; k < open.size(); ++k) distance[k] = open[k] >= kGap || distance[k] == 0 ? 0 : far;
+    }
+
+public:
+    ContactMap(std::span<const GroundObstacle> obstacles, const PatchSurface& surface, Vec2 center, float radius)
+        : surface(surface) {
+        // Trunks and stems are solid, and litter belongs right up against them.
+        auto grows = [](const GroundObstacle& o) { return o.asset->category.starts_with("vegetation"); };
+        const AABB disc{{center.x - radius, center.y - radius, -1e9f}, {center.x + radius, center.y + radius, 1e9f}};
+        const float ceiling = *std::max_element(surface.z.begin(), surface.z.end()) + kReach;
+        // Declared bounds often cover only the subject, without its paths and yard, so measure the meshes.
+        std::vector<Piece> pieces;
+        AABB bounds;
+        auto collect = [&](const Mesh& m, const AABB& local, const Mat4& xf) {
+            AABB box = local.transformed(xf);
+            if (m.indices.empty() || box.min.z > ceiling || box.max.x < disc.min.x || box.max.y < disc.min.y ||
+                box.min.x > disc.max.x || box.min.y > disc.max.y)
+                return;
+            bounds.expand(box);
+            constexpr size_t batch = 20'000;
+            for (size_t k = 0; k < m.triangle_count(); k += batch)
+                pieces.push_back({&m, box, xf, k, std::min(k + batch, m.triangle_count())});
+        };
+        for (auto& o : obstacles) {
+            if (grows(o)) continue;
+            std::vector<std::vector<AABB>> boxes;
+            for (auto& proto : o.asset->prototypes) {
+                auto& list = boxes.emplace_back();
+                for (auto& m : proto.meshes) list.push_back(compute_mesh_bounds(m));
+            }
+            auto place = [&](auto&& self, const std::vector<InstanceGroup>& groups, const Mat4& parent) -> void {
+                for (auto& g : groups) {
+                    auto& proto = o.asset->prototypes.at(g.prototype_index);
+                    for (auto& xf : g.transforms) {
+                        Mat4 world = parent * xf;
+                        for (size_t k = 0; k < proto.meshes.size(); ++k) collect(proto.meshes[k], boxes[g.prototype_index][k], world);
+                        self(self, proto.sub_instances, world);
+                    }
+                }
+            };
+            for (auto& m : o.asset->meshes) collect(m, compute_mesh_bounds(m), o.transform);
+            place(place, o.asset->instances, o.transform);
+        }
+        if (pieces.empty()) return;
+        lo = {std::max(bounds.min.x - kMargin, disc.min.x), std::max(bounds.min.y - kMargin, disc.min.y)};
+        Vec2 span = Vec2{std::min(bounds.max.x + kMargin, disc.max.x), std::min(bounds.max.y + kMargin, disc.max.y)} - lo;
+        cell = std::max(cell, std::max(span.x, span.y) / 480);
+        nx = int(std::ceil(span.x / cell));
+        ny = int(std::ceil(span.y / cell));
+        distance.assign(size_t(nx) * ny, std::numeric_limits<float>::infinity());
+        lowest = highest = surface.height(lo.x, lo.y);
+        for (int j = 0; j <= 64; ++j)
+            for (int i = 0; i <= 64; ++i) {
+                float z = surface.height(lo.x + span.x * i / 64, lo.y + span.y * j / 64);
+                lowest = std::min(lowest, z);
+                highest = std::max(highest, z);
+            }
+        lowest -= kSunk;
+        std::atomic<size_t> next = 0;
+        auto work = [&] {
+            constexpr size_t stride = 8;
+            for (size_t k; (k = next.fetch_add(stride)) < pieces.size();)
+                for (size_t i = k; i < std::min(k + stride, pieces.size()); ++i) rasterize(pieces[i]);
+        };
+        std::vector<std::jthread> workers;
+        size_t threads = std::min<size_t>({pieces.size() / 8 + 1, std::max(1u, std::thread::hardware_concurrency()), 16});
+        for (size_t i = 1; i < threads; ++i) workers.emplace_back(work);
+        work();
+        workers.clear();
+        spread(distance);
+        enclose();
+        spread(distance);
+    }
+
+    float clearance(Vec2 p) const {
+        int i = int(std::floor((p.x - lo.x) / cell)), j = int(std::floor((p.y - lo.y) / cell));
+        if (i < 0 || j < 0 || i >= nx || j >= ny) return std::numeric_limits<float>::infinity();
+        return .92f * distance[size_t(j) * nx + i] - cell;
+    }
+};
+
+using ground::GroundBiome;
+using ground::GroundFamily;
+
+// What the terrain material at a point says about the ground there.
+struct GroundCover {
+    uint8_t part = 0; // Semantic part as in GroundSample, 0 where nothing loose belongs
+    float gravel = 0, canopy = 0, moisture = 0;
+
+    explicit GroundCover(MaterialId id) {
+        switch (static_cast<BuiltinMaterial>(id)) {
+        case BuiltinMaterial::SierraSoil:
+        case BuiltinMaterial::DryGrass: part = 1; break;
+        case BuiltinMaterial::DampSoil: part = 1, moisture = .7f; break;
+        case BuiltinMaterial::GravelRoad: part = 1, gravel = .75f; break;
+        case BuiltinMaterial::PineDuffLitter: part = 1, canopy = .95f; break;
+        case BuiltinMaterial::SierraGranite:
+        case BuiltinMaterial::SierraGraniteMossy: part = 2; break;
+        case BuiltinMaterial::LiveGrass:
+        case BuiltinMaterial::MossLichen: part = 3; break;
+        default: break; // Paving, water and bare sheets
+        }
+    }
+};
+
+// Below about .91 the accent material shows. The noise gives the accent an irregular outline.
+float accent_field(const TerrainField& field, Vec3 center, Vec3 p) {
+    float dist = length(Vec2{p.x - center.x, p.y - center.y});
+    return dist / field.hint.accent_radius + .84f * fbm(p * 2.1f + field.offset, 3);
+}
+
+GroundBiome ground_biome(const TerrainHint& hint) {
+    const GroundCover base(hint.ground_material), accent(hint.accent_radius > 0 ? hint.accent_material : hint.ground_material);
+    // Meadow under a litter accent is how the broadleaf species describe their site.
+    if (base.canopy > 0 || accent.canopy > 0) return base.part == 3 ? GroundBiome::TemperateBroadleaf : GroundBiome::MontaneConifer;
+    if (base.gravel > 0) return GroundBiome::CampEarth;
+    if (base.part != 1) return GroundBiome::Default;
+    return hint.scatter_grass && hint.grass_density >= .35f ? GroundBiome::MontaneConifer : GroundBiome::AridChaparral;
+}
+
+void scatter_ground(TerrainBuildResult& result, const TerrainField& field, const PatchSurface& surface, Vec3 center,
+                    const AABB& bounds, Seed seed, ground::GroundPalette palette, const MaterialLibrary& library,
+                    std::span<const GroundObstacle> obstacles) {
+    constexpr float far = std::numeric_limits<float>::infinity();
+    const auto& hint = field.hint;
+    const GroundCover base(hint.ground_material);
+    const bool has_accent = hint.accent_radius > 0;
+    const GroundCover accent(has_accent ? hint.accent_material : hint.ground_material);
+    const bool forest = base.canopy > 0 || accent.canopy > 0;
+    const float grass = hint.scatter_grass ? std::max(0.f, hint.grass_density) : 0;
+
+    Vec3 extent = bounds.valid() ? bounds.extent() * .5f : Vec3{};
+    const float radius = std::min(hint.patch_radius * .92f, std::max({12.f, hint.accent_radius * 2.5f, 2.2f * std::max(extent.x, extent.y)}));
+    ContactMap contact(obstacles, surface, {center.x, center.y}, radius);
+
+    std::vector<const CutoutVolume*> streams;
+    for (auto& c : field.cuts) {
+        if (c.kind != Kind::ChannelTrough) continue;
+        // A trough inside a graded pad is a basin or a pit in the works.
+        bool inside = std::any_of(field.cuts.begin(), field.cuts.end(), [&](const CutoutVolume& pad) {
+            return pad.kind == Kind::FlattenPad && footprint_distance(c.center + c.axis_x * c.half_extents.x + c.axis_y * c.half_extents.y, pad) <= 0 &&
+                   footprint_distance(c.center - c.axis_x * c.half_extents.x - c.axis_y * c.half_extents.y, pad) <= 0;
+        });
+        if (!inside) streams.push_back(&c);
+    }
+
+    // Share of the ground under sward. Bare earth needs a dense hint before it closes into turf.
+    auto sward = [&](const GroundCover& c) {
+        return c.part == 3 ? 1 - std::exp(-2.2f * hint.grass_density) : c.canopy > 0 || c.gravel > 0 ? 0 : 1 - std::exp(-.16f * std::max(0.f, grass - 1));
+    };
+    const float base_sward = sward(base), accent_sward = sward(accent);
+
+    auto sample = [&](Vec2 xy) {
+        ground::GroundSample s;
+        s.z = surface.height(xy.x, xy.y);
+        Vec3 p{xy.x, xy.y, s.z};
+        float reach = length(Vec2{p.x - center.x, p.y - center.y}) / radius;
+        // Thin out toward the rim one placement at a time, in drifts, so that no circle shows.
+        float drift = reach + .16f * gradient_noise(p * .31f + field.offset);
+        Rng dither(seed.child("rim", (uint64_t(std::bit_cast<uint32_t>(xy.x)) << 32) | std::bit_cast<uint32_t>(xy.y)));
+        if (reach >= 1 || std::max(std::abs(p.x), std::abs(p.y)) > hint.patch_radius * .96f) {
+            s.paving_clearance = -far;
+            return s;
+        }
+        s.paving_clearance = dither.chance(smoothstep(.5f, 1, drift)) ? -.01f : far;
+
+        if (!obstacles.empty()) s.paving_clearance = std::min(s.paving_clearance, contact.clearance(xy));
+        else if (bounds.valid() && !forest) {
+            Vec2 d{std::abs(p.x - center.x) - extent.x, std::abs(p.y - center.y) - extent.y};
+            s.paving_clearance = std::min(s.paving_clearance, std::max(d.x, d.y));
+        }
+        for (auto& c : field.cuts)
+            if (c.kind != Kind::ChannelTrough) s.paving_clearance = std::min(s.paving_clearance, footprint_distance(p, c) - .15f);
+        if (s.paving_clearance < -2) return s;
+
+        constexpr float step = .22f; // Half the footprint of a typical instance
+        s.normal = normalize(Vec3{surface.height(xy.x - step, xy.y) - surface.height(xy.x + step, xy.y),
+                                  surface.height(xy.x, xy.y - step) - surface.height(xy.x, xy.y + step), 2 * step});
+
+        float t = has_accent ? accent_field(field, center, p) : 2;
+        bool inner = t < .91f;
+        float w = 1 - smoothstep(.62f, 1.2f, t);
+        const GroundCover& cover = inner ? accent : base;
+        s.gravel = lerpf(base.gravel, accent.gravel, w);
+        s.canopy = lerpf(base.canopy, accent.canopy, w);
+        s.moisture = lerpf(base.moisture, accent.moisture, w);
+        s.part = cover.part;
+        if (!cover.part) {
+            s.paving_clearance = std::min(s.paving_clearance, -.01f);
+            return s;
+        }
+        // Gaussian noise mapped to a uniform rank, so the share is the area covered.
+        float n = gradient_noise(p * .37f + field.offset) + .45f * gradient_noise(p * 1.3f - field.offset);
+        float rank = .5f + .5f * std::erf(n / .36f);
+        if (cover.part == 2) s.part = s.normal.z < .97f || rank < .55f ? 2 : 1;
+        else s.part = rank < (inner ? accent_sward : base_sward) ? 3 : 1;
+
+        for (auto* c : streams) {
+            float d = footprint_distance(p, *c);
+            // Troughs come without water, so the bed itself is laid with cobbles.
+            float shore = c->surface_material == mat_id(BuiltinMaterial::ShallowWater)
+                              ? d : .12f + std::max(0.f, d + .5f) / std::max(1.f, c->blend_width / 1.5f);
+            if (shore >= s.water_dist) continue;
+            s.water_dist = shore;
+            Vec3 along = c->half_extents.x >= c->half_extents.y ? c->axis_x : c->axis_y;
+            float downhill = -field.slope * (.8f * along.x + .6f * along.y);
+            s.flow_dir = Vec2{along.x, along.y} * (downhill < 0 ? -1.f : 1.f);
+            s.moisture = std::max(s.moisture, .78f * field_weight(p, *c));
+        }
+        return s;
+    };
+
+    auto population = ground::populate_ground(palette, {.min_xy = {center.x - radius, center.y - radius},
+                                                        .max_xy = {center.x + radius, center.y + radius},
+                                                        .sample = sample,
+                                                        .seed = seed.child("ground"),
+                                                        .detail_density = 2.4f,
+                                                        .max_instances = 7'000});
+
+    // Loose earth takes the tone of the terrain material it lies on.
+    Vec3 local = library.get(hint.ground_material).reflectance.to_linear_srgb();
+    Vec3 native = library.get(library.find_by_name("ground/" + std::string(ground::ground_biome_name(palette.biome)) + "/soil")).reflectance.to_linear_srgb();
+    Vec3 tone = base.part == 1 && !base.canopy ? clamp(local / native, .6f, 1.7f) : Vec3(1);
+    for (size_t f = 0; f < ground::kGroundFamilyCount; ++f) {
+        auto family = GroundFamily(f);
+        auto& info = palette.info(family);
+        float keep = 1;
+        if (family == GroundFamily::Bunchgrass) keep = saturate(grass);
+        else if (info.part == 3 && family != GroundFamily::MossCushion) keep = hint.scatter_grass;
+        else if (family == GroundFamily::ConiferDuff || family == GroundFamily::BroadleafLitter) keep = forest; // No trees, no litter
+        // Broken rock belongs to outcrops and steep faces.
+        bool talus = family == GroundFamily::ScreeTalus && base.part != 2;
+        bool earth = family == GroundFamily::SoilClods || family == GroundFamily::GravelCarpet;
+        // Sward fades into the color of the bare meadow material beyond the rim.
+        bool turf = info.live && base.part == 3 && family != GroundFamily::MossCushion;
+        Vec3 meadow = clamp(local / info.albedo, .5f, 1.8f);
+        for (uint32_t k = info.first; k < info.first + info.count; ++k) {
+            auto& group = population.groups[k];
+            Rng rng(seed.child("thin", k));
+            size_t kept = 0;
+            for (size_t i = 0; i < group.count(); ++i) {
+                if (!rng.chance(keep)) continue;
+                if (talus && normalize(group.transforms[i].transform_vector({0, 0, 1})).z > .92f) continue;
+                group.transforms[kept] = group.transforms[i];
+                group.states[kept] = group.states[i];
+                if (earth) group.states[kept].tint_scale *= tone;
+                if (turf) {
+                    Vec3 d = group.transforms[i].transform_point({}) - center;
+                    group.states[kept].tint_scale *= lerp(Vec3(1), meadow, smoothstep(.25f, .85f, length(Vec2{d.x, d.y}) / radius));
+                }
+                ++kept;
+            }
+            group.transforms.resize(kept);
+            group.states.resize(kept);
+        }
+    }
+    append_ground(std::move(palette), std::move(population), result.scatter_prototypes, result.scatter_instances);
+}
 } // namespace
 
 float sample_terrain_height(float x, float y, const TerrainHint& hint, const std::vector<CutoutVolume>& cuts,
@@ -1315,9 +1720,16 @@ float sample_terrain_height(float x, float y, const TerrainHint& hint, const std
 }
 
 TerrainBuildResult build_terrain_patch(const TerrainHint& hint, const std::vector<CutoutVolume>& cuts,
-                                       const AABB& bounds, Seed seed) {
+                                       const AABB& bounds, Seed seed, MaterialLibrary* materials,
+                                       std::span<const GroundObstacle> obstacles) {
     TerrainBuildResult result;
     if (!hint.enabled || hint.patch_radius <= 0) return result;
+    // The palette takes about as long to grow as the terrain mesh, so build the two side by side.
+    std::future<ground::GroundPalette> palette;
+    if (materials && GroundCover(hint.ground_material).part)
+        palette = std::async(std::launch::async, [&, materials] {
+            return ground::GroundPalette::build(*materials, seed.child("palette"), ground_biome(hint));
+        });
     TerrainField field(hint, cuts, seed);
     std::vector<Tunnel> tunnels;
     for (auto& c : cuts)
@@ -1349,12 +1761,10 @@ TerrainBuildResult build_terrain_patch(const TerrainHint& hint, const std::vecto
         for (auto& t : tunnels)
             if (t.intersects(a, b, c)) return;
         Vec3 p = (a + b + c) / 3;
-        float dist = length(Vec2{p.x - center.x, p.y - center.y});
         MaterialId mat = hint.ground_material;
-        if (hint.accent_radius > 0 && dist < hint.accent_radius * 1.42f) {
-            float mottling = fbm(p * 2.1f + field.offset, 3);
-            if (dist / hint.accent_radius + .84f * mottling < .91f) mat = hint.accent_material;
-        }
+        if (hint.accent_radius > 0 && length(Vec2{p.x - center.x, p.y - center.y}) < hint.accent_radius * 1.42f &&
+            accent_field(field, center, p) < .91f)
+            mat = hint.accent_material;
         for (auto& cut : cuts)
             if (cut.kind != Kind::TunnelHole && footprint_distance(p, cut) <= 0)
                 mat = cut.surface_material ? cut.surface_material : hint.ground_material;
@@ -1418,7 +1828,13 @@ TerrainBuildResult build_terrain_patch(const TerrainHint& hint, const std::vecto
     }
 
     finish(m);
-    scatter(result, field, center, seed);
+    if (palette.valid()) {
+        PatchSurface surface;
+        for (int i = -half; i <= half; ++i) surface.axis.push_back(coordinate(i));
+        for (int i = 0; i < stride * stride; ++i) surface.z.push_back(m.positions[i].z);
+        scatter_ground(result, field, surface, center, bounds, seed, palette.get(), *materials, obstacles);
+    } else if (!materials)
+        scatter(result, field, center, seed);
     return result;
 }
 

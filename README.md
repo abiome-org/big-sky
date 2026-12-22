@@ -70,6 +70,21 @@ echo '{"kind":"wildfire","ignition_points":[[-280,-140]],"wind_speed_mps":12,"wi
   --views orbital --gsd 0.5 --spp 24 --sensor-profile satellite --atcor 1 --event-config fire.json --dataset
 ```
 
+## Procedural scenes
+
+```sh
+sierra procgen --list-presets
+sierra procgen --place small_town --seed 42 --out renders/town --weather scattered_cumulus \
+  --time-of-day afternoon --render --views street,oblique,orbital --width 720 --spp 24
+sierra procgen --mode hybrid --camp-type forward_ops_base --biome montane_conifer --out renders/base
+sierra procgen --mode forest --biome redwood_oldgrowth --out renders/redwoods
+```
+
+Each invocation with `--out` writes a tile, its rasters and a placement summary. Use `--no-life` to omit people and animals,
+`--no-region` for local terrain, or `--ground-detail-density` to scale ground cover. In Python, pass the same
+`Region.generate("temperate", 42)` object to `compose_scene` via `region=` and set `region_center=(x, y)` in metres
+to place several tiles in one 8 km watershed.
+
 ## Procedural Assets, Sculpting, Blender Bridge & Viewer
 
 ```sh

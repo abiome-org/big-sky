@@ -95,7 +95,10 @@ enum class MicroDetailType : uint8_t {
     StoneVeneer,
     BoardAndBatten,
     SnowSparkle,
-    RunningBondBrick
+    RunningBondBrick,
+    // Water whose mesh describes it: uv is the velocity in m/s, height_above_ground the depth in metres and wear
+    // the foam cover.
+    WaterFlow
 };
 
 // Built-in calibrated physical material identifiers.
@@ -169,7 +172,9 @@ struct PhysicalMaterial {
     std::shared_ptr<const MaterialTextures> textures;
 
     float anisotropy = 0; // Signed GGX stretch along the surface tangent (-1 to 1)
-    float subsurface = 0; // Diffuse angular redistribution (0 to 1)
+    // Diffuse angular redistribution (0 to 1). For WaterFlow, the light scattered out of the way per metre, which
+    // comes back with the colour of `reflectance`.
+    float subsurface = 0;
 };
 
 // Surface shading sample evaluated at a ray hit from PhysicalMaterial + SurfaceAttrs + world space.

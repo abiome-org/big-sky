@@ -21,6 +21,7 @@ inline constexpr auto plugin_usage = R"(
 struct PluginOptions {
     std::vector<std::string> plugins;
     std::vector<std::function<void(AtmosphereSpec&)>> overrides;
+    bool clouds = false; // cover asked for on the command line
 
     void apply(AtmosphereSpec& p) const {
         for (const auto& path : plugins) {
@@ -59,6 +60,7 @@ struct PluginOptions {
         }
         for (auto [flag, field] : fields) {
             if (arg == flag) {
+                clouds |= field == &A::cumulus_coverage || field == &A::cirrus_od;
                 overrides.push_back([field, v = number(0.f)](A& p) { p.*field = v; });
                 return true;
             }

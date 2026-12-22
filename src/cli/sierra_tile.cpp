@@ -154,7 +154,8 @@ void capture(const CompiledTile& t, const Options& opts, const std::string& view
             !save_ndvi_png(opts.out / "orbital_ndvi.png", bands))
             throw std::runtime_error("Cannot save orbital composites");
     } else {
-        if (!camera.exposure_ev) camera.exposure_ev = metered_exposure(image.denoised_hdr);
+        if (!camera.exposure_ev)
+            camera.exposure_ev = metered_exposure(image.denoised_hdr, dot(image.panel_radiance.xyz(), {.2126f, .7152f, .0722f}));
         if (!save_beauty_png(rgb, image.denoised_hdr, image.width, image.height, *camera.exposure_ev))
             throw std::runtime_error("Cannot save " + rgb.string());
     }
@@ -253,6 +254,7 @@ int main(int argc, char** argv) try {
                          "  [--cam-pos X,Y,Z --cam-look X,Y,Z] (street pose, local XY and elevation ASL)\n"
                          "  [--width W --height H --spp N] [--sun-elev DEG --sun-azim DEG]\n"
                          "  [--atmo-preset alpine|rural|inversion|smoke|cloudy|fog|marine|legacy|...]\n"
+                         "  (orbital views leave the tile's own clouds out unless it sets clouds_in_orbital)\n"
                          "  [--sculpt FILE.sierra_sculpt.json] (may be repeated)\n"
                          "  [--event wildfire|flood|storm] [--event-config FILE.json] [--event-time SEC]\n"
                          "  [--event-export DIR] [--thermal]\n"
@@ -379,7 +381,18 @@ int main(int argc, char** argv) try {
     if (!opts.event_export.empty()) export_event_fields(opts.event_export, tile);
     if (!opts.views.empty()) {
         fs::create_directories(opts.out);
+        auto& air = tile.scene.sky.atmosphere;
+        const AtmosphereSpec weather = air;
+        AtmosphereSpec clear = weather;
+        clear.cumulus_coverage = clear.cirrus_od = 0;
+        const bool overflown_clouds = tile.clouds_in_orbital || plugins.clouds || !opts.preset.empty();
         for (auto& view : opts.views) {
+            air = view == "orbital" && !overflown_clouds ? clear : weather;
+            if (air.has_clouds()) {
+                ensure_plugin("science");
+                if (auto plugin = active_plugin(); !plugin || !plugin->create_clouds)
+                    std::cerr << "sierra_tile: no clouds in the " << view << " view without the science plugin\n";
+            }
             bool calibrated = view != "orbital" && !opts.lens.empty();
             if (calibrated) tile.inputs.push_back(fs::absolute(opts.lens));
             capture(tile, opts, view);

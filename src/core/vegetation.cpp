@@ -93,13 +93,15 @@ void finish_bark(PhysicalMaterial& bark, const SpeciesProfile& p) {
         break;
     case Bark::Fluted:
         rgb *= Vec3{1.34f, .81f, .66f};
-        bark.micro_detail = MicroDetailType::WoodGrain;
-        bark.bump_scale = 28;
+        bark.micro_detail = MicroDetailType::BarkFissure;
+        bark.bump_scale = 14;
+        bark.bump_strength = std::max(.42f, bark.bump_strength);
         break;
     case Bark::Shredded:
         rgb = lerp(rgb, {.19f, .14f, .12f}, .42f);
-        bark.micro_detail = MicroDetailType::WoodGrain;
-        bark.bump_scale = 45;
+        bark.micro_detail = MicroDetailType::BarkFissure;
+        bark.bump_scale = 22;
+        bark.bump_strength = std::max(.34f, bark.bump_strength);
         break;
     case Bark::Smooth:
         if (p.species_id.starts_with("fagus_") || p.species_id.starts_with("platanus_"))
@@ -460,7 +462,7 @@ int bole(TubeGraph& graph, CurveSet& scars, const SpeciesProfile& p, MaterialId 
 }
 
 void grow(AssetGeometry& a, const SpeciesProfile& p, const DetailPasses& passes, PlantMaterials materials,
-          const MaterialLibrary& lib, float health, Seed seed, bool shrub, const Clearance& clearance = {}) {
+          const MaterialLibrary& lib, float health, Seed seed, bool shrub, bool young, const Clearance& clearance = {}) {
     float h = clampf(p.height_typical_m, .4f, 65.f), radius = crown_radius(p, shrub);
     float dominance = saturate(p.apical_dominance), crown = shrub ? 1.f : clampf(p.crown_ratio, .22f, .99f);
     float angle = deg_to_rad(clampf(p.branch_angle_deg, 5.f, 140.f)), clump = saturate(p.foliage_clumping);
@@ -492,7 +494,8 @@ void grow(AssetGeometry& a, const SpeciesProfile& p, const DetailPasses& passes,
     int stems = int(clampf(std::round(p.stems_count_mean), shrub ? 4 : 1, 10));
     if (clonal || juniper) stems = std::max(stems, 2);
     float trunk = clampf(dbh * .5f, h * .011f, h * .03f) / std::sqrt(float(stems));
-    if (!shrub && !needles && !clonal)
+    if (young) trunk = .009f * h;
+    else if (!shrub && !needles && !clonal)
         trunk = std::max(trunk, radius * (vase ? .056f : .048f) / std::sqrt(float(stems)));
     bool twisting = p.branching_pattern.starts_with("twisting");
     if (juniper || twisting) trunk *= 1.45f;
@@ -508,11 +511,11 @@ void grow(AssetGeometry& a, const SpeciesProfile& p, const DetailPasses& passes,
         int boughs = trng.range_int(7, 9);
         int leaders = 3;
         int total_boughs = boughs + leaders;
-        int sub_per_bough = passes.micro_detail ? 4 : 3;
-        int shoots_per_sub = passes.architectural_detail ? 12 : 7;
+        int sub_per_bough = passes.micro_detail && !young ? 4 : 3;
+        int shoots_per_sub = young ? 5 : passes.architectural_detail ? 12 : 7;
         int total_shoots = total_boughs * sub_per_bough * shoots_per_sub;
         float reach = radius * lerpf(.21f, .15f, clump);
-        float lai = (clonal ? 4.8f : open ? 6.f : 7.2f) + 1.1f * clump;
+        float lai = young ? 3.4f : (clonal ? 4.8f : open ? 6.f : 7.2f) + 1.1f * clump;
         float area = kPi * radius * radius * lai / std::max(1, total_shoots);
         for (int i = 0; i < 4; ++i) {
             auto id = a.add_prototype(
@@ -770,15 +773,15 @@ void grow(AssetGeometry& a, const SpeciesProfile& p, const DetailPasses& passes,
     } else {
         // Open-grown spires retain lower whorls than the compacted forest
         // crown ratio suggests. Pines keep their surveyed clear bole.
-        if (!pine) {
+        if (!pine || young) {
             crown = std::max(crown, bark == Bark::Fluted ? .63f : .72f);
             conical = std::max(conical, .91f);
         }
         int tiers = int(clampf(std::round(h * crown * std::max(p.whorls_per_meter, 1.15f)), 10, pine ? 14 : 20));
         int limbs = std::max(4, int(std::round((whorled ? 5.f : 6.f) / stems)));
-        int shoots = passes.architectural_detail ? (pine ? 10 : 12) : 6;
+        int shoots = passes.architectural_detail && !young ? (pine ? 10 : 12) : 6;
         float reach = radius * lerpf(.24f, .16f, clump);
-        float lai = (pine ? 6.4f : 9.8f) + 1.2f * clump + .8f * conical;
+        float lai = young ? 5.2f : (pine ? 6.4f : 9.8f) + 1.2f * clump + .8f * conical;
         float area = kPi * radius * radius * lai / std::max(1, tiers * limbs * stems * shoots);
         float star_phase = Rng(seed.child("star")).range(0, kTwoPi);
         int star_arms = Rng(seed.child("arms")).range_int(5, 7);
@@ -999,12 +1002,36 @@ float crown_footprint(const AssetGeometry& a) {
 }
 } // namespace
 
+namespace {
+constexpr float sapling_max_m = 7;
+
+// A young tree is a slim leader branched almost to the ground under smooth bark, and not a small adult.
+SpeciesProfile juvenile(SpeciesProfile p) {
+    bool needles = is_conifer_foliage(p);
+    p.height_typical_m = 3;
+    p.crown_ratio = needles ? .94f : .80f;
+    p.crown_radius_to_height = needles ? .24f : .27f;
+    p.apical_dominance = std::max(p.apical_dominance, needles ? .95f : .62f);
+    p.crown_profile = needles ? "open_conical" : "open_oval";
+    p.stems_count_mean = 1;
+    p.bark_fissure_depth = std::min(p.bark_fissure_depth, .01f);
+    return p;
+}
+} // namespace
+
 void Builder::plant(const Value& v, InstanceMeta& meta) {
     meta.species_id = v.at("species_id").as<std::string>();
     const auto* spec = knowledge.find_species(meta.species_id);
     SpeciesProfile p = spec ? *spec : fallback(meta.species_id);
     meta.height_m = positive(v.get("height_m", p.height_typical_m), "height_m");
-    bool shrub = p.growth_habit == "grass" || meta.height_m < 3 || p.growth_habit.find("shrub") != std::string::npos;
+    const auto stage = v.get("form", std::string("mature"));
+    bool young = stage == "sapling";
+    if (!young && stage != "mature") throw std::runtime_error("Vegetation form must be mature or sapling");
+    if (young && (p.growth_habit != "tree" || meta.height_m > sapling_max_m))
+        throw std::runtime_error("A sapling must be a tree species no taller than 7 m");
+    if (young) p = juvenile(std::move(p));
+    // A survey sees any plant this low as a closed bush, whatever its species.
+    bool shrub = !young && (p.growth_habit == "grass" || meta.height_m < 3 || p.growth_habit.find("shrub") != std::string::npos);
     meta.kind = shrub ? "shrub" : "tree";
     meta.crown_radius_m =
         positive(v.get("crown_radius_m", p.crown_radius_to_height * meta.height_m), "crown_radius_m");
@@ -1015,13 +1042,13 @@ void Builder::plant(const Value& v, InstanceMeta& meta) {
     // receives a continuous distribution of aspect, azimuth and allometry.
     int variation = int(seed.child("form").value % 2);
     int health = int(std::round(meta.health * 10));
-    auto key = meta.species_id + "/" + meta.kind + "/" + std::to_string(variation) + "/" + std::to_string(health);
+    auto key = meta.species_id + "/" + (young ? "sapling" : meta.kind) + "/" + std::to_string(variation) + "/" + std::to_string(health);
     auto& [proto, radius, colors] = crowns[key];
     Seed form = Seed::from_u64(tile.seed).child(meta.species_id, variation);
     if (!proto) {
         proto = &asset(key);
         if (tile.passes.materials) colors = palette(tile.scene.materials, p, key, health * .1f);
-        grow(*proto, p, tile.passes, colors, tile.scene.materials, health * .1f, form, shrub);
+        grow(*proto, p, tile.passes, colors, tile.scene.materials, health * .1f, form, shrub, young);
         if (!proto->instances.empty())
             radius = crown_footprint(*proto);
         else
@@ -1067,6 +1094,13 @@ void Builder::plant(const Value& v, InstanceMeta& meta) {
     // Let the stem lean up to eight degrees back toward the measured
     // crown. Preserve vertical extent and the shared prototype.
     Vec2 lean = (center - xy) / std::max(.75f * meta.height_m, length(center - xy) / .14f);
+    if (bool(v.find("lean_deg")) != bool(v.find("lean_azimuth_deg")))
+        throw std::runtime_error("Specify lean_deg and lean_azimuth_deg together");
+    if (v.find("lean_deg")) {
+        float angle = v.at("lean_deg").number<float>(), toward = deg_to_rad(v.at("lean_azimuth_deg").number<float>());
+        if (!(angle >= 0 && angle <= 40) || !std::isfinite(toward)) throw std::runtime_error("lean_deg must lie between 0 and 40");
+        lean += Vec2{std::cos(toward), std::sin(toward)} * std::tan(deg_to_rad(angle));
+    }
     auto base = Mat4::from_basis({1,0,0}, {0,1,0}, xyz(lean, 1), xyz(xy, tile.elevation(xy)));
     auto xf = base * Mat4::rotation_z(azimuth) *
               Mat4::scale({scale * stretch, scale / stretch, meta.height_m / proto->bounds.max.z});
@@ -1078,7 +1112,7 @@ void Builder::plant(const Value& v, InstanceMeta& meta) {
             if (pruning.intersects(bounds, wire)) pruning.wires.push_back(wire);
         if (!pruning.wires.empty()) {
             model = &asset(key + "/pruned/" + std::to_string(meta.instance_id));
-            grow(*model, p, tile.passes, colors, tile.scene.materials, health * .1f, form, shrub, pruning);
+            grow(*model, p, tile.passes, colors, tile.scene.materials, health * .1f, form, shrub, young, pruning);
             if (!model->bounds.valid()) return;
         }
     }

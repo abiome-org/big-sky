@@ -15,6 +15,43 @@ Big Sky is built around a lean C++20 geometry/material core (`libsierra_core.so`
 - `CutoutVolume` — Negative/grading volumes for foundation pads, channels, and culvert barrels.
 - `InstanceGroup` — Two-level Embree instancing with compact per-instance `InstanceState`.
 
+## Houses, shacks and tents (`include/sierra/structure_gen.hpp`)
+
+`sierra::structgen` holds the shared parameters, materials, walls, openings, roofs, roof clutter and site work. The header opens with a complete plugin. Build new small structures on it rather than on private copies of these helpers.
+
+- Read parameters with `StructureParams::from_asset_params(params, defaults, limits)`, so every plugin answers to the same names (including façade grammar knobs: `door_position`, `window_bay_count`, `sheet_mix`, `awning`, `shopfront`, `sign_text`, `exterior_stair`, `party_left`/`party_right`, `condition`, `wealth`, and ≥0.45 m buried foundations).
+- `wall_r/g/b`, `roof_r/g/b` and `trim_r/g/b` multiply the preset colour and leave 850 nm reflectance alone. They are not absolute colours.
+- `roof_*` clutter knobs run from 0 to 1. At 0 nothing is emitted.
+- `site_context` scales the surrounding yard. Tiles that supply their own ground should pass 0.
+
+## Tile props (`props` in tile JSON, `src/core/tile_props.cpp`)
+
+`instance_id`, `plugin`, `x` and `y` are required. Props with the same plugin, seed, `params`, `env` and `preserve_parts` share one model, so a large camp should draw from a small set of variants.
+
+| Field | Default | Effect |
+| --- | --- | --- |
+| `yaw_deg`, `scale`, `z_offset_m` | 0, 1, 0 | Placement. Vehicles default to a 0.024 m lift |
+| `variant` | 0 | Picks a repeatable seed, and the preset of a `suburban_vehicle` |
+| `seed` | from `plugin` and `variant` | Explicit uint64 seed |
+| `params` | none | Numbers, booleans (as 0 or 1) and strings passed to the plugin. They override vehicle presets |
+| `env` | `EnvState` defaults | `age`, `moisture`, `weathering`, `burn_severity`, `wind_damage`, `snow_depth`, `season`, each 0 to 1 |
+| `align_to_slope` | true | False stands the prop plumb, turned by yaw only |
+| `grade_pad` | false | Levels the DEM under the model's bounds at the height of (`x`, `y`) and blends it into natural cut/fill banks |
+| `pad_radius_m` | none | Levels a disc instead, and implies `grade_pad` |
+| `own_ground` | false | Keeps an asset's carried ground/paving plates; default `false` strips carried ground so props seat directly on the tile terrain |
+| `seat` | auto | Slope-seating depth (`none` / `auto` / metres) sinking trunks, rocks, and footings cleanly into sloped ground |
+| `preserve_parts` | false | Labels faces with the plugin's own semantic classes, mapped to the tile classes, instead of one class for the whole prop |
+
+## World tile blocks (`src/core/tile_*.cpp`)
+
+Tile compilation is split across `tile_terrain.cpp`, `tile_props.cpp`, `tile_roads.cpp`, `tile_water.cpp`, `tile_ground.cpp`, `tile_linears.cpp`, and `tile_region.cpp`:
+
+- **`region`** (`tile_region.cpp`): Multi-level 4–8 km horizon backdrop stitched to the tile border (`0 open edges`), with regional water, through-roads, hamlets, and 4-LOD distant forests.
+- **`hydro`** (`tile_water.cpp`): Continuous 0.25 m refractive water sheets with flow vectors, translucent lacy foam, depth turbidity, submerged cobble beds, and capillary bank moisture.
+- **`roads` & `junctions`** (`tile_roads.cpp`): Paved (`asphalt_weathered`) and unsealed (`surface: "ground"`) roadways with flared junctions, bridges, culverts, and fords.
+- **`linears` & `power_lines`** (`tile_linears.cpp`, `utilities.cpp`): 20 continuous ground linear kinds (walls, fences, 3D HESCO bastions, monotonic drains, pipes, barriers) plus 8 overhead kinds (power/telecom spans, service drops, cloth-simulated clotheslines) and detailed pole fittings.
+- **`ground`** (`tile_ground.cpp`, `ground_gen.cpp`): Procedural 3D geometric ground substrate & 7-stratum understory (grasses, ferns, shrubs, saplings, twigs, leaf drifts, embedded stones) driven by biome and cover/wear/moisture/gravel masks.
+
 ## Coupled Multi-Physics Engine (`include/sierra/physics.hpp`, `src/physics/`, `src/cli/sierra_sim.cpp`)
 
 - `PhysicsWorld` couples five solvers on a shared DEM/scene domain:

@@ -82,8 +82,8 @@ MaterialLibrary::MaterialLibrary() {
         m.moisture_darkening = .13f;
     };
     foliage(B::PonderosaNeedleLive, "ponderosa_needle_live",
-            {{.027, .029, .033, .057, .084, .052, .036, .027, .218, .424, .46, .405}},
-            {{.007, .009, .013, .032, .059, .029, .016, .009, .119, .258, .29, .22}}, true);
+            {{.027, .029, .033, .057, .084, .052, .036, .027, .148, .286, .31, .273}},
+            {{.007, .009, .013, .032, .059, .029, .016, .009, .066, .147, .165, .125}}, true);
     foliage(B::PonderosaNeedleDry, "ponderosa_needle_dry", rgb(.28, .148, .043, .37), rgb(.13, .075, .025, .26),
             false);
     foliage(B::LiveGrass, "live_grass", {{.032, .036, .047, .088, .133, .078, .047, .034, .28, .501, .535, .477}},
@@ -133,14 +133,14 @@ MaterialLibrary::MaterialLibrary() {
     add(B::SierraSoil, "sierra_soil", D::SoilGravel, rgb(.094, .064, .038, .149), .91, .38, 50, .95, 1390, 1030);
     add(B::DampSoil, "damp_soil", D::SoilGravel, rgb(.046, .032, .018, .075), .66, .28, 55, .98, 1620, 1580);
     add(B::GravelRoad, "gravel_road", D::SoilGravel, rgb(.185, .162, .134, .219), .86, .42, 28, .93, 1780, 850);
-    add(B::AsphaltWeathered, "asphalt_weathered", D::AsphaltPaving, rgb(.059, .058, .056, .081), .88, .22, 24, .95,
+    add(B::AsphaltWeathered, "asphalt_weathered", D::AsphaltPaving, rgb(.059, .058, .056, .062), .88, .22, 24, .95,
         2300, 920);
     auto& water = add(B::ShallowWater, "shallow_water", D::WaterRipple,
                       {{.028, .036, .041, .037, .029, .018, .011, .006, .004, .002, .001, .0003}}, .048, .075, 8,
                       .985, 998, 4182);
     water.mat_class = C::Water;
     water.ior = 1.333f;
-    water.transmittance = rgb(.54, .723, .756, .037);
+    water.transmittance = rgb(.54, .723, .756, .0136);
     water.moisture_darkening = 0;
     water.roughness_variation = .012;
 }
@@ -187,7 +187,246 @@ struct Detail {
     float gain = 1;
     float roughness = 0;
     Vec3 tint{1};
+    float soil = 0; // Bare earth showing through a turf canopy.
 };
+
+constexpr float sqr(float x) { return x * x; }
+
+// One irregular grain of a jittered lattice. The home cell and its neighbors
+// always hold the closest site, because sites keep clear of the cell faces.
+struct Grain {
+    float edge;  // F2 - F1, zero where two grains touch
+    Vec3 offset; // from the site, in cells
+    uint32_t id;
+    float random(uint32_t k) const { return hash_float(id + k * 0x9e3779b9u); }
+};
+
+uint32_t cell_id(float x, float y, float z) {
+    return uint32_t(int64_t(x)) * 0x8da6b343u + uint32_t(int64_t(y)) * 0xd8163841u + uint32_t(int64_t(z)) * 0xcb1ab31fu;
+}
+
+Grain grain_at(Vec3 p) {
+    Vec3 base{std::floor(p.x), std::floor(p.y), std::floor(p.z)}, f = p - base;
+    uint32_t home = cell_id(base.x, base.y, base.z);
+    float first = 16, second = 16;
+    Grain g{};
+    for (int z = -1; z <= 1; ++z)
+        for (int y = -1; y <= 1; ++y)
+            for (int x = -1; x <= 1; ++x) {
+                uint32_t id = home + cell_id(float(x), float(y), float(z));
+                uint32_t bits = uint32_t(hash_float(id) * 0x1p24f);
+                constexpr float scale = .8f / 255;
+                Vec3 offset{f.x - x - .1f - scale * (bits & 255), f.y - y - .1f - scale * ((bits >> 8) & 255),
+                            f.z - z - .1f - scale * (bits >> 16)};
+                float d = length_sq(offset);
+                if (d < first) {
+                    second = first;
+                    first = d;
+                    g.offset = offset;
+                    g.id = id;
+                } else second = std::min(second, d);
+            }
+    g.edge = std::sqrt(second) - std::sqrt(first);
+    return g;
+}
+
+// A crushed stone: two fracture planes and a chamfer, seated in the matrix.
+struct Stone {
+    float cover = 0, height = 0, contact = 0;
+};
+
+Stone crushed(const Grain& g, float density) {
+    if (g.random(1) >= density) return {};
+    float rim = .03f + .22f * g.random(2);
+    auto plane = [&](uint32_t k) {
+        Vec3 tilt = Vec3{g.random(k), g.random(k + 1), g.random(k + 2)} * 2 - Vec3(1);
+        return .3f + .16f * g.random(k + 3) + .62f * dot(tilt, g.offset);
+    };
+    float rise = g.edge - rim;
+    return {smoothstep(0, .045f, rise), std::min({1.7f * std::max(0.f, rise), std::max(.04f, plane(3)),
+                                                  std::max(.04f, plane(7))}),
+            1 - smoothstep(0, .13f, std::abs(rise))};
+}
+
+// The topmost of several crossing layers of needles or fallen blades. Each
+// cell of a stretched lattice holds one, and random row shifts hide the ends.
+struct Strand {
+    float cover = 0, height = 0, shade = 0;
+    uint32_t id = 0;
+    float random(uint32_t k) const { return hash_float(id + k * 0x9e3779b9u); }
+};
+
+Strand strands(Vec2 p, float radius, int layers) {
+    constexpr float length = 4.4f, row = .22f;
+    constexpr float degrees[] = {0, 55, 115, 24, 87, 146};
+    p += Vec2{gradient_noise({.17f * p.x, .17f * p.y, 3}), gradient_noise({.17f * p.x, .17f * p.y, 11})} * .85f;
+    Strand top;
+    for (int layer = 0; layer < layers; ++layer) {
+        float a = deg_to_rad(degrees[layer]), c = std::cos(a), s = std::sin(a);
+        Vec2 q{c * p.x + s * p.y, c * p.y - s * p.x};
+        float home = std::floor(q.y / row);
+        for (int j = -1; j <= 1; ++j) {
+            float r = home + j;
+            float u = q.x / length + hash_float(cell_id(r, float(layer), 71));
+            uint32_t id = cell_id(std::floor(u), r, float(layer));
+            auto random = [&](uint32_t k) { return hash_float(id + k * 0x9e3779b9u); };
+            float along = 2 * (u - std::floor(u)) - 1;
+            float reach = .62f + .36f * random(1);
+            if (std::abs(along) > reach) continue;
+            float curve = (random(2) - .5f) * 1.7f * along + (random(3) - .5f) * .6f * along * along;
+            float across = std::abs(q.y / row - r - .2f - .6f * random(4) - curve) * row;
+            float width = radius * std::sqrt(1 - sqr(along / reach));
+            top.shade = std::max(top.shade, 1 - smoothstep(width, width + 2.6f * radius, across));
+            if (across >= width) continue;
+            float height = 1 - .05f * layer + .3f * random(5);
+            if (height <= top.height) continue;
+            top.cover = std::sqrt(1 - sqr(across / width));
+            top.height = height;
+            top.id = id;
+        }
+    }
+    return top;
+}
+
+// Broad site conditions, evaluated once per hit. Every sample of the relief
+// then sees the same mixture of stones, cracks and litter.
+struct Ground {
+    enum class Kind { None, Earth, Gravel, Duff, Turf } kind = Kind::None;
+    float scale = 1;    // detail units per metre
+    float stones = 0;   // fraction of cells holding a stone
+    float fissures = 0; // strength of the desiccation cracks
+    float compact = 0;  // traffic compaction
+    float moss = 0;
+    float bare = 0;
+    int plane = 2;      // litter lies in the plane normal to this axis
+};
+
+Detail sample_earth(const Ground& g, Vec3 p) {
+    // Clods and pebbles have a physical size. The sand and crumbs between
+    // them follow the bump scale of the individual soil.
+    Vec3 m = p / g.scale;
+    bool gravel = g.kind == Ground::Kind::Gravel;
+    float crumb = gradient_noise(p * .61f);
+    float grit = gradient_noise(p * 2.5f);
+    float bend = gradient_noise(m * 6.1f);
+    float loose = 1 - g.compact;
+    Detail d;
+    // Rounded aggregates a few centimetres across, broken down by traffic.
+    float lump = gravel ? 0 : smoothstep(-.12f, .3f, gradient_noise(m * 21 + Vec3(.4f * crumb)) + .3f * bend);
+    float matrix = 1 + (.46f * crumb + .6f * grit) * (.45f + .55f * loose) + .22f * loose * (lump - .5f);
+    float rise = (.0042f * crumb + .0015f * grit + .0065f * lump) * (.35f + .65f * loose);
+    if (gravel) {
+        // Smaller crushed chips fill the voids between the larger stones.
+        auto chip = grain_at(m * 43 + Vec3(.2f * bend));
+        auto stone = crushed(chip, .35f + .6f * g.stones);
+        float tone = .66f + .72f * chip.random(12);
+        matrix = lerpf(matrix * (1 - .5f * stone.contact), tone * (1 + .2f * grit), stone.cover);
+        rise += .011f * stone.height;
+    } else {
+        auto clod = grain_at(m * 3.9f + Vec3{.34f, -.27f, .21f} * bend + Vec3(.05f * crumb));
+        float gap = (1 - smoothstep(.01f, .2f, clod.edge)) * g.fissures;
+        float crack = (1 - smoothstep(.006f, .034f, clod.edge + .02f * grit)) * g.fissures;
+        Vec3 tilt{clod.random(3) - .5f, clod.random(4) - .5f, clod.random(5) - .5f};
+        rise += loose * (.03f * dot(tilt, clod.offset) * smoothstep(0, .2f, clod.edge) - .006f * gap - .0045f * crack);
+        matrix *= (1 + .26f * loose * (clod.random(2) - .5f)) * (1 - .24f * gap) * (1 - .5f * crack);
+    }
+    auto pebble = grain_at(m * 18.5f + Vec3{.17f, .13f, -.16f} * bend + Vec3(.07f * crumb));
+    auto stone = crushed(pebble, g.stones);
+    // Quartz is pale, basalt dark, and iron-stained chips are warm.
+    float tone = pebble.random(12), hue = pebble.random(13);
+    float value = gravel ? .55f + 1.0f * tone : .72f + 1.5f * tone * tone;
+    Vec3 mineral = hue < .3f ? Vec3{1.13f, .97f, .8f} : hue < .72f ? Vec3{1, 1.01f, 1.02f} : Vec3{.94f, 1, 1.09f};
+    if (!gravel) mineral *= Vec3{.93f, 1.05f, 1.24f};
+    d.gain = lerpf(matrix * (1 - .4f * stone.contact), value * (1 + .3f * grit + .18f * crumb), stone.cover);
+    d.tint = lerp(Vec3{1, 1 - .05f * crumb, 1 - .12f * crumb}, mineral, stone.cover);
+    // Relief is steeper than the measured asperities to stand in for the
+    // self-shadowing that a shading normal cannot cast.
+    d.height = 2.1f * g.scale * (rise + (.8f - .35f * g.compact) * .027f * stone.height);
+    d.roughness = .35f - .6f * stone.cover - .5f * g.compact + .4f * grit;
+    return d;
+}
+
+Vec2 litter_plane(Vec3 p, int axis) {
+    return axis == 2 ? Vec2{p.x, p.y} : axis == 1 ? Vec2{p.x, p.z} : Vec2{p.y, p.z};
+}
+
+Detail sample_duff(const Ground& g, Vec3 p) {
+    float humus = gradient_noise(p * .8f);
+    float crumb = gradient_noise(p * 3.1f);
+    auto flake = grain_at(p * .74f + Vec3(.16f * humus));
+    auto chip = crushed(flake, .42f);
+    auto needle = strands(litter_plane(p, g.plane), .031f, 6);
+    Detail d;
+    // Dark decomposed layer at the bottom, moss where it stays damp.
+    d.gain = (.5f + .3f * humus + .4f * crumb) * (1 - .5f * needle.shade);
+    d.tint = lerp({.96f, 1, 1.1f}, {.74f, 1.5f, .9f}, g.moss * smoothstep(-.25f, .25f, humus));
+    d.height = .10f * humus + .045f * crumb;
+    d.roughness = .4f;
+    if (chip.cover > 0) {
+        float kind = flake.random(13), tone = .72f + .85f * flake.random(12);
+        Vec3 color = kind < .4f    ? Vec3{1.12f, .92f, .82f}
+                     : kind < .75f ? Vec3{1.05f, 1.06f, .95f}
+                                   : Vec3{.87f, 1.02f, 1.35f};
+        d.gain = lerpf(d.gain, tone * (1 + .3f * crumb) * (1 - .3f * needle.shade), chip.cover);
+        d.tint = lerp(d.tint, color, chip.cover);
+        d.height += .16f * chip.height;
+        d.roughness -= .4f * chip.cover;
+    }
+    if (needle.cover > 0) {
+        float age = needle.random(7), tone = needle.random(8);
+        Vec3 color = age < .45f   ? Vec3{1.08f, .95f, .88f}
+                     : age < .7f ? Vec3{1.02f, 1.1f, 1.12f}
+                                 : Vec3{.86f, 1.05f, 1.5f};
+        d.gain = (.62f + 1.9f * tone * tone) * (.72f + .5f * needle.cover) * (.6f + .4f * needle.height);
+        d.tint = color;
+        d.height += .05f * needle.height + .042f * needle.cover;
+        d.roughness = -.3f;
+    }
+    return d;
+}
+
+Detail sample_turf(const Ground& g, Vec3 p) {
+    // Tussock crowns stand proud of the shaded thatch. Bare soil shows first
+    // in the gaps between them.
+    Vec3 m = p / g.scale;
+    float fine = gradient_noise(p * .9f);
+    float sward = gradient_noise(m * 4.1f);
+    float tuft = gradient_noise(m * 23 + Vec3(.9f * sward)) + .7f * gradient_noise(m * 51) + .35f * sward;
+    auto blade = strands(litter_plane(p, g.plane), .075f, 6);
+    float crown = smoothstep(-.75f, .7f, tuft + .2f * fine);
+    float cured = smoothstep(.62f, .9f, blade.random(9) + .5f * g.compact);
+    Detail d;
+    d.soil = g.bare * (1 - .8f * crown) * (1 - blade.cover);
+    d.gain = (.62f + .22f * fine) * (1 - .3f * blade.shade);
+    d.tint = {1, .98f, 1};
+    d.height = .16f * crown + .07f * fine;
+    if (blade.cover > 0) {
+        d.gain = (.55f + .95f * blade.random(8)) * (.62f + .5f * blade.cover) * (.55f + .4f * blade.height);
+        d.tint = lerp({.93f, 1.04f, .87f}, {1.42f, 1.08f, 1.05f}, cured);
+        d.height += .07f * blade.height + .07f * blade.cover;
+    }
+    d.gain *= (.52f + .72f * crown) * (1 + .16f * sward);
+    d.roughness = .2f;
+    return d;
+}
+
+Detail sample_ground(const Ground& g, Vec3 p) {
+    using K = Ground::Kind;
+    Detail d = g.kind == K::Turf ? sample_turf(g, p) : g.kind == K::Duff ? sample_duff(g, p) : sample_earth(g, p);
+    // The material's spectrum is the mean over all of its grains and gaps.
+    // These factors are the inverse of the mean relief over 4 hectares.
+    d.gain *= g.kind == K::Turf ? 1.147f : g.kind == K::Duff ? .895f : g.kind == K::Gravel ? 1.176f : 1.065f;
+    d.tint *= g.kind == K::Turf ? Vec3{.842f, .917f, 1.042f} : g.kind == K::Duff ? Vec3{1.008f, .987f, .903f}
+              : g.kind == K::Gravel ? Vec3{.986f, 1.003f, 1.02f} : Vec3{1, .995f, .989f};
+    return d;
+}
+
+// Fraction of a paved edge lost to raveling and covered by verge dust.
+float raveling(Vec2 uv, Vec3 world) {
+    float u = std::abs(uv.x) + .075f * gradient_noise(world * 1.3f) + .05f * gradient_noise(world * 7.3f)
+              + .035f * gradient_noise(world * 38);
+    return smoothstep(.87f, .97f, u);
+}
 
 // Coordinates are in units of the characteristic feature size. Derive
 // relief and color together so occluded cracks follow the displaced ridges.
@@ -201,12 +440,20 @@ Detail sample_detail(MicroDetailType type, Vec3 p) {
         p.z *= .23f;
         float warp = gradient_noise(p * .68f);
         p += Vec3{.58f, -.37f, .19f} * warp;
+        // Strips of fibre lie in ridges of their own width, down to threads much finer than the plates.
+        float ridge = 1 - 2.6f * std::abs(gradient_noise(p * Vec3{1.9f, 1.9f, .55f}));
         float fiber = gradient_noise(p * Vec3{4, 4, 1.6f});
+        float thread = gradient_noise(p * Vec3{11, 11, 1.3f} + Vec3(.5f * fiber));
         Vec2 cell = worley_noise(p + Vec3(.12f * fiber));
         float groove = (1 - smoothstep(.006f, .135f, cell.y - cell.x)) * (.7f + .5f * warp);
+        float split = smoothstep(.72f, .97f, ridge) * (.6f + .8f * std::max(0.f, fiber));
         float fleck = gradient_noise(p * Vec3{10, 10, 6});
-        d.height = .098f * fiber + .027f * fleck - .20f * groove;
-        d.gain = 1 + .41f * fiber + .28f * fleck + .3f * warp - .71f * groove;
+        // Bark with fine fibres still shows from across a clearing: they lie in ropes several times as wide.
+        float rope = gradient_noise(p * Vec3{.31f, .31f, .09f} + Vec3(.35f * warp)) + .6f * gradient_noise(p * Vec3{.11f, .11f, .035f});
+        float furrow = smoothstep(.10f, .55f, -rope);
+        d.height = .098f * fiber + .034f * thread + .027f * fleck - .20f * groove - .11f * split + .30f * rope;
+        d.gain = std::max(.12f, (1 + .41f * fiber + .30f * thread + .22f * fleck + .3f * warp - .71f * groove - .42f * split) *
+                                    (1 + .22f * rope - .38f * furrow));
         d.tint = {1, .95f - .06f * groove, .86f - .14f * groove};
         break;
     }
@@ -332,20 +579,7 @@ Detail sample_detail(MicroDetailType type, Vec3 p) {
         d.roughness = rust + spangle;
         break;
     }
-    case D::SoilGravel:
-    case D::ForestDuff: {
-        float gravel = gradient_noise(p);
-        Vec3 q = type == D::ForestDuff ? p * Vec3{.47, 4, 2} : p * 3.5f;
-        float debris = gradient_noise(q);
-        float fleck = smoothstep(.2, .52, debris);
-        float grit = gradient_noise(p * 8.7f);
-        float needle = smoothstep(.38f, .56f, gradient_noise({.34f * p.x - .21f * p.y,
-                                                               6 * p.y + 3.7f * p.x, p.z}));
-        d.height = .17f * gravel + .052f * debris + .035f * fleck + .014f * grit + .026f * needle;
-        d.gain = 1 + .54f * gravel + .41f * debris + .48f * fleck + .29f * grit + .36f * needle;
-        d.tint = {1 + .38f * needle, 1 + .1f * fleck, 1 + .24f * fleck - .3f * needle};
-        break;
-    }
+    case D::WaterFlow:
     case D::WaterRipple: {
         float swell = gradient_noise(p * Vec3{.5, 1.7, 1});
         d.height = .43f * swell + .11f * gradient_noise(p * 3.8f);
@@ -367,13 +601,17 @@ Detail sample_detail(MicroDetailType type, Vec3 p) {
         break;
     }
     case D::AsphaltPaving: {
+        // Centimetre chips exposed in a dark binder, each with its own tone.
         float agg = gradient_noise(p * 2.4f);
         float grit = gradient_noise(p * 8.1f);
-        float pebble = smoothstep(.23f, .56f, gradient_noise(p * 4.6f));
-        d.height = .095f * agg + .028f * grit + .042f * pebble;
-        d.gain = .97f + .37f * agg + .33f * grit + .51f * pebble;
-        d.tint = {1 + .08f * pebble, 1 + .03f * pebble, 1 - .07f * agg};
-        d.roughness = .22f * agg - .14f * pebble;
+        auto chip = grain_at(p * 3.4f);
+        auto stone = crushed(chip, .72f);
+        float tone = chip.random(12);
+        d.height = .07f * agg + .028f * grit + .12f * stone.height;
+        d.gain = lerpf(.91f + .27f * grit - .18f * stone.contact, .82f + 1.18f * tone * tone + .23f * grit, stone.cover)
+                 * (1 + .22f * agg);
+        d.tint = {1 + .07f * stone.cover * (chip.random(13) - .3f), 1, 1 - .07f * agg};
+        d.roughness = .22f * agg - .14f * stone.cover;
         break;
     }
     case D::MembraneRoof: {
@@ -387,6 +625,8 @@ Detail sample_detail(MicroDetailType type, Vec3 p) {
         d.roughness = .24f * dust + .15f * seam;
         break;
     }
+    case D::SoilGravel: // sample_ground
+    case D::ForestDuff:
     case D::None:
         break;
     }
@@ -458,6 +698,99 @@ void burn(EvaluatedSurface& s, Vec3 pos, Vec3 geom, Vec2 uv, float crevice, floa
     }
 }
 
+// Value and gradient of a 2D gradient noise, so that waves need no finite differences.
+struct Wave {
+    Vec2 slope;
+    float height = 0;
+};
+
+Wave wave(Vec2 p, uint32_t channel) {
+    Vec2 base{std::floor(p.x), std::floor(p.y)}, f = p - base;
+    auto fade = [](float t) { return t * t * t * (t * (6 * t - 15) + 10); };
+    auto rate = [](float t) { return 30 * t * t * (t * (t - 2) + 1); };
+    std::array<Vec2, 4> g;
+    std::array<float, 4> v;
+    for (int k = 0; k < 4; ++k) {
+        float x = float(k & 1), y = float(k >> 1);
+        float a = kTwoPi * hash_float(cell_id(base.x + x, base.y + y, float(channel)));
+        g[k] = {std::cos(a), std::sin(a)};
+        v[k] = dot(g[k], f - Vec2{x, y});
+    }
+    float u = fade(f.x), w = fade(f.y);
+    float cross = v[0] - v[1] - v[2] + v[3];
+    Wave out;
+    out.height = v[0] + u * (v[1] - v[0]) + w * (v[2] - v[0]) + u * w * cross;
+    out.slope = g[0] + (g[1] - g[0]) * u + (g[2] - g[0]) * w + (g[0] - g[1] - g[2] + g[3]) * (u * w) +
+                Vec2{rate(f.x) * (v[1] - v[0] + w * cross), rate(f.y) * (v[2] - v[0] + u * cross)};
+    return out;
+}
+
+// Noise drawn out along a direction. Averaging over a short run keeps it continuous where the direction turns, which
+// coordinates measured along the stream would not.
+Wave drawn(Vec2 p, Vec2 axis, float length, float run, uint32_t channel) {
+    Wave sum;
+    for (int k = -2; k <= 2; ++k) {
+        float weight = (3 - std::abs(k)) / 9.f;
+        auto w = wave((p + axis * (.5f * k * run)) / length, channel);
+        sum.slope += w.slope * weight;
+        sum.height += w.height * weight;
+    }
+    return sum;
+}
+
+// Slope of wind ripples on open water.
+Vec2 breeze(Vec2 p, float scale) {
+    Vec2 q = p * scale, r{.8f * q.x - .6f * q.y, .6f * q.x + .8f * q.y};
+    return wave(q * .37f, 1).slope * .42f + wave(q * 1.13f, 2).slope * .40f +
+           Vec2{.8f, -.6f} * (.24f * wave(r * 3.1f, 3).slope.x) + Vec2{.6f, .8f} * (.24f * wave(r * 3.1f, 3).slope.y);
+}
+
+// Slope of a stream. Waves that travel upstream as fast as the water runs down stand still, and those are the ones an
+// eye sees: their crests lie across the current, 2 pi v^2 / g apart. Shear draws finer streaks out along it.
+Vec2 current(Vec2 p, Vec2 flow, float depth) {
+    float speed = length(flow);
+    if (speed < .02f) return {};
+    Vec2 down = flow / speed, across{-down.y, down.x};
+    // Shallow water carries no wave faster than sqrt(g d), so slow deep pools stay smooth and thin riffles break up.
+    float froude = speed / std::sqrt(9.81f * std::max(.03f, depth));
+    float energy = smoothstep(.10f, .95f, froude);
+    float octave = clampf(std::log2(std::max(.06f, .64f * speed * speed) / .06f), 0, 3.99f);
+    int band = int(octave);
+    float mix = octave - band;
+    auto standing = [&](int k) {
+        float length = .06f * float(1 << k) * 1.3f;
+        return drawn(p, across, length, 1.5f * length, 10 + k).slope;
+    };
+    Vec2 slope = (standing(band) * (1 - mix) + standing(band + 1) * mix) * (.42f * energy);
+    slope += drawn(p, down, .075f, .20f, 20).slope * (.13f * smoothstep(.05f, .8f, speed));
+    slope += drawn(p, down, .26f, .55f, 21).slope * (.07f * smoothstep(.05f, .8f, speed));
+    slope += wave(p / .034f, 22).slope * (.14f * energy);
+    return slope;
+}
+
+// Share of the surface under bubbles at a point. Breaking crests shed rafts of foam that the current draws out and
+// tears into a net of threads, with dark water in every mesh. Only the tightest crests come close to closing.
+float foam_cover(Vec2 p, Vec2 flow, float amount) {
+    if (amount <= 0) return 0;
+    float speed = length(flow), onset = smoothstep(0, .12f, amount);
+    Vec2 down = speed > .02f ? flow / speed : Vec2{1, 0}, across{-down.y, down.x};
+    // Rafts on the scale of a wave, streaks behind them and ragged clumps within both.
+    float raft = .6f * drawn(p, across, .50f, .5f, 30).height + 1.9f * drawn(p, down, .19f, 1.1f, 31).height +
+                 1.1f * drawn(p, down, .05f, .35f, 34).height + .25f * wave(p / .037f, 35).height;
+    float density = onset * (.45f * amount - .36f + 1.35f * raft);
+    // Fine bubbles just under the surface cloud the water around the foam.
+    float veil = .10f * onset * smoothstep(-.15f, .7f, density);
+    if (density <= 0) return veil;
+    Vec2 warp = wave(p / .16f, 32).slope * .016f + wave(p / .05f, 33).slope * .006f;
+    auto net = [&](float scale) {
+        Vec2 cell = worley_noise(Vec3{(p.x + warp.x) * scale, (p.y + warp.y) * scale, 3.7f});
+        return 1 - smoothstep(0, .08f + .40f * density, cell.y - cell.x);
+    };
+    float lace = std::max({.9f * net(13), .75f * net(34), .55f * net(90)});
+    float crest = smoothstep(.45f, 1.f, density);
+    return std::min(.80f, veil + .60f * lace * smoothstep(0, .55f, density) + .30f * crest);
+}
+
 Vec3 rain_ripples(Vec3 pos) {
     // Overlapping decimetre rings. Taper each wave packet before it leaves
     // the neighboring cells, so the normal is continuous across cell edges.
@@ -489,6 +822,77 @@ void snow_relief(EvaluatedSurface& s, Vec3 pos, Vec3 n, float snow) {
     float ice = smoothstep(.76f, .95f, value_noise(pos * 310));
     s.coat_weight = saturate(s.coat_weight + .65f * ice * snow);
     s.coat_roughness = lerpf(s.coat_roughness, .105f, snow);
+}
+
+Ground ground_conditions(const PhysicalMaterial& mat, Vec3 world, Vec3 geom, Vec3 n, Vec2 uv, bool lawn, bool lane) {
+    using D = MicroDetailType;
+    using K = Ground::Kind;
+    Ground g;
+    // A red edge distinguishes sod from litter and mineral ground.
+    bool living = mat.reflectance.nir_850nm() > 2.5f * mat.reflectance.to_linear_srgb().x;
+    if (lawn && (mat.micro_detail == D::FoliageNeedle || (mat.micro_detail == D::ForestDuff && living)))
+        g.kind = K::Turf;
+    else if (mat.micro_detail == D::ForestDuff) g.kind = K::Duff;
+    else if (mat.micro_detail == D::SoilGravel)
+        g.kind = mat.name.find("gravel") != mat.name.npos ? K::Gravel : K::Earth;
+    else return g;
+    g.scale = g.kind == K::Turf ? 88 : mat.bump_scale;
+    Vec3 axis = abs_v(geom);
+    g.plane = axis.z > .5f ? 2 : axis.y > axis.x ? 1 : 0;
+    float broad = gradient_noise(world * .19f + Vec3(6.2f)), meso = 1.5f * fbm(world * .83f + Vec3(2.7f), 3);
+    float patch = broad + .7f * meso;
+    if (g.kind == K::Earth) {
+        g.stones = .10f + .42f * smoothstep(-.05f, .5f, patch);
+        g.fissures = smoothstep(.0f, .42f, .6f * broad - meso + .8f * gradient_noise(world * 2.9f));
+    } else if (g.kind == K::Gravel) g.stones = .62f + .3f * smoothstep(-.4f, .4f, patch);
+    else if (g.kind == K::Duff) g.moss = .75f * smoothstep(.12f, .5f, patch);
+    else {
+        g.bare = smoothstep(.02f, .5f, patch) * smoothstep(.4f, .8f, geom.z);
+        g.compact = smoothstep(.0f, .55f, .7f * broad - .8f * meso); // sun-cured share of the blades
+    }
+    if (lane && (g.kind == K::Earth || g.kind == K::Gravel)) {
+        float u = std::abs(uv.x) + .035f * gradient_noise(world * .36f) + .03f * gradient_noise(world * 3.7f);
+        g.compact = std::exp(-sqr((u - .5f) / .17f));
+        g.stones = saturate(g.stones * (1.15f - .85f * g.compact));
+        g.fissures *= 1 - .8f * g.compact;
+    }
+    return g;
+}
+
+// Variation between the size of a stone and that of a field. A measured
+// texture already carries most of it.
+void weather_ground(Detail& d, const Ground& g, Vec3 world, Vec3 n, float blend, bool lane, float moisture) {
+    using K = Ground::Kind;
+    float strength = 1 - .5f * blend;
+    float field = gradient_noise(world * .11f), patch = 1.6f * fbm(world * .5f + Vec3(3.1f), 4);
+    if (g.kind == K::Turf) {
+        float cured = smoothstep(.05f, .55f, field + .7f * patch) * strength;
+        d.gain *= 1 + strength * (.18f * patch + .12f * field);
+        d.tint *= lerp(Vec3(1), {1.16f, 1.02f, .9f}, cured);
+        return;
+    }
+    if (g.kind == K::Duff) {
+        // Wind and roots gather the litter into drifts half a metre wide.
+        d.gain *= (1 + strength * (.24f * patch + .16f * field)) * (1 + .5f * fbm(world * 2.6f, 3));
+        return;
+    }
+    if (g.kind == K::Gravel) strength *= .5f; // free-draining
+    float damp = smoothstep(.02f, .6f, field + .65f * patch), dry = smoothstep(.02f, .6f, -field - .65f * patch);
+    d.gain *= 1 + strength * (.17f * dry - .25f * damp);
+    d.tint *= lerp(Vec3(1), {1.05f, .98f, .88f}, strength * damp) * lerp(Vec3(1), {.99f, 1.01f, 1.04f}, strength * dry);
+    // Creep, frost and roots stir the mantle of a slope into mottled lobes a few metres and decimetres wide. Coarse lag
+    // stays pale and rough where rain has washed the fines out, and the pockets between hold darker, damper soil.
+    float slope = smoothstep(.003f, .06f, 1 - n.z);
+    if (slope > 0) {
+        Vec3 q = world * .74f;
+        q += Vec3{gradient_noise(q * .9f + Vec3(11.3f)), gradient_noise(q * .9f + Vec3(27.1f)), 0} * .8f;
+        float creep = 1.5f * fbm(q + Vec3(5.9f), 4);
+        float lag = creep * slope * strength * (1 - .6f * moisture);
+        d.gain *= clampf(1 + .22f * lag, .8f, 1.2f);
+        d.tint *= Vec3{1 + .03f * lag, 1, 1 - .05f * lag};
+        d.roughness += .12f * lag;
+    }
+    if (lane) d.gain *= 1 + .13f * g.compact;
 }
 } // namespace
 
@@ -524,6 +928,20 @@ EvaluatedSurface evaluate_surface_material(const PhysicalMaterial& mat, const Ve
     // needed for millimeter relief. Keep that detail in the asset frame.
     Vec3 detail_pos = max_component(abs_v(world)) * mat.bump_scale > 32768 ? local : world;
     Vec3 p = detail_pos * mat.bump_scale;
+    // The materials-only pass strips micro_detail while retaining the
+    // substrate material and the moisture response.
+    bool lawn = mat.mat_class == MaterialClass::OpaqueDielectric &&
+                (mat.micro_detail == D::FoliageNeedle || mat.name.ends_with("/ground"));
+    // Only a road ribbon has a constant v of one across its whole width.
+    bool lane = std::abs(uv.y - 1) < 1e-4f;
+    Ground ground = ground_conditions(mat, world, geom, n, uv, lawn, lane);
+    bool bed = ground.kind != Ground::Kind::None;
+    if (bed) {
+        // Elevations above sea level would use up the mantissa bits of a
+        // millimeter finite difference.
+        detail_pos.z -= 128 * std::floor(detail_pos.z / 128);
+        p = detail_pos * ground.scale;
+    }
     bool coursed = mat.micro_detail == D::ClapboardSiding || mat.micro_detail == D::CedarShake ||
                    mat.micro_detail == D::BoardAndBatten || mat.micro_detail == D::RunningBondBrick ||
                    mat.micro_detail == D::StoneVeneer;
@@ -543,6 +961,7 @@ EvaluatedSurface evaluate_surface_material(const PhysicalMaterial& mat, const Ve
         s.tangent = standing ? upslope : along;
     }
     auto detail = [&](Vec3 q) {
+        if (bed) return sample_ground(ground, q);
         if (!standing) return sample_detail(mat.micro_detail, q);
         auto sheet = sample_detail(mat.micro_detail, q * mat.bump_scale);
         float rib = 1 - smoothstep(.006f, .016f, std::abs(q.x - .46f * std::round(q.x / .46f)));
@@ -550,14 +969,27 @@ EvaluatedSurface evaluate_surface_material(const PhysicalMaterial& mat, const Ve
         sheet.gain *= 1 - .24f * rib;
         return sheet;
     };
-    Detail d = detail(p);
+    bool water = mat.mat_class == MaterialClass::Water && (mat.micro_detail == D::WaterRipple || mat.micro_detail == D::WaterFlow);
+    Detail d = water ? Detail{} : detail(p);
     if (mat.micro_detail == D::None && (mat.name == "road_paint" || mat.name == "edge_paint")) {
         // Scuffed binder and small aggregate losses in thermoplastic.
         float wear = smoothstep(.08f, .54f, gradient_noise(world * 3) + .6f * gradient_noise(world * 81));
         d.gain = .96f - .32f * wear;
         d.roughness = .32f * wear;
     }
-    if (mat.bump_strength > 0 && mat.micro_detail != D::None && mat.bump_scale > 0) {
+    if (water) {
+        // Capillary waves die out over the last few centimetres of depth.
+        float open = 1;
+        Vec2 at{detail_pos.x, detail_pos.y}, slope;
+        if (mat.micro_detail == D::WaterFlow) {
+            open = smoothstep(0, .05f, a.height_above_ground);
+            slope = current({world.x, world.y}, uv, a.height_above_ground);
+        }
+        slope = (slope + breeze(at, mat.bump_scale) * mat.bump_strength) * open;
+        slope = slope / std::sqrt(1 + 2.5f * dot(slope, slope));
+        Vec3 perturbed = normalize(n - Vec3{slope.x, slope.y, 0});
+        if (dot(perturbed, geom) * dot(n, geom) > 0) s.bump_normal = perturbed;
+    } else if (mat.bump_strength > 0 && mat.micro_detail != D::None && mat.bump_scale > 0) {
         Vec3 t = tangent - n * dot(n, tangent);
         t = length_sq(t) > 1e-8f ? normalize(t) : Basis::from_normal(n).tangent;
         Vec3 b = cross(n, t);
@@ -567,12 +999,13 @@ EvaluatedSurface evaluate_surface_material(const PhysicalMaterial& mat, const Ve
             if (roof) delta = Vec3{dot(dir, along), dot(dir, upslope), 0} * .001f;
             return (detail(p + delta).height - d.height) / step;
         };
-        Vec3 gradient = (t * slope(t) + b * slope(b)) * mat.bump_strength;
+        float strength = ground.kind == Ground::Kind::Turf ? .62f : mat.bump_strength;
+        Vec3 gradient = (t * slope(t) + b * slope(b)) * strength;
         Vec3 perturbed = normalize(n - gradient);
         if (dot(perturbed, geom) * dot(n, geom) > 0) s.bump_normal = perturbed;
     }
     float variation = 0;
-    if (mat.micro_detail != D::None && mat.micro_detail != D::WaterRipple) {
+    if (mat.micro_detail != D::None && mat.micro_detail != D::WaterRipple && !water) {
         // Multi-scale heterogeneity: centimeter micro-grain + 1.8 m and 6 m
         // world-scale weathering so surfaces never read as flat color at aerial GSD.
         bool is_foliage = mat.mat_class == MaterialClass::ThinFoliage || mat.micro_detail == D::FoliageNeedle;
@@ -633,17 +1066,27 @@ EvaluatedSurface evaluate_surface_material(const PhysicalMaterial& mat, const Ve
                                    (1 - smoothstep(.001f, .004f, std::abs(fork))) * (1 - smoothstep(0, .55f, t)));
             crack *= smoothstep(-.1f, .24f, gradient_noise(q * .67f + Vec3(4.5f)));
             d.gain *= 1 - .74f * crack;
+            // Crews fill some of the splits with hot bitumen, which dries to a smooth black ribbon.
+            float sealed = hash_float(uint32_t(int(band)) + 0x51edu) < .3f
+                               ? smoothstep(.05f, .3f, gradient_noise(q * .31f + Vec3(8.1f))) : 0;
+            float tar = sealed * (1 - smoothstep(.022f, .034f, std::abs(lateral) + .008f * gradient_noise(world * 23)));
             if (uv.y > .5f) {
                 float u = saturate(std::abs(uv.x) + .029f * gradient_noise(world * .36f));
-                auto sq = [](float x) { return x * x; };
                 // Dual tire tracks per travel lane (~0.46 and ~0.74 of half-width)
                 // polish slightly brighter; lane center oil strip & curb gutter darken.
-                float track = std::exp(-sq((u - .46f) / .14f)) + .65f * std::exp(-sq((u - .74f) / .12f));
-                float oil = std::exp(-sq((u - .58f) / .09f));
+                float worn = 1 + .9f * gradient_noise(world * .13f + Vec3(3.3f)); // traffic brakes and turns in places
+                float track = worn * (std::exp(-sqr((u - .46f) / .11f)) + .65f * std::exp(-sqr((u - .74f) / .10f)));
+                float oil = std::exp(-sqr((u - .58f) / .09f));
                 float gutter = smoothstep(.80f, .99f, u);
-                d.gain *= 1 + .09f * track - .07f * oil - .11f * gutter;
-                d.roughness += -.42f * track + .14f * gutter;
+                d.gain *= 1 + .12f * track - .13f * oil - .11f * gutter;
+                d.roughness += -.55f * track + .14f * gutter;
+                // Fatigue opens a longitudinal split beside the outer wheel path.
+                float seam = std::abs(uv.x) - .62f - .05f * gradient_noise(world * .27f) - .008f * gradient_noise(world * 3.1f);
+                float open = smoothstep(.02f, .28f, gradient_noise(world * .09f + Vec3(uv.x > 0 ? 17.f : 31.f)));
+                tar = std::max(tar, open * (1 - smoothstep(.006f, .010f, std::abs(seam))));
             }
+            d.gain *= 1 - .55f * tar;
+            d.roughness -= 2.2f * tar;
         } else if (mat.micro_detail == D::MembraneRoof) {
             // Ponding/dust rings, roll seams, and rooftop aging blotches on flat roofs.
             float pond = fbm(world * .21f + Vec3{3.1f, -1.7f, 0.f}, 3);
@@ -654,11 +1097,8 @@ EvaluatedSurface evaluate_surface_material(const PhysicalMaterial& mat, const Ve
             d.roughness += .16f * ring;
         }
     }
-    // The materials-only pass strips micro_detail while retaining the
-    // substrate material and the moisture response.
-    bool lawn = mat.mat_class == MaterialClass::OpaqueDielectric &&
-                (mat.micro_detail == D::FoliageNeedle || mat.name.ends_with("/ground"));
-    if (lawn && mat.micro_detail != D::None) {
+    if (bed) weather_ground(d, ground, world, n, blend, lane, saturate(a.moisture));
+    if (lawn && !bed && mat.micro_detail != D::None) {
         Vec3 blade{.83f * world.x + .56f * world.y, .83f * world.y - .56f * world.x, world.z};
         float tips = gradient_noise(blade * Vec3{47, 245, 23});
         float thatch = gradient_noise(blade * Vec3{198, 38, 31});
@@ -675,6 +1115,10 @@ EvaluatedSurface evaluate_surface_material(const PhysicalMaterial& mat, const Ve
     // wetting and surface state to that base even on a fully measured mesh.
     Vec3 rgb = lerp(mat.reflectance.to_linear_srgb(), measured.xyz(), blend);
     float nir = lerpf(mat.reflectance.nir_850nm(), measured.w, blend);
+    if (d.soil > 0) {
+        rgb = lerp(rgb, {.094f, .064f, .038f}, d.soil);
+        nir = lerpf(nir, .149f, d.soil);
+    }
     if (tex.has_albedo) {
         rgb = lerp(tex.albedo, measured.xyz(), blend);
         if (tex.has_nir) {
@@ -699,6 +1143,14 @@ EvaluatedSurface evaluate_surface_material(const PhysicalMaterial& mat, const Ve
         if (mat.mat_class == MaterialClass::Water) s.thermal_k = 288;
         s.transmittance = clamp(mat.transmittance.to_linear_srgb() * state.tint_scale, 0, 1);
         s.nir_transmittance = saturate(mat.transmittance.nir_850nm());
+        if (mat.micro_detail == D::WaterFlow) {
+            // A film of bubbles lies on the interface like a coat: its share of the surface, and how white it is.
+            Vec2 at{world.x, world.y};
+            s.coat_weight = foam_cover(at, uv, a.wear);
+            if (s.coat_weight > 0)
+                s.coat_roughness = clampf(.56f + .16f * s.coat_weight + .09f * wave(at / .021f, 40).height +
+                                          .06f * wave(at / .0075f, 41).height, .45f, .74f);
+        }
         return s;
     }
     float jitter = clampf(a.color_jitter, -1, 1);
@@ -708,9 +1160,17 @@ EvaluatedSurface evaluate_surface_material(const PhysicalMaterial& mat, const Ve
     float wear = saturate(a.wear + state.weathering * (.45f + .4f * exposure + .3f * saturate(a.curvature)));
     float streak = a.drip_factor * value_noise(world * Vec3{16, 16, .65});
     float damp = saturate(1 - smoothstep(.025, .63, a.height_above_ground + .18f * variation));
-    float wet = saturate(state.moisture + a.moisture + .37f * streak + .16f * damp * (1 - exposure));
+    // Mineral ground takes up water from below. Its pores fill first, which darkens it, and only then does a film
+    // stand on top and shine. The front creeps along finer soil, so its edge is ragged.
+    bool porous = bed || mat.micro_detail == D::GraniteMineral;
+    float soak = porous ? saturate(a.moisture) : 0;
+    if (soak > 0 && soak < 1)
+        soak = saturate(soak + 4 * soak * (1 - soak) * (.30f * gradient_noise(world * 1.9f) + .20f * gradient_noise(world * 7.1f) + .08f * gradient_noise(world * 41)));
+    float pores = smoothstep(.06f, .58f, soak), glaze = smoothstep(.68f, .98f, soak);
+    float wet = saturate(state.moisture + (porous ? 0 : a.moisture) + .37f * streak + .16f * damp * (1 - exposure));
     float stain = saturate(wear * (.22f + .33f * crevice + .24f * streak + .19f * variation) + .13f * streak);
-    float gain = d.gain * (1 + .23f * jitter) * (1 - .27f * crevice) * (1 - wet * mat.moisture_darkening);
+    float gain = d.gain * (1 + .23f * jitter) * (1 - .27f * crevice) * (1 - wet * mat.moisture_darkening) *
+                 (1 - std::min(.6f, 1.25f * mat.moisture_darkening) * pores);
     Vec3 color = rgb * d.tint * state.tint_scale;
     color *= Vec3{1 + .09f * jitter, 1, 1 - .12f * jitter};
     s.albedo = lerp(color * gain, mat.weathering_tint, stain);
@@ -718,7 +1178,37 @@ EvaluatedSurface evaluate_surface_material(const PhysicalMaterial& mat, const Ve
     float base_rough = tex.has_roughness ? saturate(tex.roughness) : mat.roughness;
     s.roughness = base_rough + mat.roughness_variation * (d.roughness + .44f * variation + .37f * wear);
     s.roughness *= 1 - .42f * wet;
-    s.coat_weight = saturate(mat.coat_weight + .48f * wet);
+    float coat = mat.coat_weight;
+    if (mat.mat_class == MaterialClass::ThinFoliage) {
+        // The cuticle is one uneven surface. A polished coat on top would lay the colour of the sky over every leaf in
+        // the shade.
+        coat *= .35f;
+        s.coat_roughness = std::max(s.coat_roughness, .42f);
+        s.ior = std::min(s.ior, 1.3f);
+    }
+    s.coat_weight = saturate(coat + .48f * wet);
+    if (porous && pores > 0) {
+        s.albedo *= lerp(Vec3(1), Vec3{1.05f, 1, .92f}, pores);
+        // The film gathers in hollows a hand or a finger wide, and grains stand clear of it between them.
+        glaze *= .2f + .8f * smoothstep(-.12f, .3f, gradient_noise(world * 8.7f) + .7f * gradient_noise(world * 31));
+        float sheen = clampf(.27f + .16f * gradient_noise(world * 23), .18f, .32f);
+        s.roughness = lerpf(s.roughness * (1 - .15f * pores), sheen, glaze);
+        // Water levels out the finest relief before it covers the stones.
+        s.bump_normal = normalize(lerp(s.bump_normal, n, .2f * glaze));
+    }
+    if (bed && mat.roughness >= .8f) {
+        // Loose dry grains scatter the interface reflection between them. A
+        // moisture film restores it.
+        float dry = 1 - smoothstep(.08f, .5f, std::max(wet, glaze));
+        s.roughness = lerpf(s.roughness, clampf(s.roughness, .84f, .96f), dry);
+        s.ior = lerpf(lerpf(s.ior, 1.33f, glaze), 1.18f, dry); // water, not mineral, is what a wet bank shows the sky
+    }
+    if (mat.micro_detail == D::AsphaltPaving && lane) {
+        float dust = raveling(uv, world);
+        s.albedo = lerp(s.albedo, Vec3{.155f, .132f, .102f} * gain, .78f * dust);
+        s.nir_reflectance = lerpf(s.nir_reflectance, .19f * gain, .78f * dust);
+        s.roughness = lerpf(s.roughness, .94f, dust * (1 - wet));
+    }
     if (mat.name == "solar_panel") {
         // A textured anti-reflection layer replaces the bare glass
         // interface. A water film can still produce a separate glint.

@@ -4,15 +4,15 @@ Big Sky is a C++20 coupled multi-physics simulation (`sierra_sim` / `sierra_phys
 
 ## Repository layout
 
-- `include/sierra/` — Public C++20 API (`math.hpp`, `rng.hpp`, `material.hpp`, `texture.hpp`, `geometry.hpp`, `geom_ops.hpp`, `mesh_io.hpp`, `sculpt.hpp`, `physics.hpp`, `atmosphere.hpp`, `events.hpp`, `smoke.hpp`, `world.hpp`, `dataset.hpp`, `knowledge.hpp`, `plugin.hpp`, `renderer.hpp`).
+- `include/sierra/` — Public C++20 API (`math.hpp`, `rng.hpp`, `material.hpp`, `texture.hpp`, `geometry.hpp`, `geom_ops.hpp`, `ground_gen.hpp`, `structure_gen.hpp`, `mesh_io.hpp`, `sculpt.hpp`, `physics.hpp`, `atmosphere.hpp`, `events.hpp`, `smoke.hpp`, `world.hpp`, `dataset.hpp`, `knowledge.hpp`, `plugin.hpp`, `renderer.hpp`).
 - `src/core/` — Spectral material & texture library, geometry ops, terrain/tile compilation, sculpting & mesh I/O, and plugin loader (`LoadedAssetPlugin` + `LoadedPlugin`).
 - `src/physics/` — Core coupled multi-physics library (`libsierra_physics.so`): 3D Eulerian air/buoyancy, beams/cables, rigid bodies, shallow-water hydro-erosion/debris-flow, wildfire, and terrain-coupled storms.
 - `src/render/` — Lean Embree 4.4.0 + OIDN 2.3.3 path tracer (RGB + 850 nm NIR + thermal, clear-sky atmosphere, AgX tone mapping, `natural`/`maxar`/`maxar-pan` color profiles).
 - `src/cli/` — `sierra_sim` (central simulation & multi-sensor capture engine), `sierra_render`, `sierra_sat`, `sierra_tile`, and `sierra_sculpt`.
-- `assets_src/` — Standalone procedural 3D asset plugins (`build/assets/*.so`).
+- `assets_src/` — 475 standalone procedural 3D asset plugins (`build/assets/*.so`) covering structures, vehicles, maritime, rail, aviation, industry, ecology, belongings, and living presence.
 - `plugins/science/` — Unified runtime extension plugin (`build/plugins/science.so`) providing unbiased Monte Carlo multi-scattering clouds, GPU Vulkan compute smoke and flames (`smoke/`), and `sierra_physics`-backed tile hazard events (`wildfire`, `flood`, `storm`, `sequence`), via `SIERRA_DEFINE_PLUGIN`.
 - `knowledge/` — Plant species (`plants/species_index.json`) and surface materials (`materials/materials_index.json`).
-- `python/bigsky/` — Python CLI (`sierra`), Real2Sim ingestion/tile compiler, headless Blender bridge, web viewer (`studio/`), and unified Python `science` plugin (`python/bigsky/plugins/science/`).
+- `python/bigsky/` — Python CLI (`sierra`, including `sierra procgen`), causal 10× procedural world generator (`procgen/` — eroded 8 km regions, fluvial hydrology, street graphs, earthworks, parcels, facade grammar, connected linear/overhead networks, causal dressing, living presence, 20 place presets, 12 wild biomes), Real2Sim ingestion/tile compiler, headless Blender bridge, web viewer (`studio/`), and unified Python `science` plugin (`python/bigsky/plugins/science/`).
 
 ## Core conventions
 

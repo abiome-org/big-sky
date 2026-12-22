@@ -215,10 +215,14 @@ struct GroundEdge {
     float weight = 0;
 };
 
-inline Vec4 sample_terrain(const TerrainRaster& r, Vec3 world, Interpolants& s, float blend, GroundEdge& edge) {
+// With `relief`, natural boundaries follow clumps and stones much smaller
+// than a raster cell. Otherwise the raster alone determines the surface.
+inline Vec4 sample_terrain(const TerrainRaster& r, Vec3 world, Interpolants& s, float blend, GroundEdge& edge,
+                           bool relief) {
     float u = saturate((world.x-r.min_xy.x)/(r.max_xy.x-r.min_xy.x));
     float v = saturate((r.max_xy.y-world.y)/(r.max_xy.y-r.min_xy.y));
     PartId part = 0;
+    float free = 1; // fades out toward pavement and water
     if (!r.landcover.empty()) {
         // Interpolate coverage, never the numeric class IDs. Aggregate repeated
         // corners first so a diagonal boundary passes through the cell interior.
@@ -245,14 +249,27 @@ inline Vec4 sample_terrain(const TerrainRaster& r, Vec3 world, Interpolants& s, 
             part = w[4] > w[5] ? 4 : 5;
             if (w[14] > w[part]) part = 14;
         }
+        free = 1-smoothstep(.08f,.5f,w[4]+w[5]+w[14]);
         if (!part) {
             if (std::max({w[0],w[1],w[2],w[3]}) < 1) {
                 Vec3 q{world.x,world.y,0};
                 auto warp = [&](float z) {
                     return .53f*fbm(q*2.1f+Vec3(z),3) + .15f*gradient_noise(q*37+Vec3(z));
                 };
-                float free = 1-smoothstep(.08f,.5f,w[4]+w[5]+w[14]);
-                w = coverage(x+free*warp(7),y+free*warp(23));
+                Vec2 offset{warp(7),warp(23)};
+                if (relief) {
+                    // Decimetre lobes with ragged centimetre margins. Bound
+                    // them by the cell so a fine survey keeps its contours.
+                    Vec2 span = r.max_xy-r.min_xy;
+                    Vec2 cell{span.x/(r.landcover_cols-1),span.y/(r.landcover_rows-1)};
+                    auto ragged = [&](float z, float size) {
+                        float d = .15f*gradient_noise(q*2.5f+Vec3(z)) + .06f*gradient_noise(q*8.3f+Vec3(z))
+                                  + .02f*gradient_noise(q*33+Vec3(z));
+                        return clampf(d/size,-.2f,.2f);
+                    };
+                    offset += Vec2{ragged(41,cell.x),ragged(59,cell.y)};
+                }
+                w = coverage(x+free*offset.x,y+free*offset.y);
             }
             PartId next = 0;
             for (PartId id = 1; id <= 3; ++id) {
@@ -262,14 +279,39 @@ inline Vec4 sample_terrain(const TerrainRaster& r, Vec3 world, Interpolants& s, 
                 } else if (next == part || w[id] > w[next]) next = id;
             }
             if (part && next && w[next] > 0) {
+                float lead = w[part]-w[next], width = .48f;
+                if (relief) {
+                    // Whichever material stands higher covers the other, as
+                    // soil fills in around stones and between grass clumps.
+                    Vec3 q{world.x,world.y,0};
+                    float relative = .42f*gradient_noise(q*6.7f+Vec3(5)) + .34f*gradient_noise(q*19+Vec3(9))
+                                     + .24f*gradient_noise(q*57);
+                    lead += free*(part < next ? relative : -relative);
+                    width = .11f;
+                    if (lead < 0) {
+                        std::swap(part,next);
+                        lead = -lead;
+                    }
+                }
                 edge.material = r.materials[next];
-                edge.weight = .5f*(1-smoothstep(0,.48f,w[part]-w[next]));
+                edge.weight = .5f*(1-smoothstep(0,width,lead));
             }
         }
     }
     Vec4 albedo;
     if (!r.albedo_rgbnir.empty() && blend>0) {
         double x = double(u)*(r.albedo_cols-1), y = double(v)*(r.albedo_rows-1);
+        if (relief && part <= 3 && s.part <= 3 && free > 0) {
+            // Break up the bilinear lattice between texels. The offset has
+            // zero mean, so it moves no reflectance across the survey.
+            Vec3 q{world.x,world.y,0};
+            auto jitter = [&](float z) {
+                return free*(.42f*gradient_noise(q*2.3f+Vec3(z)) + .34f*gradient_noise(q*7.9f+Vec3(z))
+                             + .26f*gradient_noise(q*29+Vec3(z)));
+            };
+            x = std::clamp(x+jitter(71),0.,double(r.albedo_cols-1));
+            y = std::clamp(y+jitter(83),0.,double(r.albedo_rows-1));
+        }
         int x0 = int(x), x1 = std::min(x0+1,r.albedo_cols-1);
         int y0 = int(y), y1 = std::min(y0+1,r.albedo_rows-1);
         auto mix = [](Vec4 a, Vec4 b, float t) {
@@ -286,6 +328,16 @@ inline Vec4 sample_terrain(const TerrainRaster& r, Vec3 world, Interpolants& s, 
     if (part && part<r.materials.size()) {
         s.part = part;
         s.material = r.materials[part];
+    }
+    if (!r.moisture.empty()) {
+        float x = u*(r.moisture_cols-1), y = v*(r.moisture_rows-1);
+        int x0 = int(x), x1 = std::min(x0+1,r.moisture_cols-1);
+        int y0 = int(y), y1 = std::min(y0+1,r.moisture_rows-1);
+        auto row = [&](int j) {
+            auto p = r.moisture.data()+size_t(j)*r.moisture_cols;
+            return lerpf(p[x0],p[x1],x-x0);
+        };
+        s.attrs.moisture = std::max(s.attrs.moisture,lerpf(row(y0),row(y1),y-y0));
     }
     return albedo;
 }
@@ -376,6 +428,8 @@ class World {
     Vec3d origin;
     std::unordered_map<const void*, std::unique_ptr<PrototypeScene>> models;
     Scene root;
+    std::unique_ptr<Scene> backdrop; // apart from `root`, so that bounds, counts and silhouettes never see it
+    size_t shared_children = 0;
     bool visibility;
 
     static void check(bool ok) {
@@ -401,6 +455,7 @@ class World {
             check(m.vertex_albedo.empty() && r.max_xy.x>r.min_xy.x && r.max_xy.y>r.min_xy.y
                 && grid(r.albedo_rgbnir.size(),r.albedo_rows,r.albedo_cols)
                 && grid(r.landcover.size(),r.landcover_rows,r.landcover_cols)
+                && grid(r.moisture.size(),r.moisture_rows,r.moisture_cols)
                 && std::all_of(r.landcover.begin(),r.landcover.end(),
                                [&](uint8_t id) { return id < r.materials.size(); }));
         }
@@ -481,32 +536,60 @@ class World {
                       group.states.empty() ? state : combine(state,group.states[i]), custom);
         }
     }
+    void place(Scene& scene, const PlacedAsset& a, const TerrainEventField* field) {
+        check(a.asset);
+        const auto& asset = *a.asset;
+        auto& model = models[a.asset];
+        if (!model) {
+            model = std::make_unique<PrototypeScene>(device.get());
+            const auto* road_field = asset.asset_name == "road" ? field : nullptr;
+            for (const auto& m : asset.meshes) add(*model, m, road_field);
+            for (const auto& c : asset.curves) add(*model, c);
+            // A referenced prototype with children already uses both levels.
+            bool nested = std::any_of(asset.instances.begin(), asset.instances.end(),
+                [&](const InstanceGroup& g) {
+                    return g.count() && g.prototype_index < asset.prototypes.size()
+                        && !asset.prototypes[g.prototype_index].sub_instances.empty();
+                });
+            if (!nested) add_children(*model, asset.prototypes, asset.instances);
+            model->commit(visibility);
+        }
+        Mat4 xf = a.world_transform.relative_to(origin);
+        place(scene, *model, xf, a.state, &asset.custom_materials);
+        if (!model->children)
+            groups(scene, asset.prototypes, asset.instances, xf, a.state, &asset.custom_materials);
+    }
+    static AABB bounds(const Scene& scene) {
+        RTCBounds b;
+        rtcGetSceneBounds(scene.handle.get(), &b);
+        return {{b.lower_x,b.lower_y,b.lower_z}, {b.upper_x,b.upper_y,b.upper_z}};
+    }
+    // The scene that holds the nearest hit, or null. The backdrop only answers where it is closer.
+    const Scene* trace(RTCRayHit& ray, Query& q) const {
+        rtcInitRayQueryContext(&q.context);
+        RTCIntersectArguments args;
+        rtcInitIntersectArguments(&args);
+        args.context = &q.context;
+        rtcIntersect1(root.handle.get(), &ray, &args);
+        const Scene* hit = ray.hit.geomID == RTC_INVALID_GEOMETRY_ID ? nullptr : &root;
+        if (!backdrop) return hit;
+        RTCHit near = ray.hit;
+        Query far{};
+        rtcInitRayQueryContext(&far.context);
+        args.context = &far.context;
+        ray.hit.geomID = RTC_INVALID_GEOMETRY_ID;
+        rtcIntersect1(backdrop->handle.get(), &ray, &args);
+        if (ray.hit.geomID != RTC_INVALID_GEOMETRY_ID) {
+            q.inner = far.inner;
+            return backdrop.get();
+        }
+        ray.hit = near;
+        return hit;
+    }
 public:
     World(const RenderScene& input, Vec3d anchor, bool measure_visibility = false)
         : materials(input.materials), origin(anchor), root(device.get()), visibility(measure_visibility) {
-        for (const auto& a : input.assets) {
-            check(a.asset);
-            const auto& asset = *a.asset;
-            auto& model = models[a.asset];
-            if (!model) {
-                model = std::make_unique<PrototypeScene>(device.get());
-                const auto* road_field = asset.asset_name == "road" ? input.terrain.event_field.get() : nullptr;
-                for (const auto& m : asset.meshes) add(*model, m, road_field);
-                for (const auto& c : asset.curves) add(*model, c);
-                // A referenced prototype with children already uses both levels.
-                bool nested = std::any_of(asset.instances.begin(), asset.instances.end(),
-                    [&](const InstanceGroup& g) {
-                        return g.count() && g.prototype_index < asset.prototypes.size()
-                            && !asset.prototypes[g.prototype_index].sub_instances.empty();
-                    });
-                if (!nested) add_children(*model, asset.prototypes, asset.instances);
-                model->commit(visibility);
-            }
-            Mat4 xf = a.world_transform.relative_to(origin);
-            place(root, *model, xf, a.state, &asset.custom_materials);
-            if (!model->children)
-                groups(root, asset.prototypes, asset.instances, xf, a.state, &asset.custom_materials);
-        }
+        for (const auto& a : input.assets) place(root, a, input.terrain.event_field.get());
         auto& terrain = models[&input.terrain];
         terrain = std::make_unique<PrototypeScene>(device.get());
         add(*terrain, input.terrain);
@@ -517,23 +600,23 @@ public:
         groups(root, input.terrain_prototypes, input.terrain_instances, xf, {}, nullptr, false,
                input.terrain.event_field.get());
         root.commit(visibility);
+        for (const auto& [key,model] : models)
+            if (model->children) shared_children += model->children->placements.size();
+        if (!input.backdrop.empty()) {
+            backdrop = std::make_unique<Scene>(device.get());
+            for (const auto& a : input.backdrop.assets) place(*backdrop, a, nullptr);
+            groups(*backdrop, input.backdrop.prototypes, input.backdrop.instances, xf, {}, nullptr);
+            backdrop->commit(false);
+        }
         if (rtcGetDeviceError(device.get()) != RTC_ERROR_NONE)
             throw std::runtime_error("Embree scene build failed");
     }
 
-    AABB bounds() const {
-        RTCBounds b;
-        rtcGetSceneBounds(root.handle.get(), &b);
-        return {{b.lower_x,b.lower_y,b.lower_z}, {b.upper_x,b.upper_y,b.upper_z}};
-    }
+    AABB bounds() const { return bounds(root); }
+    AABB backdrop_bounds() const { return backdrop ? bounds(*backdrop) : AABB{}; }
 
     size_t root_instances() const { return root.placements.size(); }
-    size_t child_instances() const {
-        size_t count = 0;
-        for (const auto& [key,model] : models)
-            if (model->children) count += model->children->placements.size();
-        return count;
-    }
+    size_t child_instances() const { return shared_children; }
 
     void projected_instances(Vec3 start, Vec3 dir, std::vector<uint32_t>& ids) const {
         ids.clear();
@@ -547,30 +630,21 @@ public:
     // Whether anything lies within `far`, without evaluating its surface.
     bool occluded(Vec3 start, Vec3 dir, float far) const {
         Query q{};
-        rtcInitRayQueryContext(&q.context);
-        RTCIntersectArguments args;
-        rtcInitIntersectArguments(&args);
-        args.context = &q.context;
         RTCRayHit ray{};
         ray.ray = {start.x,start.y,start.z,0, dir.x,dir.y,dir.z,0, far,~0u,0,0};
         ray.hit.geomID = RTC_INVALID_GEOMETRY_ID;
-        rtcIntersect1(root.handle.get(), &ray, &args);
-        return ray.hit.geomID != RTC_INVALID_GEOMETRY_ID;
+        return trace(ray, q);
     }
 
     bool intersect(Vec3 start, Vec3 dir, Hit& hit, float near = 0,
                    float far = std::numeric_limits<float>::infinity()) const {
         Query q{};
-        rtcInitRayQueryContext(&q.context);
-        RTCIntersectArguments args;
-        rtcInitIntersectArguments(&args);
-        args.context = &q.context;
         RTCRayHit ray{};
         ray.ray = {start.x,start.y,start.z,near, dir.x,dir.y,dir.z,0, far,~0u,0,0};
         ray.hit.geomID = RTC_INVALID_GEOMETRY_ID;
-        rtcIntersect1(root.handle.get(), &ray, &args);
-        if (ray.hit.geomID == RTC_INVALID_GEOMETRY_ID) return false;
-        Placement p = root.placements[ray.hit.instID[0]];
+        const Scene* scene = trace(ray, q);
+        if (!scene) return false;
+        Placement p = scene->placements[ray.hit.instID[0]];
         if (ray.hit.geomID == p.model->primitives.size()) {
             const auto& child = p.model->children->placements[q.inner.instID[0]];
             p.model = child.model;
@@ -594,6 +668,16 @@ public:
         hit.offset = std::max(2e-6f, std::numeric_limits<float>::epsilon() *
             (3*dot(abs_v(ng),magnitude)+hit.distance));
         if (dot(s.normal,hit.normal) < 0) s.normal = -s.normal;
+        // The facets of the surrounding country are metres wide, and under a low sun whole ones would turn dark along
+        // the terminator. Light it as the curved surface they stand for, with rays leaving from that surface.
+        if (scene == backdrop.get() && prim.mesh && prim.mesh->terrain_raster && !prim.mesh->normals.empty()
+            && dot(s.normal,dir) < 0) {
+            const auto* i = prim.mesh->indices.data() + 3ull*h.primID;
+            const float w[3]{1-h.u-h.v,h.u,h.v};
+            for (int k = 0; k < 3; ++k)
+                hit.offset += w[k]*std::max(0.f,dot(prim.mesh->positions[i[k]]-s.local,prim.mesh->normals[i[k]]));
+            hit.normal = normalize(s.normal);
+        }
         s.tangent -= s.normal*dot(s.normal,s.tangent);
         s.tangent = length_sq(s.tangent) < 1e-12f ? Basis::from_normal(s.normal).tangent : normalize(s.tangent);
         Vec3 world = (origin+Vec3d(hit.position)).to_float();
@@ -603,7 +687,10 @@ public:
         if (prim.mesh && prim.mesh->terrain_raster) {
             const auto& r = *prim.mesh->terrain_raster;
             if (!r.albedo_rgbnir.empty()) blend = saturate(prim.mesh->albedo_blend);
-            measured = sample_terrain(r,world,s,blend,edge);
+            bool relief = false;
+            for (int i = 1; i <= 3; ++i)
+                relief |= materials.get(r.materials[i]).micro_detail != MicroDetailType::None;
+            measured = sample_terrain(r,world,s,blend,edge,relief);
         } else if (prim.mesh && !prim.mesh->vertex_albedo.empty()) {
             const auto& mesh = *prim.mesh;
             auto i = mesh.indices.data() + 3ull*h.primID;
@@ -612,7 +699,8 @@ public:
             measured = {a.xyz()*w+b.xyz()*u+c.xyz()*v, a.w*w+b.w*u+c.w*v};
             blend = saturate(mesh.albedo_blend);
         }
-        hit.instance_id = p.state.instance_id;
+        // Nothing in the backdrop is an instance of the scene, whatever state its models carry.
+        hit.instance_id = scene == backdrop.get() ? 0 : p.state.instance_id;
         hit.part = p.state.part_override ? p.state.part_override : s.part;
         auto id = p.state.material_override ? p.state.material_override : s.material;
         const auto& library = p.custom && id >= mat_id(BuiltinMaterial::BuiltinCount)
@@ -627,7 +715,7 @@ public:
             float nir = lerpf(mat.reflectance.nir_850nm(),measured.w,blend);
             float grey = clampf(.047f + .052f*luminance(rgb),.048f,.072f);
             Vec3 binder = lerp(Vec3(grey),clamp(rgb,.048f,.072f),.16f);
-            measured = Vec4(lerp(binder,rgb,top),lerpf(.081f,nir,top));
+            measured = Vec4(lerp(binder,rgb,top),lerpf(1.04f*grey,nir,top));
             blend = 1;
         }
         bool paving = false;

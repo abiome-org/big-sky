@@ -66,6 +66,8 @@ public:
     void sensor_segment(Vec3 hit, Vec3 dir, Light& result, Light& weight, Rng* rng = nullptr) const;
     CloudGuide cloud_guide(Vec3 eye, Vec3 dir, float distance) const;
     void sensor_metadata(Vec3 dir, float pitch, RenderResult& out) const;
+    // Radiance of a white card that lies in the open near a point, as a photographer's incident meter would read it.
+    Light incident(Vec3 pos) const;
 
     bool on_disk(Vec3 d) const { return d.z >= 0 && length_sq(d-sun) <= 2*cone; }
     Vec3 sample(Rng& rng) const {

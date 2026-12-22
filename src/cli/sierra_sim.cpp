@@ -934,8 +934,9 @@ Flow accepts a boolean or a perspective basename and tracks the preceding captur
                     apply_sculpt_layer(base, SculptLayer::load(layer_path));
 #endif
             }
-            auto terrain =
-                geom_ops::build_terrain_patch(base.terrain_hint, base.cutouts, base.bounds, seed.child("terrain"));
+            GroundObstacle obstacle{&base, {}};
+            auto terrain = geom_ops::build_terrain_patch(base.terrain_hint, base.cutouts, base.bounds,
+                                                         seed.child("terrain"), &tile.scene.materials, {&obstacle, 1});
             tile.scene.terrain = std::move(terrain.terrain_mesh);
             auto bounds = geom_ops::compute_mesh_bounds(tile.scene.terrain);
             tile.min_xy = {bounds.min.x, bounds.min.y};

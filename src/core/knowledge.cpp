@@ -2,6 +2,7 @@
 #include "json.hpp"
 
 #include <cstdlib>
+#include <dlfcn.h>
 
 namespace sierra {
 namespace fs = std::filesystem;
@@ -135,11 +136,14 @@ SpeciesProfile::SpeciesProfile() {
 
 fs::path KnowledgeLibrary::discover() {
     if (auto dir = std::getenv("SIERRA_KNOWLEDGE_DIR"); dir && *dir) return dir;
+    // Both an installed SDK and a build tree keep the indexes at a fixed place beside this library, so any
+    // program that loads it finds the same materials from any working directory.
+    Dl_info info{};
     std::error_code ec;
-    auto exe = fs::read_symlink("/proc/self/exe", ec);
-    if (!ec) {
-        auto dir = exe.parent_path().parent_path() / "share/bigsky/knowledge";
-        if (fs::is_directory(dir)) return dir;
+    if (dladdr(reinterpret_cast<void*>(&mat_id), &info) && info.dli_fname) {
+        auto root = fs::canonical(info.dli_fname, ec).parent_path().parent_path();
+        for (auto dir : {root / "share/bigsky/knowledge", root / "knowledge"})
+            if (!ec && fs::is_directory(dir)) return dir;
     }
     return fs::current_path() / "knowledge";
 }

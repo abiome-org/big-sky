@@ -2,17 +2,24 @@
 
 import hashlib
 import math
+import re
+from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
 import rasterio
+import shapely
 from rasterio.features import rasterize
+from rasterio.transform import from_origin
+from rasterio.warp import Resampling, reproject
 from rasterio.windows import Window
 from rasterio.windows import from_bounds as window_from_bounds
 from scipy import ndimage as ndi
 from shapely import LineString, Point, Polygon, STRtree, box, get_coordinates
 
-from ..project import load_json, save_json
+from ..procgen.catalog import CATALOG
+from ..procgen.contract import RegionContract, RegionLevel, RegionRoad, RegionStructure, TreeMix
+from ..project import find_knowledge, load_json, save_json
 from . import material_spectra, number, roof_tint, solar, spectral
 from .rasters import Patch, Rasters
 from .streets import streetscape
@@ -37,7 +44,7 @@ FIELDS = {
 }
 TREE_FIELDS = {
     "species_id", "height_m", "crown_radius_m", "crown_aspect", "crown_azimuth_deg",
-    "health", "tint", "nir_scale",
+    "health", "tint", "nir_scale", "form", "lean_deg", "lean_azimuth_deg",
 }
 
 
@@ -47,6 +54,8 @@ def _validate(fields, allowed):
     for key, value in fields.items():
         if key == "roof_type":
             ok = value in ("gable", "flat", "hip", "shed")
+        elif key == "form":
+            ok = value in ("mature", "sapling")
         elif key.endswith("_material") or key == "species_id":
             ok = isinstance(value, str) and value.strip()
         elif key == "tint" or key.endswith("_tint"):
@@ -67,6 +76,8 @@ def _validate(fields, allowed):
                 ok = ok and value >= 0
             elif key == "crown_aspect":
                 ok = ok and value >= 1
+            elif key == "lean_deg":
+                ok = ok and 0 <= value <= 40
             elif not key.endswith("_azimuth_deg"):
                 ok = ok and value > 0
         if not ok:
@@ -102,6 +113,8 @@ def _resolve(buildings, trees, overrides, materials):
         t.update(overrides.get("vegetation", {}).get(str(t["instance_id"]), {}))
         if ("crown_aspect" in t) != ("crown_azimuth_deg" in t):
             raise ValueError("Crown aspect and azimuth must be specified together")
+        if ("lean_deg" in t) != ("lean_azimuth_deg" in t):
+            raise ValueError("Lean and its azimuth must be specified together")
 
 
 def _observations(project):
@@ -341,29 +354,168 @@ def _terrain(rasters, bounds, profile, path, content, areas):
     }
 
 
-def _regional_dem(project):
-    source = project.ingested / "regional_dem.tif"
-    if not source.exists():
-        return {}
-    with rasterio.open(source) as src:
-        t = src.transform
-        if src.crs != project.crs or t.b or t.d or t.a <= 0 or t.e >= 0:
+class Surroundings:
+    """What lies around each tile: the rest of the survey, and beyond it the coarse regional DEM.
+
+    Where the survey ends, its colour, woodland and offset from the regional DEM fade into their averages.
+    """
+
+    NEAR_M, FAR_M = 720.0, 8000.0  # half extents of the two levels
+    BLEND_M = 350.0
+
+    def __init__(self, project, rasters, records, profile, landuse):
+        self.rasters, self.records, self.profile = rasters, records, profile
+        source = rasters.files["regional_dem"]
+        t = source.transform
+        if source.crs != project.crs or t.b or t.d or t.a <= 0 or t.e >= 0:
             raise ValueError("Regional DEM must be north-up in the project CRS")
-        dem = src.read(1, masked=True).filled(np.nan)
-        west, north = src.xy(0, 0)
-        east, south = src.xy(src.height - 1, src.width - 1)
-    invalid = ~np.isfinite(dem)
-    if invalid.all():
-        raise ValueError("Empty regional DEM")
-    if invalid.any():
-        dem = dem[tuple(ndi.distance_transform_edt(invalid, return_distances=False, return_indices=True))]
-    x, y = project.origin
-    project.tiles.mkdir(parents=True, exist_ok=True)
-    dem.astype("<f4", copy=False).tofile(project.tiles / "regional_dem.f32")
-    return {"regional_dem": {
-        "dem_f32": "regional_dem.f32", "rows": dem.shape[0], "cols": dem.shape[1],
-        "bounds_xy": dict(x_min=west - x, y_min=south - y, x_max=east - x, y_max=north - y),
-    }}
+        dem = source.read(1, masked=True).filled(np.nan)
+        invalid = ~np.isfinite(dem)
+        if invalid.all():
+            raise ValueError("Empty regional DEM")
+        if invalid.any():
+            dem = dem[tuple(ndi.distance_transform_edt(invalid, return_distances=False, return_indices=True))]
+        self.dem, self.cell = dem.astype(float), (t.a, -t.e)
+        x, y = project.origin
+        self.west, self.north = source.xy(0, 0)[0] - x, source.xy(0, 0)[1] - y
+        self.east = self.west + (source.width - 1) * t.a
+        self.south = self.north + (source.height - 1) * t.e
+        self.water = [
+            Polygon(f["footprint_xy"], f.get("holes_xy"))
+            for f in landuse
+            if f["tags"].get("natural") == "water"
+        ]
+        self.trees = np.array([(v["x"], v["y"]) for v in records["vegetation"] if v["height_m"] >= 4]).reshape(-1, 2)
+        self.mix = self._species(records["vegetation"])
+        self.footprints = [Polygon(b["footprint_xy"]) for b in records["buildings"]]
+        self.buildings = STRtree(self.footprints)
+
+    @staticmethod
+    def _species(vegetation):
+        """The commonest trees of the survey, as the asset closest to each."""
+        folder = find_knowledge()
+        plants = {p["species_id"]: p for p in load_json(folder / "plants/species_index.json")["species"]} if folder else {}
+        assets = [name for name, asset in CATALOG.items() if asset.category == "tree"]
+        heights = defaultdict(list)
+        for tree in vegetation:
+            if tree["height_m"] < 4:
+                continue
+            plant = plants.get(tree["species_id"], {})
+            words = set(re.findall("[a-z]+", plant.get("common_name", "").lower().replace("-", " ")))
+            named = [name for name in assets if set(name.split("_")) <= words]
+            leaf = plant.get("foliage_type", "")
+            fallback = "douglas_fir" if leaf.startswith(("needleleaf", "scaleleaf")) else "red_maple"
+            heights[max(named, key=len, default=fallback)].append(tree["height_m"])
+        common = sorted(heights.items(), key=lambda item: (-len(item[1]), item[0]))[:4]
+        return [TreeMix(name, float(len(h)), float(np.median(h))) for name, h in common]
+
+    def _measured(self, name, grid):
+        """Averages of a project raster over the cells around the grid points, NaN where it does not reach."""
+        source = self.rasters.files[name]
+        x, y = self.rasters.project.origin
+        out = np.full((source.count, *grid[0].shape), np.nan, "float32")
+        step = grid[0][0, 1] - grid[0][0, 0]
+        reproject(
+            rasterio.band(source, list(range(1, source.count + 1))), out, dst_crs=source.crs, dst_nodata=np.nan,
+            dst_transform=from_origin(grid[0][0, 0] - step / 2 + x, grid[1][0, 0] + step / 2 + y, step, step),
+            resampling=Resampling.average if step > source.res[0] else Resampling.bilinear,
+        )  # fmt: skip
+        return out
+
+    def _outward(self, field, known, beyond, step):
+        """Continue a field past the points where it is known, turning into ``beyond`` with distance."""
+        if known.all():
+            return field
+        if not known.any():
+            return np.broadcast_to(np.asarray(beyond, dtype=float), field.shape).copy()
+        distance, at = ndi.distance_transform_edt(~known, return_indices=True)
+        weight = np.exp(-distance * step / self.BLEND_M)
+        near = field[tuple(at)]
+        # Without this the value at the edge would run outward in streaks.
+        width = 1 + 60 / step
+        smooth = ndi.gaussian_filter(near, (width, width) + (0,) * (field.ndim - 2), mode="nearest")
+        shape = (...,) + (None,) * (field.ndim - 2)
+        near = near + (smooth - near) * np.clip(distance / width, 0, 1)[shape]
+        return near * weight[shape] + np.asarray(beyond) * (1 - weight[shape])
+
+    def _level(self, center, half, spacing):
+        count = 2 * math.ceil(half / spacing) + 1
+        x = np.linspace(center[0] - half, center[0] + half, count)
+        y = np.linspace(center[1] + half, center[1] - half, count)
+        grid = np.meshgrid(x, y)
+        step = 2 * half / (count - 1)
+        at = (self.north - grid[1]) / self.cell[1], (grid[0] - self.west) / self.cell[0]
+        dem = ndi.map_coordinates(self.dem, at, order=1, mode="nearest")
+        if step <= 8:  # as the tiles read it, so that heights agree along their borders
+            ground = self.rasters.sample("dtm", (x[0] - step / 2, y[-1] - step / 2, x[-1] + step / 2, y[0] + step / 2), dem.shape)
+        else:
+            ground = self._measured("dtm", grid)[0]
+        known = np.isfinite(ground)
+        dem += self._outward(np.where(known, ground - dem, 0), known, 0.0, step)
+
+        image = self._measured("naip", grid)
+        known = np.isfinite(image).all(axis=0)
+        albedo = spectral.reflectance(np.where(known, image, 0).transpose(1, 2, 0), self.profile["dark_rgbnir"])
+        usual = np.median(albedo[known], axis=0) if known.any() else self.profile["ground_rgbnir"] or (0.12, 0.11, 0.08, 0.24)
+        albedo = np.clip(self._outward(albedo, known, usual, step), 0.01, 0.95)
+        slope = np.degrees(np.arctan(np.hypot(*np.gradient(dem, step))))
+        dry = np.zeros(dem.shape, bool)
+        water = rasterize(
+            self.water, out_shape=dem.shape, transform=from_origin(x[0] - step / 2, y[0] + step / 2, step, step)
+        ).astype(bool) if self.water else dry
+        # Without heights a dark crown would pass for water.
+        cover = spectral.landcover(albedo, np.zeros(dem.shape), dry, dry, slope, water)
+        cover[(cover == 4) & ~water] = 1
+
+        edges = np.append(x - step / 2, x[-1] + step / 2), np.append(y[::-1] - step / 2, y[0] + step / 2)
+        stems = np.histogram2d(self.trees[:, 1], self.trees[:, 0], (edges[1], edges[0]))[0][::-1]
+        stems = ndi.gaussian_filter(stems, max(1.0, 15 / step)) / (step * step) * 1e4
+        w, s, e, n = self.rasters.project.grid.bounds
+        inside = (grid[0] >= w) & (grid[0] <= e) & (grid[1] >= s) & (grid[1] <= n)
+        stems = np.maximum(self._outward(stems, inside, len(self.trees) / ((e - w) * (n - s)) * 1e4, step), 0)
+        return RegionLevel(half, dem, albedo, cover, stems)
+
+    def region(self, bounds):
+        w, s, e, n = bounds
+        center = (w + e) / 2, (s + n) / 2
+        room = min(center[0] - self.west, self.east - center[0], center[1] - self.south, self.north - center[1])
+        inner = max(e - w, n - s) / 2
+        halves = [h for h in (min(inner + self.NEAR_M, room), min(self.FAR_M, room)) if h > inner + 60]
+        if not halves:
+            return None
+        spacing = max(self.cell)
+        levels = [self._level(center, halves[0], min(4.0, spacing))]
+        if halves[-1] > halves[0]:
+            levels.append(self._level(center, halves[-1], spacing))
+
+        tile = box(*bounds)
+        reach = box(center[0] - halves[0], center[1] - halves[0], center[0] + halves[0], center[1] + halves[0])
+        roads = []
+        for road in self.records["roads"]:
+            if road["width_m"] < 2.5:
+                continue
+            for part in shapely.get_parts(LineString(road["points_xy"]).intersection(reach).difference(tile)):
+                if part.geom_type == "LineString" and part.length > 1:
+                    roads.append(RegionRoad(float(road["width_m"]), road["material"], [list(p) for p in part.coords]))
+        structures = []
+        for i in sorted(self.buildings.query(reach, predicate="contains")):
+            building, outline = self.records["buildings"][i], self.footprints[i]
+            if outline.intersects(tile):
+                continue  # the tile holds it
+            corners = np.array(outline.minimum_rotated_rectangle.exterior.coords)
+            width, depth = corners[1] - corners[0], corners[2] - corners[1]
+            size = [float(np.hypot(*width)), float(np.hypot(*depth)), float(max(building["ridge_height_m"], building["eave_height_m"]))]
+            if min(size) < 1:
+                continue
+            middle = outline.minimum_rotated_rectangle.centroid
+            tone = [float(np.clip(c, 0, 1)) for c in self._tone(building)]
+            structures.append(RegionStructure(middle.x, middle.y, size, building["roof_type"], tone, math.degrees(math.atan2(width[1], width[0]))))
+        return RegionContract(levels, self.mix, None, roads, structures)
+
+    @staticmethod
+    def _tone(building):
+        tone = building.get("roof_reflectance")
+        return tone if tone and np.isfinite(tone).all() else (0.22, 0.21, 0.19, 0.27)
 
 
 def compile_tiles(project, tile=None, detail_pass="micro"):
@@ -402,8 +554,10 @@ def compile_tiles(project, tile=None, detail_pass="micro"):
     }
     areas = STRtree([Polygon(f["footprint_xy"]) for f in osm["landuse"]])
     paths = []
-    regional = _regional_dem(project)
     with Rasters(project, buildings) as rasters:
+        surroundings = None
+        if "regional_dem" in rasters.files:
+            surroundings = Surroundings(project, rasters, records | {"buildings": buildings}, profile, osm["landuse"])
         measured_roads = set()
         utilities = Utilities(rasters, osm, trees, saved.get("power_lines", []))
         props = streetscape(records, rasters, profile, utilities, buildings, osm["landuse"])
@@ -419,6 +573,13 @@ def compile_tiles(project, tile=None, detail_pass="micro"):
                 if road["instance_id"] not in measured_roads:
                     _road_tint(road, rasters, profile["dark_rgbnir"], materials)
                     measured_roads.add(road["instance_id"])
+            around = {}
+            if surroundings and (country := surroundings.region(bounds)):
+                stem = f"{path.stem}/region"
+                (project.tiles / path.stem).mkdir(parents=True, exist_ok=True)
+                for name, plane in country.files(stem).items():
+                    plane.tofile(project.tiles / name)
+                around = {"region": country.to_json(stem)}
             save_json(
                 path,
                 dict(
@@ -436,7 +597,7 @@ def compile_tiles(project, tile=None, detail_pass="micro"):
                         [osm["landuse"][i] for i in areas.query(region)],
                     ),
                     detail_passes=passes,
-                    **regional,
+                    **around,
                     **content,
                     props=[v for v in props if region.covers(Point(v["x"], v["y"]))],
                     **utilities.intersect(region),

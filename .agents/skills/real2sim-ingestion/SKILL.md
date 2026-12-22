@@ -32,6 +32,19 @@ sierra dataset ./workspace --out ./workspace/datasets/out --views orbital,obliqu
 
 `sierra dataset` writes `images/`, `masks/`, `yolo/`, and `coco_annotations.json`.
 
+## Procedural World Generation (`sierra procgen`)
+
+Generate full causal, region-backed procedural tiles directly across **20 place presets** (informal settlement, humanitarian camp, forward ops base, small town, rural valley, container port, rail freight yard, quarry/mine, military airbase, etc.) and **12 wild biomes** (montane conifer, old-growth redwoods, southern cypress swamp, desert canyon, alpine peaks, etc.) using all **475** procedural asset plugins:
+
+```sh
+sierra procgen --kind small_town --seed 42 --out ./workspace/small_town
+sierra procgen --kind forest --biome southern_cypress_swamp --seed 42 --out ./workspace/swamp
+./build/sierra_tile --tile ./workspace/small_town/tile.json --out ./workspace/small_town/renders \
+  --views orbital,oblique --gsd 0.35 --spp 32 --color-profile maxar
+```
+
+`sierra_tile` automatically meters perspective exposure (`lens.hpp`), loads `build/plugins/science.so` volumetric clouds (unless `SIERRA_NO_PLUGINS=1`), and composites the stitched 8 km `region` backdrop.
+
 ## Optional `science` plugin commands
 
 When the unified `science` plugin is enabled (default; disable with `SIERRA_NO_PLUGINS=1`), additional analysis and hazard tools are available:

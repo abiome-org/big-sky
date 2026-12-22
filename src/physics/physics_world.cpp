@@ -271,7 +271,7 @@ struct PhysicsWorld::State {
     std::vector<std::unique_ptr<AssetGeometry>> owned;
     EventVolumes initial;
     std::shared_ptr<SmokePlume> plume;
-    std::optional<RegionalDEM> regional_dem;
+    std::vector<RegionalDEM> surroundings; // finest first
     std::shared_ptr<const TerrainEventField> prior_field;
     Vec3 base_wind{};
     std::vector<Vec2> storm_peak_wind;
@@ -285,8 +285,13 @@ struct PhysicsWorld::State {
               c.threads),
           water(surface_grid(box, c.surface_spacing)), rigid(c.threads),
           fire(water.cells.size(), c.seed, c.surface_only()), base(scene.assets), initial(scene.volumes),
-          regional_dem(tile ? tile->regional_dem : std::nullopt), prior_field(scene.terrain.event_field),
+          prior_field(scene.terrain.event_field),
           base_wind(c.wind) {
+        if (tile && tile->region)
+            for (auto& level : tile->region->levels)
+                surroundings.push_back({level.min_xy, level.max_xy, level.rows, level.cols, level.elevation_m});
+        else if (tile && tile->regional_dem)
+            surroundings.push_back(*tile->regional_dem);
         view_min = tile ? tile->min_xy : Vec2{box.min.x, box.min.y};
         view_max = tile ? tile->max_xy : Vec2{box.max.x, box.max.y};
         fire.record_smoke = c.simulate_smoke && c.simulate_fire && (c.simulate_air || c.smoke_from_surface);
@@ -707,7 +712,7 @@ struct PhysicsWorld::State {
             SmokeSite site;
             site.view_min = view_min;
             site.view_max = view_max;
-            if (regional_dem && regional_dem->cols >= 2 && regional_dem->rows >= 2) {
+            if (!surroundings.empty()) {
                 constexpr float margin = 200.f;
                 float spacing = std::max(2.f, std::min(fire.smoke.spacing.x, fire.smoke.spacing.y));
                 Vec2 lo = view_min - Vec2(margin), span = view_max + Vec2(margin) - lo;
@@ -719,8 +724,6 @@ struct PhysicsWorld::State {
                 site.ground_m.resize(n);
                 site.building_m.resize(n);
                 site.canopy_m.resize(n);
-                const auto& dem = *regional_dem;
-                Vec2 dem_size = dem.max_xy - dem.min_xy;
                 for (int y = 0; y < site.rows; ++y)
                     for (int x = 0; x < site.cols; ++x) {
                         Vec2 p = lo + Vec2(x + .5f, y + .5f) * site.spacing;
@@ -733,6 +736,12 @@ struct PhysicsWorld::State {
                             site.building_m[k] = roof ? std::max(0.f, f.roof_z - water.ground(wi)) : 0.f;
                             site.canopy_m[k] = f.canopy_height;
                         } else {
+                            auto covers = [&](const RegionalDEM& d) {
+                                return p.x >= d.min_xy.x && p.x <= d.max_xy.x && p.y >= d.min_xy.y && p.y <= d.max_xy.y;
+                            };
+                            auto level = std::find_if(surroundings.begin(), surroundings.end(), covers);
+                            const auto& dem = level == surroundings.end() ? surroundings.back() : *level;
+                            Vec2 dem_size = dem.max_xy - dem.min_xy;
                             float u = saturate((p.x - dem.min_xy.x) / std::max(1e-5f, dem_size.x)) * (dem.cols - 1);
                             float v = saturate((dem.max_xy.y - p.y) / std::max(1e-5f, dem_size.y)) * (dem.rows - 1);
                             int ix = std::min(int(u), dem.cols - 2), iy = std::min(int(v), dem.rows - 2);

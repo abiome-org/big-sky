@@ -72,13 +72,22 @@ add_library(sierra_core SHARED
     src/core/math.cpp
     src/core/material.cpp
     src/core/geom_ops.cpp
+    src/core/ground_gen.cpp
     src/core/plugin.cpp
     src/core/atmosphere.cpp
     src/core/knowledge.cpp
     src/core/world.cpp
+    src/core/tile_terrain.cpp
+    src/core/tile_props.cpp
+    src/core/tile_roads.cpp
+    src/core/tile_water.cpp
+    src/core/tile_ground.cpp
+    src/core/tile_region.cpp
+    src/core/tile_linears.cpp
     src/core/buildings.cpp
     src/core/utilities.cpp
     src/core/vegetation.cpp
+    src/core/structure_gen.cpp
     src/core/events_common.cpp
     src/core/smoke.cpp
 )
@@ -133,30 +142,7 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/smoke.cmake")
 install(TARGETS science LIBRARY DESTINATION lib/sierra/plugins)
 
 # Procedural 3D asset plugins.
-foreach(asset IN ITEMS
-    american_elm
-    blue_spruce
-    coast_redwood
-    commercial_modular
-    concrete_culvert
-    granite_outcrop
-    industrial_warehouse_silo
-    live_oak
-    ponderosa_pine
-    quaking_aspen
-    suburban_craftsman
-    suburban_vehicle
-    transmission_pylon
-    utility_pole_assembly
-    weathered_brick_house
-    western_juniper
-)
-    add_library(${asset} MODULE assets_src/${asset}/${asset}.cpp)
-    target_link_libraries(${asset} PRIVATE sierra_core)
-    set_target_properties(${asset} PROPERTIES PREFIX "" LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/assets"
-        INSTALL_RPATH "$ORIGIN/../..")
-    install(TARGETS ${asset} LIBRARY DESTINATION lib/sierra/assets)
-endforeach()
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/assets.cmake")
 
 install(TARGETS sierra_sim sierra_render_cli sierra_sat sierra_tile RUNTIME DESTINATION bin)
 install(TARGETS sierra_core sierra_physics sierra_render EXPORT BigSkyTargets LIBRARY DESTINATION lib ARCHIVE DESTINATION lib)
