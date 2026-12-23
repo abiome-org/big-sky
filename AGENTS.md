@@ -13,6 +13,7 @@ Big Sky is a C++20 coupled multi-physics simulation (`sierra_sim` / `sierra_phys
 - `plugins/science/` — Unified runtime extension plugin (`build/plugins/science.so`) providing unbiased Monte Carlo multi-scattering clouds, GPU Vulkan compute smoke and flames (`smoke/`), and `sierra_physics`-backed tile hazard events (`wildfire`, `flood`, `storm`, `sequence`), via `SIERRA_DEFINE_PLUGIN`.
 - `knowledge/` — Plant species (`plants/species_index.json`) and surface materials (`materials/materials_index.json`).
 - `python/bigsky/` — Python CLI (`sierra`, including `sierra procgen`), causal 10× procedural world generator (`procgen/` — eroded 8 km regions, fluvial hydrology, street graphs, earthworks, parcels, facade grammar, connected linear/overhead networks, causal dressing, living presence, 20 place presets, 12 wild biomes), Real2Sim ingestion/tile compiler, headless Blender bridge, web viewer (`studio/`), and unified Python `science` plugin (`python/bigsky/plugins/science/`).
+- `brand/` — Logo (`logo.svg`, `logo-white.svg` for dark backgrounds and photos) and icon (`icon.svg` from 32 px up, `icon-16.*` below that).
 
 ## Core conventions
 
