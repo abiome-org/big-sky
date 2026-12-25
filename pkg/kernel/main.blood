@@ -242,8 +242,8 @@ priv fn run_render_cmd(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
     let p_crit = std.path.join(out_dir, "critique.json")
 
     optics.save_png_rgb_f32(p_rgb, width, height, out.rgb_display.view_of())?
-    optics.save_png_rgb_f32(p_cir, width, height, out.cir_display.view_of())?
-    optics.save_png_rgb_f32(p_lwir, width, height, out.thermal_rgb.view_of())?
+    optics.save_png_rgb_f32(p_cir, width, height, out.cir_display().view_of())?
+    optics.save_png_rgb_f32(p_lwir, width, height, out.thermal_rgb().view_of())?
     optics.save_ndvi_png(p_ndvi, width, height, out.ndvi.view_of())?
     optics.save_semantic_png(p_sem, width, height, frame.sem_id.view_of(), sess.scene.ontology)?
     std.sys.write_text(p_crit, sess.last_critique.to_json())?
@@ -389,8 +389,8 @@ priv fn run_orbital_demo_cmd(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.F
     let (_f_nadir, out_nadir) = basin.observe_camera(cam_nadir, opts, det_sat, use_gpu)
     let crit_nadir = basin.last_critique
     optics.save_png_rgb_f32(std.path.join(out_dir, "02_orbital_nadir_rgb.png"), width, height, out_nadir.rgb_display.view_of())?
-    optics.save_png_rgb_f32(std.path.join(out_dir, "02_orbital_nadir_cir.png"), width, height, out_nadir.cir_display.view_of())?
-    optics.save_png_rgb_f32(std.path.join(out_dir, "02_orbital_nadir_lwir.png"), width, height, out_nadir.thermal_rgb.view_of())?
+    optics.save_png_rgb_f32(std.path.join(out_dir, "02_orbital_nadir_cir.png"), width, height, out_nadir.cir_display().view_of())?
+    optics.save_png_rgb_f32(std.path.join(out_dir, "02_orbital_nadir_lwir.png"), width, height, out_nadir.thermal_rgb().view_of())?
     optics.save_ndvi_png(std.path.join(out_dir, "02_orbital_nadir_ndvi.png"), width, height, out_nadir.ndvi.view_of())?
     let t_r2b = std.sys.Clock.now()
     std.sys.Stdio.write_out(
