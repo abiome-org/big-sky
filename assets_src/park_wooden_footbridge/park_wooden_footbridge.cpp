@@ -762,6 +762,7 @@ struct Footbridge {
         hard.name = "Masonry, hardware and water";
         out.meshes.push_back(std::move(figured));
         out.meshes.push_back(std::move(hard));
+        for (auto& m : out.meshes) trim(m);
         geom_ops::populate_surface_attrs(out);
         for (auto& m : out.meshes) {
             for (auto& a : m.attrs) {
@@ -769,7 +770,6 @@ struct Footbridge {
                 a.drip_factor *= .45f;
                 a.moisture = 0;
             }
-            trim(m);
         }
         double deck_volume = 4 * half * wide * .045, beams = 3 * 2 * half * .13 * .264, rails = 2 * 2 * half * .016 + 14 * .021 + 1.1;
         double concrete = 2 * .46 * (2 * wide + .66) * (.7 - bed);

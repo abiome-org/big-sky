@@ -105,6 +105,22 @@ priv fn worley_idx(x: u64, y: u64, z: u64) -> u64 {
     (z * WORLEY_NY + y) * WORLEY_NX + x
 }
 
+/// Neighbour indices and weight of `u` on a periodic axis of `n` cell-centred samples.
+@inline
+priv fn periodic_cell(u: f32, n: u64) -> (u64, u64, f32) {
+    let f = u * n.to_f32() - 0.5
+    let i = std.f32.floor(f).to_i32()
+    (wrap_index(i, n.to_i32()), wrap_index(i + 1i32, n.to_i32()), f - i.to_f32())
+}
+
+/// Neighbour indices and weight of `w` on a clamped axis of `n` cell-centred samples.
+@inline
+priv fn clamped_cell(w: f32, n: u64) -> (u64, u64, f32) {
+    let f = core.clamp_f32(w * n.to_f32() - 0.5, 0.0, (n - 1).to_f32())
+    let i = std.f32.floor(f).to_u64()
+    (i, if i + 1 < n { i + 1 } else { n - 1 }, f - i.to_f32())
+}
+
 priv fn sample_grid_trilinear_periodic(
     grid: [f32],
     nx: u64,
@@ -114,28 +130,9 @@ priv fn sample_grid_trilinear_periodic(
     v: f32,
     w: f32,
 ) -> f32 {
-    let nxf = nx.to_f32()
-    let nyf = ny.to_f32()
-    let nzf = nz.to_f32()
-    let fx = u * nxf - 0.5
-    let fy = v * nyf - 0.5
-    let fz = core.clamp_f32(w * nzf - 0.5, 0.0, nzf - 1.0)
-    let ix = std.f32.floor(fx).to_i32()
-    let iy = std.f32.floor(fy).to_i32()
-    let iz = std.f32.floor(fz).to_i32()
-    let tx = fx - ix.to_f32()
-    let ty = fy - iy.to_f32()
-    let tz = fz - iz.to_f32()
-
-    let nxi = nx.to_i32()
-    let nyi = ny.to_i32()
-    let nzi = nz.to_i32()
-    let x0 = wrap_index(ix, nxi)
-    let x1 = wrap_index(ix + 1i32, nxi)
-    let y0 = wrap_index(iy, nyi)
-    let y1 = wrap_index(iy + 1i32, nyi)
-    let z0 = if iz < 0i32 { 0u64 } else if iz >= nzi { nz - 1 } else { iz.to_u64() }
-    let z1 = if z0 + 1 < nz { z0 + 1 } else { nz - 1 }
+    let (x0, x1, tx) = periodic_cell(u, nx)
+    let (y0, y1, ty) = periodic_cell(v, ny)
+    let (z0, z1, tz) = clamped_cell(w, nz)
 
     let s0 = z0 * ny
     let s1 = z1 * ny
@@ -271,6 +268,82 @@ priv fn cloud_path_len(beta: f32, ds: f32) -> (f32, f32) {
     (tr, (1.0 - tr) / beta)
 }
 
+/// Cosine and sine at the centres of `n` equal cells around the unit circle.
+priv fn ring_cos_sin(n: u64) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = Vec.with_capacity(n)
+    for i in 0..n {
+        let ang = (i.to_f32() + 0.5) / n.to_f32() * core.TAU_F32
+        out.push((std.f32.cos(ang), std.f32.sin(ang)))
+    }
+    out
+}
+
+/// Bake the solar transmittance from every `density` voxel to cloud top along `sun_dir`.
+/// The voxels of one layer all step by the same offset, so each step resamples the two density
+/// layers it falls between along x once and shares the result between rows.
+@overflow(wrap)
+priv fn bake_sun_transmittance(density: [f32], sun_dir: core.Vec3f, thick: f32, tile_xy: f32) -> Vec<f32> {
+    let n_layer = CLOUD_NX * CLOUD_NY
+    let n_steps: u64 = 8
+    let s_z = std.f32.max(0.06, sun_dir.z)
+    let s_dx = sun_dir.x / s_z
+    let s_dy = sun_dir.y / s_z
+    let inv_tile = 1.0 / tile_xy
+    let lower: Vec<f32> = Vec.filled(n_layer, 0.0)
+    let upper: Vec<f32> = Vec.filled(n_layer, 0.0)
+    let tau: Vec<f32> = Vec.filled(n_layer, 0.0)
+    let out: Vec<f32> = Vec.with_capacity(density.len())
+
+    for sz in 0..CLOUD_NZ {
+        let z_frac = sz.to_f32() / CLOUD_NZ.to_f32()
+        let z_rem = (1.0 - z_frac) * thick
+        let path_len = z_rem / s_z
+        let ds = path_len / n_steps.to_f32()
+        for i in 0..n_layer {
+            tau[i] = 0.0
+        }
+        for st in 0..n_steps {
+            let frac = (st.to_f32() + 0.5) / n_steps.to_f32()
+            let dz = z_rem * frac
+            let du = (s_dx * dz) * inv_tile
+            let dv = (s_dy * dz) * inv_tile
+            let (z0, z1, tz) = clamped_cell(z_frac + (1.0 - z_frac) * frac, CLOUD_NZ)
+            for x in 0..CLOUD_NX {
+                let (x0, x1, tx) = periodic_cell((x.to_f32() + 0.5) / CLOUD_NX.to_f32() + du, CLOUD_NX)
+                for y in 0..CLOUD_NY {
+                    let row = y * CLOUD_NX
+                    let a = z0 * n_layer + row
+                    let b = z1 * n_layer + row
+                    lower[row + x] = core.lerp_f32(density[a + x0], density[a + x1], tx)
+                    upper[row + x] = core.lerp_f32(density[b + x0], density[b + x1], tx)
+                }
+            }
+            for y in 0..CLOUD_NY {
+                let (y0, y1, ty) = periodic_cell((y.to_f32() + 0.5) / CLOUD_NY.to_f32() + dv, CLOUD_NY)
+                let r0 = y0 * CLOUD_NX
+                let r1 = y1 * CLOUD_NX
+                for x in 0..CLOUD_NX {
+                    let lo = core.lerp_f32(lower[r0 + x], lower[r1 + x], ty)
+                    let hi = core.lerp_f32(upper[r0 + x], upper[r1 + x], ty)
+                    tau[y * CLOUD_NX + x] += core.lerp_f32(lo, hi, tz) * ds
+                }
+            }
+        }
+        for i in 0..n_layer {
+            out.push(if tau[i] >= 12.0 { 0.0 } else { std.f32.exp(-tau[i]) })
+        }
+    }
+    out
+}
+
+/// Point the pre-baked solar transmittance at a new sun; the density and majorants do not depend on it.
+pub fn CloudField.set_sun_dir(mut c: CloudField, sun_dir_in: core.Vec3f) {
+    c.baked_sun_dir = core.v3f_norm(sun_dir_in)
+    if c.has_cumulus {
+        c.sun_trans = bake_sun_transmittance(c.density.view_of(), c.baked_sun_dir, c.thick_m, c.tile_xy_m)
+    }
+}
+
 /// Build a deterministic 3D multi-scale volumetric cloudscape (64x64x32 cumulus + 8x8x4 macro-grid + 2D cirrus).
 pub fn CloudField.build(spec: AtmosphereSpec, sun_dir_in: core.Vec3f) -> CloudField {
     let sun_dir = core.v3f_norm(sun_dir_in)
@@ -311,7 +384,7 @@ pub fn CloudField.build(spec: AtmosphereSpec, sun_dir_in: core.Vec3f) -> CloudFi
     let n_vox = CLOUD_NX * CLOUD_NY * CLOUD_NZ
     let n_mac = CLOUD_MACRO_NX * CLOUD_MACRO_NY * CLOUD_MACRO_NZ
     let density: Vec<f32> = Vec.with_capacity(if has_cumulus { n_vox } else { 0 })
-    let sun_trans: Vec<f32> = Vec.with_capacity(if has_cumulus { n_vox } else { 0 })
+    let sun_trans: Vec<f32> = []
     let macro_max: Vec<f32> = Vec.with_capacity(if has_cumulus { n_mac } else { 0 })
 
     if has_cumulus {
@@ -342,6 +415,8 @@ pub fn CloudField.build(spec: AtmosphereSpec, sun_dir_in: core.Vec3f) -> CloudFi
         let thresh = core.lerp_f32(0.72, 0.16, std.f32.pow(cov, 0.78))
         let anvil_strength = core.smoothstep_f32(1100.0, 1800.0, thick) * 0.24
         let w_view = worley_grid.view_of()
+        let ring_x = ring_cos_sin(CLOUD_NX)
+        let ring_y = ring_cos_sin(CLOUD_NY)
 
         let z: u64 = 0
         while z < CLOUD_NZ {
@@ -357,17 +432,17 @@ pub fn CloudField.build(spec: AtmosphereSpec, sun_dir_in: core.Vec3f) -> CloudFi
             let y: u64 = 0
             while y < CLOUD_NY {
                 let v = (y.to_f32() + 0.5) / CLOUD_NY.to_f32()
+                let (cos_y, sin_y) = ring_y[y]
                 let x: u64 = 0
                 while x < CLOUD_NX {
                     let u = (x.to_f32() + 0.5) / CLOUD_NX.to_f32()
                     let dome = sample_grid_trilinear_periodic(w_view, WORLEY_NX, WORLEY_NY, WORLEY_NZ, u, v, h)
                     // Periodic 3D FBM erosion via seamless domain coordinates (sin/cos wrap)
-                    let ang_x = u * core.TAU_F32
-                    let ang_y = v * core.TAU_F32
+                    let (cos_x, sin_x) = ring_x[x]
                     let fbm_base = core.fbm3_f32(
-                        std.f32.cos(ang_x) * 1.4 + 2.5,
-                        std.f32.sin(ang_x) * 1.4 + std.f32.cos(ang_y) * 1.4 + 2.5,
-                        std.f32.sin(ang_y) * 1.4 + h * 3.0,
+                        cos_x * 1.4 + 2.5,
+                        sin_x * 1.4 + cos_y * 1.4 + 2.5,
+                        sin_y * 1.4 + h * 3.0,
                         2u32,
                         seed_fbm,
                     )
@@ -422,47 +497,7 @@ pub fn CloudField.build(spec: AtmosphereSpec, sun_dir_in: core.Vec3f) -> CloudFi
         }
 
         // Step 4: Pre-bake 64x64x32 solar transmittance along baked_sun_dir
-        let s_z = std.f32.max(0.06, sun_dir.z)
-        let s_dx = sun_dir.x / s_z
-        let s_dy = sun_dir.y / s_z
-        let d_view = density.view_of()
-        let inv_tile = 1.0 / tile_xy
-        let sz: u64 = 0
-        while sz < CLOUD_NZ {
-            let z_frac = sz.to_f32() / CLOUD_NZ.to_f32()
-            let z_rem = (1.0 - z_frac) * thick
-            let path_len = z_rem / s_z
-            let n_steps: u64 = 8
-            let ds = path_len / n_steps.to_f32()
-            let sy: u64 = 0
-            while sy < CLOUD_NY {
-                let v0 = (sy.to_f32() + 0.5) / CLOUD_NY.to_f32()
-                let sx: u64 = 0
-                while sx < CLOUD_NX {
-                    let u0 = (sx.to_f32() + 0.5) / CLOUD_NX.to_f32()
-                    let tau: f32 = 0.0
-                    let st: u64 = 0
-                    while st < n_steps {
-                        let frac = (st.to_f32() + 0.5) / n_steps.to_f32()
-                        let dz = z_rem * frac
-                        let u = u0 + (s_dx * dz) * inv_tile
-                        let v = v0 + (s_dy * dz) * inv_tile
-                        let w = z_frac + (1.0 - z_frac) * frac
-                        tau += sample_grid_trilinear_periodic(d_view, CLOUD_NX, CLOUD_NY, CLOUD_NZ, u, v, w) * ds
-                        if tau > 12.0 {
-                            st = n_steps
-                        } else {
-                            st += 1
-                        }
-                    }
-                    let tr = if tau >= 12.0 { 0.0 } else { std.f32.exp(-tau) }
-                    sun_trans.push(tr)
-                    sx += 1
-                }
-                sy += 1
-            }
-            sz += 1
-        }
+        sun_trans = bake_sun_transmittance(density.view_of(), sun_dir, thick, tile_xy)
     }
 
     CloudField {

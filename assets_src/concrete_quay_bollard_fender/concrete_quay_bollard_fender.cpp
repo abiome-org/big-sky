@@ -402,7 +402,7 @@ struct Yard {
     }
 
     void bake() {
-        geom_ops::populate_surface_attrs(out);
+        geom_ops::bake_surface_attrs(out);
         // Tide zones are painted above. The library's own ground damp and moss would wash them out.
         for (auto& m : out.meshes)
             for (auto& a : m.attrs) a.height_above_ground = std::max(1.f, a.height_above_ground);

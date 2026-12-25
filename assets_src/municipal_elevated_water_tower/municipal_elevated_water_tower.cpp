@@ -521,10 +521,12 @@ struct Site {
             if (!m.empty()) out.meshes.push_back(std::move(m));
         for (auto& [id, g] : placed)
             if (g.count()) out.instances.push_back(std::move(g));
+        for (auto& m : out.meshes) trim(m);
+        for (auto& p : out.prototypes)
+            for (auto& m : p.meshes) trim(m);
         geom_ops::populate_surface_attrs(out);
         auto settle = [&](Mesh& m) {
             for (auto& a : m.attrs) a.wear = saturate(a.wear + wear * (.12f + .3f * (1 - a.ao)));
-            trim(m);
         };
         for (auto& m : out.meshes) {
             settle(m);

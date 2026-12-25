@@ -69,7 +69,6 @@ _Static_assert(sizeof(BigskyGpuSierraViewParams) == 232, "BigskyGpuSierraViewPar
 
 typedef int32_t  (*fn_bs_export_gpu_t)(uint64_t, const double*, BsGpuSceneExport*);
 typedef int32_t  (*fn_bs_export_tile_t)(uint64_t, const double*, BsGpuTileExport*);
-typedef void     (*fn_bs_free_tile_export_t)(BsGpuTileExport*);
 typedef int32_t  (*fn_bs_oidn_denoise_ex_t)(
     uint32_t, uint32_t, int32_t,
     const float*, const float*, const float*,
@@ -102,7 +101,6 @@ typedef int32_t  (*fn_wave_apply_t)(
 static _Atomic int g_sgpu_state = 0; /* 0=uninit, 1=initing, 2=unavail, 3=ready */
 static fn_bs_export_gpu_t         g_sg_export_gpu = NULL;
 static fn_bs_export_tile_t        g_sg_export_tile = NULL;
-static fn_bs_free_tile_export_t   g_sg_free_tile_export = NULL;
 static fn_bs_oidn_denoise_ex_t    g_sg_oidn_denoise = NULL;
 static fn_bs_oidn_last_cuda_t     g_sg_oidn_last_cuda = NULL;
 static fn_cuda_avail_t            g_sg_cuda_avail = NULL;
@@ -177,7 +175,6 @@ static int ensure_sgpu_loaded(void) {
         if (h_cuda && h_scene) {
             g_sg_export_gpu       = (fn_bs_export_gpu_t)dlsym(h_scene, "bs_scene_export_gpu_primitives");
             g_sg_export_tile      = (fn_bs_export_tile_t)dlsym(h_scene, "bs_scene_export_gpu_tile");
-            g_sg_free_tile_export = (fn_bs_free_tile_export_t)dlsym(h_scene, "bs_scene_free_gpu_tile_export");
             if (h_embree) {
                 g_sg_oidn_denoise   = (fn_bs_oidn_denoise_ex_t)dlsym(h_embree, "bs_oidn_denoise_ex");
                 g_sg_oidn_last_cuda = (fn_bs_oidn_last_cuda_t)dlsym(h_embree, "bs_oidn_last_used_cuda");
@@ -198,7 +195,8 @@ static int ensure_sgpu_loaded(void) {
             g_sg_wave_apply     = (fn_wave_apply_t)dlsym(h_cuda, "bigsky_cuda_apply_wave_optics");
 
             if (g_sg_cuda_avail && g_sg_cuda_avail() == 1 &&
-                g_sg_export_gpu && g_sg_upload_scene && g_sg_render_ex && g_sg_free_scene) {
+                g_sg_export_gpu && g_sg_upload_scene && g_sg_export_tile && g_sg_upload_tile &&
+                g_sg_render_ex && g_sg_free_scene) {
                 ok = 1;
             }
         }
@@ -224,13 +222,11 @@ uint64_t bigsky_gpu_sierra_upload_from_scene(
     if (anchor && n_anchor >= 3ULL) {
         anc[0] = anchor[0]; anc[1] = anchor[1]; anc[2] = anchor[2];
     }
-    if (is_tile && g_sg_export_tile && g_sg_upload_tile && g_sg_free_tile_export) {
+    if (is_tile) {
         BsGpuTileExport tex;
         memset(&tex, 0, sizeof(tex));
         if (g_sg_export_tile(scene_h, anc, &tex) != 0) return 0ULL;
-        uint64_t h = g_sg_upload_tile((const BigskyGpuTileExport*)&tex);
-        g_sg_free_tile_export(&tex);
-        return h;
+        return g_sg_upload_tile((const BigskyGpuTileExport*)&tex);
     }
     BsGpuSceneExport ex;
     memset(&ex, 0, sizeof(ex));

@@ -26,10 +26,11 @@ from .contract import (
     TreeMix,
 )
 from .earthwork import FOOT
-from .erosion import CLIMATES, Drainage, Landscape, at_once, blur, cubic, edge, noise
+from .erosion import CLIMATES, Drainage, Landscape, blur, cubic, edge, noise
 from .geometry import (
     FAR,
     Point,
+    at_once,
     fractal_noise,
     lerp,
     resample,

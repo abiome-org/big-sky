@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import math
+import os
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from typing import NamedTuple
 
 import numpy as np
@@ -31,6 +33,14 @@ def resolve_density(value: float | str) -> float:
 def rng_for(seed: int, *tags) -> np.random.Generator:
     """An independent generator per tag, so one stage never shifts the draws of another."""
     return np.random.default_rng([seed & 0xFFFFFFFF, seed >> 32, *(zlib.crc32(str(t).encode()) for t in tags)])
+
+
+def at_once(job, parts) -> list:
+    """``job`` of every part, on several threads. NumPy lets go of the interpreter in the loops that take the time."""
+    parts = list(parts)
+    # The threads end with the call, as a pool left open would hang a process forked from this one.
+    with ThreadPoolExecutor(max(1, min(len(parts), os.process_cpu_count() or 1, 8))) as pool:
+        return list(pool.map(job, parts))
 
 
 def lerp(a, b, t):
@@ -95,17 +105,24 @@ def fractal_noise(rng, x, y, wavelength: float, octaves: int = 4, gain: float = 
     x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
     total, amplitude, power = np.zeros(x.shape), 1.0, 0.0
     x0, y0 = x.min(), y.min()
+    lattices = []
     for _ in range(octaves):
         shift = rng.random(2)
-        u, v = (x - x0) / wavelength + 1 + shift[0], (y - y0) / wavelength + 1 + shift[1]
-        lattice = rng.normal(size=(int(v.max()) + 4, int(u.max()) + 4))
-        layer = ndimage.map_coordinates(lattice, [v, u], order=3, mode="mirror") * 1.35
+        rows, cols = (y.max() - y0) / wavelength + 1 + shift[1], (x.max() - x0) / wavelength + 1 + shift[0]
+        lattices.append((rng.normal(size=(int(rows) + 4, int(cols) + 4)), wavelength, shift))
+        wavelength *= 0.5
+
+    def sample(octave):
+        lattice, wavelength, shift = octave
+        at = [(y - y0) / wavelength + 1 + shift[1], (x - x0) / wavelength + 1 + shift[0]]
+        return ndimage.map_coordinates(lattice, at, order=3, mode="mirror") * 1.35
+
+    for layer in at_once(sample, lattices):
         if ridged:
             layer = 1.2 - 1.6 * np.sqrt(np.tanh(layer) ** 2 + 0.03)
         total += amplitude * layer
         power += amplitude**2
         amplitude *= gain
-        wavelength *= 0.5
     return total / math.sqrt(power)
 
 

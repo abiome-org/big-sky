@@ -676,7 +676,7 @@ struct Laydown {
         for (size_t i = 0; i < reels.size(); i++) stencils(reels[i], ink, i);
         yard();
 
-        geom_ops::populate_surface_attrs(asset);
+        geom_ops::bake_surface_attrs(asset);
         for (size_t i = 0; i < reels.size(); i++) {
             const Reel &reel = reels[i];
             if (!reel.metal) continue;

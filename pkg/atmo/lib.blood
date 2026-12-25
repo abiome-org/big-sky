@@ -30,6 +30,20 @@ pub fn AtmosphereModel.from_preset(preset: AtmospherePreset, sun_dir: core.Vec3f
     AtmosphereModel.build(preset_spec(preset), sun_dir)
 }
 
+/// Move the sun. The radiative tables span every solar elevation and the cloud density does not depend
+/// on the sun, so only the clouds' baked self-shadowing is recomputed.
+pub fn AtmosphereModel.set_sun_dir(mut m: AtmosphereModel, sun_dir: core.Vec3f) {
+    m.table.set_sun_dir(sun_dir)
+    m.clouds.set_sun_dir(sun_dir)
+}
+
+/// Replace the cloudscape. `spec` may differ from the current one only in its cumulus, cirrus and cloud
+/// wind fields, which the radiative tables do not read.
+pub fn AtmosphereModel.set_clouds(mut m: AtmosphereModel, spec: AtmosphereSpec, sun_dir: core.Vec3f) {
+    m.table.spec = spec
+    m.clouds = CloudField.build(spec, sun_dir)
+}
+
 /// Evaluate coupled clear-sky + 3D volumetric cloud radiance for a sky/limb ray.
 pub fn AtmosphereModel.eval_sky(
     m: AtmosphereModel,

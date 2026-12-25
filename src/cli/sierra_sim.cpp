@@ -17,6 +17,7 @@
 #include <map>
 #include <sstream>
 #include <thread>
+#include <utility>
 
 using namespace sierra;
 using namespace sierra::physics;
@@ -706,7 +707,8 @@ struct FrameOutput {
     }
 };
 
-void simulate(CompiledTile& tile, const Value& v, const fs::path& out, std::string_view scenario,
+// Returns whether a frame was rendered, which leaves the simulated state in the tile.
+bool simulate(CompiledTile& tile, const Value& v, const fs::path& out, std::string_view scenario,
               const fs::path& source, const std::vector<fs::path>& layers, const fs::path& final_fields) {
     WorldConfig c = config(v);
     tile.scene.sky.sun_elevation_deg = v.get("sun_elevation", 31.f);
@@ -759,6 +761,7 @@ void simulate(CompiledTile& tile, const Value& v, const fs::path& out, std::stri
            << ",\"seed\":" << c.seed << ",\"air_workers\":" << w.air().worker_count()
            << ",\"air_cells\":" << w.air().cells.size() << ",\"frames\":[\n";
     std::map<std::string, Previous> previous;
+    bool rendered = false;
     for (int i = 0; i < frames; ++i) {
         auto& frame = v.items("frames").empty() ? v.object("frame") : v.items("frames")[i];
         std::string name = stem(frame.get("name", "frame_" + std::to_string(i)));
@@ -793,6 +796,7 @@ void simulate(CompiledTile& tile, const Value& v, const fs::path& out, std::stri
         }
         FrameOutput files{out, name};
         if (settings.render) {
+            rendered = true;
             // Resolve every camera against one synchronized state. A frame-local
             // sensor override must never leak into the next acquisition.
             tile.sensor = settings.profile ? sensor_spec(*settings.profile) : sensor;
@@ -841,17 +845,13 @@ void simulate(CompiledTile& tile, const Value& v, const fs::path& out, std::stri
     };
     save("scenario.json", scenario);
     save("sequence.json", sequence.view());
+    return rendered;
 }
-} // namespace
-int main(int argc, char** argv) {
-    try {
-        fs::path tile_path, asset, scenario, out, final_fields;
-        std::vector<fs::path> sculpt_layers;
-        for (int i = 1; i < argc; ++i) {
-            std::string option = argv[i];
-            if (option == "--help") {
-                std::cout
-                    << R"(sierra_sim [--tile tile.json | --asset plugin.so] [--layer FILE.json ...] [--plugin FILE.so] --scenario file.json --out directory [--export-fields DIR]
+
+constexpr auto usage =
+    R"(sierra_sim [--tile tile.json | --asset plugin.so] [--layer FILE.json ...] [--plugin FILE.so] --scenario file.json --out directory [--export-fields DIR]
+sierra_sim --tile tile.json [--layer FILE.json ...] --bounds
+sierra_sim --batch
 Use --scenario - to read JSON from stdin. With no tile or asset, a procedural terrain patch is generated.
 Coordinates are world metres, Z up. Each frame advances the preceding state in seconds.
 Scenario keys include seed, threads, region {min,max}, air_spacing, surface_spacing, wind, air_height_m,
@@ -876,96 +876,186 @@ Disable air, water and structures for fast surface sweeps.
 export_fields true writes <name>_fields, or use a directory basename. --export-fields writes the last step.
 Output includes scenario.json, sequence.json, telemetry and the requested sensor images.
 Flow accepts a boolean or a perspective basename and tracks the preceding capture of that view. Raw forward flow is interleaved float32 [dx_px,dy_px,dx_m,dy_m,dz_m,valid].
+--bounds prints the bounds of the tile's terrain and runs nothing.
+--batch reads runs from stdin until it ends: a line for each, with the options above as a JSON array of strings.
+A line on stdout with a NUL byte and the exit status, 0 or 1, follows the output of each run. Consecutive runs
+of the same tile and layers compile it once, unless the earlier one rendered a frame or failed.
 )";
-                return 0;
-            }
-            if (++i >= argc) throw std::invalid_argument("Missing value for " + option);
-            if (option == "--tile")
-                tile_path = argv[i];
-            else if (option == "--asset")
-                asset = argv[i];
-            else if (option == "--layer")
-                sculpt_layers.emplace_back(argv[i]);
-            else if (option == "--scenario")
-                scenario = argv[i];
-            else if (option == "--export-fields")
-                final_fields = argv[i];
-            else if (option == "--out")
-                out = argv[i];
-            else if (option == "--plugin") {
+
+struct Options {
+    fs::path tile, asset, scenario, out, final_fields;
+    std::vector<fs::path> layers, plugins;
+    bool bounds = false;
+};
+
+Options parse_options(const std::vector<std::string>& args) {
+    Options opts;
+    for (size_t i = 0; i < args.size(); ++i) {
+        auto& option = args[i];
+        if (option == "--bounds") {
+            opts.bounds = true;
+            continue;
+        }
+        if (++i == args.size()) throw std::invalid_argument("Missing value for " + option);
+        if (option == "--tile")
+            opts.tile = args[i];
+        else if (option == "--asset")
+            opts.asset = args[i];
+        else if (option == "--layer")
+            opts.layers.emplace_back(args[i]);
+        else if (option == "--scenario")
+            opts.scenario = args[i];
+        else if (option == "--export-fields")
+            opts.final_fields = args[i];
+        else if (option == "--out")
+            opts.out = args[i];
+        else if (option == "--plugin")
+            opts.plugins.emplace_back(args[i]);
+        else
+            throw std::invalid_argument("Unknown option " + option);
+    }
+    if ((opts.bounds ? opts.tile.empty() : opts.out.empty() || opts.scenario.empty()) ||
+        (!opts.asset.empty() && !opts.tile.empty()))
+        throw std::invalid_argument("See sierra_sim --help");
+    return opts;
+}
+
+struct LoadedTile {
+    fs::path path;
+    std::vector<fs::path> layers;
+    CompiledTile tile;
+};
+
+void apply_layers(CompiledTile& tile, const Options& opts) {
+    if (opts.layers.empty()) return;
+#ifdef SIERRA_HAS_SCULPT
+    for (const auto& path : opts.layers) {
+        auto layer = SculptLayer::load(path);
+        if (opts.asset.empty() && (!layer.meshes.empty() || !layer.tubes.empty()))
+            throw std::invalid_argument("Mesh and skeleton strokes need --asset");
+        apply_sculpt_layer(tile, layer);
+    }
+#else
+    throw std::runtime_error("--layer requires building with the sculpt track enabled");
+#endif
+}
+
+// Takes the tile from `last` if that holds the same one.
+LoadedTile load(const Options& opts, std::optional<LoadedTile>& last) {
+    auto loaded = std::exchange(last, std::nullopt);
+    if (loaded && loaded->path == opts.tile && loaded->layers == opts.layers) return std::move(*loaded);
+    loaded.reset(); // Never hold two tiles.
+    LoadedTile fresh{opts.tile, opts.layers, compile_tile(opts.tile)};
+    apply_layers(fresh.tile, opts);
+    return fresh;
+}
+
+// `last` holds the tile of the preceding run when this one may use it.
+void run(const Options& opts, std::optional<LoadedTile>& last) {
+    if (opts.bounds) {
+        last = load(opts, last);
+        auto [lo, hi] = geom_ops::compute_mesh_bounds(last->tile.scene.terrain);
+        std::cout << "Bounds [" << lo.x << ", " << lo.y << ", " << lo.z << "] to [" << hi.x << ", " << hi.y << ", "
+                  << hi.z << "]\n";
+        return;
+    }
+    std::ifstream file;
+    if (opts.scenario != "-") {
+        file.open(opts.scenario);
+        if (!file) throw std::runtime_error("Cannot open " + opts.scenario.string());
+    }
+    std::istream& input = opts.scenario == "-" ? std::cin : file;
+    std::string raw(std::istreambuf_iterator<char>(input), {});
+    auto v = json::Parser(raw).parse();
+    validate_scenario(v);
+    if (v.get("schema_version", 1) != 1) throw std::invalid_argument("Unsupported scenario schema");
+    if (!opts.tile.empty()) {
+        auto loaded = load(opts, last);
+        auto& tile = loaded.tile;
+        const auto sky = tile.scene.sky;
+        const auto preset = tile.atmosphere_preset;
+        if (!simulate(tile, v, opts.out, raw, opts.tile, opts.layers, opts.final_fields)) {
+            tile.scene.sky = sky;
+            tile.atmosphere_preset = preset;
+            last = std::move(loaded);
+        }
+        return;
+    }
+    LoadedAssetPlugin plugin;
+    CompiledTile tile;
+    auto seed = Seed::from_u64(v.get("seed", uint64_t(42)));
+    AssetGeometry base;
+    if (!opts.asset.empty()) {
+        std::string error;
+        plugin = LoadedAssetPlugin::load(opts.asset.string(), &error);
+        if (!plugin.valid()) throw std::runtime_error(error);
+        if (!plugin.generate(seed, {}, {}, base)) throw std::runtime_error("Asset generation failed");
+#ifdef SIERRA_HAS_SCULPT
+        for (const auto& layer_path : opts.layers)
+            apply_sculpt_layer(base, SculptLayer::load(layer_path));
+#endif
+    }
+    GroundObstacle obstacle{&base, {}};
+    auto terrain = geom_ops::build_terrain_patch(base.terrain_hint, base.cutouts, base.bounds,
+                                                 seed.child("terrain"), &tile.scene.materials, {&obstacle, 1});
+    tile.scene.terrain = std::move(terrain.terrain_mesh);
+    auto bounds = geom_ops::compute_mesh_bounds(tile.scene.terrain);
+    tile.min_xy = {bounds.min.x, bounds.min.y};
+    tile.max_xy = {bounds.max.x, bounds.max.y};
+    tile.sensor.seed = tile.seed = v.get("seed", uint64_t(42));
+    tile.scene.terrain_curves = std::move(terrain.ground_curves);
+    tile.scene.terrain_prototypes = std::move(terrain.scatter_prototypes);
+    tile.scene.terrain_instances = std::move(terrain.scatter_instances);
+    if (!opts.asset.empty()) {
+        auto& object = tile.prototypes.emplace_back(std::make_unique<AssetGeometry>(std::move(base)));
+        tile.scene.assets.push_back({object.get(), {}, {.instance_id = 1}});
+        auto& record = tile.instances.emplace_back();
+        record.instance_id = 1;
+        record.kind = object->category;
+    }
+    apply_layers(tile, opts);
+    simulate(tile, v, opts.out, raw, opts.asset, opts.layers, opts.final_fields);
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    const std::vector<std::string> args(argv + 1, argv + argc);
+    if (std::find(args.begin(), args.end(), "--help") != args.end()) {
+        std::cout << usage;
+        return 0;
+    }
+    auto status = [](auto&& task) {
+        try {
+            task();
+            return 0;
+        } catch (const std::exception& e) {
+            std::cerr << "sierra_sim: " << e.what() << '\n';
+            return 1;
+        }
+    };
+    std::optional<LoadedTile> tile;
+    if (args != std::vector<std::string>{"--batch"})
+        return status([&] {
+            auto opts = parse_options(args);
+            for (auto& path : opts.plugins) {
                 std::string err;
-                if (!load_plugin(argv[i], &err))
-                    throw std::runtime_error("Cannot load plugin " + std::string(argv[i]) + ": " + err);
-            } else
-                throw std::invalid_argument("Unknown option " + option);
-        }
-        if (out.empty() || scenario.empty() || (!asset.empty() && !tile_path.empty()))
-            throw std::invalid_argument("See sierra_sim --help");
-        std::ifstream file;
-        if (scenario != "-") {
-            file.open(scenario);
-            if (!file) throw std::runtime_error("Cannot open " + scenario.string());
-        }
-        std::istream& input = scenario == "-" ? std::cin : file;
-        std::string raw(std::istreambuf_iterator<char>(input), {});
-        auto v = json::Parser(raw).parse();
-        validate_scenario(v);
-        if (v.get("schema_version", 1) != 1) throw std::invalid_argument("Unsupported scenario schema");
-        LoadedAssetPlugin plugin;
-        CompiledTile tile;
-        if (!tile_path.empty()) {
-            tile = compile_tile(tile_path);
-            if (!sculpt_layers.empty()) {
-#ifdef SIERRA_HAS_SCULPT
-                for (const auto& layer_path : sculpt_layers)
-                    apply_sculpt_layer(tile, SculptLayer::load(layer_path));
-#else
-                throw std::runtime_error("--layer requires building with the sculpt track enabled");
-#endif
+                if (!load_plugin(path, &err))
+                    throw std::runtime_error("Cannot load plugin " + path.string() + ": " + err);
             }
-        } else {
-            auto seed = Seed::from_u64(v.get("seed", uint64_t(42)));
-            AssetGeometry base;
-            if (!asset.empty()) {
-                std::string error;
-                plugin = LoadedAssetPlugin::load(asset.string(), &error);
-                if (!plugin.valid()) throw std::runtime_error(error);
-                if (!plugin.generate(seed, {}, {}, base)) throw std::runtime_error("Asset generation failed");
-#ifdef SIERRA_HAS_SCULPT
-                for (const auto& layer_path : sculpt_layers)
-                    apply_sculpt_layer(base, SculptLayer::load(layer_path));
-#endif
-            }
-            GroundObstacle obstacle{&base, {}};
-            auto terrain = geom_ops::build_terrain_patch(base.terrain_hint, base.cutouts, base.bounds,
-                                                         seed.child("terrain"), &tile.scene.materials, {&obstacle, 1});
-            tile.scene.terrain = std::move(terrain.terrain_mesh);
-            auto bounds = geom_ops::compute_mesh_bounds(tile.scene.terrain);
-            tile.min_xy = {bounds.min.x, bounds.min.y};
-            tile.max_xy = {bounds.max.x, bounds.max.y};
-            tile.sensor.seed = tile.seed = v.get("seed", uint64_t(42));
-            tile.scene.terrain_curves = std::move(terrain.ground_curves);
-            tile.scene.terrain_prototypes = std::move(terrain.scatter_prototypes);
-            tile.scene.terrain_instances = std::move(terrain.scatter_instances);
-            if (!asset.empty()) {
-                auto& object = tile.prototypes.emplace_back(std::make_unique<AssetGeometry>(std::move(base)));
-                tile.scene.assets.push_back({object.get(), {}, {.instance_id = 1}});
-                auto& record = tile.instances.emplace_back();
-                record.instance_id = 1;
-                record.kind = object->category;
-            }
-            if (!sculpt_layers.empty()) {
-#ifdef SIERRA_HAS_SCULPT
-                for (const auto& layer_path : sculpt_layers)
-                    apply_sculpt_layer(tile, SculptLayer::load(layer_path));
-#else
-                throw std::runtime_error("--layer requires building with the sculpt track enabled");
-#endif
-            }
-        }
-        simulate(tile, v, out, raw, tile_path.empty() ? asset : tile_path, sculpt_layers, final_fields);
-    } catch (const std::exception& e) {
-        std::cerr << "sierra_sim: " << e.what() << '\n';
-        return 1;
+            run(opts, tile);
+        });
+    for (std::string line; std::getline(std::cin, line);) {
+        const int result = status([&] {
+            const auto request = json::Parser(line).parse();
+            std::vector<std::string> options;
+            for (auto& option : request.as<Value::Array>()) options.push_back(option.as<std::string>());
+            auto opts = parse_options(options);
+            // Loaded plugins would stay for the runs that follow.
+            if (!opts.plugins.empty() || opts.scenario == "-")
+                throw std::invalid_argument("--batch runs take a scenario file and no --plugin");
+            run(opts, tile);
+        });
+        // Captures leave cout with more digits.
+        std::cout << '\0' << result << std::setprecision(6) << std::endl;
     }
 }

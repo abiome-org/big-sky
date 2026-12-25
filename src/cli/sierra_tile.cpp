@@ -12,20 +12,30 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <span>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
 
 namespace {
 using namespace sierra;
 namespace fs = std::filesystem;
-struct Options {
-    fs::path tile, out, lens, event_config, event_export;
+// Decides what compile_tile and the sculpt layers make.
+struct Source {
+    fs::path tile;
+    std::optional<DetailPass> pass;
     std::vector<fs::path> sculpt_layers;
+    bool operator==(const Source&) const = default;
+};
+
+struct Options {
+    Source source;
+    cli::PluginOptions plugins;
+    fs::path out, lens, event_config, event_export;
     std::string event_kind;
     std::optional<float> event_time;
     std::vector<std::string> views;
     bool explicit_views = false;
-    std::optional<DetailPass> pass;
     std::optional<float> elevation, azimuth, exposure;
     std::optional<Vec3d> position, target;
     std::string preset;
@@ -37,6 +47,8 @@ struct Options {
     std::optional<ColorProfile> color_profile;
     std::optional<uint64_t> seed;
     bool dataset = false, denoise = true, gpu_denoise = false, thermal = false;
+
+    bool has_event() const { return !event_config.empty() || !event_kind.empty(); }
 };
 
 CameraSpec camera_for(const CompiledTile& t, const Options& opts, std::string_view view) {
@@ -134,7 +146,7 @@ CameraSpec camera_for(const CompiledTile& t, const Options& opts, std::string_vi
     return c;
 }
 
-void capture(const CompiledTile& t, const Options& opts, const std::string& view) {
+void capture(const CompiledTile& t, const Options& opts, const std::string& view, SceneCache& cache) {
     auto camera = camera_for(t, opts, view);
     bool orbital = view == "orbital";
     RenderOptions ro;
@@ -146,7 +158,7 @@ void capture(const CompiledTile& t, const Options& opts, const std::string& view
     ro.render_thermal = opts.thermal;
     ro.seed = t.seed;
     ro.measure_visibility = opts.dataset;
-    auto image = render_scene(t.scene, camera, ro);
+    auto image = render_scene(t.scene, camera, ro, &cache);
     auto rgb = opts.out / (view + "_rgb.png");
     const auto& sensor = t.sensor;
     if (orbital) {
@@ -227,16 +239,34 @@ void export_event_fields(const fs::path& dir, const CompiledTile& tile) {
          << R"(,"bounds_xy":{"x_min":)" << f.min_xy.x << R"(,"y_min":)" << f.min_xy.y
          << R"(,"x_max":)" << f.max_xy.x << R"(,"y_max":)" << f.max_xy.y << "}}\n";
 }
-} // namespace
+constexpr auto usage =
+    "sierra_tile --tile FILE --out DIR [--views orbital,oblique,street] [--dataset] [--no-denoise]\n"
+    "  [--pass massing|materials|detail|micro] [--gsd METRES] [--altitude METRES_ASL]\n"
+    "  [--sensor-profile naip|satellite|drone] (overrides tile sensor.profile)\n"
+    "  [--atcor FRACTION|MIN..MAX] (atmospheric haze and tint removed from orbital displays)\n"
+    "  [--color-profile natural|maxar|maxar-pan] (look of orbital displays)\n"
+    "  [--seed N] (overrides tile seed for sensor noise and atcor range draws)\n"
+    "  [--lens-profile FILE.json] [--exposure EV] (oblique and street views)\n"
+    "  [--cam-pos X,Y,Z --cam-look X,Y,Z] (street pose, local XY and elevation ASL)\n"
+    "  [--width W --height H --spp N] [--sun-elev DEG --sun-azim DEG]\n"
+    "  [--atmo-preset alpine|rural|inversion|smoke|cloudy|fog|marine|legacy|...]\n"
+    "  (orbital views leave the tile's own clouds out unless it sets clouds_in_orbital)\n"
+    "  [--sculpt FILE.sierra_sculpt.json] (may be repeated)\n"
+    "  [--event wildfire|flood|storm] [--event-config FILE.json] [--event-time SEC]\n"
+    "  [--event-export DIR] [--thermal]\n"
+    "  [--gpu-denoise] (on an NVIDIA GPU, faster but not bit-identical to the CPU)\n"
+    "Default view is orbital (north-up) at 0.30 m with the NAIP profile.\n"
+    "Explicit dimensions without GSD fit the tile.\n"
+    "--next starts another render with options of its own. Renders of the same tile compile it once.\n"
+    "The first view's dataset goes in DIR and additional labels in DIR/<view>/.\n";
 
-int main(int argc, char** argv) try {
+Options parse_options(std::span<char*> args) {
     Options opts;
-    cli::PluginOptions plugins;
-    for (int i = 1; i < argc; ++i) {
-        std::string_view arg = argv[i];
+    for (size_t i = 0; i < args.size(); ++i) {
+        std::string_view arg = args[i];
         auto value = [&]() -> std::string_view {
-            if (++i == argc) throw std::invalid_argument("Missing value for " + std::string(arg));
-            return argv[i];
+            if (++i == args.size()) throw std::invalid_argument("Missing value for " + std::string(arg));
+            return args[i];
         };
         auto number = [&]<class T>(T& n, bool positive = true) {
             auto s = value();
@@ -244,28 +274,8 @@ int main(int argc, char** argv) try {
             if (ec != std::errc{} || end != s.data() + s.size() || !std::isfinite(n) || (positive && n <= 0))
                 throw std::invalid_argument("Invalid value for " + std::string(arg));
         };
-        if (arg == "--help") {
-            std::cout << "sierra_tile --tile FILE --out DIR [--views orbital,oblique,street] [--dataset] [--no-denoise]\n"
-                         "  [--pass massing|materials|detail|micro] [--gsd METRES] [--altitude METRES_ASL]\n"
-                         "  [--sensor-profile naip|satellite|drone] (overrides tile sensor.profile)\n"
-                         "  [--atcor FRACTION|MIN..MAX] (atmospheric haze and tint removed from orbital displays)\n"
-                         "  [--color-profile natural|maxar|maxar-pan] (look of orbital displays)\n"
-                         "  [--seed N] (overrides tile seed for sensor noise and atcor range draws)\n"
-                         "  [--lens-profile FILE.json] [--exposure EV] (oblique and street views)\n"
-                         "  [--cam-pos X,Y,Z --cam-look X,Y,Z] (street pose, local XY and elevation ASL)\n"
-                         "  [--width W --height H --spp N] [--sun-elev DEG --sun-azim DEG]\n"
-                         "  [--atmo-preset alpine|rural|inversion|smoke|cloudy|fog|marine|legacy|...]\n"
-                         "  (orbital views leave the tile's own clouds out unless it sets clouds_in_orbital)\n"
-                         "  [--sculpt FILE.sierra_sculpt.json] (may be repeated)\n"
-                         "  [--event wildfire|flood|storm] [--event-config FILE.json] [--event-time SEC]\n"
-                         "  [--event-export DIR] [--thermal]\n"
-                         "  [--gpu-denoise] (on an NVIDIA GPU, faster but not bit-identical to the CPU)\n"
-                         "Default view is orbital (north-up) at 0.30 m with the NAIP profile.\n"
-                         "Explicit dimensions without GSD fit the tile.\n"
-                         "The first view's dataset goes in DIR and additional labels in DIR/<view>/.\n" << cli::plugin_usage;
-            return 0;
-        } else if (arg == "--tile")
-            opts.tile = value();
+        if (arg == "--tile")
+            opts.source.tile = value();
         else if (arg == "--lens-profile")
             opts.lens = value();
         else if (arg == "--exposure")
@@ -301,7 +311,7 @@ int main(int argc, char** argv) try {
         else if (arg == "--atmo-preset")
             opts.preset = value();
         else if (arg == "--sculpt")
-            opts.sculpt_layers.emplace_back(value());
+            opts.source.sculpt_layers.emplace_back(value());
         else if (arg == "--event")
             opts.event_kind = value();
         else if (arg == "--event-config")
@@ -321,13 +331,13 @@ int main(int argc, char** argv) try {
         else if (arg == "--pass") {
             auto pass = value();
             if (pass == "massing")
-                opts.pass = DetailPass::Massing;
+                opts.source.pass = DetailPass::Massing;
             else if (pass == "materials")
-                opts.pass = DetailPass::Materials;
+                opts.source.pass = DetailPass::Materials;
             else if (pass == "detail")
-                opts.pass = DetailPass::ArchitecturalDetail;
+                opts.source.pass = DetailPass::ArchitecturalDetail;
             else if (pass == "micro")
-                opts.pass = DetailPass::MicroDetail;
+                opts.source.pass = DetailPass::MicroDetail;
             else
                 throw std::invalid_argument("Unknown pass " + std::string(pass));
         } else if (arg == "--views") {
@@ -342,10 +352,10 @@ int main(int argc, char** argv) try {
                 if (comma == names.npos) break;
                 names.remove_prefix(comma + 1);
             }
-        } else if (!plugins.parse(arg,value))
+        } else if (!opts.plugins.parse(arg,value))
             throw std::invalid_argument("Unknown flag " + std::string(arg));
     }
-    if (opts.tile.empty() || (opts.out.empty() && opts.event_export.empty()))
+    if (opts.source.tile.empty() || (opts.out.empty() && opts.event_export.empty()))
         throw std::invalid_argument("Specify --tile FILE and --out DIR (or --event-export DIR)");
     if (opts.views.empty() && opts.event_export.empty()) opts.views.push_back("orbital");
     if ((!opts.lens.empty() || opts.exposure) && !opts.views.empty() &&
@@ -354,16 +364,23 @@ int main(int argc, char** argv) try {
     if ((opts.position || opts.target) && (!opts.position || !opts.target ||
         std::find(opts.views.begin(), opts.views.end(), "street") == opts.views.end()))
         throw std::invalid_argument("Use --cam-pos and --cam-look together with a street view");
-    KnowledgeLibrary knowledge;
-    auto tile = compile_tile(opts.tile, knowledge, opts.pass);
-    if (!opts.sculpt_layers.empty()) {
+    return opts;
+}
+
+CompiledTile load(const Source& source, const KnowledgeLibrary& knowledge) {
+    auto tile = compile_tile(source.tile, knowledge, source.pass);
+    if (!source.sculpt_layers.empty()) {
 #ifdef SIERRA_HAS_SCULPT
-        for (const auto& layer_path : opts.sculpt_layers)
+        for (const auto& layer_path : source.sculpt_layers)
             apply_sculpt_layer(tile, SculptLayer::load(layer_path));
 #else
         throw std::runtime_error("--sculpt requires building with the sculpt track enabled");
 #endif
     }
+    return tile;
+}
+
+void render_views(CompiledTile& tile, Options opts, const KnowledgeLibrary& knowledge, SceneCache& cache) {
     if (opts.seed) {
         tile.seed = *opts.seed;
         tile.sensor.seed = *opts.seed;
@@ -377,11 +394,13 @@ int main(int argc, char** argv) try {
     if (opts.color_profile) tile.sensor.color_profile = *opts.color_profile;
     if (!opts.altitude) opts.altitude = tile.sensor_altitude_m;
     if (!opts.preset.empty()) tile.set_atmosphere(opts.preset);
-    plugins.apply(tile.scene.sky.atmosphere);
+    opts.plugins.apply(tile.scene.sky.atmosphere);
     if (opts.elevation) tile.scene.sky.sun_elevation_deg = *opts.elevation;
     if (opts.azimuth) tile.scene.sky.sun_azimuth_deg = *opts.azimuth;
-    if (!opts.event_config.empty() || !opts.event_kind.empty())
+    if (opts.has_event()) {
         run_plugin_event(tile, knowledge, opts.event_kind, opts.event_config, opts.event_time);
+        cache.clear();
+    }
     if (!opts.event_export.empty()) export_event_fields(opts.event_export, tile);
     if (!opts.views.empty()) {
         fs::create_directories(opts.out);
@@ -389,7 +408,7 @@ int main(int argc, char** argv) try {
         const AtmosphereSpec weather = air;
         AtmosphereSpec clear = weather;
         clear.cumulus_coverage = clear.cirrus_od = 0;
-        const bool overflown_clouds = tile.clouds_in_orbital || plugins.clouds || !opts.preset.empty();
+        const bool overflown_clouds = tile.clouds_in_orbital || opts.plugins.clouds || !opts.preset.empty();
         for (auto& view : opts.views) {
             air = view == "orbital" && !overflown_clouds ? clear : weather;
             if (air.has_clouds()) {
@@ -399,9 +418,37 @@ int main(int argc, char** argv) try {
             }
             bool calibrated = view != "orbital" && !opts.lens.empty();
             if (calibrated) tile.inputs.push_back(fs::absolute(opts.lens));
-            capture(tile, opts, view);
+            capture(tile, opts, view, cache);
             if (calibrated) tile.inputs.pop_back();
         }
+    }
+}
+} // namespace
+
+int main(int argc, char** argv) try {
+    std::span args(argv + 1, argv + argc);
+    if (std::ranges::find(args, std::string_view("--help")) != args.end()) {
+        std::cout << usage << cli::plugin_usage;
+        return 0;
+    }
+    std::vector<Options> renders;
+    for (auto begin = args.begin();; ++begin) {
+        auto end = std::find(begin, args.end(), std::string_view("--next"));
+        renders.push_back(parse_options({begin, end}));
+        if ((begin = end) == args.end()) break;
+    }
+    KnowledgeLibrary knowledge;
+    for (auto next = renders.begin(); next != renders.end();) {
+        const auto& source = next->source;
+        auto tile = load(source, knowledge);
+        const std::tuple original{tile.seed, tile.sensor, tile.sensor_altitude_m, tile.atmosphere_preset, tile.scene.sky};
+        SceneCache cache;
+        bool reusable = true;
+        do {
+            std::tie(tile.seed, tile.sensor, tile.sensor_altitude_m, tile.atmosphere_preset, tile.scene.sky) = original;
+            render_views(tile, *next, knowledge, cache);
+            reusable = !next->has_event(); // An event changes the ground and what stands on it.
+        } while (++next != renders.end() && reusable && next->source == source);
     }
 } catch (const std::exception& error) {
     std::cerr << "sierra_tile: " << error.what() << '\n';

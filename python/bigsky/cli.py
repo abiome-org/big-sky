@@ -628,7 +628,7 @@ def main(argv=None):
         _fail(str(error), as_json, 2, error.parser)
     try:
         run(args, plugin_handlers)
-    except (OSError, ValueError, TypeError, NativeError, subprocess.CalledProcessError) as error:
+    except (ImportError, OSError, ValueError, TypeError, NativeError, subprocess.CalledProcessError) as error:
         _fail(str(error), as_json, 1)
 
 

@@ -202,7 +202,8 @@ class Dresser:
         near = [p for p in site.placements if not p.over and math.hypot(p.box.x - g.x, p.box.y - g.y) < reach + max(p.box.hx, p.box.hy)]
         walls = {p.box: _walls(p) for p in near if p.asset.supports_structgen}
         self.solids = [walls.get(b, b) for b, _ in site.solids.boxes if math.hypot(b.x - g.x, b.y - g.y) < reach + math.hypot(b.hx, b.hy)]
-        self.tall = [walls.get(p.box, p.box) for p in near if p.asset.height > 1.8 and p.asset.category != "tree"]
+        tall = [walls.get(p.box, p.box) for p in near if p.asset.height > 1.8 and p.asset.category != "tree"]
+        self.tall = Box(*np.reshape(tall, (-1, 6)).T[..., None])  # as columns, to measure from all of them at once
         self.crowns = [(p.x, p.y, p.asset.crown_radius * p.scale) for p in near if p.asset.category == "tree"]
         self.home = _walls(zone.building) if zone.building else None
         self.door: Point | None = None
@@ -238,7 +239,7 @@ class Dresser:
         """Whether something tall stands within reach in a direction."""
         steps = np.arange(0.4, reach, 0.6)
         xs, ys = x + steps * way[0], y + steps * way[1]
-        return any((beyond(box, xs, ys) < 0.05).any() for box in self.tall)
+        return bool((beyond(self.tall, xs, ys) < 0.05).any())
 
     def shade(self, x: float, y: float) -> float:
         under = any(math.hypot(x - cx, y - cy) < 0.9 * r for cx, cy, r in self.crowns)

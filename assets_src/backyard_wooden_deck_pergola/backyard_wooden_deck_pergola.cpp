@@ -971,6 +971,7 @@ struct Deck {
         hard.name = "Hardware, furniture and masonry";
         out.meshes.push_back(std::move(timber));
         out.meshes.push_back(std::move(hard));
+        for (auto& m : out.meshes) trim(m);
         geom_ops::populate_surface_attrs(out);
         for (auto& m : out.meshes) {
             for (auto& a : m.attrs) {
@@ -978,7 +979,6 @@ struct Deck {
                 a.drip_factor *= .5f;
                 a.moisture = .4f * env.moisture * smoothstep(.35f, 0, a.height_above_ground);
             }
-            trim(m);
         }
         double boards = 4. * hx * hy * .025, frame = 4. * hx * hy * .038 * .184 / .4 + 8. * hx * .038 * .235;
         double canopy = 11 * 3.3 * .038 * .184 + 15 * 2. * hx * .038 * .038 + 8. * hx * .038 * .235 + 4 * 2.4 * .14 * .14;

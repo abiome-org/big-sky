@@ -79,6 +79,31 @@ MaterialId material(AssetGeometry& a, std::string name, PbrMaterialTextures maps
         m.textures = std::make_shared<PbrMaterialTextures>(std::move(maps));
     return a.custom_materials.register_material(std::move(m));
 }
+// Drops the vertices that no triangle uses and keeps the order of the others.
+void drop_unused_vertices(Mesh& m) {
+    constexpr uint32_t unused = UINT32_MAX;
+    std::vector<uint32_t> id(m.positions.size(), unused);
+    for (auto i : m.indices)
+        id[i] = 0;
+    uint32_t kept = 0;
+    for (auto& i : id)
+        if (i != unused) i = kept++;
+    if (kept == id.size()) return;
+    auto compact = [&](auto& values) {
+        if (values.empty()) return;
+        for (size_t i = 0; i < id.size(); ++i)
+            if (id[i] != unused) values[id[i]] = values[i];
+        values.resize(kept);
+        values.shrink_to_fit();
+    };
+    compact(m.positions);
+    compact(m.normals);
+    compact(m.tangents);
+    compact(m.uvs);
+    compact(m.vertex_albedo);
+    for (auto& i : m.indices)
+        i = id[i];
+}
 void add_mesh(AssetGeometry& a, Mesh m, const Mat4& xf) {
     if (m.empty()) return;
     require(m.indices.size() % 3 == 0, "Incomplete triangle");
@@ -87,6 +112,7 @@ void add_mesh(AssetGeometry& a, Mesh m, const Mat4& xf) {
     transform(m, xf);
     if (m.normals.size() != m.positions.size()) geom_ops::compute_normals(m);
     if (m.tangents.size() != m.positions.size()) geom_ops::compute_tangents(m);
+    drop_unused_vertices(m); // glTF primitives often share the vertices of their mesh, one primitive per material
     if (!m.default_part) {
         require(a.parts.size() <= UINT16_MAX, "Too many mesh parts");
         m.default_part = a.register_part(m.name, "mesh.surface");
