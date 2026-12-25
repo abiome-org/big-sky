@@ -712,7 +712,7 @@ struct Arroyo {
         landform();
         AttrBakeOptions bake;
         bake.ao_radius = 1.3f;
-        geom_ops::populate_surface_attrs(out, bake);
+        geom_ops::bake_surface_attrs(out, bake);
         paint();
         cobble_bars();
         mud_curls();

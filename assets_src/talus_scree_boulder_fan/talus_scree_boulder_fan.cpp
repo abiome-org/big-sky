@@ -577,7 +577,7 @@ struct Site {
         AttrBakeOptions bake;
         bake.ao_samples = 24;
         bake.ao_radius = .6f;
-        geom_ops::populate_surface_attrs(out, bake);
+        geom_ops::bake_surface_attrs(out, bake);
         for (size_t i = clasts; i < out.prototypes.size(); ++i) {
             auto& m = out.prototypes[i].meshes[0];
             Vec3 o = Rng(seed.child("clast", i).child("tone")).unit_sphere() * 23;

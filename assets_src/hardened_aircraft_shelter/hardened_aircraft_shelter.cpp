@@ -379,7 +379,7 @@ struct Studio {
         std::erase_if(out.instances, [](const InstanceGroup &g) { return g.transforms.empty(); });
         AttrBakeOptions bake;
         bake.ao_radius = ao_radius;
-        geom_ops::populate_surface_attrs(out, bake);
+        geom_ops::bake_surface_attrs(out, bake);
         auto trim = [](std::vector<Mesh> &meshes) {
             for (auto &m : meshes) {
                 m.positions.shrink_to_fit();

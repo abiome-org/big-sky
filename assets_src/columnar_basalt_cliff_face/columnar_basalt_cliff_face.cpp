@@ -830,7 +830,7 @@ struct Site {
         AttrBakeOptions bake;
         bake.ao_samples = 24;
         bake.ao_radius = .7f;
-        geom_ops::populate_surface_attrs(out, bake);
+        geom_ops::bake_surface_attrs(out, bake);
         // Sheltered fines are dry dust. Leave wetting to the rain state.
         for (auto& a : out.meshes[1].attrs) {
             a.height_above_ground = 2;

@@ -31,6 +31,8 @@ Generic layered noise on a clean mesh screams CG. Big Sky computes per-vertex ge
 - **Curvature and exposure:** Worn/chipped lighter edges on exposed concrete, granite, and brick corners; dark accumulated grime, lichen, or mortar shadow in recessed crevices (`ao`); sun-bleaching on upper sky-facing timber and needles.
 - **Per-element variation:** Slight individual tint, roughness, tilt, and depth jitter across bricks, planks, rocks, and needle clusters so no two adjacent elements look stamped from the same mold.
 
+A plugin fills these attributes with `geom_ops::populate_surface_attrs(out)` once its meshes, curves, and instances are final. Exports leave that bake out, so a plugin that goes on to change geometry or vertex colours, whether or not from the baked values, calls `geom_ops::bake_surface_attrs(out)` instead. Generation fails with an error where the first is called and the second is needed.
+
 ## Ground contact makes or breaks geospatial realism
 
 A razor-sharp crease where a wall, trunk, or rock passes through a flat ground plane is the fastest visual tell in synthetic data. Give every asset an intentional transition into terrain:

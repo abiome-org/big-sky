@@ -952,6 +952,7 @@ struct Campsite {
         out.meshes.push_back(std::move(figured));
         out.meshes.push_back(std::move(hard));
         out.meshes.push_back(std::move(cloth));
+        for (auto& m : out.meshes) trim(m);
         geom_ops::populate_surface_attrs(out);
         for (auto& m : out.meshes) {
             for (auto& a : m.attrs) {
@@ -959,7 +960,6 @@ struct Campsite {
                 a.drip_factor *= .3f;
                 a.moisture = 0;
             }
-            trim(m);
         }
         out.estimated_mass_kg = 640;
         auto& h = out.terrain_hint;

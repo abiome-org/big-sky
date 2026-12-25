@@ -1094,7 +1094,7 @@ struct Machine {
         for (size_t i = 0; i < asset.meshes.size(); i++) {
             if (detail[i] > 0) refine(asset.meshes[i], detail[i]);
         }
-        geom_ops::populate_surface_attrs(asset, {.ao_samples = 40, .ao_radius = .9f});
+        geom_ops::bake_surface_attrs(asset, {.ao_samples = 40, .ao_radius = .9f});
         Vec3 offset = Rng(seed.child("weather")).unit_sphere() * 19;
         for (size_t i = 0; i < asset.meshes.size(); i++)
             if (asset.meshes[i].face_parts.empty() || asset.meshes[i].face_parts[0] != ground) weather(asset.meshes[i], false, offset);

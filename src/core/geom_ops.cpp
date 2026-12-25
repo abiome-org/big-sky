@@ -1,4 +1,5 @@
 #include "sierra/geom_ops.hpp"
+#include "bake_watch.hpp"
 #include "sierra/ground_gen.hpp"
 
 #include <embree4/rtcore.h>
@@ -12,6 +13,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace sierra::geom_ops {
 namespace {
@@ -1059,7 +1061,7 @@ void bake_rays(std::vector<Mesh>& meshes, RTCScene scene, const AttrBakeOptions&
 }
 } // namespace
 
-void populate_surface_attrs(AssetGeometry& asset, const AttrBakeOptions& opts) {
+void bake_surface_attrs(AssetGeometry& asset, const AttrBakeOptions& opts) {
     auto prepare = [&](auto& meshes) {
         for (auto& m : meshes) {
             ensure_attrs(m);
@@ -1119,6 +1121,83 @@ void populate_surface_attrs(AssetGeometry& asset, const AttrBakeOptions& opts) {
         if (!p.sub_instances.empty()) bake(p.meshes, p.curves, p.sub_instances);
     bake(asset.meshes, asset.curves, asset.instances);
     if (rtcGetDeviceError(device) != RTC_ERROR_NONE) throw std::runtime_error("Embree surface bake failed");
+}
+
+namespace {
+thread_local bool only_geometry = false;
+thread_local BakeWatch* watch = nullptr;
+
+// Made-up values over the whole range, both ends included. A generator that reads them after all then most likely changes
+// its geometry, and LoadedAssetPlugin::generate notices.
+void make_up_attrs(std::vector<Mesh>& meshes, const AttrBakeOptions& opts) {
+    uint32_t n = 0;
+    auto value = [&] { return saturate(1.2f * hash_float(n++) - .1f); };
+    for (auto& m : meshes)
+        for (auto& a : m.attrs) {
+            if (opts.compute_curvature) a.curvature = 2 * value() - 1;
+            if (opts.compute_ao) a.ao = value();
+            if (opts.compute_sky_exposure) {
+                a.sky_exposure = value();
+                a.drip_factor = value();
+            }
+        }
+}
+} // namespace
+
+GeometryOnlyScope::GeometryOnlyScope(bool active) : outer_(std::exchange(only_geometry, active)) {}
+GeometryOnlyScope::~GeometryOnlyScope() { only_geometry = outer_; }
+
+BakeWatch::BakeWatch() : outer(std::exchange(watch, this)) {}
+BakeWatch::~BakeWatch() { watch = outer; }
+
+uint64_t geometry_hash(const AssetGeometry& asset) {
+    uint64_t hash = 0;
+    auto add = [&](const auto&... arrays) {
+        auto one = [&](const auto& v) {
+            std::string_view bytes(reinterpret_cast<const char*>(v.data()), v.size() * sizeof(v[0]));
+            hash = splitmix64(hash ^ std::hash<std::string_view>{}(bytes));
+        };
+        (one(arrays), ...);
+    };
+    auto values = [&](auto... x) { add(std::array{float(x)...}); };
+    auto surfaces = [&](const auto& meshes, const auto& curves, const auto& groups) {
+        for (auto& m : meshes) {
+            if (m.empty()) continue;
+            add(m.positions, m.normals, m.tangents, m.uvs, m.indices, m.face_materials, m.face_parts, m.vertex_albedo);
+            values(m.default_material, m.default_part, m.double_sided, m.albedo_blend);
+        }
+        for (auto& c : curves) {
+            if (c.empty()) continue;
+            add(c.vertices, c.indices, c.vertex_tints, c.vertex_v);
+            values(int(c.type), c.material, c.part);
+        }
+        for (auto& g : groups) {
+            if (!g.count()) continue;
+            values(g.prototype_index);
+            add(g.transforms);
+            for (auto& s : g.states)
+                values(s.instance_id, s.part_override, s.material_override, s.tint_scale.x, s.tint_scale.y, s.tint_scale.z,
+                       s.nir_scale, s.weathering, s.moisture, s.scorch, s.snow, s.char_temp_k);
+        }
+    };
+    surfaces(asset.meshes, asset.curves, asset.instances);
+    for (size_t i = 0; i < asset.prototypes.size(); ++i) {
+        auto& p = asset.prototypes[i];
+        values(i);
+        surfaces(p.meshes, p.curves, p.sub_instances);
+    }
+    return hash;
+}
+
+void populate_surface_attrs(AssetGeometry& asset, const AttrBakeOptions& opts) {
+    AttrBakeOptions wanted = opts;
+    if (only_geometry) wanted.compute_curvature = wanted.compute_ao = wanted.compute_sky_exposure = false;
+    bake_surface_attrs(asset, wanted);
+    if (!watch) return;
+    if (!watch->geometry) watch->geometry = geometry_hash(asset);
+    if (!only_geometry) return;
+    make_up_attrs(asset.meshes, opts);
+    for (auto& p : asset.prototypes) make_up_attrs(p.meshes, opts);
 }
 
 namespace {

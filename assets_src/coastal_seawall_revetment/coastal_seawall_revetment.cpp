@@ -772,7 +772,7 @@ struct Seawall : Yard {
 
     void complete() {
         for (auto* m : {&body, &walkway, &fittings, &rocks}) out.meshes.push_back(std::move(*m));
-        geom_ops::populate_surface_attrs(out);
+        geom_ops::bake_surface_attrs(out);
         part_attrs(.25f);
         for (auto& m : out.meshes) {
             if (m.name == "Promenade" || m.name == "Street furniture")

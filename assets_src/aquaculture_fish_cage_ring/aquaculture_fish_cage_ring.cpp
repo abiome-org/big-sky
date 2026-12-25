@@ -629,7 +629,7 @@ struct Pen16 : Yard {
         out.meshes.push_back(std::move(pipes));
         out.meshes.push_back(std::move(kit));
         out.curves.push_back(std::move(lines));
-        geom_ops::populate_surface_attrs(out);
+        geom_ops::bake_surface_attrs(out);
         part_attrs(.4f);
         auto& m = out.meshes.front();
         m.face_materials.resize(m.triangle_count(), hdpe);

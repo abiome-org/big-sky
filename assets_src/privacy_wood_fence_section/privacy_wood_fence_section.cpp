@@ -644,6 +644,7 @@ struct Fence {
         out.bounds = geom_ops::compute_asset_bounds(out);
         creeper();
         ground();
+        for (auto& m : out.meshes) trim(m);
         geom_ops::populate_surface_attrs(out);
         double solid = 0;
         solid += length * height * .0165 * 390 + 3 * length * .038 * .089 * 520 + (bays + 1) * (height + .58) * .0079 * 560;
@@ -653,7 +654,6 @@ struct Fence {
                 a.wear = wear * (.12f + .3f * a.drip_factor);
                 a.moisture = .5f * env.moisture * smoothstep(.45f, 0, a.height_above_ground);
             }
-            trim(m);
         }
     }
 };
