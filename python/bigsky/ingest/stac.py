@@ -6,6 +6,7 @@ import math
 import warnings
 from contextlib import ExitStack
 from datetime import UTC, datetime
+from functools import partial
 
 import numpy as np
 import rasterio
@@ -61,19 +62,15 @@ def sources(client, collection, bbox):
     return items
 
 
-# Sentinel-2 L2A reflectance bands per mosaic band count, always followed by SCL.
+# Sentinel-2 L2A reflectance bands per mosaic band count.
 SENTINEL2_BANDS = {2: ["B04", "B08"], 4: ["B04", "B03", "B02", "B08"]}
 # SCL vegetation, bare soil, water and unclassified. Rejects shadow, cloud and snow.
 CLEAR_SCL = [4, 5, 6, 7]
 
 
-def _readers(stack, feature, token, grid, count):
+def _readers(stack, feature, token, grid, keys):
     collection = feature["collection"]
     assets = feature["assets"]
-    if collection == "sentinel-2-l2a":
-        keys = [*SENTINEL2_BANDS[count], "SCL"]
-    else:
-        keys = ["image"] if collection == "naip" else ["data"]
     readers = []
     for key in keys:
         asset = assets[key]
@@ -179,12 +176,25 @@ def mosaic(project, client, name, items, gsd, count, required=True, *, bounds=No
             added = 0
             try:
                 with ExitStack() as stack:
-                    readers = _readers(stack, feature, tokens[collection], grid, count)
-                    resolution = list(readers[0][0].src_dataset.res)
-                    source_crs = readers[0][0].src_dataset.crs.to_string()
+                    opened = partial(_readers, stack, feature, tokens[collection], grid)
+                    if collection == "sentinel-2-l2a":
+                        keys, scl = SENTINEL2_BANDS[count], opened(["SCL"])
+                    else:
+                        keys, scl = ["image" if collection == "naip" else "data"], []
+                    readers = []
                     for key, win in windows:
                         old = dst.read(window=win)
                         vacant = ~np.isfinite(old[0])
+                        # Pixels that are never clear keep every scene in play, and the
+                        # classification is far smaller than the bands.
+                        if scl and not np.isin(
+                            scl[0][0].read(1, window=win)[vacant], CLEAR_SCL
+                        ).any():
+                            continue
+                        if not readers:
+                            readers = opened(keys) + scl
+                            resolution = list(readers[0][0].src_dataset.res)
+                            source_crs = readers[0][0].src_dataset.crs.to_string()
                         data = _read(readers, win, count)
                         take = vacant & np.isfinite(data).all(axis=0)
                         if take.any():
