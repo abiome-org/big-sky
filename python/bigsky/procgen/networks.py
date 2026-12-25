@@ -21,7 +21,7 @@ from shapely.geometry import Point as Dot
 
 from .catalog.lines import CLOTHES_POST, DYES, LINEARS, OVERHEAD, WASHING, linear_style
 from .contract import Hang
-from .geometry import Box, Point, resample, rotate
+from .geometry import FAR, Box, Point, resample, rotate
 from .site import Anchor, Placement, Site
 
 BUILDINGS = ("shelter", "dwelling", "civic", "industrial")  # categories that ask for electricity
@@ -60,11 +60,16 @@ def _intervals(flags: np.ndarray, at: np.ndarray) -> list[tuple[float, float]]:
     return [(float(at[a]), float(at[b - 1])) for a, b in zip(edges[::2], edges[1::2])]
 
 
+def _road_distance(site: Site) -> np.ndarray:
+    """With ``FAR`` in place of infinity, to interpolate. It copies the whole grid, so not for every point."""
+    return np.minimum(site.road_distance, FAR)
+
+
 def _crossings(site: Site, line, margin: float = 0.25, closed: bool = False) -> list[tuple[float, float]]:
     """Where a line runs over a road, as chainages."""
     path = resample([*line, line[0]] if closed else line, 0.2)
     at = np.concatenate([[0], np.cumsum(np.hypot(*np.diff(path, axis=0).T))])
-    over = site.terrain.sample(np.where(np.isfinite(site.road_distance), site.road_distance, 1e6), path[:, 0], path[:, 1]) < margin
+    over = site.terrain.sample(_road_distance(site), path[:, 0], path[:, 1]) < margin
     return _intervals(over, at)
 
 
@@ -183,7 +188,7 @@ class _Clearance:
         self.site = site
         self.items = _boxes(site)
         self.tree = shapely.STRtree([q for _, q in self.items])
-        self.roads = np.where(np.isfinite(site.road_distance), site.road_distance, 1e6)
+        self.roads = _road_distance(site)
 
     def roof(self, p: Placement) -> float:
         return p.terrain.elevation(p.x, p.y) + p.lift + p.scale * p.asset.height
@@ -207,11 +212,10 @@ class _Clearance:
         return not (over.any() and height[over].min() < OVERHEAD[kind].over_road_m) and height[1:-1].min() > 1.9
 
 
-def _free(site: Site, solids: shapely.STRtree, x: float, y: float) -> bool:
+def _free(site: Site, roads: np.ndarray, solids: shapely.STRtree, x: float, y: float) -> bool:
     x0, y0, x1, y1 = site.terrain.bounds
     if not (x0 + 1 < x < x1 - 1 and y0 + 1 < y < y1 - 1):
         return False
-    roads = np.where(np.isfinite(site.road_distance), site.road_distance, 1e6)
     if site.terrain.sample(roads, x, y) < 0.2 or site.terrain.sample(site.terrain.water_distance, x, y) < 0.8:
         return False
     return not len(solids.query(Dot(x, y).buffer(0.32), predicate="intersects"))
@@ -219,7 +223,7 @@ def _free(site: Site, solids: shapely.STRtree, x: float, y: float) -> bool:
 
 def _set_poles(site: Site, streets, rng, informal: bool) -> list[_Pole]:
     """Stand poles on the verge: at both ends of a street, at its bends, and evenly between them."""
-    solids = shapely.STRtree([q for _, q in _boxes(site)])
+    roads, solids = _road_distance(site), shapely.STRtree([q for _, q in _boxes(site)])
     poles: list[_Pole] = []
     for index, street in enumerate(streets):
         points, width, main = _street(street)
@@ -257,7 +261,7 @@ def _set_poles(site: Site, streets, rng, informal: bool) -> list[_Pole]:
             for ds in (0, 1.5, -1.5, 3, -3, 4.5, -4.5, 6.5, -6.5):
                 for out in (0.55, 0.9, 0.38):
                     x, y, heading = spot(s + ds, side, out)
-                    if _free(site, solids, x, y):
+                    if _free(site, roads, solids, x, y):
                         return x, y, heading, s + ds
             return None
 
@@ -449,7 +453,7 @@ def route_power_network(
             for run in (0.5 * p.height, 0.38 * p.height, 0.28 * p.height):
                 x, y = p.x + run * math.cos(away + turn), p.y + run * math.sin(away + turn)
                 foot = (x, y, site.terrain.elevation(x, y) + 0.02)
-                if _free(site, solids, x, y) and clear.ok(top, foot, "guy") | _over_verge(site, solids, (p.x, p.y), (x, y)):
+                if _free(site, clear.roads, solids, x, y) and clear.ok(top, foot, "guy") | _over_verge(site, solids, (p.x, p.y), (x, y)):
                     net.guys.append(site.span("guy", p.id, Anchor(*foot)))
                     site.solids.add(Box(x, y, 0.2, 0.2), 0.1)
                     break
@@ -799,7 +803,7 @@ def _load(rng, start: float, length: float, height) -> list[dict]:
 
 def add_clotheslines(site: Site, placements: Sequence[Placement], rng, *, chance: float = 0.45) -> list[int]:
     """Hang washing across alleys from eave to eave, and in yards from a wall to a post or between two posts."""
-    items = _boxes(site)
+    items, roads = _boxes(site), _road_distance(site)
     tree = shapely.STRtree([q for _, q in items])
     homes = [p for p in placements if p.asset.category in ("dwelling", "shelter")]
     walls = shapely.union_all([wall.buffer(half + 0.3) for wall, half in _standing(site)])
@@ -874,7 +878,7 @@ def add_clotheslines(site: Site, placements: Sequence[Placement], rng, *, chance
             mid = np.array([p.box.x + u * c - v * s, p.box.y + u * s + v * c])
             choices.append((0.5 + rng.random(), np.array([*(mid - d * length / 2), 0]), np.array([*(mid + d * length / 2), 0]), (), 2))
         for _, a, b, own, posts in sorted(choices, key=lambda choice: choice[0]):
-            if posts and not _free(site, tree, *b[:2]) or posts == 2 and not _free(site, tree, *a[:2]) or not clear(a, b, own):
+            if posts and not _free(site, roads, tree, *b[:2]) or posts == 2 and not _free(site, roads, tree, *a[:2]) or not clear(a, b, own):
                 continue
             # Tied two metres up a post, as OVERHEAD has it.
             za = a[2] if posts < 2 else terrain.elevation(*a[:2]) + 1.95
