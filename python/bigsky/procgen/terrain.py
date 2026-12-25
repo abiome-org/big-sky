@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 
 import numpy as np
@@ -51,7 +52,8 @@ class Terrain:
     ``analyze`` fills ``slope`` (degrees), ``aspect`` (radians from +X toward +Y, downhill),
     ``curvature`` (positive on crests), ``ridge`` and ``height`` (0 to 1 within the tile),
     ``sun`` (0 on steep poleward slopes, 1 on steep equatorward ones), ``water_distance``
-    (metres to the nearest bank) and ``wetness`` (0 to 1).
+    (metres to the nearest bank) and ``wetness`` (0 to 1). The DEM often changes again before anything
+    reads ``curvature``, ``ridge`` or ``wetness``, whose wide filters are slow, so those wait to be read.
     """
 
     dem: np.ndarray
@@ -80,6 +82,10 @@ class Terrain:
         self.analyze()
 
     @property
+    def spacing(self) -> float:
+        return (self.dx + self.dy) / 2
+
+    @property
     def size(self) -> tuple[float, float]:
         return self.bounds[2] - self.bounds[0], self.bounds[3] - self.bounds[1]
 
@@ -88,32 +94,42 @@ class Terrain:
         return (self.bounds[0] + self.bounds[2]) / 2, (self.bounds[1] + self.bounds[3]) / 2
 
     def analyze(self):
-        spacing = (self.dx + self.dy) / 2
+        # The DEM goes on changing in place, so the measures that wait to be read need it as it is now.
+        self.surveyed = self.dem.copy()
+        for measure in ("curvature", "ridge", "wetness"):
+            self.__dict__.pop(measure, None)
         # Slopes that matter to a building or a tree are those over a few metres.
-        smooth = ndimage.gaussian_filter(self.dem, 1.5 / spacing, mode="nearest")
+        smooth = ndimage.gaussian_filter(self.dem, 1.5 / self.spacing, mode="nearest")
         south, east = np.gradient(smooth, self.dy, self.dx)
         north = -south
         grade = np.hypot(east, north)
         self.slope = np.degrees(np.arctan(grade))
         self.aspect = np.arctan2(-north, -east)
-        broad, regional, self.water_distance, convergence = at_once(
-            lambda job: job(),
-            (
-                lambda: ndimage.gaussian_filter(self.dem, 6 / spacing, mode="nearest"),
-                lambda: ndimage.gaussian_filter(self.dem, min(self.size) / 8 / spacing, mode="nearest"),
-                self._water_distance,
-                self._flow_index,
-            ),
-        )
-        self.curvature = -(ndimage.laplace(broad, mode="nearest") / spacing**2)
-        landform = self.dem - regional
-        self.ridge = 0.5 + 0.5 * np.tanh(landform / max(0.5, 1.5 * landform.std()))
+        self.water_distance = self._water_distance()
         lo, hi = np.percentile(self.dem, [1, 99])
         self.height = np.clip((self.dem - lo) / max(1.0, hi - lo), 0, 1)
         hemisphere = -1 if self.georef.get("origin_lat", 45) < 0 else 1
         self.sun = np.clip(0.5 - hemisphere * 0.5 * np.sin(self.aspect) * smoothstep(2, 22, self.slope), 0, 1)
+
+    @cached_property
+    def curvature(self) -> np.ndarray:
+        broad = ndimage.gaussian_filter(self.surveyed, 6 / self.spacing, mode="nearest")
+        return -(ndimage.laplace(broad, mode="nearest") / self.spacing**2)
+
+    @cached_property
+    def ridge(self) -> np.ndarray:
+        # The widest Gaussian by far. It runs down the columns and then along the rows, so threads can share out the lines.
+        sigma, regional = min(self.size) / 8 / self.spacing, self.surveyed
+        for _ in range(2):
+            strips = at_once(lambda z: ndimage.gaussian_filter1d(z, sigma, axis=0, mode="nearest"), np.array_split(regional, 8, axis=1))
+            regional = np.concatenate(strips, axis=1).T
+        landform = self.surveyed - regional
+        return 0.5 + 0.5 * np.tanh(landform / max(0.5, 1.5 * landform.std()))
+
+    @cached_property
+    def wetness(self) -> np.ndarray:
         near = np.exp(-np.maximum(self.water_distance, 0) / (0.09 * min(self.size)))
-        self.wetness = np.clip(0.42 * convergence + 0.75 * near + 0.18 * (0.5 - self.ridge), 0, 1)
+        return np.clip(0.42 * self._flow_index() + 0.75 * near + 0.18 * (0.5 - self.ridge), 0, 1)
 
     def _water_distance(self) -> np.ndarray:
         """Metres to the shoreline of ``hydro``, or without one to the banks of the waterways. Negative in water."""
@@ -132,8 +148,8 @@ class Terrain:
     def _flow_index(self) -> np.ndarray:
         """Topographic wetness, ln(catchment / slope), scaled to 0 to 1."""
         stride = max(1, max(self.dem.shape) // 128)
-        z = ndimage.uniform_filter(self.dem, stride, mode="nearest")[::stride, ::stride]
-        cell = stride * (self.dx + self.dy) / 2
+        z = ndimage.uniform_filter(self.surveyed, stride, mode="nearest")[::stride, ::stride]
+        cell = stride * self.spacing
         area, drop = catchment(z)
         index = np.log(area * cell / np.maximum(drop / cell, 0.02))
         index = ndimage.gaussian_filter(index, 1.2, mode="nearest")
@@ -148,7 +164,7 @@ class Terrain:
 
     def rills(self, rng) -> np.ndarray:
         """Where runoff cuts into a slope, from 0 to 1. Narrow lines that join as they run downhill."""
-        spacing = (self.dx + self.dy) / 2
+        spacing = self.spacing
         stride = max(1, round(1 / spacing), math.ceil(max(self.dem.shape) / 400))
         # Steepest descent on a grid runs in eight directions. Roughness in proportion to the slope makes the
         # threads wander, and the shift bends what is still straight.
