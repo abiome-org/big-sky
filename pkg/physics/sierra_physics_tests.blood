@@ -922,7 +922,7 @@ test "sierra_hot_loops_zero_alloc_budgets" {
     assert cz < 20.0
 }
 
-test "sierra_coupled_step_timing_smoke" {
+test "sierra_coupled_step_drops_a_body_through_wind" {
     let g = SierraGrid3.uniform(core.vec3f_zero(), 32i32, 32i32, 16i32, 2.0)
     let air = SierraEulerianFluid3D.new(move g, core.vec3f(5.0, 1.0, 0.0))
     let hydro = SierraHydroErosionSolver.new(core.vec2f(0.0, 0.0), core.vec2f(64.0, 64.0), 32i32, 32i32)
@@ -937,21 +937,17 @@ test "sierra_coupled_step_timing_smoke" {
     assert fire.ignite(hydro.locate(core.vec2f(16.0, 32.0)))
 
     provide { std.tasks.PoolTasks } {
-        let t0 = std.perf.now_ns()
         air.step_par(0.1)
-        let t1 = std.perf.now_ns()
         hydro.step_par(0.1, air)
-        let t2 = std.perf.now_ns()
         fire.step_par(0.1, mut hydro, mut air, true)
-        let t3 = std.perf.now_ns()
         st.step_par_coupled(0.1, mut rigid, air, hydro)
         rigid.step_coupled(0.1, air, mut hydro)
-        let t4 = std.perf.now_ns()
-        assert t1 >= t0
-        assert t2 >= t1
-        assert t3 >= t2
-        assert t4 >= t3
     }
+    // 0.1 s of free fall through air blowing toward +x.
+    let fallen = rigid.bodies[0]
+    assert fallen.velocity.z < -0.9 && fallen.velocity.z > -1.0
+    assert fallen.position.z < 5.0 && fallen.position.z > 4.9
+    assert fallen.velocity.x > 0.0
 }
 
 // ----------------------------------------------------------------------------

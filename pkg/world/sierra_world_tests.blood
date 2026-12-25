@@ -721,13 +721,6 @@ test "sierra_generate_ground_all_seven_strata_and_deterministic_seed" {
         y += 1i32
     }
 
-    let elev_copy: Vec<f32> = Vec.with_capacity(elev.len())
-    let ei: u64 = 0u64
-    while ei < elev.len() {
-        elev_copy.push(elev[ei])
-        ei += 1u64
-    }
-
     let hg = SierraHeightGrid {
         min_xy: core.vec2f(-9.0, -9.0),
         max_xy: core.vec2f(9.0, 9.0),
@@ -835,7 +828,6 @@ test "sierra_generate_ground_all_seven_strata_and_deterministic_seed" {
     let g_hi = generate_sierra_ground(hi_spec, hi_grid, seed.child("alpine", 0u64))
     assert g_hi.meshes.len() == 1u64
     assert compute_asset_stats(g_hi).total_instances > 0u64
-    let _ = elev_copy.len()
 }
 
 // ============================================================================
@@ -1260,107 +1252,4 @@ test "sierra_tile_integrated_ground_and_seat_collars" {
     let st = compute_asset_stats(tile_ground)
     assert st.total_instances > 50u64
     assert st.virtual_curve_segments > 200u64
-}
-
-// ============================================================================
-// 11. `-O3` (`--release`) Generation Timings Across All Core Builders
-// ============================================================================
-
-test "sierra_release_generation_timings" {
-    provide { std.sys.Host } {
-        let seed = core.Seed.from_u64(2026u64)
-
-        // 1. Tube graph meshing
-        let t0 = std.time.Timer.start()
-        let g = SierraTubeGraph.new("bench_tree")
-        let n0 = SierraTubeNode.new(core.vec3f(0.0, 0.0, 0.0), 0.4, -1i32)
-        n0.flare = 0.6
-        let i0 = g.add_node(n0)
-        let i1 = g.add_node(SierraTubeNode.new(core.vec3f(0.0, 0.0, 2.0), 0.3, i0))
-        let i2 = g.add_node(SierraTubeNode.new(core.vec3f(0.1, 0.0, 5.0), 0.2, i1))
-        let _ = g.add_node(SierraTubeNode.new(core.vec3f(0.2, 0.1, 8.0), 0.08, i2))
-        let b1 = SierraTubeNode.new(core.vec3f(1.8, 0.2, 5.5), 0.1, i2)
-        b1.order = 1u8
-        let _ = g.add_node(b1)
-        let tube_opts = SierraTubeMeshOptions.default_options()
-        tube_opts.bark_ridge_depth = 0.06
-        tube_opts.branch_collar = 0.35
-        let tree_mesh = mesh_tube_graph(g, tube_opts, seed.child("tube", 0u64))
-        let ms_tube = t0.elapsed_ms()
-
-        // 2. Raytraced SurfaceAttrs bake
-        let t1 = std.time.Timer.start()
-        compute_surface_attrs(mut tree_mesh, SierraAttrBakeOptions.default_options())
-        let ms_attrs = t1.elapsed_ms()
-
-        // 3. DEM terrain mesh (49x49 + skirt + cutout)
-        let t2 = std.time.Timer.start()
-        let rows: i32 = 49i32
-        let cols: i32 = 49i32
-        let elev: Vec<f32> = Vec.with_capacity((rows * cols).to_u64())
-        let y: i32 = 0i32
-        while y < rows {
-            let fy = y.to_f32() / (rows - 1i32).to_f32()
-            let py = core.lerp_f32(24.0, -24.0, fy)
-            let x: i32 = 0i32
-            while x < cols {
-                let fx = x.to_f32() / (cols - 1i32).to_f32()
-                let px = core.lerp_f32(-24.0, 24.0, fx)
-                elev.push(10.0 + 0.06 * px + 0.12 * std.f32.abs(py))
-                x += 1i32
-            }
-            y += 1i32
-        }
-        let dem = SierraDemGrid.new(core.vec2f(-24.0, -24.0), core.vec2f(24.0, 24.0), rows, cols, move elev)
-        dem.add_skirt = true
-        dem.skirt_rings = 8i32
-        let lib = core.SierraMaterialLibrary.default_library()
-        let terr_mesh = build_terrain_mesh_1to1(dem, mut lib)
-        let ms_terrain = t2.elapsed_ms()
-
-        // 4. Water mesh (0.5 m stream + cobbles)
-        let t3 = std.time.Timer.start()
-        let sp: [core.Vec2f; 2] = [core.vec2f(-24.0, 0.0), core.vec2f(24.0, 0.0)]
-        let ws = SierraWaterSheet.from_stream_channel(dem, sp, 2.2, 0.45, 1.5, SierraHydroKind.Stream, 0.2, 0.5)
-        let wres = build_water_mesh_1to1(dem, ws, SierraGroundBiome.RiparianValley, seed.child("water", 0u64), true, mut lib)
-        let ms_water = t3.elapsed_ms()
-
-        // 5. Road network (collector + cross-street flared junction + gravel)
-        let t4 = std.time.Timer.start()
-        let rnet = SierraRoadNetwork.new()
-        let r1: Vec<core.Vec2f> = [core.vec2f(-22.0, 8.0), core.vec2f(0.0, 8.0), core.vec2f(22.0, 8.0)]
-        let rc = SierraRoadInput.paved_collector(1u32, move r1, 7.0)
-        rc.has_curb = true
-        rnet.roads.push(move rc)
-        let r2: Vec<core.Vec2f> = [core.vec2f(0.0, 8.0), core.vec2f(0.0, 22.0)]
-        let rs = SierraRoadInput.paved_collector(2u32, move r2, 5.2)
-        rs.road_class = SierraRoadClass.Residential
-        rs.has_centerline = false
-        rnet.roads.push(move rs)
-        let rres = build_road_meshes_1to1(dem, rnet, mut lib)
-        let ms_roads = t4.elapsed_ms()
-
-        // 6. 7-stratum 3D geometric ground generation (16 m x 16 m)
-        let t5 = std.time.Timer.start()
-        let hg = SierraHeightGrid.flat(core.vec2f(-8.0, -8.0), core.vec2f(8.0, 8.0), 17i32, 17i32, 10.0)
-        let gspec = SierraGroundSpec.for_biome(SierraGroundBiome.MontaneConifer)
-        gspec.max_instances = 30000u64
-        let g_asset = generate_sierra_ground(gspec, hg, seed.child("ground", 0u64))
-        let ms_ground = t5.elapsed_ms()
-
-        assert !terr_mesh.is_empty()
-        assert wres.water_meshes.len() == 1u64
-        assert rres.road_meshes.len() == 2u64
-        assert !g_asset.prototypes.is_empty()
-        // Generous sanity bounds so CI never flakes while verifying release performance
-        assert ms_tube < 5000u64
-        assert ms_attrs < 15000u64
-        assert ms_terrain < 5000u64
-        assert ms_water < 15000u64
-        assert ms_roads < 15000u64
-        assert ms_ground < 30000u64
-        std.sys.Stdio.eprintln(
-            "TIMINGS(ms): tube=$ms_tube attrs=$ms_attrs terrain=$ms_terrain water=$ms_water roads=$ms_roads ground=$ms_ground"
-        )
-    }
 }

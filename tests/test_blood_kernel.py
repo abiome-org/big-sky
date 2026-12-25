@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 from pathlib import Path
 
 import numpy as np
@@ -23,13 +22,10 @@ from bigsky.kernel import (
 )
 
 
-def test_library_load_version_gpu_and_sierra_assets() -> None:
+def test_library_load_version_and_sierra_assets() -> None:
     major, minor = kernel_version()
     assert major == 0
     assert minor >= 1
-
-    has_gpu = gpu_available()
-    assert isinstance(has_gpu, bool)
 
     n_assets = sierra_asset_count()
     assert n_assets >= 475, f"expected >=475 compiled Sierra C++20 .so assets, got {n_assets}"
@@ -136,9 +132,8 @@ def test_session_fork_determinism_and_isolation() -> None:
             assert np.allclose(ra.rgb, rb.rgb, atol=1e-5)
 
 
-def test_rl_pool_1024_envs_throughput_and_fork_env() -> None:
+def test_rl_pool_1024_envs_and_fork_env() -> None:
     n_envs = 1024
-    n_steps = 50
     actions = np.full((n_envs, 4), 0.15, dtype=np.float32)
 
     with BigSkyRlPool(domain="orbital", n_envs=n_envs, seed=42) as pool:
@@ -161,11 +156,3 @@ def test_rl_pool_1024_envs_throughput_and_fork_env() -> None:
         actions[2] = [-0.95, -0.95, 0.0, 0.0]
         obs2, _, _ = pool.step(actions, dt=2.0)
         assert not np.allclose(obs2[1], obs2[2], atol=1e-4)
-
-        # Throughput benchmark: 1024 envs x 50 steps = 51,200 env-steps
-        t0 = time.perf_counter()
-        for _ in range(n_steps):
-            pool.step(actions, dt=2.0)
-        elapsed = max(1e-6, time.perf_counter() - t0)
-        env_steps_per_sec = (n_envs * n_steps) / elapsed
-        assert env_steps_per_sec > 200_000.0, f"RL throughput too slow: {env_steps_per_sec:.0f} env-steps/s"

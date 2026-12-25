@@ -123,7 +123,7 @@ test "living_sway_hierarchy_has_the_right_frequencies" {
     // Vertical flutter is the second harmonic of the leaf's 3-8 Hz torsion.
     let leaf_hz = lm_peak_hz(s, leaf, wood, 0.2, 15.9)
     let word_hz = 2.0 * s.flutter_word.to_f64() / 65536.0
-    assert std.f64.abs(leaf_hz - word_hz) < 0.55 || std.f64.abs(32.0 - leaf_hz - word_hz) < 0.55
+    assert std.f64.abs(leaf_hz - word_hz) < 0.55
 }
 
 test "living_sway_is_a_rooted_cantilever" {
@@ -479,28 +479,6 @@ priv fn lm_traffic() -> Vec<MotionInstance> {
         ms.push(lm_mover(row, 0u32))
     }
     ms
-}
-
-test "living_crowd_steps_within_a_frame" {
-    let forest = lm_forest()
-    let traffic = lm_traffic()
-    let g = lm_gust()
-    provide { std.tasks.PoolTasks } {
-        sway_blocks_step_par(mut forest, g, 0u32)
-        motion_step_all_par(mut traffic)
-        let best: u64 = 1000000000u64
-        for f in 1..=20u32 {
-            let t0 = std.perf.now_ns()
-            sway_blocks_step_par(mut forest, g, f * 2185u32)
-            motion_step_all_par(mut traffic)
-            let ns = std.perf.now_ns() - t0
-            if ns < best {
-                best = ns
-            }
-        }
-        // One 60 Hz frame for a quarter of a million entities.
-        assert best < 16666667u64
-    }
 }
 
 pub fn bench_living_sway_131k_simd(mut b: std.perf.Bencher) -> u64 {

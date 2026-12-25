@@ -63,11 +63,6 @@ pub fn Wgs84Curvature.drop_m(w: Wgs84Curvature, x: f64, y: f64) -> f64 {
     q / (h + std.f64.sqrt(std.f64.max(0.0, h * h - w.c_zz * q)))
 }
 
-/// The parabola `r^2 / (2 R)` with the Euler radius for the azimuth.
-pub fn Wgs84Curvature.osculating_drop_m(w: Wgs84Curvature, x: f64, y: f64) -> f64 {
-    0.5 * (w.inv_rn * x * x + w.inv_rm * y * y)
-}
-
 /// Geodetic up at the ellipsoid point under `(x, y)`.
 pub fn Wgs84Curvature.up_at(w: Wgs84Curvature, x: f64, y: f64) -> core.Vec3d {
     let z = -w.drop_m(x, y)

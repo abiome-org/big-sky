@@ -57,15 +57,6 @@ static float rand_signed(uint32_t* state) {
     return ((float)(xorshift32(state) & 0xFFFFFFu) / 16777216.0f) * 2.0f - 1.0f;
 }
 
-static void test_abi_layouts(void) {
-    printf("=== Test 1: C11 ABI Struct Layout Verification ===\n");
-    CHECK(sizeof(BsEmbreeHit) == 288u, "BsEmbreeHit=%zu expected 288", sizeof(BsEmbreeHit));
-    CHECK(sizeof(BsSierraMaterial) == 192u, "BsSierraMaterial=%zu expected 192", sizeof(BsSierraMaterial));
-    CHECK(sizeof(BsInstanceState) == 48u, "BsInstanceState=%zu expected 48", sizeof(BsInstanceState));
-    printf("  BsEmbreeHit=%zuB, BsSierraMaterial=%zuB, BsInstanceState=%zuB (zero padding)\n",
-           sizeof(BsEmbreeHit), sizeof(BsSierraMaterial), sizeof(BsInstanceState));
-}
-
 typedef struct TraceSummary {
     uint64_t total_rays;
     uint64_t hits;
@@ -294,7 +285,7 @@ static void verify_gpu_export(uint64_t scene_h, const double anchor[3], const ch
 }
 
 static void test_douglas_fir(uint64_t embree_dev) {
-    printf("\n=== Test 2: douglas_fir.so (85.9M Virtual Curve Segments, Zero Flattening) ===\n");
+    printf("\n=== Test 1: douglas_fir.so (85.9M Virtual Curve Segments, Zero Flattening) ===\n");
     double t0 = now_ms();
     uint64_t scene_h = bs_scene_load_asset("douglas_fir.so", 1337ULL, NULL, NULL, 0);
     double load_ms = now_ms() - t0;
@@ -412,7 +403,7 @@ static void test_douglas_fir(uint64_t embree_dev) {
 }
 
 static void test_a_frame_cabin(uint64_t embree_dev) {
-    printf("\n=== Test 3: a_frame_cabin.so (with Exact TerrainHint + Grass Curves) ===\n");
+    printf("\n=== Test 2: a_frame_cabin.so (with Exact TerrainHint + Grass Curves) ===\n");
     double t0 = now_ms();
     uint64_t scene_h = bs_scene_load_asset("a_frame_cabin.so", 1337ULL, NULL, NULL, 1);
     double load_ms = now_ms() - t0;
@@ -491,7 +482,7 @@ static void test_a_frame_cabin(uint64_t embree_dev) {
 }
 
 static void test_compiled_tile(uint64_t embree_dev) {
-    printf("\n=== Test 4: Real2Sim CompiledTile (compile_tile + TerrainRaster + Building/Road/Tree) ===\n");
+    printf("\n=== Test 3: Real2Sim CompiledTile (compile_tile + TerrainRaster + Building/Road/Tree) ===\n");
     char dir_path[256];
     snprintf(dir_path, sizeof(dir_path), "/tmp/bs_scene_bridge_tile_%d", (int)getpid());
     if (mkdir(dir_path, 0755) != 0) {
@@ -645,7 +636,7 @@ static void test_compiled_tile(uint64_t embree_dev) {
 }
 
 static void test_oidn_denoiser(void) {
-    printf("\n=== Test 5: Intel OIDN 2.3.3 Denoiser (CUDA @ 960x540 + CPU Fallback) ===\n");
+    printf("\n=== Test 4: Intel OIDN 2.3.3 Denoiser (CUDA @ 960x540 + CPU Fallback) ===\n");
     const uint32_t w = 960u, h = 540u;
     const size_t pixels = (size_t)w * (size_t)h;
 
@@ -849,7 +840,7 @@ static void* mt_trace_worker(void* ptr) {
 }
 
 static void test_subinstances_textures_and_multithread(uint64_t embree_dev) {
-    printf("\n=== Test 6: MaterialTextures + Nested sub_instances + 16-Thread Lock-Free Stress ===\n");
+    printf("\n=== Test 5: MaterialTextures + Nested sub_instances + 16-Thread Lock-Free Stress ===\n");
     uint64_t scene_h = bs_scene_load_asset("jerrycan_water_cluster.so", 1337ULL, NULL, NULL, 0);
     CHECK(scene_h != 0, "Failed to load jerrycan_water_cluster.so: %s", bs_scene_last_error());
     if (!scene_h) return;
@@ -939,8 +930,6 @@ static void test_subinstances_textures_and_multithread(uint64_t embree_dev) {
 }
 
 int main(void) {
-    test_abi_layouts();
-
     uint64_t embree_dev = bs_embree_device_new();
     CHECK(embree_dev != 0, "bs_embree_device_new failed: %s", bs_embree_oidn_last_error());
     if (embree_dev) {

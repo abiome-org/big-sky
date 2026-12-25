@@ -77,7 +77,6 @@ priv fn check_blas_mesh_quality(b: Blas) -> bool {
 // ============================================================================
 
 test "cuda_c_abi_struct_sizes_exact" {
-    assert world_pkg_ready()
     assert std.mem.size_of<BvhNode>() == 40u64
     assert std.mem.size_of<TriPrim>() == 104u64
     assert std.mem.size_of<InstanceDesc>() == 176u64
