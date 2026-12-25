@@ -60,9 +60,16 @@ __device__ __forceinline__ uint32_t rt_primitive_index() {
     asm("call (%0), _optix_read_primitive_idx, ();" : "=r"(i) :);
     return i;
 }
-__device__ __forceinline__ uint32_t rt_instance_id() {
+__device__ __forceinline__ uint32_t rt_instance_levels() {
+    uint32_t n;
+    asm("call (%0), _optix_get_transform_list_size, ();" : "=r"(n) :);
+    return n;
+}
+__device__ __forceinline__ uint32_t rt_instance_id(uint32_t level) {
+    uint64_t handle;
     uint32_t i;
-    asm("call (%0), _optix_read_instance_id, ();" : "=r"(i) :);
+    asm("call (%0), _optix_get_transform_list_handle, (%1);" : "=l"(handle) : "r"(level) :);
+    asm("call (%0), _optix_get_instance_id_from_handle, (%1);" : "=r"(i) : "l"(handle) :);
     return i;
 }
 __device__ __forceinline__ float rt_ray_tmin() {
@@ -198,8 +205,16 @@ extern "C" __global__ void __raygen__air() {
 
 extern "C" __global__ void __miss__escape() { rt_set_payload<4>(rt_payload<4>() | kReachedLight); }
 
+/* Root and child instance of the hit. The top structure's ids name both, except for a child that sits in its
+ * prototype's own instance structure, whose ids are child indices. */
+__device__ __forceinline__ uint2 rt_placement() {
+    uint2 inst = params.scene.flat_insts[rt_instance_id(0u)];
+    if (rt_instance_levels() > 1u) inst.y = rt_instance_id(1u);
+    return inst;
+}
+
 __device__ __forceinline__ void rt_store_hit(RawHit& h, uint8_t type) {
-    uint2 inst = params.scene.flat_insts[rt_instance_id()];
+    uint2 inst = rt_placement();
     h.t = rt_ray_tmax();
     h.root_inst = (int32_t)inst.x;
     h.child_inst = (int32_t)inst.y;
@@ -249,7 +264,7 @@ extern "C" __global__ void __intersection__round() {
 
 /* Runs on triangles whose material is thin glass in at least one instance. Closest-hit rays disable it. */
 extern "C" __global__ void __anyhit__glass() {
-    uint2 inst = params.scene.flat_insts[rt_instance_id()];
+    uint2 inst = rt_placement();
     RawHit h{};
     h.root_inst = (int32_t)inst.x;
     h.child_inst = (int32_t)inst.y;
@@ -380,7 +395,7 @@ static_assert(offsetof(TriangleInput, transform_format) == 92 && sizeof(CustomIn
 static_assert(sizeof(ShaderTable) == 64 && sizeof(EmitDesc) == 16, "ABI 87");
 
 constexpr int kModuleOptDefault = 0, kDebugNone = 0x2350;
-constexpr unsigned kGraphSingleLevelInstancing = 2u;
+constexpr unsigned kGraphAny = 0u, kGraphSingleLevelInstancing = 2u;
 constexpr unsigned kPrimitiveCustom = 1u, kPrimitiveTriangle = 1u << 31;
 constexpr int kKindRaygen = 0x2421, kKindMiss = 0x2422, kKindHit = 0x2424;
 constexpr int kInputTriangles = 0x2141, kInputCustom = 0x2142, kInputInstances = 0x2143;
@@ -392,7 +407,7 @@ constexpr size_t kSbtHeader = 32, kAccelAlign = 128;
 
 } // namespace optix_abi
 
-/* Process-wide OptiX context and pipeline. ok() is false when the driver, the device or the programs
+/* Process-wide OptiX context and pipelines. ok() is false when the driver, the device or the programs
  * are unusable, and reason() then says why. */
 class OptixRuntime {
 public:
@@ -408,13 +423,17 @@ public:
         return reinterpret_cast<int (*)(A...)>(table_[slot])(args...);
     }
 
+    /* Creates the programs for scenes of one instance level, or for nested ones. One level traces faster in
+     * programs that allow nothing else. */
+    bool prepare(bool nested) { return programs_[nested].pipeline || create_programs(nested, programs_[nested]); }
+
     /* Launches one raygen program over `count` items. */
-    bool launch(uint32_t raygen, const OptixLaunchParams& params, uint32_t count) {
+    bool launch(uint32_t raygen, const OptixLaunchParams& params, uint32_t count, bool nested) {
         using namespace optix_abi;
-        ShaderTable sbt = sbt_;
-        sbt.raygen = sbt_.raygen + raygen * kSbtHeader;
+        ShaderTable sbt = programs_[nested].sbt;
+        sbt.raygen += raygen * kSbtHeader;
         if (cudaMemcpyAsync(d_params_, &params, sizeof(params), cudaMemcpyHostToDevice, nullptr) != cudaSuccess) return false;
-        int rc = call(kLaunch, pipeline_, Stream(nullptr), DevPtr(d_params_), sizeof(params),
+        int rc = call(kLaunch, programs_[nested].pipeline, Stream(nullptr), DevPtr(d_params_), sizeof(params),
                       static_cast<const ShaderTable*>(&sbt), count, 1u, 1u);
         return check(rc, "optixLaunch");
     }
@@ -429,7 +448,12 @@ public:
     optix_abi::Context context() const { return context_; }
 
 private:
-    OptixRuntime() { ok_ = init(); }
+    struct Programs {
+        optix_abi::Pipeline    pipeline = nullptr;
+        optix_abi::ShaderTable sbt{};
+    };
+
+    OptixRuntime() { ok_ = init() && prepare(false); }
 
     bool fail(const std::string& why) {
         reason_ = why;
@@ -449,12 +473,18 @@ private:
         ContextOptions copt{};
         if (!check(call(kContextCreate, static_cast<void*>(nullptr), static_cast<const ContextOptions*>(&copt), &context_),
                    "optixDeviceContextCreate")) return false;
+        if (cudaMalloc(&d_params_, sizeof(OptixLaunchParams)) != cudaSuccess)
+            return fail("out of device memory for the OptiX launch parameters");
+        return true;
+    }
 
+    bool create_programs(bool nested, Programs& out) {
+        using namespace optix_abi;
         ModuleOptions mopt{};
         mopt.opt_level = kModuleOptDefault;
         mopt.debug_level = kDebugNone;
         PipelineOptions popt{};
-        popt.graph_flags = kGraphSingleLevelInstancing;
+        popt.graph_flags = nested ? kGraphAny : kGraphSingleLevelInstancing;
         popt.payload_values = 5;
         popt.attribute_values = 5;
         popt.params_name = "params";
@@ -497,9 +527,10 @@ private:
         }
         unsigned max_trace_depth = 1u;
         log_size = sizeof(log);
+        Pipeline pipeline = nullptr;
         if (!check(call(kPipelineCreate, context_, static_cast<const PipelineOptions*>(&popt),
                         static_cast<const unsigned*>(&max_trace_depth), static_cast<const ProgramGroup*>(groups), kGroups,
-                        log + 0, &log_size, &pipeline_), "optixPipelineCreate")) {
+                        log + 0, &log_size, &pipeline), "optixPipelineCreate")) {
             reason_ += std::string("\n") + log;
             return false;
         }
@@ -509,23 +540,23 @@ private:
             if (!check(call(kSbtRecordPackHeader, groups[i], static_cast<void*>(records[i])), "optixSbtRecordPackHeader"))
                 return false;
         char* d_records = nullptr;
-        if (cudaMalloc(&d_records, sizeof(records)) != cudaSuccess || cudaMalloc(&d_params_, sizeof(OptixLaunchParams)) != cudaSuccess
+        if (cudaMalloc(&d_records, sizeof(records)) != cudaSuccess
             || cudaMemcpy(d_records, records, sizeof(records), cudaMemcpyHostToDevice) != cudaSuccess)
             return fail("out of device memory for the OptiX shader binding table");
-        sbt_.raygen = DevPtr(d_records);
-        sbt_.miss = sbt_.raygen + kRaygenCount * kSbtHeader;
-        sbt_.miss_stride = kSbtHeader;
-        sbt_.miss_count = 1u;
-        sbt_.hit = sbt_.miss + kSbtHeader;
-        sbt_.hit_stride = kSbtHeader;
-        sbt_.hit_count = kSbtHitCount;
+        out.sbt.raygen = DevPtr(d_records);
+        out.sbt.miss = out.sbt.raygen + kRaygenCount * kSbtHeader;
+        out.sbt.miss_stride = kSbtHeader;
+        out.sbt.miss_count = 1u;
+        out.sbt.hit = out.sbt.miss + kSbtHeader;
+        out.sbt.hit_stride = kSbtHeader;
+        out.sbt.hit_count = kSbtHitCount;
+        out.pipeline = pipeline;
         return true;
     }
 
     void* table_[optix_abi::kSlotCount]{};
     optix_abi::Context context_ = nullptr;
-    optix_abi::Pipeline pipeline_ = nullptr;
-    optix_abi::ShaderTable sbt_{};
+    Programs programs_[2]; /* one instance level, nested */
     OptixLaunchParams* d_params_ = nullptr;
     std::string reason_;
     bool ok_ = false;
@@ -536,23 +567,25 @@ struct OptixProtoRange {
     uint32_t tri_start = 0u, tri_count = 0u;
     uint32_t flat_start = 0u, flat_count = 0u;
     uint32_t round_start = 0u, round_count = 0u;
+    uint32_t child_start = 0u, child_count = 0u; /* children with an instance structure of their own */
     bool     maybe_glass = false;
 };
 
-struct OptixFlatInstance {
+struct OptixPlacement {
     float    xf[12];
     uint32_t proto;
 };
 
-/* Compacted per-prototype geometry structures under one instance structure. Nested
- * placements are flattened into it because RT cores walk two levels without returning
- * to the shader cores. */
+/* Compacted per-prototype geometry structures under one instance structure. The children of a
+ * prototype are either flattened into it, because RT cores walk two levels without returning to
+ * the shader cores, or sit in an instance structure that every placement of the prototype shares. */
 class OptixAccel {
 public:
     ~OptixAccel() { release(); }
 
     uint64_t handle() const { return ias_; }
     uint64_t bytes() const { return bytes_; }
+    bool nested() const { return nested_; }
 
     void release() {
         for (void* p : buffers_) cudaFree(p);
@@ -561,20 +594,20 @@ public:
         bytes_ = 0;
     }
 
-    bool build(const std::vector<OptixProtoRange>& protos, const std::vector<OptixFlatInstance>& instances,
-               const float* d_positions, uint32_t vertex_count, const GpuTriLeaf* d_tris,
-               const GpuFlatSeg* d_flat, const GpuRoundSeg* d_round, std::string& why)
+    bool build(const std::vector<OptixProtoRange>& protos, const std::vector<OptixPlacement>& instances,
+               const std::vector<OptixPlacement>& children, const float* d_positions, uint32_t vertex_count,
+               const GpuTriLeaf* d_tris, const GpuFlatSeg* d_flat, const GpuRoundSeg* d_round, std::string& why)
     {
         using namespace optix_abi;
         auto& rt = OptixRuntime::get();
-        if (!rt.ok()) {
+        nested_ = !children.empty();
+        if (!rt.ok() || !rt.prepare(nested_)) {
             why = rt.reason();
             return false;
         }
         release();
-        bool built = build_all(rt, protos, instances, d_positions, vertex_count, d_tris, d_flat, d_round);
-        for (void* p : scratch_) cudaFree(p);
-        scratch_.clear();
+        bool built = build_all(rt, protos, instances, children, d_positions, vertex_count, d_tris, d_flat, d_round);
+        free_scratch();
         if (!built) {
             why = rt.reason().empty() ? "out of device memory for the OptiX acceleration structures" : rt.reason();
             release();
@@ -583,6 +616,20 @@ public:
     }
 
 private:
+    /* One structure to build. Its handle goes to `slot` of the caller's list. */
+    struct Job {
+        optix_abi::BuildInput inputs[2];
+        optix_abi::DevPtr     buffers[2];
+        unsigned              count;
+        size_t                temp, output, offset;
+        size_t                slot;
+    };
+
+    void free_scratch() {
+        for (void* p : scratch_) cudaFree(p);
+        scratch_.clear();
+    }
+
     template <class T> T* device(std::vector<void*>& owner, size_t count) {
         void* p = nullptr;
         if (cudaMalloc(&p, std::max<size_t>(1u, count * sizeof(T))) != cudaSuccess) return nullptr;
@@ -590,13 +637,16 @@ private:
         return static_cast<T*>(p);
     }
 
+    bool build_jobs(OptixRuntime& rt, std::vector<Job>& jobs, std::vector<optix_abi::Handle>& handles);
     bool build_all(OptixRuntime& rt, const std::vector<OptixProtoRange>& protos,
-                   const std::vector<OptixFlatInstance>& instances, const float* d_positions, uint32_t vertex_count,
-                   const GpuTriLeaf* d_tris, const GpuFlatSeg* d_flat, const GpuRoundSeg* d_round);
+                   const std::vector<OptixPlacement>& instances, const std::vector<OptixPlacement>& children,
+                   const float* d_positions, uint32_t vertex_count, const GpuTriLeaf* d_tris,
+                   const GpuFlatSeg* d_flat, const GpuRoundSeg* d_round);
 
     std::vector<void*> buffers_, scratch_;
     uint64_t ias_ = 0;
     uint64_t bytes_ = 0;
+    bool     nested_ = false;
 };
 
 /* Conservative bounds of curve segments, laid out as OptixAabb */
@@ -634,8 +684,73 @@ __global__ void optix_glass_records_kernel(const GpuTriLeaf* tris, uint32_t n, u
     if (i < n) out[i] = (tris[i].flags & 0x80000000u) ? (uint8_t)kSbtTriGlass : (uint8_t)kSbtTriOpaque;
 }
 
+/* Builds into a reusable arena, reads the compacted sizes, then copies each batch tightly. Frees the scratch
+ * memory, and with it the inputs. */
+inline bool OptixAccel::build_jobs(OptixRuntime& rt, std::vector<Job>& jobs, std::vector<optix_abi::Handle>& handles) {
+    using namespace optix_abi;
+    auto align = [](size_t n) { return (n + kAccelAlign - 1u) & ~(kAccelAlign - 1u); };
+    BuildOptions options{};
+    options.flags = kBuildCompaction | kBuildFastTrace;
+    options.operation = kOpBuild;
+    size_t max_temp = 0u, max_output = 0u, all_output = 0u;
+    for (auto& j : jobs) {
+        for (unsigned i = 0; i < j.count; ++i) {
+            if (j.inputs[i].type == kInputTriangles) j.inputs[i].tri.vertices = &j.buffers[i];
+            else if (j.inputs[i].type == kInputCustom) j.inputs[i].custom.aabbs = &j.buffers[i];
+        }
+        BufferSizes sizes{};
+        if (!rt.check(rt.call(kAccelComputeMemoryUsage, rt.context(), static_cast<const BuildOptions*>(&options),
+                              static_cast<const BuildInput*>(j.inputs), j.count, &sizes), "optixAccelComputeMemoryUsage"))
+            return false;
+        j.temp = align(sizes.temp);
+        j.output = align(sizes.output);
+        max_temp = std::max(max_temp, j.temp);
+        max_output = std::max(max_output, j.output);
+        all_output += j.output;
+    }
+
+    const size_t arena = std::max(max_output, std::min(all_output, size_t(512) << 20));
+    char* d_temp = device<char>(scratch_, max_temp);
+    char* d_arena = device<char>(scratch_, arena);
+    size_t* d_sizes = device<size_t>(scratch_, jobs.size());
+    if (!d_temp || !d_arena || !d_sizes) return false;
+    std::vector<size_t> compacted(jobs.size());
+    for (size_t first = 0; first < jobs.size();) {
+        size_t last = first, used = 0u;
+        for (; last < jobs.size() && used + jobs[last].output <= arena; ++last) {
+            auto& j = jobs[last];
+            j.offset = used;
+            used += j.output;
+            EmitDesc emit{DevPtr(d_sizes + last), kCompactedSize};
+            if (!rt.check(rt.call(kAccelBuild, rt.context(), Stream(nullptr), static_cast<const BuildOptions*>(&options),
+                                  static_cast<const BuildInput*>(j.inputs), j.count, DevPtr(d_temp), max_temp,
+                                  DevPtr(d_arena + j.offset), j.output, &handles[j.slot],
+                                  static_cast<const EmitDesc*>(&emit), 1u), "optixAccelBuild")) return false;
+        }
+        if (cudaMemcpy(compacted.data() + first, d_sizes + first, (last - first) * sizeof(size_t),
+                       cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+        size_t total = 0u;
+        for (size_t i = first; i < last; ++i) total += align(compacted[i]);
+        char* d_final = device<char>(buffers_, total);
+        if (!d_final) return false;
+        size_t at = 0u;
+        for (size_t i = first; i < last; ++i) {
+            Handle& h = handles[jobs[i].slot];
+            if (!rt.check(rt.call(kAccelCompact, rt.context(), Stream(nullptr), h, DevPtr(d_final + at),
+                                  align(compacted[i]), &h), "optixAccelCompact")) return false;
+            at += align(compacted[i]);
+        }
+        if (cudaDeviceSynchronize() != cudaSuccess) return false;
+        bytes_ += total;
+        first = last;
+    }
+    free_scratch();
+    return true;
+}
+
 inline bool OptixAccel::build_all(OptixRuntime& rt, const std::vector<OptixProtoRange>& protos,
-                                  const std::vector<OptixFlatInstance>& instances, const float* d_positions,
+                                  const std::vector<OptixPlacement>& instances,
+                                  const std::vector<OptixPlacement>& children, const float* d_positions,
                                   uint32_t vertex_count, const GpuTriLeaf* d_tris, const GpuFlatSeg* d_flat,
                                   const GpuRoundSeg* d_round)
 {
@@ -655,13 +770,6 @@ inline bool OptixAccel::build_all(OptixRuntime& rt, const std::vector<OptixProto
     if (n_glass) optix_glass_records_kernel<<<(n_glass + 255u) / 256u, 256u>>>(d_tris, n_glass, d_records);
 
     /* Two structures per prototype: hardware triangles, then custom curve primitives. */
-    struct Job {
-        BuildInput inputs[2];
-        DevPtr     buffers[2];
-        unsigned   count;
-        size_t     temp, output, offset;
-        size_t     slot;
-    };
     static const unsigned opaque[2] = {kGeomDisableAnyHit, kGeomDisableAnyHit};
     static const unsigned mixed[2] = {kGeomDisableAnyHit, kGeomSingleAnyHit};
     std::vector<Job> jobs;
@@ -712,112 +820,57 @@ inline bool OptixAccel::build_all(OptixRuntime& rt, const std::vector<OptixProto
         }
     }
 
-    auto bind = [](Job& j) {
-        for (unsigned i = 0; i < j.count; ++i)
-            (j.inputs[i].type == kInputTriangles ? j.inputs[i].tri.vertices : j.inputs[i].custom.aabbs) = &j.buffers[i];
-    };
-    auto align = [](size_t n) { return (n + kAccelAlign - 1u) & ~(kAccelAlign - 1u); };
-    BuildOptions options{};
-    options.flags = kBuildCompaction | kBuildFastTrace;
-    options.operation = kOpBuild;
-    size_t max_temp = 0u, max_output = 0u;
-    for (auto& j : jobs) {
-        bind(j);
-        BufferSizes sizes{};
-        if (!rt.check(rt.call(kAccelComputeMemoryUsage, rt.context(), static_cast<const BuildOptions*>(&options),
-                              static_cast<const BuildInput*>(j.inputs), j.count, &sizes), "optixAccelComputeMemoryUsage"))
-            return false;
-        j.temp = align(sizes.temp);
-        j.output = align(sizes.output);
-        max_temp = std::max(max_temp, j.temp);
-        max_output = std::max(max_output, j.output);
-    }
-
-    /* Build into a reusable arena, read the compacted sizes, then copy each batch tightly. */
     std::vector<Handle> gas(2u * protos.size(), 0);
-    if (!jobs.empty()) {
-        const size_t arena = std::max(max_output, size_t(512) << 20);
-        char* d_temp = device<char>(scratch_, max_temp);
-        char* d_arena = device<char>(scratch_, arena);
-        size_t* d_sizes = device<size_t>(scratch_, jobs.size());
-        if (!d_temp || !d_arena || !d_sizes) return false;
-        std::vector<size_t> compacted(jobs.size());
-        for (size_t first = 0; first < jobs.size();) {
-            size_t last = first, used = 0u;
-            for (; last < jobs.size() && used + jobs[last].output <= arena; ++last) {
-                auto& j = jobs[last];
-                j.offset = used;
-                used += j.output;
-                bind(j);
-                EmitDesc emit{DevPtr(d_sizes + last), kCompactedSize};
-                if (!rt.check(rt.call(kAccelBuild, rt.context(), Stream(nullptr), static_cast<const BuildOptions*>(&options),
-                                      static_cast<const BuildInput*>(j.inputs), j.count, DevPtr(d_temp), max_temp,
-                                      DevPtr(d_arena + j.offset), j.output, &gas[j.slot],
-                                      static_cast<const EmitDesc*>(&emit), 1u), "optixAccelBuild")) return false;
-            }
-            if (cudaMemcpy(compacted.data() + first, d_sizes + first, (last - first) * sizeof(size_t),
-                           cudaMemcpyDeviceToHost) != cudaSuccess) return false;
-            size_t total = 0u;
-            for (size_t i = first; i < last; ++i) total += align(compacted[i]);
-            char* d_final = device<char>(buffers_, total);
-            if (!d_final) return false;
-            size_t at = 0u;
-            for (size_t i = first; i < last; ++i) {
-                Handle& h = gas[jobs[i].slot];
-                if (!rt.check(rt.call(kAccelCompact, rt.context(), Stream(nullptr), h, DevPtr(d_final + at),
-                                      align(compacted[i]), &h), "optixAccelCompact")) return false;
-                at += align(compacted[i]);
-            }
-            if (cudaDeviceSynchronize() != cudaSuccess) return false;
-            bytes_ += total;
-            first = last;
-        }
-    }
+    if (!build_jobs(rt, jobs, gas)) return false;
 
     std::vector<Instance> h_inst;
-    h_inst.reserve(instances.size() * 2u);
-    for (size_t i = 0; i < instances.size(); ++i) {
-        const auto& src = instances[i];
-        const auto& p = protos[src.proto];
-        for (unsigned kind = 0; kind < 2u; ++kind) {
-            Handle child = gas[2u * src.proto + kind];
-            if (!child) continue;
-            Instance in{};
-            memcpy(in.xf, src.xf, sizeof(in.xf));
-            in.id = (unsigned)i;
-            in.sbt_offset = kind == 0u ? kSbtTriOpaque : (p.flat_count ? kSbtFlat : kSbtRound);
-            in.mask = 255u;
-            in.child = child;
+    auto place = [&](const OptixPlacement& src, size_t id, Handle nest) {
+        Instance in{};
+        memcpy(in.xf, src.xf, sizeof(in.xf));
+        in.id = (unsigned)id;
+        in.mask = 255u;
+        const Handle below[3] = {gas[2u * src.proto], gas[2u * src.proto + 1u], nest};
+        const unsigned sbt[3] = {kSbtTriOpaque, protos[src.proto].flat_count ? kSbtFlat : kSbtRound, 0u};
+        for (int k = 0; k < 3; ++k) {
+            if (!below[k]) continue;
+            in.sbt_offset = sbt[k];
+            in.child = below[k];
             h_inst.push_back(in);
         }
+    };
+    /* One structure over the instances from each start to the next */
+    auto build_instances = [&](const std::vector<size_t>& starts, std::vector<Handle>& handles) {
+        Instance* d_inst = device<Instance>(scratch_, h_inst.size());
+        if (!d_inst || cudaMemcpy(d_inst, h_inst.data(), h_inst.size() * sizeof(Instance), cudaMemcpyHostToDevice) != cudaSuccess)
+            return false;
+        std::vector<Job> batch;
+        for (size_t i = 0; i + 1u < starts.size(); ++i) {
+            if (starts[i] == starts[i + 1u]) continue;
+            Job j{};
+            j.count = 1u;
+            j.slot = i;
+            j.inputs[0].type = kInputInstances;
+            j.inputs[0].inst = {DevPtr(d_inst + starts[i]), (unsigned)(starts[i + 1u] - starts[i]), 0u};
+            batch.push_back(j);
+        }
+        return build_jobs(rt, batch, handles);
+    };
+
+    std::vector<Handle> nests(protos.size(), 0);
+    if (nested_) {
+        std::vector<size_t> starts{0u};
+        for (const auto& p : protos) {
+            for (uint32_t c = p.child_start; c < p.child_start + p.child_count; ++c) place(children[c], c, 0);
+            starts.push_back(h_inst.size());
+        }
+        if (!build_instances(starts, nests)) return false;
+        h_inst.clear();
     }
-    Instance* d_inst = device<Instance>(scratch_, h_inst.size());
-    if (!d_inst || cudaMemcpy(d_inst, h_inst.data(), h_inst.size() * sizeof(Instance), cudaMemcpyHostToDevice) != cudaSuccess)
-        return false;
-    Job top{};
-    top.inputs[0].type = kInputInstances;
-    top.inputs[0].inst = {DevPtr(d_inst), (unsigned)h_inst.size(), 0u};
-    BufferSizes sizes{};
-    if (!rt.check(rt.call(kAccelComputeMemoryUsage, rt.context(), static_cast<const BuildOptions*>(&options),
-                          static_cast<const BuildInput*>(top.inputs), 1u, &sizes), "optixAccelComputeMemoryUsage")) return false;
-    char* d_temp = device<char>(scratch_, sizes.temp);
-    char* d_out = device<char>(scratch_, sizes.output);
-    size_t* d_size = device<size_t>(scratch_, 1u);
-    if (!d_temp || !d_out || !d_size) return false;
-    EmitDesc emit{DevPtr(d_size), kCompactedSize};
-    Handle loose = 0;
-    if (!rt.check(rt.call(kAccelBuild, rt.context(), Stream(nullptr), static_cast<const BuildOptions*>(&options),
-                          static_cast<const BuildInput*>(top.inputs), 1u, DevPtr(d_temp), sizes.temp, DevPtr(d_out),
-                          sizes.output, &loose, static_cast<const EmitDesc*>(&emit), 1u), "optixAccelBuild")) return false;
-    size_t tight = 0u;
-    if (cudaMemcpy(&tight, d_size, sizeof(tight), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
-    char* d_final = device<char>(buffers_, tight);
-    if (!d_final) return false;
-    if (!rt.check(rt.call(kAccelCompact, rt.context(), Stream(nullptr), loose, DevPtr(d_final), tight, &loose),
-                  "optixAccelCompact")) return false;
-    ias_ = loose;
-    bytes_ += tight;
-    return cudaDeviceSynchronize() == cudaSuccess;
+    for (size_t i = 0; i < instances.size(); ++i) place(instances[i], i, nests[instances[i].proto]);
+    std::vector<Handle> top(1u, 0);
+    if (!build_instances({0u, h_inst.size()}, top)) return false;
+    ias_ = top[0];
+    return true;
 }
 
 } // namespace
