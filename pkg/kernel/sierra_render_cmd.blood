@@ -798,7 +798,7 @@ pub fn run_render_tile_cmd(
     let h_req = if height > 0u32 { height } else { 512u32 }
 
     if use_gpu && CudaBridge.sierra_ready() == 1i32 {
-        // Upload full CompiledTile once to GPU OptiX RT cores (anchor at first view's look_at)
+        // Upload full CompiledTile once to the GPU (anchor at first view's look_at)
         let first_view = if views.len() > 0u64 { views[0] } else { "orbital" }
         let .Some(cam0) = embree_default_camera(scene_h, first_view, w_req, h_req, 0.0f32, true) else {
             std.sys.Stdio.eprintln("render-tile: failed to frame view '${first_view}': ${embree_last_error()}")
@@ -814,7 +814,7 @@ pub fn run_render_tile_cmd(
         }
         defer CudaBridge.sierra_free(gpu_h)
         let t_up1 = std.sys.Clock.now()
-        std.sys.Stdio.write_out("Uploaded CompiledTile to GPU OptiX RT cores (${elapsed_ms(t_up0, t_up1)} ms)\n")?
+        std.sys.Stdio.write_out("Uploaded CompiledTile to GPU (${elapsed_ms(t_up0, t_up1)} ms)\n")?
 
         let preset_id = atmo_preset_to_i32(preset)
         for view in views {
