@@ -264,9 +264,10 @@ const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 const normalize = (a) => scaled(a, 1 / (Math.hypot(...a) || 1));
 
-const VERTEX_LIMIT = 12_000_000;
+// glTF is Y-up; Big Sky is Z-up: (x, y, z) -> (x, -z, y).
+const Z_UP = Float64Array.from([1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1]);
 
-// Flattens every triangle primitive of a GLB into one Z-up, recentred mesh.
+// Reads a GLB as Z-up, recentred parts: a triangle primitive each, with a matrix for every place it stands.
 function parseGLB(buffer) {
   const view = new DataView(buffer);
   if (view.getUint32(0, true) !== 0x46546c67) throw new Error("Not a GLB file");
@@ -274,88 +275,84 @@ function parseGLB(buffer) {
   const gltf = JSON.parse(new TextDecoder().decode(new Uint8Array(buffer, 20, jsonLength)));
   const binStart = 20 + jsonLength + 8;
   const sizes = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4 };
-  const arrays = { 5126: Float32Array, 5125: Uint32Array, 5123: Uint16Array, 5121: Uint8Array };
-  const accessor = (index) => {
-    const a = gltf.accessors[index], bv = gltf.bufferViews[a.bufferView], size = sizes[a.type];
-    const Type = arrays[a.componentType];
+  const types = { 5126: Float32Array, 5125: Uint32Array, 5123: Uint16Array, 5121: Uint8Array };
+  const arrays = gltf.accessors.map((a) => {
+    const bv = gltf.bufferViews[a.bufferView], size = sizes[a.type];
+    const Type = types[a.componentType];
     const start = binStart + (bv.byteOffset || 0) + (a.byteOffset || 0);
     const stride = bv.byteStride || 0;
-    if (!stride || stride === size * Type.BYTES_PER_ELEMENT) return { data: new Type(buffer, start, a.count * size), size };
+    if (!stride || stride === size * Type.BYTES_PER_ELEMENT) return new Type(buffer, start, a.count * size);
     const out = new Type(a.count * size), step = stride / Type.BYTES_PER_ELEMENT;
     const source = new Type(buffer, start, Math.ceil((a.count - 1) * step + size));
     for (let i = 0; i < a.count; i++) for (let k = 0; k < size; k++) out[i * size + k] = source[i * step + k];
-    return { data: out, size };
-  };
-  const draws = [];
+    return out;
+  });
+  const meshes = gltf.meshes.map(({ primitives }) => ({
+    primitives: primitives.filter((p) => (p.mode ?? 4) === 4 && p.attributes.POSITION !== undefined),
+    placements: [],
+  }));
   const walk = (index, parent) => {
     const node = gltf.nodes[index];
     const local = node.matrix ? Float64Array.from(node.matrix) : mat4.compose(node.translation, node.rotation, node.scale);
     const world = mat4.multiply(parent, local);
-    if (node.mesh !== undefined) draws.push({ mesh: gltf.meshes[node.mesh], matrix: world });
+    if (node.mesh !== undefined) meshes[node.mesh].placements.push(world);
     for (const child of node.children || []) walk(child, world);
   };
   const scene = gltf.scenes?.[gltf.scene ?? 0];
-  for (const root of scene ? scene.nodes : gltf.nodes.map((_, i) => i)) walk(root, mat4.identity());
+  for (const root of scene ? scene.nodes : gltf.nodes.map((_, i) => i)) walk(root, Z_UP);
 
-  let vertices = 0, indices = 0, truncated = false;
-  const plan = [];
-  for (const { mesh, matrix } of draws) {
-    for (const primitive of mesh.primitives) {
-      if ((primitive.mode ?? 4) !== 4 || primitive.attributes.POSITION === undefined) continue;
-      const count = gltf.accessors[primitive.attributes.POSITION].count;
-      if (vertices + count > VERTEX_LIMIT) { truncated = true; continue; }
-      const indexCount = primitive.indices !== undefined ? gltf.accessors[primitive.indices].count : count;
-      plan.push({ primitive, matrix, count, indexCount });
-      vertices += count;
-      indices += indexCount;
-    }
-  }
-  const positions = new Float32Array(vertices * 3), normals = new Float32Array(vertices * 3);
-  const colors = new Uint8Array(vertices * 3), triangles = new Uint32Array(indices);
   const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
-  let v = 0, t = 0;
-  for (const { primitive, matrix: m, count, indexCount } of plan) {
-    const p = accessor(primitive.attributes.POSITION).data;
-    const n = primitive.attributes.NORMAL !== undefined ? accessor(primitive.attributes.NORMAL).data : null;
-    const material = gltf.materials?.[primitive.material]?.pbrMetallicRoughness?.baseColorFactor || [0.6, 0.6, 0.6, 1];
-    const rgb = material.slice(0, 3).map((c) => Math.round(Math.min(1, Math.max(0, c)) * 255));
-    for (let i = 0; i < count; i++) {
-      const x = p[i * 3], y = p[i * 3 + 1], z = p[i * 3 + 2];
-      const gx = m[0] * x + m[4] * y + m[8] * z + m[12];
-      const gy = m[1] * x + m[5] * y + m[9] * z + m[13];
-      const gz = m[2] * x + m[6] * y + m[10] * z + m[14];
-      // glTF is Y-up; Big Sky is Z-up: (x, y, z) -> (x, -z, y).
-      const o = (v + i) * 3;
-      positions[o] = gx; positions[o + 1] = -gz; positions[o + 2] = gy;
-      if (gx < min[0]) min[0] = gx; if (gx > max[0]) max[0] = gx;
-      if (-gz < min[1]) min[1] = -gz; if (-gz > max[1]) max[1] = -gz;
-      if (gy < min[2]) min[2] = gy; if (gy > max[2]) max[2] = gy;
-      if (n) {
-        const a = n[i * 3], b = n[i * 3 + 1], c = n[i * 3 + 2];
-        const nx = m[0] * a + m[4] * b + m[8] * c, ny = m[1] * a + m[5] * b + m[9] * c, nz = m[2] * a + m[6] * b + m[10] * c;
-        const length = Math.hypot(nx, ny, nz) || 1;
-        normals[o] = nx / length; normals[o + 1] = -nz / length; normals[o + 2] = ny / length;
-      }
-      colors[o] = rgb[0]; colors[o + 1] = rgb[1]; colors[o + 2] = rgb[2];
+  for (const { primitives, placements } of meshes) {
+    for (const index of new Set(primitives.map((p) => p.attributes.POSITION))) {
+      for (const matrix of placements) expandBounds(min, max, gltf.accessors[index], arrays[index], matrix);
     }
-    if (primitive.indices !== undefined) {
-      const index = accessor(primitive.indices).data;
-      for (let i = 0; i < indexCount; i++) triangles[t + i] = index[i] + v;
-    } else {
-      for (let i = 0; i < indexCount; i++) triangles[t + i] = i + v;
-    }
-    if (!n) faceNormals(positions, normals, triangles.subarray(t, t + indexCount));
-    v += count;
-    t += indexCount;
   }
   const origin = scaled(add(min, max), 0.5);
-  for (let i = 0; i < positions.length; i += 3) {
-    positions[i] -= origin[0]; positions[i + 1] -= origin[1]; positions[i + 2] -= origin[2];
-  }
-  return { positions, normals, colors, triangles, origin, extent: sub(max, min), truncated };
+
+  const parts = meshes.flatMap(({ primitives, placements }) => {
+    const matrices = new Float32Array(placements.length * 16);
+    placements.forEach((m, i) => {
+      matrices.set(m, i * 16);
+      matrices.set(sub(m.subarray(12), origin), i * 16 + 12);
+    });
+    return primitives.map((primitive) => {
+      const positions = arrays[primitive.attributes.POSITION], smooth = primitive.attributes.NORMAL !== undefined;
+      const triangles = primitive.indices !== undefined ? new Uint32Array(arrays[primitive.indices])
+        : Uint32Array.from({ length: positions.length / 3 }, (_, i) => i);
+      const normals = smooth ? arrays[primitive.attributes.NORMAL] : faceNormals(positions, triangles);
+      const material = gltf.materials?.[primitive.material]?.pbrMetallicRoughness?.baseColorFactor || [0.6, 0.6, 0.6, 1];
+      const color = material.slice(0, 3).map((c) => Math.round(Math.min(1, Math.max(0, c)) * 255) / 255);
+      return { positions, normals, smooth, triangles, matrices, color };
+    });
+  });
+  return { parts, origin, extent: sub(max, min) };
 }
 
-function faceNormals(positions, normals, triangles) {
+// Grows the bounds to hold one placed copy of the positions. For most copies of a leaf the transformed box already
+// lies inside, which saves visiting every vertex of a tree.
+function expandBounds(min, max, box, positions, m) {
+  const inside = [0, 1, 2].every((k) => {
+    let low = m[12 + k], high = low;
+    for (let c = 0; c < 3; c++) {
+      const a = m[c * 4 + k] * box.min[c], b = m[c * 4 + k] * box.max[c];
+      low += Math.min(a, b);
+      high += Math.max(a, b);
+    }
+    return low >= min[k] && high <= max[k];
+  });
+  if (inside) return;
+  for (let i = 0; i < positions.length; i += 3) {
+    const x = positions[i], y = positions[i + 1], z = positions[i + 2];
+    for (let k = 0; k < 3; k++) {
+      const v = m[k] * x + m[4 + k] * y + m[8 + k] * z + m[12 + k];
+      if (v < min[k]) min[k] = v;
+      if (v > max[k]) max[k] = v;
+    }
+  }
+}
+
+function faceNormals(positions, triangles) {
+  const normals = new Float32Array(positions.length);
   for (let i = 0; i < triangles.length; i += 3) {
     const [a, b, c] = [triangles[i] * 3, triangles[i + 1] * 3, triangles[i + 2] * 3];
     const e1 = [positions[b] - positions[a], positions[b + 1] - positions[a + 1], positions[b + 2] - positions[a + 2]];
@@ -363,15 +360,21 @@ function faceNormals(positions, normals, triangles) {
     const face = cross(e1, e2);
     for (const k of [a, b, c]) { normals[k] += face[0]; normals[k + 1] += face[1]; normals[k + 2] += face[2]; }
   }
+  return normals;
 }
 
 const VERTEX_SHADER = `#version 300 es
-in vec3 position; in vec3 normal; in vec3 color;
-uniform mat4 view_projection;
+in vec3 position; in vec3 normal; in mat4 placement;
+uniform mat4 view_projection; uniform vec3 color; uniform bool smooth_normals;
 out vec3 v_normal; out vec3 v_color; out vec3 v_position;
 void main() {
-  v_normal = normal; v_color = color; v_position = position;
-  gl_Position = view_projection * vec4(position, 1.0);
+  mat3 m = mat3(placement);
+  // Stored normals turn with their placement. Face normals must stay square to the placed triangles.
+  v_normal = smooth_normals ? normalize(m * normal)
+    : mat3(cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1])) * normal;
+  v_color = color;
+  v_position = (placement * vec4(position, 1.0)).xyz;
+  gl_Position = view_projection * vec4(v_position, 1.0);
 }`;
 const FRAGMENT_SHADER = `#version 300 es
 precision highp float;
@@ -409,8 +412,9 @@ class Orbit {
     gl.attachShader(this.program, compile(gl.VERTEX_SHADER, VERTEX_SHADER));
     gl.attachShader(this.program, compile(gl.FRAGMENT_SHADER, FRAGMENT_SHADER));
     gl.linkProgram(this.program);
-    this.uniforms = Object.fromEntries(["view_projection", "sun", "eye", "haze"].map((n) => [n, gl.getUniformLocation(this.program, n)]));
-    this.vao = gl.createVertexArray();
+    this.uniforms = Object.fromEntries(["view_projection", "sun", "eye", "haze", "color", "smooth_normals"].map((n) => [n, gl.getUniformLocation(this.program, n)]));
+    this.parts = [];
+    this.buffers = [];
     // Big Sky's default sun: 24 degrees up, azimuth 135 degrees from +X toward +Y.
     const elevation = (24 * Math.PI) / 180, azimuth = (135 * Math.PI) / 180;
     this.sun = [Math.cos(elevation) * Math.cos(azimuth), Math.cos(elevation) * Math.sin(azimuth), Math.sin(elevation)];
@@ -437,21 +441,37 @@ class Orbit {
 
   load(mesh, kind) {
     const gl = this.gl;
-    gl.bindVertexArray(this.vao);
-    const attribute = (name, data, size, type, normalized) => {
-      const location = gl.getAttribLocation(this.program, name);
-      gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
-      gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
-      gl.enableVertexAttribArray(location);
-      gl.vertexAttribPointer(location, size, type, normalized, 0, 0);
+    for (const { vao } of this.parts) gl.deleteVertexArray(vao);
+    for (const buffer of this.buffers) gl.deleteBuffer(buffer);
+    // Primitives of one mesh share their vertices and placements.
+    const uploaded = new Map();
+    const bind = (target, data) => {
+      if (uploaded.has(data)) return gl.bindBuffer(target, uploaded.get(data));
+      uploaded.set(data, gl.createBuffer());
+      gl.bindBuffer(target, uploaded.get(data));
+      gl.bufferData(target, data, gl.STATIC_DRAW);
     };
-    attribute("position", mesh.positions, 3, gl.FLOAT, false);
-    attribute("normal", mesh.normals, 3, gl.FLOAT, false);
-    attribute("color", mesh.colors, 3, gl.UNSIGNED_BYTE, true);
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mesh.triangles, gl.STATIC_DRAW);
-    this.count = mesh.triangles.length;
-    this.mesh = mesh;
+    const attribute = (location, size, stride, offset, divisor) => {
+      gl.enableVertexAttribArray(location);
+      gl.vertexAttribPointer(location, size, gl.FLOAT, false, stride, offset);
+      gl.vertexAttribDivisor(location, divisor);
+    };
+    const [position, normal, placement] = ["position", "normal", "placement"].map((name) => gl.getAttribLocation(this.program, name));
+    this.parts = mesh.parts.map(({ positions, normals, triangles, matrices, color, smooth }) => {
+      const vao = gl.createVertexArray();
+      gl.bindVertexArray(vao);
+      bind(gl.ARRAY_BUFFER, positions);
+      attribute(position, 3, 0, 0, 0);
+      bind(gl.ARRAY_BUFFER, normals);
+      attribute(normal, 3, 0, 0, 0);
+      bind(gl.ARRAY_BUFFER, matrices);
+      for (let column = 0; column < 4; column++) attribute(placement + column, 4, 64, column * 16, 1);
+      bind(gl.ELEMENT_ARRAY_BUFFER, triangles);
+      return { vao, color, smooth, triangles: triangles.length / 3, placements: matrices.length / 16 };
+    });
+    this.buffers = [...uploaded.values()];
+    this.triangles = this.parts.reduce((sum, part) => sum + part.triangles * part.placements, 0);
+    this.mesh = { origin: mesh.origin, extent: mesh.extent };
     this.kind = kind;
     this.home();
   }
@@ -478,14 +498,17 @@ class Orbit {
     return { position: add(this.eye, o), look_at: add(this.target, o), vfov_deg: this.vfov };
   }
 
+  // A pointer can report several moves a frame; only the last is worth drawing.
   changed() {
-    this.draw();
+    cancelAnimationFrame(this.pending);
+    this.pending = requestAnimationFrame(() => this.draw());
     this.onChange?.();
   }
 
-  draw() {
+  draw(milliseconds = 16) {
     const gl = this.gl;
     if (!gl) return;
+    cancelAnimationFrame(this.pending);
     gl.viewport(0, 0, this.canvas.width, this.canvas.height);
     gl.clearColor(0.035, 0.039, 0.043, 1);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
@@ -502,8 +525,33 @@ class Orbit {
     gl.uniform3fv(this.uniforms.sun, this.sun);
     gl.uniform3fv(this.uniforms.eye, eye);
     gl.uniform1f(this.uniforms.haze, 1.2 / Math.max(span, 1));
-    gl.bindVertexArray(this.vao);
-    gl.drawElements(gl.TRIANGLES, this.count, gl.UNSIGNED_INT, 0);
+    this.drawn = 0;
+    this.refine(milliseconds);
+  }
+
+  // Draws eight million triangles, then slices of doubling size until the time is up, and goes on in the next
+  // frame: a whole tree can hold ninety million, too many for a modest GPU to turn. A slice takes the same share of
+  // every repeated part, so the tree keeps its shape; parts that stand alone, such as a trunk, come first and whole.
+  refine(milliseconds) {
+    const gl = this.gl, start = performance.now();
+    for (let slice = 8e6 / this.triangles; this.drawn < 1; slice *= 2) {
+      const from = this.drawn, to = Math.min(1, from + slice);
+      for (const part of this.parts) {
+        const [first, last] = [from, to].map((share) => 3 * Math.ceil(part.triangles * (part.placements > 1 ? share : Math.ceil(share))));
+        if (first === last) continue;
+        gl.bindVertexArray(part.vao);
+        gl.uniform3fv(this.uniforms.color, part.color);
+        gl.uniform1i(this.uniforms.smooth_normals, part.smooth);
+        gl.drawElementsInstanced(gl.TRIANGLES, last - first, gl.UNSIGNED_INT, first * 4, part.placements);
+      }
+      this.drawn = to;
+      if (to === 1) return;
+      gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4)); // Returns once the GPU is done.
+      if (performance.now() - start > milliseconds) {
+        this.pending = requestAnimationFrame(() => this.refine(milliseconds));
+        return;
+      }
+    }
   }
 
   down(event) {
@@ -809,11 +857,9 @@ async function renderOrbit(token) {
       setStatus("Loading geometry…");
       const buffer = await (await fetch(job.outputs.glb)).arrayBuffer();
       if (token !== state.token) return;
-      const mesh = parseGLB(buffer);
-      orbit.load(mesh, job.data.kind);
+      orbit.load(parseGLB(buffer), job.data.kind);
       state.loaded = item.id;
-      const note = job.data.kind === "tile" ? "Terrain only; the path trace includes every placement." : "";
-      setStatus([mesh.truncated ? "Preview simplified." : "", note].filter(Boolean).join(" "));
+      setStatus(job.data.kind === "tile" ? "Terrain only; the path trace includes every placement." : "");
     } finally {
       busy(false);
     }
@@ -845,6 +891,7 @@ async function traceView() {
   const body = { item: item.id, camera: orbit.pose(), width, height, spp: quality.spp };
   if (item.kind === "sequence") body.frame = entries()[state.index]?.name;
   if ($("#sky").value) body.atmo_preset = $("#sky").value;
+  orbit.draw(Infinity);
   const raster = orbit.canvas.toDataURL("image/png");
   const token = state.token;
   $("#trace").disabled = true;
