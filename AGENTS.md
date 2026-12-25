@@ -4,7 +4,7 @@ Big Sky is a C++20 coupled multi-physics simulation (`sierra_sim` / `sierra_phys
 
 ## Repository layout
 
-- `include/sierra/` — Public C++20 API (`math.hpp`, `rng.hpp`, `material.hpp`, `texture.hpp`, `geometry.hpp`, `geom_ops.hpp`, `ground_gen.hpp`, `structure_gen.hpp`, `mesh_io.hpp`, `sculpt.hpp`, `physics.hpp`, `atmosphere.hpp`, `events.hpp`, `smoke.hpp`, `world.hpp`, `dataset.hpp`, `knowledge.hpp`, `plugin.hpp`, `renderer.hpp`).
+- `include/sierra/` — Public C++20 API (`math.hpp`, `rng.hpp`, `material.hpp`, `texture.hpp`, `geometry.hpp`, `geom_ops.hpp`, `ground_gen.hpp`, `structure_gen.hpp`, `contour.hpp`, `mesh_io.hpp`, `sculpt.hpp`, `physics.hpp`, `atmosphere.hpp`, `events.hpp`, `smoke.hpp`, `world.hpp`, `dataset.hpp`, `knowledge.hpp`, `plugin.hpp`, `renderer.hpp`).
 - `src/core/` — Spectral material & texture library, geometry ops, terrain/tile compilation, sculpting & mesh I/O, and plugin loader (`LoadedAssetPlugin` + `LoadedPlugin`).
 - `src/physics/` — Core coupled multi-physics library (`libsierra_physics.so`): 3D Eulerian air/buoyancy, beams/cables, rigid bodies, shallow-water hydro-erosion/debris-flow, wildfire, and terrain-coupled storms.
 - `src/render/` — Lean Embree 4.4.0 + OIDN 2.3.3 path tracer (RGB + 850 nm NIR + thermal, clear-sky atmosphere, AgX tone mapping, `natural`/`maxar`/`maxar-pan` color profiles).
