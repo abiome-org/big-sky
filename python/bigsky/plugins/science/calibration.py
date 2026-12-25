@@ -277,14 +277,11 @@ def _waves(dem, ndvi, cfg):
     return slow, fx * factor, fy * factor, energy, head, 1 - m, wx, wy
 
 
-def _travel(dem, ndvi, ignition_rc, cfg):
-    """Directed 16-neighbour travel graph. Spot edges approximate unit-rate firebrands."""
-    slow, ex, ey, energy, head, receptivity, wx, wy = _waves(dem, ndvi, cfg)
+def _ground(dem, ndvi, cfg):
+    """Waves and their directed 16-neighbour travel graph, which spotting does not change."""
+    waves = _waves(dem, ndvi, cfg)
+    slow, ex, ey = waves[:3]
     rows, cols = dem.shape
-    row, col = ignition_rc
-    if not (0 <= row < rows and 0 <= col < cols):
-        raise ValueError("Ignition is outside the project grid")
-    start = row * cols + col
     spacing = cfg["grid_spacing_m"]
     index = np.arange(dem.size, dtype=np.int32).reshape(dem.shape)
     sources, targets, costs = [], [], []
@@ -308,12 +305,27 @@ def _travel(dem, ndvi, ignition_rc, cfg):
             sources.append((i if sign == 1 else j)[valid])
             targets.append((j if sign == 1 else i)[valid])
             costs.append(cost[valid].astype("float32"))
+    graph = sparse.csr_matrix(
+        (np.concatenate(costs), (np.concatenate(sources), np.concatenate(targets))),
+        shape=(dem.size, dem.size),
+    )
+    return waves, graph
 
+
+def _travel(ground, ignition_rc, cfg):
+    """Arrival times and intensities. Spot edges approximate unit-rate firebrands."""
+    (slow, ex, ey, energy, head, receptivity, wx, wy), graph = ground
+    rows, cols = head.shape
+    row, col = ignition_rc
+    if not (0 <= row < rows and 0 <= col < cols):
+        raise ValueError("Ignition is outside the project grid")
+    spacing = cfg["grid_spacing_m"]
+    index = np.arange(head.size, dtype=np.int32).reshape(head.shape)
     if cfg["enable_spotting"] and cfg["spot_probability"] and cfg["wind_speed_mps"]:
         rng = np.random.default_rng(cfg["seed"])
         intensity = energy * head
         chance = cfg["spot_probability"] * np.minimum(intensity / 3500, 1) * 0.035 * spacing**2 / 4
-        y, x = np.nonzero(rng.random(dem.shape) < chance)
+        y, x = np.nonzero(rng.random(head.shape) < chance)
         flame = 0.0775 * intensity[y, x] ** 0.46
         flight = 4 * flame * rng.uniform(0.7, 1.8, y.size) / rng.uniform(1.6, 3.5, y.size)
         distance = np.minimum(300, 0.8 * cfg["wind_speed_mps"] * flight) / spacing
@@ -330,23 +342,20 @@ def _travel(dem, ndvi, ignition_rc, cfg):
         i, j = index[y[keep], x[keep]], index[ty[keep], tx[keep]]
         accept = receptivity.ravel()[j]
         land = (rng.random(j.size) < accept) & np.isfinite(slow.ravel()[j])
-        sources.append(i[land])
-        targets.append(j[land])
-        costs.append(flight[keep][land] + rng.uniform(5, 25, land.sum()) / accept[land])
+        cost = flight[keep][land] + rng.uniform(5, 25, land.sum()) / accept[land]
+        graph = graph + sparse.csr_matrix((cost, (i[land], j[land])), shape=graph.shape)
 
-    graph = sparse.csr_matrix(
-        (np.concatenate(costs), (np.concatenate(sources), np.concatenate(targets))),
-        shape=(dem.size, dem.size),
+    times, parents = sparse.csgraph.dijkstra(
+        graph, indices=row * cols + col, return_predecessors=True
     )
-    times, parents = sparse.csgraph.dijkstra(graph, indices=start, return_predecessors=True)
-    parent = parents.reshape(dem.shape)
+    parent = parents.reshape(head.shape)
     dx = index % cols - parent % cols
     dy = parent // cols - index // cols
     length = np.maximum(1, np.hypot(dx, dy))
     norm = np.hypot(dx / length - ex, dy / length - ey)
     rate = np.divide(1, slow * np.maximum(norm, 1e-8), out=np.zeros_like(head), where=parent >= 0)
     rate[row, col] = head[row, col]
-    times = times.reshape(dem.shape)
+    times = times.reshape(head.shape)
     if head[row, col] == 0:
         times[row, col] = np.inf
     return times, rate * energy
@@ -374,7 +383,7 @@ def simulate_fire(dem, ndvi, ignition_rc, config):
     """Surface-fire approximation returning severity and arrival seconds (-1 outside)."""
     dem, ndvi = _inputs(dem, ndvi)
     cfg = config["wildfire"]
-    return _snapshot(*_travel(dem, ndvi, ignition_rc, cfg), cfg)
+    return _snapshot(*_travel(_ground(dem, ndvi, cfg), ignition_rc, cfg), cfg)
 
 
 def _fit_scale(times, truth, elapsed):
@@ -452,15 +461,13 @@ def calibrate_wildfire_params(
     best = None
     for wdir in wind_dirs:
         for water in moisture:
+            trial = dict(
+                base, wind_dir_from_deg=wdir, fine_fuel_moisture=water, severity_scale=1.0
+            )
+            ground = _ground(dem, ndvi, trial)
             for spot in spots:
-                cfg = dict(
-                    base,
-                    wind_dir_from_deg=wdir,
-                    fine_fuel_moisture=water,
-                    spot_probability=spot,
-                    severity_scale=1.0,
-                )
-                times, intensity = _travel(dem, ndvi, ignition_rc, cfg)
+                cfg = dict(trial, spot_probability=spot)
+                times, intensity = _travel(ground, ignition_rc, cfg)
                 if not np.isfinite(times[truth]).any():
                     continue
                 cfg["spread_scale"] = _fit_scale(times, truth, cfg["elapsed_time_s"])
