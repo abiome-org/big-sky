@@ -1251,7 +1251,7 @@ void backdrop() {
 int main() try {
     Workspace dir;
     world(dir.path);
-    KnowledgeLibrary catalog(fs::path(__FILE__).parent_path().parent_path() / "knowledge");
+    KnowledgeLibrary catalog(SIERRA_KNOWLEDGE_DIR);
     terrain_and_sensor(dir.path, catalog);
     sensor_edges();
     streets_and_crowns(dir.path, catalog);
