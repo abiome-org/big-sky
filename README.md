@@ -1,12 +1,4 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="brand/lockup-horizontal-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="brand/lockup-horizontal.svg">
-    <img src="brand/lockup-horizontal.svg" alt="Big Sky" width="300">
-  </picture>
-</p>
-
-<p align="center">
   <img src="brand/lockup-hero.jpg" alt="Big Sky" width="100%">
 </p>
 
