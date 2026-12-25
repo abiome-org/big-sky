@@ -348,54 +348,117 @@ priv fn march_optical_depth_to_toa(
     depth
 }
 
-/// Compute one Hillaire (2020) / Bruneton spherical multiple-scattering entry `Psi_ms(node_i, mu_j)`.
-priv fn compute_ms_entry(
+/// Rayleigh, aerosol, and lofted-layer phase functions averaged over one ring of view azimuths.
+@derive(Copy)
+priv struct RingPhase {
+    pub ray: f32
+    pub aer: f32
+    pub lof: f32
+}
+
+@inline
+priv fn ring_index_to_mu(a: u64) -> f32 {
+    (2.0 * a.to_f32() + 1.0) / MS_RINGS.to_f32() - 1.0
+}
+
+/// Azimuthal phase averages for every LUT solar cosine and ring `[mu_idx * MS_RINGS + ring]`.
+priv fn build_ring_phases(spec: AtmosphereSpec) -> Vec<RingPhase> {
+    let out: Vec<RingPhase> = Vec.with_capacity(MS_MU_COUNT * MS_RINGS)
+    for sj in 0..MS_MU_COUNT {
+        let mu_s = ms_index_to_mu(sj)
+        for a in 0..MS_RINGS {
+            let mu = ring_index_to_mu(a)
+            let radial = core.safe_sqrt_f32(std.f32.max(0.0, (1.0 - mu * mu) * (1.0 - mu_s * mu_s)))
+            let ph_r: f32 = 0.0
+            let ph_a: f32 = 0.0
+            let ph_l: f32 = 0.0
+            for k in 0..MS_AZIMUTHS {
+                let phi = core.TAU_F32 * (k.to_f32() + 0.5) / MS_AZIMUTHS.to_f32()
+                let cos_sc = mu * mu_s + radial * std.f32.cos(phi)
+                ph_r += phase_rayleigh(cos_sc)
+                ph_a += phase_dual_hg(spec.g_forward, spec.g_back, spec.forward_weight, cos_sc)
+                ph_l += phase_dual_hg(spec.lofted_g_forward, spec.g_back, spec.forward_weight, cos_sc)
+            }
+            let inv_az = 1.0 / MS_AZIMUTHS.to_f32()
+            out.push(RingPhase { ray: ph_r * inv_az, aer: ph_a * inv_az, lof: ph_l * inv_az })
+        }
+    }
+    out
+}
+
+/// One shell crossing of a view chord, holding everything that does not depend on the sun.
+@derive(Copy)
+priv struct ChordStep {
+    pub shell: u64
+    // Midpoint radius projected on the node's zenith, and the shell's own mid radius
+    pub r_zenith: f64
+    pub r_mid: f64
+    // Transmittance from the node to the crossing times its effective path length
+    pub weight: core.Spectrum16
+}
+
+/// View chord from one LUT node along one ring, reused for every solar cosine.
+priv struct ViewChord {
+    pub steps: Vec<ChordStep>
+    pub throughput: core.Spectrum16
+    pub retained: core.Spectrum16
+}
+
+/// Append the crossing of shell `sh_idx` over length `ds`, centred `mid_d` along the chord.
+priv fn ViewChord.cross_shell(
+    mut c: ViewChord,
+    alt_nodes: [f32],
+    shells: [ShellMedium],
+    r_ground: f64,
+    r0: f64,
+    mu: f64,
+    sh_idx: u64,
+    ds: f32,
+    mid_d: f64,
+) {
+    let z_mid = 0.5 * (alt_nodes[sh_idx].to_f64() + alt_nodes[sh_idx + 1].to_f64())
+    let sh = shells[sh_idx]
+    let weight = core.spec16_zero()
+    for b in 0..16 {
+        let (tr_s, plen) = shell_path_len(sh.ext.b[b], ds)
+        let w = c.throughput.b[b] * plen
+        weight.b[b] = w
+        c.retained.b[b] += w * (sh.ray.b[b] + sh.aer.b[b] + sh.lof.b[b])
+        c.throughput.b[b] *= tr_s
+    }
+    c.steps.push(ChordStep { shell: sh_idx, r_zenith: r0 + mid_d * mu, r_mid: r_ground + z_mid, weight: weight })
+}
+
+/// Append the Hillaire (2020) / Bruneton spherical multiple-scattering entries `Psi_ms(node_i, mu_j)`
+/// for every LUT solar cosine `mu_j`.
+priv fn push_ms_row(
     spec: AtmosphereSpec,
     alt_nodes: [f32],
     horizon_cos: [f32],
     shells: [ShellMedium],
     t_sun_lut: [core.Spectrum16],
+    ring_phases: [RingPhase],
     r_ground: f64,
     node_i: u64,
-    mu_s: f32,
-) -> core.Spectrum16 {
+    mut psi_ms_lut: Vec<core.Spectrum16>,
+) {
     let solar_toa = solar_toa_spectrum()
-    let second = core.spec16_zero()
-    let retained = core.spec16_zero()
     let r0 = r_ground + alt_nodes[node_i].to_f64()
-    let mu_s64 = mu_s.to_f64()
+    let second: Vec<core.Spectrum16> = Vec.filled(MS_MU_COUNT, core.spec16_zero())
+    let chord = ViewChord {
+        steps: Vec.with_capacity(2 * NUM_SHELLS),
+        throughput: core.spec16_zero(),
+        retained: core.spec16_zero(),
+    }
 
-    let a: u64 = 0
-    while a < MS_RINGS {
-        let mu = (2.0 * a.to_f32() + 1.0) / MS_RINGS.to_f32() - 1.0
-        let mu64 = mu.to_f64()
-        let radial = core.safe_sqrt_f32(std.f32.max(0.0, (1.0 - mu * mu) * (1.0 - mu_s * mu_s)))
-
-        // Azimuthally averaged phase functions along this ring
-        let ph_r: f32 = 0.0
-        let ph_a: f32 = 0.0
-        let ph_l: f32 = 0.0
-        let k: u64 = 0
-        while k < MS_AZIMUTHS {
-            let phi = core.TAU_F32 * (k.to_f32() + 0.5) / MS_AZIMUTHS.to_f32()
-            let cos_sc = mu * mu_s + radial * std.f32.cos(phi)
-            ph_r += phase_rayleigh(cos_sc)
-            ph_a += phase_dual_hg(spec.g_forward, spec.g_back, spec.forward_weight, cos_sc)
-            ph_l += phase_dual_hg(spec.lofted_g_forward, spec.g_back, spec.forward_weight, cos_sc)
-            k += 1
-        }
-        let inv_az = 1.0 / MS_AZIMUTHS.to_f32()
-        ph_r *= inv_az
-        ph_a *= inv_az
-        ph_l *= inv_az
-
-        let throughput = core.spec16_splat(1.0)
+    for a in 0..MS_RINGS {
+        let mu64 = ring_index_to_mu(a).to_f64()
         let x = r0 * mu64
         let begin_x = x
         let r_tan = r0 * core.safe_sqrt_f64(std.f64.max(0.0, (1.0 - mu64) * (1.0 + mu64)))
         let j = node_i
-        let hit_ground = false
-        let ground_dist: f64 = 0.0
+        chord.steps.clear()
+        chord.throughput = core.spec16_splat(1.0)
 
         // Downward portion of spherical chord
         while x < 0.0 && j > 0 {
@@ -403,104 +466,75 @@ priv fn compute_ms_entry(
             let disc = (lower - r_tan) * (lower + r_tan)
             let is_tangent = disc <= 0.0 || (j == 1 && mu64 >= horizon_cos[node_i].to_f64() - 1e-9)
             if is_tangent {
-                let sh_idx = j - 1
                 let ds = (-2.0 * x).to_f32()
-                let mid_d = -begin_x
-                let z_mid = 0.5 * (alt_nodes[sh_idx].to_f64() + alt_nodes[sh_idx + 1].to_f64())
-                let local_mu = (mu_s64 * (r0 + mid_d * mu64) / (r_ground + z_mid)).to_f32()
-                let t0 = sample_node_t_sun(t_sun_lut, horizon_cos, sh_idx, local_mu)
-                let t1 = sample_node_t_sun(t_sun_lut, horizon_cos, sh_idx + 1, local_mu)
-                let sh = shells[sh_idx]
-                for b in 0..16 {
-                    let (tr_s, plen) = shell_path_len(sh.ext.b[b], ds)
-                    let w = throughput.b[b] * plen
-                    let e_sun = solar_toa.b[b] * 0.5 * (t0.b[b] + t1.b[b])
-                    let rs = sh.ray.b[b]
-                    let as_v = sh.aer.b[b]
-                    let ls = sh.lof.b[b]
-                    second.b[b] += w * e_sun * (rs * ph_r + as_v * ph_a + ls * ph_l)
-                    retained.b[b] += w * (rs + as_v + ls)
-                    throughput.b[b] *= tr_s
-                }
+                chord.cross_shell(alt_nodes, shells, r_ground, r0, mu64, j - 1, ds, -begin_x)
                 x = -x
                 break
             }
             let y = -std.f64.sqrt(disc)
             j -= 1
-            let ds = (y - x).to_f32()
-            let mid_d = 0.5 * (x + y) - begin_x
-            let z_mid = 0.5 * (alt_nodes[j].to_f64() + alt_nodes[j + 1].to_f64())
-            let local_mu = (mu_s64 * (r0 + mid_d * mu64) / (r_ground + z_mid)).to_f32()
-            let t0 = sample_node_t_sun(t_sun_lut, horizon_cos, j, local_mu)
-            let t1 = sample_node_t_sun(t_sun_lut, horizon_cos, j + 1, local_mu)
-            let sh = shells[j]
-            for b in 0..16 {
-                let (tr_s, plen) = shell_path_len(sh.ext.b[b], ds)
-                let w = throughput.b[b] * plen
-                let e_sun = solar_toa.b[b] * 0.5 * (t0.b[b] + t1.b[b])
-                let rs = sh.ray.b[b]
-                let as_v = sh.aer.b[b]
-                let ls = sh.lof.b[b]
-                second.b[b] += w * e_sun * (rs * ph_r + as_v * ph_a + ls * ph_l)
-                retained.b[b] += w * (rs + as_v + ls)
-                throughput.b[b] *= tr_s
-            }
+            chord.cross_shell(alt_nodes, shells, r_ground, r0, mu64, j, (y - x).to_f32(), 0.5 * (x + y) - begin_x)
             x = y
         }
 
-        if x < 0.0 {
-            hit_ground = true
-            ground_dist = x - begin_x
-        } else {
+        let hit_ground = x < 0.0
+        let ground_dist = x - begin_x
+        if !hit_ground {
             // Upward portion of spherical chord to TOA
             while j < NUM_SHELLS {
                 let upper = r_ground + alt_nodes[j + 1].to_f64()
                 let disc = std.f64.max(0.0, (upper - r_tan) * (upper + r_tan))
                 let y = std.f64.sqrt(disc)
                 let ds = std.f64.max(0.0, y - x).to_f32()
-                let mid_d = 0.5 * (x + y) - begin_x
-                let z_mid = 0.5 * (alt_nodes[j].to_f64() + alt_nodes[j + 1].to_f64())
-                let local_mu = (mu_s64 * (r0 + mid_d * mu64) / (r_ground + z_mid)).to_f32()
-                let t0 = sample_node_t_sun(t_sun_lut, horizon_cos, j, local_mu)
-                let t1 = sample_node_t_sun(t_sun_lut, horizon_cos, j + 1, local_mu)
-                let sh = shells[j]
-                for b in 0..16 {
-                    let (tr_s, plen) = shell_path_len(sh.ext.b[b], ds)
-                    let w = throughput.b[b] * plen
-                    let e_sun = solar_toa.b[b] * 0.5 * (t0.b[b] + t1.b[b])
-                    let rs = sh.ray.b[b]
-                    let as_v = sh.aer.b[b]
-                    let ls = sh.lof.b[b]
-                    second.b[b] += w * e_sun * (rs * ph_r + as_v * ph_a + ls * ph_l)
-                    retained.b[b] += w * (rs + as_v + ls)
-                    throughput.b[b] *= tr_s
-                }
+                chord.cross_shell(alt_nodes, shells, r_ground, r0, mu64, j, ds, 0.5 * (x + y) - begin_x)
                 x = y
                 j += 1
             }
         }
 
+        for sj in 0..MS_MU_COUNT {
+            let mu_s64 = ms_index_to_mu(sj).to_f64()
+            let ph = ring_phases[sj * MS_RINGS + a]
+            let sum = second[sj]
+            for si in 0..chord.steps.len() {
+                let st = chord.steps[si]
+                let local_mu = (mu_s64 * st.r_zenith / st.r_mid).to_f32()
+                let t0 = sample_node_t_sun(t_sun_lut, horizon_cos, st.shell, local_mu)
+                let t1 = sample_node_t_sun(t_sun_lut, horizon_cos, st.shell + 1, local_mu)
+                let sh = shells[st.shell]
+                for b in 0..16 {
+                    let e_sun = solar_toa.b[b] * 0.5 * (t0.b[b] + t1.b[b])
+                    sum.b[b] += st.weight.b[b] * e_sun * (sh.ray.b[b] * ph.ray + sh.aer.b[b] * ph.aer + sh.lof.b[b] * ph.lof)
+                }
+            }
+            if hit_ground {
+                let cos_s_g = std.f32.max(0.0, (mu_s64 * (r0 + ground_dist * mu64) / r_ground).to_f32())
+                let t_g = sample_node_t_sun(t_sun_lut, horizon_cos, 0u64, cos_s_g)
+                let inv_pi = 1.0 / core.PI_F32
+                for b in 0..16 {
+                    let w = chord.throughput.b[b] * spec.surface_albedo.b[b]
+                    sum.b[b] += w * solar_toa.b[b] * t_g.b[b] * cos_s_g * inv_pi
+                }
+            }
+            second[sj] = sum
+        }
         if hit_ground {
-            let cos_s_g = std.f32.max(0.0, (mu_s64 * (r0 + ground_dist * mu64) / r_ground).to_f32())
-            let t_g = sample_node_t_sun(t_sun_lut, horizon_cos, 0u64, cos_s_g)
-            let inv_pi = 1.0 / core.PI_F32
             for b in 0..16 {
-                let w = throughput.b[b] * spec.surface_albedo.b[b]
-                second.b[b] += w * solar_toa.b[b] * t_g.b[b] * cos_s_g * inv_pi
-                retained.b[b] += w
+                chord.retained.b[b] += chord.throughput.b[b] * spec.surface_albedo.b[b]
             }
         }
-        a += 1
     }
 
     // Sum infinite geometric series Psi_ms = L_2 / (1 - f_ms) across all 16 bands
-    let out = core.spec16_zero()
     let rings_f = MS_RINGS.to_f32()
-    for b in 0..16 {
-        let denom = std.f32.max(0.01 * rings_f, rings_f - retained.b[b])
-        out.b[b] = second.b[b] / denom
+    for sj in 0..MS_MU_COUNT {
+        let out = core.spec16_zero()
+        for b in 0..16 {
+            let denom = std.f32.max(0.01 * rings_f, rings_f - chord.retained.b[b])
+            out.b[b] = second[sj].b[b] / denom
+        }
+        psi_ms_lut.push(out)
     }
-    out
 }
 
 /// Build the complete precomputed spherical-shell radiative transfer tables for `spec` and `sun_dir`.
@@ -568,15 +602,9 @@ pub fn AtmosphereTable.build(spec: AtmosphereSpec, sun_dir_in: core.Vec3f) -> At
     // Precompute 2D Multiple-Scattering Source LUT Psi_ms(node, mu_sun)
     let psi_ms_lut: Vec<core.Spectrum16> = Vec.with_capacity(NUM_NODES * MS_MU_COUNT)
     let ts_view = t_sun_lut.view_of()
-    let mi: u64 = 0
-    while mi < NUM_NODES {
-        let sj: u64 = 0
-        while sj < MS_MU_COUNT {
-            let mu_s = ms_index_to_mu(sj)
-            psi_ms_lut.push(compute_ms_entry(spec, an_view, hc_view, sh_view, ts_view, r_ground, mi, mu_s))
-            sj += 1
-        }
-        mi += 1
+    let ring_phases = build_ring_phases(spec)
+    for mi in 0..NUM_NODES {
+        push_ms_row(spec, an_view, hc_view, sh_view, ts_view, ring_phases.view_of(), r_ground, mi, mut psi_ms_lut)
     }
 
     AtmosphereTable {

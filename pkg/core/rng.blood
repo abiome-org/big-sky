@@ -301,6 +301,12 @@ pub fn ridged_fbm2_f32(x: f32, y: f32, octaves: u32, seed: u64) -> f32 {
     if norm > 0.0 { sum / norm } else { 0.0 }
 }
 
+/// Wrap a cell index at most one period outside `[0, period)`.
+@inline
+priv fn wrap_cell(i: i32, period: i32) -> i32 {
+    if i < 0i32 { i + period } else if i >= period { i - period } else { i }
+}
+
 /// Periodic 3D Worley cellular distance (`1 - d_min`) in `[0, 1]` for volumetric cumulus clouds.
 pub fn worley3_periodic_f32(x: f32, y: f32, z: f32, period: i32, seed: u64) -> f32 {
     let px = x - std.f32.floor(x / period.to_f32()) * period.to_f32()
@@ -315,13 +321,13 @@ pub fn worley3_periodic_f32(x: f32, y: f32, z: f32, period: i32, seed: u64) -> f
     let min_d2: f32 = 4.0
     let dz: i32 = -1i32
     while dz <= 1i32 {
-        let cz = ((iz + dz) % period + period) % period
+        let cz = wrap_cell(iz + dz, period)
         let dy: i32 = -1i32
         while dy <= 1i32 {
-            let cy = ((iy + dy) % period + period) % period
+            let cy = wrap_cell(iy + dy, period)
             let dx: i32 = -1i32
             while dx <= 1i32 {
-                let cx = ((ix + dx) % period + period) % period
+                let cx = wrap_cell(ix + dx, period)
                 let h = hash_3i(cx, cy, cz, seed)
                 let ox = dx.to_f32() + ((h & 0xffffu64).to_f32() / 65536.0) - fx
                 let oy = dy.to_f32() + (((h >> 16u64) & 0xffffu64).to_f32() / 65536.0) - fy
