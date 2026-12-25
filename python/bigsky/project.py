@@ -8,8 +8,6 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from pyproj import Transformer
-
 Bounds = tuple[float, float, float, float]
 
 
@@ -70,6 +68,12 @@ def find_knowledge(directory=None):
     return next((p.resolve() for p in candidates if p.is_dir()), None)
 
 
+def _from_wgs84(crs):
+    from pyproj import Transformer
+
+    return Transformer.from_crs("EPSG:4326", crs, always_xy=True)
+
+
 @dataclass(frozen=True)
 class TileGrid:
     """Southwest indexed. Partial east and north tiles end at the project bounds."""
@@ -109,7 +113,7 @@ class ProjectWorkspace:
         self.grid = TileGrid(tuple(self.config["bounds_xy"]), self.config["tile_size_m"])
         self.crs = self.config["crs"]
         self.origin = self.config["origin_utm"]
-        self.transformer = Transformer.from_crs("EPSG:4326", self.crs, always_xy=True)
+        self.transformer = _from_wgs84(self.crs)
         self.ingested = self.root / "ingested"
         self.observations = self.root / "observations"
         self.tiles = self.root / "tiles"
@@ -122,7 +126,7 @@ class ProjectWorkspace:
             raise ValueError("Expected west,south,east,north in WGS84 within UTM latitude limits")
         lon, lat = (w + e) / 2, (s + n) / 2
         crs = f"EPSG:{(32600 if lat >= 0 else 32700) + int((lon + 180) // 6) + 1}"
-        trans = Transformer.from_crs("EPSG:4326", crs, always_xy=True)
+        trans = _from_wgs84(crs)
         x, y = trans.transform(lon, lat)
         left, bottom, right, top = trans.transform_bounds(w, s, e, n, errcheck=True)
         grid = TileGrid((left - x, bottom - y, right - x, top - y), tile_size)

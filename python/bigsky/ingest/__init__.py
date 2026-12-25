@@ -1,11 +1,11 @@
 """Remote sources and photographic observations."""
 
-import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util import Retry
-
 
 def session():
+    import requests
+    from requests.adapters import HTTPAdapter
+    from urllib3.util import Retry
+
     client = requests.Session()
     client.headers["User-Agent"] = "BigSky/0.1 (geospatial project ingestion; python-requests)"
     client.mount(
