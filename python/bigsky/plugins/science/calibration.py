@@ -2,10 +2,16 @@
 
 import copy
 import math
+import os
 import subprocess
+from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 from itertools import pairwise
+from multiprocessing import get_context, parent_process
+from operator import itemgetter
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Thread
 
 import numpy as np
 import rasterio
@@ -416,6 +422,32 @@ def _severity_gain(simulated, observed):
     return max(0.0, scale)
 
 
+def _fit_spotting(dem, ndvi, ignition_rc, truth, observed, mask, spots, base):
+    """Best loss, config, severity and arrival over the spotting choices for one wind and moisture."""
+    ground = _ground(dem, ndvi, base)
+    best = None
+    for spot in spots:
+        cfg = dict(base, spot_probability=spot)
+        times, intensity = _travel(ground, ignition_rc, cfg)
+        if not np.isfinite(times[truth]).any():
+            continue
+        cfg["spread_scale"] = _fit_scale(times, truth, cfg["elapsed_time_s"])
+        raw, arrival = _snapshot(times, intensity, cfg)
+        cfg["severity_scale"] = _severity_gain(raw[mask], observed[mask])
+        severity = np.minimum(1, raw * cfg["severity_scale"])
+        burned = arrival >= 0
+        iou = (truth & burned).sum() / (truth | burned).sum()
+        loss = 1 - iou + np.sqrt(np.mean((severity[mask] - observed[mask]) ** 2))
+        if best is None or loss < best[0]:
+            best = loss, cfg, severity, arrival
+    return best
+
+
+def _end_with_parent():
+    """Pool workers whose parent is killed would wait for more work forever."""
+    Thread(target=lambda: (parent_process().join(), os._exit(1)), daemon=True).start()
+
+
 def calibrate_wildfire_params(
     dem,
     ndvi,
@@ -458,27 +490,17 @@ def calibrate_wildfire_params(
         if base["wind_speed_mps"] > 0
         else [base["wind_dir_from_deg"]]
     )
-    best = None
-    for wdir in wind_dirs:
-        for water in moisture:
-            trial = dict(
-                base, wind_dir_from_deg=wdir, fine_fuel_moisture=water, severity_scale=1.0
-            )
-            ground = _ground(dem, ndvi, trial)
-            for spot in spots:
-                cfg = dict(trial, spot_probability=spot)
-                times, intensity = _travel(ground, ignition_rc, cfg)
-                if not np.isfinite(times[truth]).any():
-                    continue
-                cfg["spread_scale"] = _fit_scale(times, truth, cfg["elapsed_time_s"])
-                raw, arrival = _snapshot(times, intensity, cfg)
-                cfg["severity_scale"] = _severity_gain(raw[mask], observed[mask])
-                severity = np.minimum(1, raw * cfg["severity_scale"])
-                burned = arrival >= 0
-                iou = (truth & burned).sum() / (truth | burned).sum()
-                loss = 1 - iou + np.sqrt(np.mean((severity[mask] - observed[mask]) ** 2))
-                if best is None or loss < best[0]:
-                    best = loss, cfg, severity, arrival
+    choices = [
+        dict(base, wind_dir_from_deg=wdir, fine_fuel_moisture=water, severity_scale=1.0)
+        for wdir in wind_dirs
+        for water in moisture
+    ]
+    fit = partial(_fit_spotting, dem, ndvi, ignition_rc, truth, observed, mask, list(spots))
+    # Processes, because dijkstra holds the GIL for half of the work. Forked, because importing
+    # SciPy in each would take longer than a small fit.
+    workers = min(len(choices), len(os.sched_getaffinity(0)), 8)
+    with ProcessPoolExecutor(workers, get_context("fork"), initializer=_end_with_parent) as pool:
+        best = min(filter(None, pool.map(fit, choices)), key=itemgetter(0), default=None)
     if best is None:
         raise ValueError("No observed pixels reachable from ignition with these fuels")
     _, cfg, severity, arrival = best
