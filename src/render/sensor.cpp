@@ -1,3 +1,4 @@
+#include "parallel.hpp"
 #include "sky.hpp"
 
 #include <span>
@@ -5,7 +6,7 @@
 
 namespace sierra {
 namespace {
-using render::Light, render::pan;
+using render::Light, render::pan, render::parallel_for;
 
 // Three box passes per axis approximate a Gaussian with variance r(r+1).
 // A running sum keeps cost independent of ground radius even at 30 cm GSD.
@@ -19,7 +20,7 @@ void adjacency(std::vector<Light>& image, int w, int h, Light fraction, float si
         if (radius==0) continue;
         float norm = 1.f/(2*radius+1);
         for (int pass=0; pass<3; ++pass) {
-            for (int line=0; line<(axis ? w : h); ++line) {
+            parallel_for(axis ? w : h,0,[&](int line) {
                 int base = axis ? line : line*w;
                 auto at = [&](int i) {
                     if (i<0) i = -1-i;
@@ -40,7 +41,7 @@ void adjacency(std::vector<Light>& image, int w, int h, Light fraction, float si
                     rgb = rgb+Vec3d(add.rgb)-Vec3d(remove.rgb);
                     nir += double(add.nir)-remove.nir;
                 }
-            }
+            });
             temp.swap(blurred);
         }
     }
@@ -82,7 +83,7 @@ void convolve(std::vector<Light>& image, int w, int h, std::span<const float> we
             p = (p<0 ? -1-p : p) % (2*extent);
             return p<extent ? p : 2*extent-1-p;
         };
-        for (int y=0; y<h; ++y) for (int x=0; x<w; ++x) {
+        auto filter = [&](int x, int y) {
             int i = y*w+x, p = axis ? y : x;
             Light result = image[i]*weights[0];
             for (int j=1; j<=radius; ++j) {
@@ -100,7 +101,8 @@ void convolve(std::vector<Light>& image, int w, int h, std::span<const float> we
                 result += (sample(p-j)+sample(p+j))*weights[j];
             }
             temp[i] = result;
-        }
+        };
+        parallel_for(h,0,[&](int y) { for (int x=0; x<w; ++x) filter(x,y); });
         temp.swap(image);
     }
 }
@@ -166,7 +168,7 @@ SatelliteImage apply_satellite_sensor(const RenderResult& image, const Satellite
     float gain = 0.5f*snr*(snr+std::hypot(snr,2*read))/0.30f;
     float levels = float((1u<<sensor.bit_depth)-1);
     Seed seed = Seed::from_u64(sensor.seed).child("detector");
-    for (size_t i=0; i<n; ++i) {
+    auto detect = [&](size_t i) {
         Light bands = ms[i];
         if (!native.empty()) {
             // Limit digital sharpening to the neighbouring detector range,
@@ -197,7 +199,8 @@ SatelliteImage apply_satellite_sensor(const RenderResult& image, const Satellite
         };
         for (int b=0; b<3; ++b) out.rgb[i][b] = sample(bands.rgb[b]*image.rgb_to_reflectance[b]);
         out.nir_850[i] = sample(bands.nir*image.nir_to_reflectance);
-    }
+    };
+    parallel_for(h,0,[&](int y) { for (size_t i=size_t(y)*w, end=i+w; i<end; ++i) detect(i); });
     return out;
 }
 

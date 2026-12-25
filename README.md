@@ -11,7 +11,7 @@ Coupled multi-physics geospatial simulation engine (`sierra_sim` / `sierra_physi
 ```sh
 # 1. Configure & build C++ engine, plugins, and tests
 #    (CMake automatically downloads Embree 4.4.0, OIDN 2.3.3, stb, and pinned
-#     Vulkan/glslang/codec headers on first run, or run ./scripts/fetch_deps.sh first.)
+#     miniz/Vulkan/glslang/codec sources on first run, or run ./scripts/fetch_deps.sh first.)
 cmake -S . -B build -G Ninja
 cmake --build build
 
