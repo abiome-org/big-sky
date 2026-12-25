@@ -670,7 +670,7 @@ struct SeaArch {
         bedrock();
         AttrBakeOptions bake;
         bake.ao_radius = 2.2f;
-        geom_ops::populate_surface_attrs(out, bake);
+        geom_ops::bake_surface_attrs(out, bake);
         Mesh& m = out.meshes.front();
         for (size_t i = 0; i < m.positions.size(); ++i)
             m.vertex_albedo.push_back(stone_tone(m.positions[i], m.normals[i], m.attrs[i]));

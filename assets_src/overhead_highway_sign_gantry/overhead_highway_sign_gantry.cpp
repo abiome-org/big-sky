@@ -282,7 +282,7 @@ void stones(AssetGeometry& out, Seed key, PartId part, const EnvState& env, Vec2
 
 // Bake exposure, then add grime, damp and drifted snow from the baked fields.
 void weather(AssetGeometry& out, const EnvState& env, Seed seed) {
-    geom_ops::populate_surface_attrs(out);
+    geom_ops::bake_surface_attrs(out);
     Vec3 phase = Rng(seed.child("snow")).unit_sphere() * 19;
     Mat snow = 0;
     if (env.snow_load > .02f) snow = finish(out, env, B::DefaultNeutral, "settled_snow", {.82f, .85f, .90f}, .74f, .86f);

@@ -996,7 +996,7 @@ struct Headframe : Yard {
         assemble();
         AttrBakeOptions bake;
         bake.ao_radius = .8f;
-        geom_ops::populate_surface_attrs(asset, bake);
+        geom_ops::bake_surface_attrs(asset, bake);
         for (auto& p : asset.prototypes)
             for (auto& m : p.meshes)
                 for (auto& a : m.attrs) a.height_above_ground = 1;

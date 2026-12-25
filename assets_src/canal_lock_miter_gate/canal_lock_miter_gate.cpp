@@ -858,7 +858,7 @@ struct Lock : Yard {
     void complete() {
         for (auto* m : {&cast, &slabs, &work, &plant, &guard}) out.meshes.push_back(std::move(*m));
         out.curves.push_back(std::move(cables));
-        geom_ops::populate_surface_attrs(out);
+        geom_ops::bake_surface_attrs(out);
         part_attrs(.35f);
         for (auto& m : out.meshes) {
             if (m.name == "Lock concrete")

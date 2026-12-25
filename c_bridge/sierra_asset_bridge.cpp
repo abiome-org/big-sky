@@ -1055,12 +1055,14 @@ private:
         return SIERRA_MAT_DEFAULT;
     }
 
-    uint32_t lookup_sem(PartId part_id, uint32_t mapped_mat_id) const {
-        if (part_id < asset_.parts.size()) {
-            const auto& p = asset_.parts[part_id];
-            return map_semantic_class_to_blood(p.semantic_class, p.name, asset_.category, mapped_mat_id);
+    uint32_t lookup_sem(PartId part_id, uint32_t mapped_mat_id) {
+        auto [entry, added] = sem_map_.try_emplace(uint64_t(part_id) << 32 | mapped_mat_id);
+        if (added) {
+            static const PartInfo unknown;
+            const auto& p = part_id < asset_.parts.size() ? asset_.parts[part_id] : unknown;
+            entry->second = map_semantic_class_to_blood(p.semantic_class, p.name, asset_.category, mapped_mat_id);
         }
-        return map_semantic_class_to_blood("", "", asset_.category, mapped_mat_id);
+        return entry->second;
     }
 
     void emit_tri(const Vec3& p0, const Vec3& p1, const Vec3& p2,
@@ -1306,6 +1308,7 @@ private:
     const AssetGeometry& asset_;
     BridgeGenOptions opts_;
     std::vector<uint32_t> mat_map_;
+    std::unordered_map<uint64_t, uint32_t> sem_map_; // by part and material
     std::unordered_map<const Mesh*, std::vector<Vec3>> computed_normals_;
     bool use_bspline_prism_ = false;
     uint64_t scatter_inst_stride_ = 1;
@@ -1513,6 +1516,7 @@ uint64_t sierra_bridge_generate(
         parse_params_kv(params_kv, params, env, opts);
 
         AssetGeometry geom{};
+        geom_ops::GeometryOnlyScope no_shading; // a BigskyTriPrim has no room for surface attributes
         if (!cached->plugin.generate(Seed::from_u64(seed), params, env, geom)) {
             set_error("Asset generator returned false for " + cached->name);
             return 0;

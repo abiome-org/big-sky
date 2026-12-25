@@ -392,7 +392,7 @@ struct Yard {
     void launch(double mass, float cameraDist, float targetZ) {
         for (auto& m : hull)
             if (!m.empty()) out.meshes.push_back(std::move(m));
-        geom_ops::populate_surface_attrs(out);
+        geom_ops::bake_surface_attrs(out);
         // Every finish here is evaluated in world space. Panel UVs would only be mistaken
         // for road coordinates by the paving detail on nonskid decks.
         auto strip = [](std::vector<Mesh>& meshes) {

@@ -848,13 +848,13 @@ struct Pool {
         out.bounds = geom_ops::compute_asset_bounds(out);
         leaves();
         ground();
+        for (auto& m : out.meshes) trim(m);
         geom_ops::populate_surface_attrs(out);
         for (auto& m : out.meshes) {
             for (auto& a : m.attrs) {
                 a.wear = wear * .16f;
                 a.drip_factor *= .25f;
             }
-            trim(m);
         }
         double area = 4. * hx * hy, walls = 4. * (hx + hy) * .5 * (shallow + deep);
         double paved = 2. * east * (north + south) - area;

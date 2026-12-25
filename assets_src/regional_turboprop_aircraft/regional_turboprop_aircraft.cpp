@@ -831,7 +831,7 @@ struct Airframe {
         AttrBakeOptions bake;
         bake.ao_radius = 1.2f;
         bake.ao_samples = 10;
-        geom_ops::populate_surface_attrs(asset, bake);
+        geom_ops::bake_surface_attrs(asset, bake);
         films.name = "Paint films, panel gaps, registration and stand markings";
         asset.meshes.push_back(std::move(films));
         Vec3 offset = Rng(seed.child("grime")).unit_sphere() * 23;

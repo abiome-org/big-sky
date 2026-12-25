@@ -317,7 +317,7 @@ struct Kit {
         AttrBakeOptions o;
         o.ao_samples = 28;
         o.ao_radius = 1.1f;
-        geom_ops::populate_surface_attrs(asset, o);
+        geom_ops::bake_surface_attrs(asset, o);
         // Rain shadows stay dusty. Without this the shader reads shelter as damp soil.
         for (auto &m : asset.meshes)
             if (m.name == "Trodden ground")
