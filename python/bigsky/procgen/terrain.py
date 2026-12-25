@@ -15,11 +15,12 @@ import numpy as np
 from scipy import ndimage
 
 from .contract import HydroContract
-from .erosion import at_once, blur, cubic, edge, noise, refine
+from .erosion import blur, cubic, edge, noise, refine
 from .geometry import (
     FAR,
     Box,
     Point,
+    at_once,
     catchment,
     fractal_noise,
     lerp,
