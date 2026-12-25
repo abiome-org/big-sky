@@ -708,21 +708,22 @@ def _evaluation_scenario(scenario):
     return scenario
 
 
-def _run_fields(tile, scenario, folder, timeout=None):
+def _run_fields(tile, scenario, folder, timeout=None, batch=None):
     report = native.simulate(
-        _evaluation_scenario(scenario), folder / "run", tile, export_fields=folder / "fields", timeout=timeout
+        _evaluation_scenario(scenario), folder / "run", tile, export_fields=folder / "fields", timeout=timeout,
+        batch=batch,
     )
     return read_fields(report.fields)
 
 
-def _evaluate(tile, scenario, perimeter_mask, dnbr_severity, truth_bounds=None, timeout=None):
+def _evaluate(tile, scenario, perimeter_mask, dnbr_severity, truth_bounds=None, timeout=None, batch=None):
     perimeter = np.asarray(perimeter_mask, bool)
     observed = np.asarray(dnbr_severity, float)
     _aligned(perimeter, observed)
     if truth_bounds is None:
         truth_bounds = _bounds(load_json(Path(tile))["bounds_xy"])
     with TemporaryDirectory(prefix="sierra_sim_eval_") as folder:
-        summary, sim_bounds, grids = _run_fields(tile, scenario, Path(folder), timeout)
+        summary, sim_bounds, grids = _run_fields(tile, scenario, Path(folder), timeout, batch)
     window, region = _inside(truth_bounds, perimeter.shape, sim_bounds)
     mask, truth = perimeter[window], observed[window]
     severity, arrival = _to_truth(
@@ -1028,7 +1029,9 @@ def calibrate_sierra_sim(
             "spread_scale": round(float(np.clip(spread_scale, *SCALE_RANGE)), 4),
             "severity_scale": round(float(np.clip(severity_scale, *SCALE_RANGE)), 4),
         }
-        metrics, arrays = _evaluate(tile_path, {**base, **params}, perimeter, severity, truth_bounds, timeout)
+        metrics, arrays = _evaluate(
+            tile_path, {**base, **params}, perimeter, severity, truth_bounds, timeout, batch
+        )
         loss = _loss(metrics)
         history.append({**params, "loss": loss, "iou": metrics["iou"], "rmse": metrics["rmse"]})
         return loss, params, metrics, arrays
@@ -1040,32 +1043,33 @@ def calibrate_sierra_sim(
                                    for m in (moisture, 0.6 * moisture, 1.5 * moisture)))
     predictions = []
     probe_candidates = []
-    for wind in winds:
-        for water in moistures:
-            _, params, metrics, arrays = trial(wind, water, PROBE_SPREAD, 1.0)
-            score, gain = _post_gain_score(metrics, arrays, params["severity_scale"])
-            probe_candidates.append((score, params["wind_dir_from_deg"], water, params["spread_scale"], gain))
-            if fit := _fit_probe(arrays, duration_s, PROBE_SPREAD):
-                spread, fit_gain, predicted = fit
-                predictions.append((predicted, params["wind_dir_from_deg"], water, spread, fit_gain))
-    if not predictions:
-        raise ValueError("sierra_sim burned none of the observed perimeter from this ignition")
-    predictions.sort()
-    probe_candidates.sort()
-    shortlist = list(predictions[:3])
-    top_probe = probe_candidates[0]
-    if not any(
-        abs(c[1] - top_probe[1]) < 1e-3 and abs(c[2] - top_probe[2]) < 1e-4 and abs(c[3] - top_probe[3]) < 0.05
-        for c in shortlist
-    ):
-        shortlist.append(top_probe)
-    best = min((trial(*candidate[1:]) for candidate in shortlist), key=lambda r: r[0])
-    loss, params, metrics, arrays = best
-    observed = arrays["perimeter"] & np.isfinite(arrays["truth"])
-    gain = _severity_gain(arrays["severity"][observed], arrays["truth"][observed])
-    if abs(gain - 1) > 0.02:
-        refined = trial(**{**params, "severity_scale": params["severity_scale"] * gain})
-        best = min(best, refined, key=lambda r: r[0])
+    with native.SimBatch() as batch:
+        for wind in winds:
+            for water in moistures:
+                _, params, metrics, arrays = trial(wind, water, PROBE_SPREAD, 1.0)
+                score, gain = _post_gain_score(metrics, arrays, params["severity_scale"])
+                probe_candidates.append((score, params["wind_dir_from_deg"], water, params["spread_scale"], gain))
+                if fit := _fit_probe(arrays, duration_s, PROBE_SPREAD):
+                    spread, fit_gain, predicted = fit
+                    predictions.append((predicted, params["wind_dir_from_deg"], water, spread, fit_gain))
+        if not predictions:
+            raise ValueError("sierra_sim burned none of the observed perimeter from this ignition")
+        predictions.sort()
+        probe_candidates.sort()
+        shortlist = list(predictions[:3])
+        top_probe = probe_candidates[0]
+        if not any(
+            abs(c[1] - top_probe[1]) < 1e-3 and abs(c[2] - top_probe[2]) < 1e-4 and abs(c[3] - top_probe[3]) < 0.05
+            for c in shortlist
+        ):
+            shortlist.append(top_probe)
+        best = min((trial(*candidate[1:]) for candidate in shortlist), key=lambda r: r[0])
+        loss, params, metrics, arrays = best
+        observed = arrays["perimeter"] & np.isfinite(arrays["truth"])
+        gain = _severity_gain(arrays["severity"][observed], arrays["truth"][observed])
+        if abs(gain - 1) > 0.02:
+            refined = trial(**{**params, "severity_scale": params["severity_scale"] * gain})
+            best = min(best, refined, key=lambda r: r[0])
     loss, params, metrics, arrays = best
 
     active = round(duration_s / 2, 3)

@@ -60,7 +60,7 @@ Tile compilation is split across `tile_terrain.cpp`, `tile_props.cpp`, `tile_roa
   - `ThermalFireSolver`: Rothermel surface/crown spread, slope and fine/live fuel moisture response, ballistic firebrand spotting, radiative building-to-building ignition, timber charring, and `SmokeFire` release recording (both with 3D air and fast surface-only sweeps).
   - `StructuralSolver` & `RigidBodySolver`: Cantilever beam trees, catenary conductors, MOR fracture, building collapse debris, and Embree-backed rigid-body collisions.
   - Terrain-coupled storms (`StormConfig`): 3D airflow over topography/buildings/canopy, gust cycles, orographic rain/snow/hail, windthrow, puddles, and elevation/structure-biased branched `LightningBolt` generation.
-- `sierra_sim` drives `PhysicsWorld` end-to-end for multi-frame multi-sensor capture (`orbital`, `oblique`, `street`, `perspective`, thermal, CIR, optical flow, COCO/YOLO datasets, and `.f32` physical fields).
+- `sierra_sim` drives `PhysicsWorld` end-to-end for multi-frame multi-sensor capture (`orbital`, `oblique`, `street`, `perspective`, thermal, CIR, optical flow, COCO/YOLO datasets, and `.f32` physical fields). To sweep scenarios over one tile, pass a `native.SimBatch` to each `native.simulate` call (or use `sierra_sim --batch`): runs that render nothing then share one compiled tile.
 
 ## Materials & rendering (`src/core/`, `src/render/`)
 

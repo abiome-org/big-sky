@@ -542,7 +542,7 @@ def test_calibrate_sierra_sim_with_an_ignition_inside_the_tile(tmp_path, monkeyp
     truth = {"spread_scale": 1.6, "severity_scale": 0.9, "fine_fuel_moisture": 0.06}
     p, truth_path, ignition = _fire_project(tmp_path, (0, 1), 270, truth)
     fake = FakeSim()
-    monkeypatch.setattr(native, "run", fake)
+    monkeypatch.setattr(native.SimBatch, "run", lambda batch, args, timeout: fake("sierra_sim", args, timeout=timeout))
     out = tmp_path / "calibrated/scenario.json"
     report = cal.calibrate_sierra_sim(p, p.tile_path(0, 1), truth_path, out, duration_s=1800)
     assert report["ignition"]["mode"] == "point"
@@ -578,7 +578,7 @@ def test_calibrate_sierra_sim_enters_across_the_tile_edge(tmp_path, monkeypatch,
     # Ignited in the tile to the east with wind from the east: the fire runs west into tile 0,1.
     p, truth_path, _ = _fire_project(tmp_path, (1, 1), 90, truth)
     fake = FakeSim()
-    monkeypatch.setattr(native, "run", fake)
+    monkeypatch.setattr(native.SimBatch, "run", lambda batch, args, timeout: fake("sierra_sim", args, timeout=timeout))
     out = tmp_path / "scenario.json"
     main(["event", "calibrate-sim", str(p.root), "--tile", "0,1", "--out", str(out), "--json"])
     report = json.loads(capsys.readouterr().out)
