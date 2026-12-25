@@ -145,7 +145,7 @@ struct Collars {
 Polygon waist(Builder& b, const PlacedAsset& placed) {
     Mat4 frame = placed.world_transform.relative_to({});
     std::vector<Vec2> around;
-    for (auto& box : contact(b, *placed.asset)) {
+    for (auto& box : b.contacts.at(placed.asset)) {
         Vec3 c = box.center();
         float ground = b.tile.elevation({frame.transform_point(c).x, frame.transform_point(c).y});
         if (frame.transform_point({c.x, c.y, box.min.z}).z > ground + .04f ||

@@ -1,6 +1,8 @@
 #include "world_internal.hpp"
+#include "parallel.hpp"
 
 #include <dlfcn.h>
+#include <malloc.h>
 #include <mutex>
 #include <utility>
 
@@ -636,10 +638,12 @@ std::string companion_key(const AssetGeometry& tree, const InstanceGroup& g) {
 }
 
 // Give every kind of companion of a tree a model of its own, and leave their places behind.
-void split_companions(Builder& builder, AssetGeometry& tree) {
+void split_companions(PropDraft& draft) {
+    auto& tree = *draft.model;
     if (tree.prototypes.empty() || tree.prototypes.back().name != kCompanions) return;
     for (auto& g : tree.prototypes.back().sub_instances) {
-        auto& asset = builder.asset(tree.asset_name + " companion");
+        auto& asset = *draft.companions.emplace_back(companion_key(tree, g), std::make_unique<AssetGeometry>()).second;
+        asset.asset_name = tree.asset_name + " companion";
         asset.category = "vegetation.companion";
         asset.parts = tree.parts;
         asset.custom_materials = tree.custom_materials;
@@ -655,7 +659,6 @@ void split_companions(Builder& builder, AssetGeometry& tree) {
         asset.curves = std::move(plant.curves);
         asset.instances = std::move(plant.sub_instances);
         asset.bounds = geom_ops::compute_asset_bounds(asset);
-        builder.props[companion_key(tree, g)] = &asset;
     }
 }
 } // namespace
@@ -671,8 +674,17 @@ void read_props(Builder& b, const Value& root) {
     }
 }
 
+namespace {
 // Props with the same module, seed, parameters, environment, part scheme and ground share one model.
-AssetGeometry& prop_model(Builder& builder, const Value& v) {
+struct PropRecipe {
+    std::string name, key;
+    Seed seed;
+    AssetParams params;
+    EnvState env;
+    bool semantic, own_ground;
+};
+
+PropRecipe prop_recipe(const Builder& builder, const Value& v) {
     const auto name = v.at("plugin").as<std::string>();
     int variant = v.get("variant", 0);
     auto seed = v.find("seed") ? Seed::from_u64(v.at("seed").number<uint64_t>()) : Seed::from_string(name).child(variant);
@@ -714,22 +726,72 @@ AssetGeometry& prop_model(Builder& builder, const Value& v) {
     for (auto& [_, field] : fields) key << ' ' << *field;
     for (auto& [k, x] : std::map(params.scalars.begin(), params.scalars.end())) key << " n" << std::quoted(k) << x;
     for (auto& [k, x] : std::map(params.strings.begin(), params.strings.end())) key << " s" << std::quoted(k) << std::quoted(x);
-    auto& model = builder.props[key.str()];
-    if (model) return *model;
+    return {name, key.str(), seed, std::move(params), env, semantic, own_ground};
+}
 
-    auto& inputs = builder.tile.inputs;
-    auto path = asset_module(name);
-    const auto& plugin = generator(path, name);
-    model = &builder.asset(name);
-    if (!plugin.generate(seed, params, env, *model)) throw std::runtime_error("Asset generation failed for " + name);
-    if (model->category.empty()) model->category = plugin.info().category;
-    if (!own_ground) strip_ground(*model, name);
-    model->bounds = geom_ops::compute_asset_bounds(*model);
-    if (!model->bounds.valid()) throw std::runtime_error("Empty asset " + name);
-    contact(builder, *model); // while the parts still say what is a root
-    if (semantic) use_tile_parts(*model);
-    split_companions(builder, *model);
-    if (std::find(inputs.begin(), inputs.end(), path) == inputs.end()) inputs.push_back(path);
+PropDraft draft_model(const PropRecipe& r) {
+    PropDraft draft{.module = asset_module(r.name), .model = std::make_unique<AssetGeometry>()};
+    const auto& plugin = generator(draft.module, r.name);
+    auto& model = *draft.model;
+    model.asset_name = r.name;
+    if (!plugin.generate(r.seed, r.params, r.env, model)) throw std::runtime_error("Asset generation failed for " + r.name);
+    if (model.category.empty()) model.category = plugin.info().category;
+    if (!r.own_ground) strip_ground(model, r.name);
+    model.bounds = geom_ops::compute_asset_bounds(model);
+    if (!model.bounds.valid()) throw std::runtime_error("Empty asset " + r.name);
+    draft.contact = contact_boxes(model); // while the parts still say what is a root
+    if (r.semantic) use_tile_parts(model);
+    split_companions(draft);
+    return draft;
+}
+} // namespace
+
+void draft_models(Builder& builder, std::span<const Value> props) {
+    std::vector<std::pair<PropRecipe, PropDraft*>> work;
+    std::atomic<bool> failed = false;
+    for (auto& v : props) {
+        try {
+            auto recipe = prop_recipe(builder, v);
+            if (builder.props.contains(recipe.key)) continue;
+            auto [it, fresh] = builder.drafts.try_emplace(recipe.key);
+            if (fresh) work.emplace_back(std::move(recipe), &it->second);
+        } catch (const std::exception&) {
+            break; // prop_model reports it when the tile gets there
+        }
+    }
+    // Large blocks get pages of their own meanwhile. In the heaps that glibc keeps for each thread, the room that every
+    // model leaves behind would add up to half the size of the scene. Afterwards the limits are those that glibc
+    // arrives at by itself once blocks of that size have come and gone.
+    mallopt(M_MMAP_THRESHOLD, 128 << 10);
+    const bool geometry_only = geom_ops::GeometryOnlyScope::active();
+    parallel_for(work.size(), [&](size_t i) {
+        if (failed) return; // the tile stops there, and prop_model builds what it still needs before
+        geom_ops::GeometryOnlyScope scope(geometry_only);
+        auto& [recipe, draft] = work[i];
+        try {
+            *draft = draft_model(recipe);
+        } catch (...) {
+            draft->error = std::current_exception();
+            failed = true;
+        }
+    });
+    mallopt(M_MMAP_THRESHOLD, 32 << 20);
+    mallopt(M_TRIM_THRESHOLD, 64 << 20);
+}
+
+AssetGeometry& prop_model(Builder& builder, const Value& v) {
+    auto recipe = prop_recipe(builder, v);
+    auto& model = builder.props[recipe.key];
+    if (model) return *model;
+    PropDraft draft;
+    if (auto ahead = builder.drafts.extract(recipe.key)) draft = std::move(ahead.mapped());
+    if (draft.error) std::rethrow_exception(draft.error);
+    if (!draft.model) draft = draft_model(recipe);
+    auto& t = builder.tile;
+    model = t.prototypes.emplace_back(std::move(draft.model)).get();
+    builder.contacts[model] = std::move(draft.contact);
+    for (auto& [key, companion] : draft.companions) builder.props[key] = t.prototypes.emplace_back(std::move(companion)).get();
+    if (std::find(t.inputs.begin(), t.inputs.end(), draft.module) == t.inputs.end()) t.inputs.push_back(draft.module);
     return *model;
 }
 
@@ -748,6 +810,7 @@ void grade_pads(Builder& builder, const Value& root) {
             pad.radius = positive(v.at("pad_radius_m").number<float>(), "pad_radius_m");
         else {
             constexpr float margin = .5f;
+            if (builder.props.empty()) draft_models(builder, root.items("props"));
             auto& bounds = prop_model(builder, v).bounds;
             float scale = positive(v.get("scale", 1.f), "scale");
             Vec3 mid = bounds.center() * scale, size = bounds.extent() * scale;
@@ -982,10 +1045,7 @@ Mat4 grade_frame(const CompiledTile& t, Vec2 p, float yaw, float radius, float l
 
 // Boxes around the solid geometry of a model that lies near its grade plane, one per cell of a fine grid. They tell
 // where it rests. Leaves and blades bend over the ground instead of standing on it.
-const std::vector<AABB>& contact(Builder& b, const AssetGeometry& model) {
-    constexpr int kContact = std::numeric_limits<int>::min(); // no grade can take this key
-    auto [it, fresh] = b.footprints.try_emplace({&model, kContact});
-    if (!fresh) return it->second;
+std::vector<AABB> contact_boxes(const AssetGeometry& model) {
     constexpr float top = .35f;
     Vec3 size = model.bounds.extent();
     const float step = std::max(.12f, std::max(size.x, size.y) / 200);
@@ -1044,14 +1104,15 @@ const std::vector<AABB>& contact(Builder& b, const AssetGeometry& model) {
         }
     };
     visit(visit, model.meshes, model.curves, model.instances, Mat4::identity());
-    for (auto& [_, box] : cells) it->second.push_back(box);
-    return it->second;
+    std::vector<AABB> boxes;
+    for (auto& [_, box] : cells) boxes.push_back(box);
+    return boxes;
 }
 
 // How far a model has to sink so that no part that rests on level ground hangs over a slope.
 float embedment(Builder& b, const AssetGeometry& model, const Mat4& frame) {
     float gap = 0;
-    for (auto& box : contact(b, model)) {
+    for (auto& box : b.contacts.at(&model)) {
         if (box.min.z > .05f) continue; // an overhang of the model itself
         if (length(Vec2{box.center().x, box.center().y}) > 10) continue; // a landform follows the ground by itself
         Vec3 p = frame.transform_point({box.center().x, box.center().y, box.min.z});

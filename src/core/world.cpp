@@ -295,8 +295,10 @@ CompiledTile compile_tile(const fs::path& path, const KnowledgeLibrary& knowledg
                   species ? species->foliage_type == "needleleaf_evergreen" || species->foliage_type == "scaleleaf_evergreen"
                           : conifer_name(meta.species_id));
         }
-        if (t.passes.architectural_detail)
+        if (t.passes.architectural_detail) {
+            draft_models(builder, root.items("props"));
             for (auto& prop : root.items("props")) place_prop(builder, prop, metadata(prop, "prop"));
+        }
         if (t.passes.micro_detail) lay_ground(builder, root, cuts);
         build_region(builder);
     }

@@ -157,7 +157,7 @@ struct GroundSample {
     bool has_albedo_prior = false;
     Vec4 albedo_rgbnir;      // Measured or macro-scale linear RGB + 850 nm reflectance
 };
-using GroundSampler = std::function<GroundSample(Vec2)>; // Called from one thread
+using GroundSampler = std::function<GroundSample(Vec2)>; // Called from several threads at once
 
 struct GroundQuery {
     Vec2 min_xy, max_xy;     // For other outlines return paving_clearance < 0 outside

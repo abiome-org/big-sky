@@ -1,6 +1,7 @@
 #include "sierra/geom_ops.hpp"
 #include "bake_watch.hpp"
 #include "sierra/ground_gen.hpp"
+#include "parallel.hpp"
 
 #include <embree4/rtcore.h>
 
@@ -1038,60 +1039,50 @@ void bake_rays(std::vector<Mesh>& meshes, RTCScene scene, const AttrBakeOptions&
         for (size_t i = 0; i < m.positions.size(); i += 256)
             batches.push_back({&m, i, std::min(i + 256, m.positions.size())});
     }
-    if (batches.empty()) return;
     int samples = std::max(1, opts.ao_samples);
-    std::atomic<size_t> cursor{0};
-    auto worker = [&] {
+    parallel_for(batches.size(), [&](size_t index) {
         RayPacket rays;
-        while (true) {
-            size_t index = cursor.fetch_add(1, std::memory_order_relaxed);
-            if (index >= batches.size()) return;
-            auto [mesh, start, end] = batches[index];
-            for (size_t i = start; i < end; ++i) {
-                auto& a = mesh->attrs[i];
-                Vec3 n = mesh->normals[i], origin = mesh->positions[i] + n * .00018f;
-                Basis basis = Basis::from_normal(n);
-                float rotation = hash_float(i) * kTwoPi;
-                std::array<Vec3, 16> dirs;
-                int open = 0, sky = 0;
-                for (int first = 0; first < samples; first += 16) {
-                    int batch = std::min(16, samples - first);
-                    for (int j = 0; j < batch; ++j) {
-                        int k = first + j;
-                        float angle = rotation + k * 2.39996323f, r2 = (k + .5f) / samples;
-                        dirs[j] = {std::sqrt(r2) * std::cos(angle), std::sqrt(r2) * std::sin(angle), std::sqrt(1 - r2)};
-                    }
-                    if (opts.compute_ao) {
-                        for (int j = 0; j < batch; ++j) rays.add(origin, basis.to_world(dirs[j]), opts.ao_radius);
-                        open += std::popcount(rays.trace(scene));
-                    }
-                    if (opts.compute_sky_exposure) {
-                        for (int j = 0; j < batch; ++j)
-                            if (dot(n, dirs[j]) > 0) rays.add(origin, dirs[j], 1e6f);
-                        sky += std::popcount(rays.trace(scene));
-                    }
+        auto [mesh, start, end] = batches[index];
+        for (size_t i = start; i < end; ++i) {
+            auto& a = mesh->attrs[i];
+            Vec3 n = mesh->normals[i], origin = mesh->positions[i] + n * .00018f;
+            Basis basis = Basis::from_normal(n);
+            float rotation = hash_float(i) * kTwoPi;
+            std::array<Vec3, 16> dirs;
+            int open = 0, sky = 0;
+            for (int first = 0; first < samples; first += 16) {
+                int batch = std::min(16, samples - first);
+                for (int j = 0; j < batch; ++j) {
+                    int k = first + j;
+                    float angle = rotation + k * 2.39996323f, r2 = (k + .5f) / samples;
+                    dirs[j] = {std::sqrt(r2) * std::cos(angle), std::sqrt(r2) * std::sin(angle), std::sqrt(1 - r2)};
                 }
-                if (opts.compute_ao) a.ao = float(open) / samples;
+                if (opts.compute_ao) {
+                    for (int j = 0; j < batch; ++j) rays.add(origin, basis.to_world(dirs[j]), opts.ao_radius);
+                    open += std::popcount(rays.trace(scene));
+                }
                 if (opts.compute_sky_exposure) {
-                    a.sky_exposure = float(sky) / samples;
-                    // A vertical rain path feeds streaks down exposed walls.
-                    // Ledges interrupt the run and trap wet debris.
-                    rays.add(origin, {0, 0, 1}, 1e6f);
-                    rays.add(origin, {0, 0, -1}, .35f);
-                    uint32_t clear = rays.trace(scene);
-                    float rain = clear & 1 ? 1 : 0;
-                    float ledge = clear & 2 ? 0 : 1;
-                    float wall = 1 - std::abs(n.z);
-                    a.drip_factor = saturate(wall * (.45f * rain + .45f * a.sky_exposure + .1f * ledge) +
-                                             .22f * (1 - a.ao) * ledge);
+                    for (int j = 0; j < batch; ++j)
+                        if (dot(n, dirs[j]) > 0) rays.add(origin, dirs[j], 1e6f);
+                    sky += std::popcount(rays.trace(scene));
                 }
             }
+            if (opts.compute_ao) a.ao = float(open) / samples;
+            if (opts.compute_sky_exposure) {
+                a.sky_exposure = float(sky) / samples;
+                // A vertical rain path feeds streaks down exposed walls.
+                // Ledges interrupt the run and trap wet debris.
+                rays.add(origin, {0, 0, 1}, 1e6f);
+                rays.add(origin, {0, 0, -1}, .35f);
+                uint32_t clear = rays.trace(scene);
+                float rain = clear & 1 ? 1 : 0;
+                float ledge = clear & 2 ? 0 : 1;
+                float wall = 1 - std::abs(n.z);
+                a.drip_factor = saturate(wall * (.45f * rain + .45f * a.sky_exposure + .1f * ledge) +
+                                         .22f * (1 - a.ao) * ledge);
+            }
         }
-    };
-    size_t count = std::min<size_t>(batches.size(), std::max(1u, std::thread::hardware_concurrency()));
-    std::vector<std::jthread> pool;
-    for (size_t i = 1; i < count; ++i) pool.emplace_back(worker);
-    worker();
+    });
 }
 } // namespace
 
@@ -1180,6 +1171,7 @@ void make_up_attrs(std::vector<Mesh>& meshes, const AttrBakeOptions& opts) {
 
 GeometryOnlyScope::GeometryOnlyScope(bool active) : outer_(std::exchange(only_geometry, active)) {}
 GeometryOnlyScope::~GeometryOnlyScope() { only_geometry = outer_; }
+bool GeometryOnlyScope::active() { return only_geometry; }
 
 BakeWatch::BakeWatch() : outer(std::exchange(watch, this)) {}
 BakeWatch::~BakeWatch() { watch = outer; }

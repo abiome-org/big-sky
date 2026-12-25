@@ -7,6 +7,8 @@
 #include "tile_fields.hpp"
 
 #include <bit>
+#include <exception>
+#include <span>
 #include <tuple>
 
 namespace sierra::tile {
@@ -276,6 +278,15 @@ struct PropOptions {
     float seat_collar = 0;   // 0 .. 1, soil and litter banked around it
 };
 
+// A prop model as built from its module alone, before the tile takes it in.
+struct PropDraft {
+    fs::path module;
+    std::unique_ptr<AssetGeometry> model;
+    std::vector<AABB> contact;
+    std::vector<std::pair<std::string, std::unique_ptr<AssetGeometry>>> companions; // by their keys in `props`
+    std::exception_ptr error;
+};
+
 struct Builder {
     struct Pole {
         Vec3 top, arm;
@@ -340,6 +351,7 @@ struct Builder {
     std::unordered_map<std::string, MaterialId> materials;
     std::unordered_map<std::string, AssetGeometry*> pole_models;
     std::map<std::string, AssetGeometry*> props; // by module, seed, parameters, environment and part scheme
+    std::map<std::string, PropDraft> drafts{};   // models that no prop has asked for yet, by the same keys
     std::vector<Pad> pads{};
     std::unordered_map<std::string, Crown> crowns;
     std::unordered_map<uint32_t, Pole> poles;
@@ -352,6 +364,7 @@ struct Builder {
     Surroundings near{};
     std::vector<Lane> lanes{};
     std::map<std::pair<const AssetGeometry*, int>, std::vector<AABB>> footprints{}; // by model and height of grade
+    std::unordered_map<const AssetGeometry*, std::vector<AABB>> contacts{}; // where each prop model rests on the ground
     int trees = 0, conifers = 0, structures = 0;
     HydroField hydro{};
     std::vector<LinearSpec> linears{};
@@ -437,12 +450,14 @@ std::shared_ptr<const TerrainRaster> paving_color(const TerrainRaster& source);
 // tile_props.cpp
 void read_props(Builder& b, const Value& root);
 Vec2 prop_position(const Value& v);
+// Build the models of these props side by side, ahead of prop_model.
+void draft_models(Builder& builder, std::span<const Value> props);
 AssetGeometry& prop_model(Builder& builder, const Value& v);
 void grade_pads(Builder& builder, const Value& root);
 void reserve_model(Builder& b, const AssetGeometry& model, const Mat4& frame, float grade);
 void reserve_building(Builder& b, const Value& building);
 // Boxes around the parts of a model that meet the ground.
-const std::vector<AABB>& contact(Builder& b, const AssetGeometry& model);
+std::vector<AABB> contact_boxes(const AssetGeometry& model);
 void shade(Builder& b, Vec2 center, float radius, bool conifer);
 bool conifer_name(std::string_view name);
 void place_prop(Builder& builder, const Value& v, InstanceMeta& meta);

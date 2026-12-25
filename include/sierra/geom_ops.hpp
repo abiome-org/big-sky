@@ -146,6 +146,7 @@ class GeometryOnlyScope {
 public:
     explicit GeometryOnlyScope(bool active = true);
     ~GeometryOnlyScope();
+    static bool active();
     GeometryOnlyScope(const GeometryOnlyScope&) = delete;
     GeometryOnlyScope& operator=(const GeometryOnlyScope&) = delete;
 };

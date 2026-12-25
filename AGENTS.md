@@ -19,7 +19,7 @@ Big Sky is a C++20 coupled multi-physics simulation (`sierra_sim` / `sierra_phys
 
 - **Coordinates:** Right-handed, Z-up, local meters, anchored at `z = 0` with embedded skirts/roots extending below ground. World placement uses `double` and rebases to camera-local `float` before raytracing.
 - **Deterministic seeding:** Derive child seeds hierarchically via `Seed::child(tag, index)` and sequence multi-call RNG expressions into explicit statements so GCC and Clang produce identical results.
-- **Plugins:** Asset plugins implement `SIERRA_DEFINE_ASSET(...)` (`build/assets/*.so`). Runtime environment/science extensions implement `SIERRA_DEFINE_PLUGIN(...)` (`build/plugins/science.so`); disable all plugins with `SIERRA_NO_PLUGINS=1`.
+- **Plugins:** Asset plugins implement `SIERRA_DEFINE_ASSET(...)` (`build/assets/*.so`). Tiles run them on several threads at once, so generate functions must not write to globals or statics. Runtime environment/science extensions implement `SIERRA_DEFINE_PLUGIN(...)` (`build/plugins/science.so`); disable all plugins with `SIERRA_NO_PLUGINS=1`.
 
 ## Build & test
 
