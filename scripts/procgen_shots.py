@@ -29,10 +29,6 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import numpy as np
-from scipy import ndimage
-from scipy.spatial import cKDTree
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 
 from bigsky import native
@@ -41,6 +37,11 @@ from bigsky.procgen.contract import HydroContract, RegionContract
 from bigsky.procgen.geometry import Box, beyond, resample, rotate
 from bigsky.procgen.sky import late_morning
 from bigsky.procgen.terrain import Terrain
+
+# After bigsky, which limits the threads of OpenBLAS.
+import numpy as np
+from scipy import ndimage
+from scipy.spatial import cKDTree
 
 SLOTS = 4
 EYE_HEIGHT = 1.68
