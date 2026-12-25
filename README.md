@@ -11,7 +11,7 @@ Coupled multi-physics geospatial simulation engine (`sierra_sim` / `sierra_physi
 ```sh
 # 1. Configure & build C++ engine, plugins, and tests
 #    (CMake automatically downloads Embree 4.4.0, OIDN 2.3.3, stb, and pinned
-#     Vulkan/glslang/codec headers on first run, or run ./scripts/fetch_deps.sh first. It compiles through ccache,
+#     miniz/Vulkan/glslang/codec sources on first run, or run ./scripts/fetch_deps.sh first. It compiles through ccache,
 #     fetching one if none is installed; -DSIERRA_CCACHE=OFF turns that off.)
 cmake -S . -B build -G Ninja
 cmake --build build
@@ -29,7 +29,7 @@ export SIERRA_PREFIX=~/.local
 ```sh
 # C++ test suite (runs on GCC & Clang, NVIDIA, AMD, and headless CPU-only CI;
 # set SIERRA_REQUIRE_GPU=1 to fail instead of skipping GPU smoke checks without Vulkan)
-ctest --test-dir build --output-on-failure
+ctest --test-dir build -j 6 --output-on-failure
 
 # Python test suite
 uv run --extra dev pytest -n 8

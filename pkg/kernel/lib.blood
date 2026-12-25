@@ -23,8 +23,3 @@ namespace kernel
 pub const KERNEL_VERSION: str = "bigsky-kernel-0.1.0"
 pub const KERNEL_VERSION_MAJOR: u32 = 0u32
 pub const KERNEL_VERSION_MINOR: u32 = 1u32
-
-/// Returns `true` when Layer E (`pkg/kernel`) is compiled and linked.
-pub fn kernel_pkg_ready() -> bool {
-    true
-}

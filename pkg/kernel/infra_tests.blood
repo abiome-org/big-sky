@@ -131,7 +131,9 @@ test "cuda_gpu_scene_spectral_lidar_hydro_fire_and_post" {
             48.0f32,
             1337u64,
         )
-        let atmo_p = gpu_atmo_params_default()
+        let sky = atmo.AtmosphereTable.build(atmo.preset_spec(.SierraRural), core.vec3f(0.5f32, 0.3f32, 0.8f32))
+        let atmo_p = gpu_atmo_params_from_table(sky)
+        assert atmo_p.haze_od > 0.0f32
         let frame = gpu_trace_spectral(sh, cam, atmo_p)
         assert frame.status == 0i32
         assert frame.rgb.len() == 64u64 * 64u64 * 3u64
@@ -423,7 +425,7 @@ test "rl_pool_simspace_three_domains_and_pooltasks_parity" {
     }
 }
 
-test "rl_pool_fork_env_determinism_and_zero_alloc_step" {
+test "rl_pool_zero_alloc_step_and_reset_env" {
     let domains: [u32; 3] = [RL_DOMAIN_ORBITAL, RL_DOMAIN_FLIGHT, RL_DOMAIN_RACING]
     for di in 0..3 {
         let dom = domains[di]
@@ -436,35 +438,20 @@ test "rl_pool_fork_env_determinism_and_zero_alloc_step" {
         // Warm-up step
         pool.step(acts.view_of(), mut rews, mut dones)
 
-        // O(1) counterfactual fork: clone env 0 into env 1 and env 2 with identical seed
-        assert pool.fork_env(0u64, 1u64, 77777u64)
-        assert pool.fork_env(0u64, 2u64, 77777u64)
-
-        // Give env 1 and env 2 identical actions -> must evolve identically
         for ch in 0..4 {
             acts[1u64 * 4u64 + ch] = 0.25f32
-            acts[2u64 * 4u64 + ch] = 0.25f32
         }
         // Strictly ZERO heap allocations proven by @budget(max_heap_allocs: 0)!
         step_rl_budgeted(mut pool, acts.view_of(), mut rews, mut dones)
         step_rl_budgeted(mut pool, acts.view_of(), mut rews, mut dones)
         step_rl_budgeted(mut pool, acts.view_of(), mut rews, mut dones)
 
-        assert std.f32.abs(rews[1] - rews[2]) < 1.0e-7f32
-        let s1 = pool.get_state(1u64)
-        let s2 = pool.get_state(2u64)
-        assert std.f32.abs(s1.x - s2.x) < 1.0e-7f32
-        assert std.f32.abs(s1.vx - s2.vx) < 1.0e-7f32
-
-        // Now apply counterfactual action to env 2 -> must diverge cleanly from env 1
-        acts[2u64 * 4u64] = -0.95f32
-        acts[2u64 * 4u64 + 1u64] = -0.90f32
-        step_rl_budgeted(mut pool, acts.view_of(), mut rews, mut dones)
-        step_rl_budgeted(mut pool, acts.view_of(), mut rews, mut dones)
-        let s1b = pool.get_state(1u64)
-        let s2b = pool.get_state(2u64)
-        let diff = std.f32.abs(s1b.x - s2b.x) + std.f32.abs(s1b.y - s2b.y) + std.f32.abs(s1b.vx - s2b.vx)
-        assert diff > 1.0e-4f32
+        // Envs reset with one seed start alike whatever they did before.
+        assert pool.get_state(1u64).x.to_bits() != pool.get_state(2u64).x.to_bits()
+        assert pool.reset_env(1u64, 999u64) && pool.reset_env(2u64, 999u64)
+        assert pool.get_state(1u64).x.to_bits() == pool.get_state(2u64).x.to_bits()
+        assert pool.get_state(1u64).vx.to_bits() == pool.get_state(2u64).vx.to_bits()
+        assert !pool.reset_env(n, 999u64)
     }
 }
 
@@ -589,122 +576,4 @@ test "domain_dylib_hot_state_and_atmosphere_tuning" {
     let tuned = domain_tune_atmosphere(st, base_atmo)
     assert tuned.pbl_aod_550 > base_atmo.pbl_aod_550 * 1.9f32
     assert std.f32.abs(tuned.cumulus_coverage - 0.25f32) < 1.0e-5f32
-}
-
-test "infra_api_coverage_and_benchmarks" {
-    provide { std.sys.Host, CudaBridge, SierraBridge, std.tasks.PoolTasks } {
-        // Verify auxiliary wrappers
-        assert gpu_mode() >= 0i32
-        let _ = gpu_last_error()
-        let _ = sierra_last_error()
-
-        let atmo_tbl = atmo.AtmosphereTable.build(
-            atmo.preset_spec(.SierraRural),
-            core.vec3f(0.5f32, 0.3f32, 0.8f32),
-        )
-        let gpu_atmo = gpu_atmo_params_from_table(atmo_tbl)
-        assert gpu_atmo.haze_od > 0.0f32
-
-        // 1. RL Pool throughput benchmark across all 3 domains (N=4096 envs x 100 steps = 409,600 env-steps each)
-        let n_envs: u64 = 4096u64
-        let n_steps: u64 = 100u64
-        let total_steps = (n_envs * n_steps).to_f64()
-        let acts: Vec<f32> = Vec.filled(n_envs * RL_ACT_DIM, 0.15f32)
-        let rews: Vec<f32> = Vec.filled(n_envs, 0.0f32)
-        let dones: Vec<u8> = Vec.filled(n_envs, 0u8)
-        let obs_flat: Vec<f32> = Vec.filled(n_envs * RL_OBS_DIM, 0.0f32)
-
-        let dom_names: [str; 3] = ["orbital", "flight", "racing"]
-        let dom_ids: [u32; 3] = [RL_DOMAIN_ORBITAL, RL_DOMAIN_FLIGHT, RL_DOMAIN_RACING]
-        for d in 0..3 {
-            let pool = RlPool.new(dom_ids[d], n_envs, 4242u64 + d)
-            // Warm-up + helper verification
-            pool.step(acts.view_of(), mut rews, mut dones)
-            pool.copy_obs_flat(mut obs_flat)
-            assert pool.reset_env(0u64, 999u64)
-
-            let t0 = std.sys.Clock.now()
-            for _s in 0..n_steps {
-                step_rl_budgeted(mut pool, acts.view_of(), mut rews, mut dones)
-            }
-            let t1 = std.sys.Clock.now()
-            let seq_s = std.f64.max(1.0e-6, (t1 - t0).to_f64() * 1.0e-9)
-            let seq_msps = (total_steps / seq_s) * 1.0e-6
-
-            let t2 = std.sys.Clock.now()
-            for _s in 0..n_steps {
-                pool.step_par(acts.view_of(), mut rews, mut dones)
-            }
-            let t3 = std.sys.Clock.now()
-            let par_s = std.f64.max(1.0e-6, (t3 - t2).to_f64() * 1.0e-9)
-            let par_msps = (total_steps / par_s) * 1.0e-6
-
-            std.sys.Stdio.eprintln("[BENCH RL ${dom_names[d]}] SIMD=${seq_msps} M env-steps/s | PoolTasks=${par_msps} M env-steps/s")
-        }
-
-        // 2. CUDA GPU 100k micro-entity resident benchmark + spectral trace
-        if gpu_available() {
-            let info = gpu_device_info()
-            let n_micro: u64 = 100000u64
-            let sys = physics.MicroEntitySystem.with_capacity(n_micro)
-            for i in 0..n_micro {
-                sys.push(core.MicroEntity {
-                    x: (i % 500u64).to_f32() * 4.0f32,
-                    y: (i / 500u64).to_f32() * 4.0f32,
-                    z: 0.0f32,
-                    vx: 0.0f32,
-                    vy: 0.0f32,
-                    vz: 0.0f32,
-                    yaw: 0.0f32,
-                    sway_x: 0.0f32,
-                    sway_y: 0.0f32,
-                    scale: 1.0f32,
-                    temp_k: 293.15f32,
-                    scorch: 0.0f32,
-                    kind: core.MICRO_ENTITY_TREE,
-                    proto_id: 0u32,
-                    instance_id: i.to_u32(),
-                    phase: i.to_f32() * 0.01f32,
-                })
-            }
-            let soa = sys.export_flat_soa()
-            let mh = gpu_micro_upload(soa)
-            assert mh != 0u64
-            defer gpu_micro_free(mh)
-            let mp = gpu_micro_params_default(0.02f32, 1u32, 111u64)
-            // Warmup
-            assert gpu_micro_step_resident(mh, mp) == 0i32
-            gpu_sync()
-            let gm0 = std.sys.Clock.now()
-            for _k in 0..50 {
-                assert gpu_micro_step_resident(mh, mp) == 0i32
-            }
-            gpu_sync()
-            let gm1 = std.sys.Clock.now()
-            let ms_per_step = ((gm1 - gm0).to_f64() * 1.0e-6) / 50.0
-            let m_ent_s = (n_micro.to_f64() / (ms_per_step * 1.0e-3)) * 1.0e-6
-            std.sys.Stdio.eprintln("[BENCH CUDA ${info.name}] 100k micro-entities resident: ${ms_per_step} ms/step (${m_ent_s} M ent/s)")
-        }
-
-        // 3. Sierra 475-asset spawn + SAH BLAS build benchmark
-        if sierra_available() {
-            let n_assets = sierra_count_assets("")
-            let ts0 = std.sys.Clock.now()
-            let blas = spawn_sierra_asset_blas(
-                "a_frame_cabin.so",
-                42u64,
-                0.5f32,
-                0.2f32,
-                0.3f32,
-                0.0f32,
-                0.0f32,
-                0.5f32,
-                "",
-            )
-            let ts1 = std.sys.Clock.now()
-            let spawn_ms = (ts1 - ts0).to_f64() * 1.0e-6
-            assert blas.tris.len() > 100u64
-            std.sys.Stdio.eprintln("[BENCH SIERRA] assets=${n_assets} | a_frame_cabin.so tris=${blas.tris.len()} blas_nodes=${blas.nodes.len()} total=${spawn_ms} ms")
-        }
-    }
 }

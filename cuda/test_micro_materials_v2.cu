@@ -2,7 +2,7 @@
  *
  *   nvcc -O3 -arch=sm_86 -use_fast_math cuda/test_micro_materials_v2.cu -o build/test_micro_materials_v2
  *   mkdir -p build/parity
- *   BIGSKY_PARITY_DIR=$PWD/build/parity blood test --release -k parity_export
+ *   BLOOD_NO_VERDICT_CACHE=1 BIGSKY_PARITY_DIR=$PWD/build/parity blood test --release -k parity_export
  *   build/test_micro_materials_v2 build/parity
  *
  * The parity directory holds the rows written by the three `*_parity_export` Blood

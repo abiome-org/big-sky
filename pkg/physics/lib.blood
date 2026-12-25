@@ -8,10 +8,6 @@ namespace physics
 // upward dependency on `world` or `atmo`.
 // ============================================================================
 
-pub fn physics_pkg_ready() -> bool {
-    true
-}
-
 /// Wrap angle in radians to `[-PI, PI)`.
 @inline
 pub fn wrap_angle_rad(a: f64) -> f64 {

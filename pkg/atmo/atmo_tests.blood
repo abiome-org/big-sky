@@ -550,7 +550,6 @@ test "flight_through_cloud_lwc_and_visibility_drop" {
 
 test "gpu_lut_export_and_coupled_model_facade" {
     let model = AtmosphereModel.from_preset(.OrbitalLimb, core.vec3f(0.5, 0.3, 0.8))
-    assert atmo_pkg_ready()
 
     let lut = export_lut_f32(model.table)
     let expected_len = 16 + NUM_NODES + NUM_NODES * T_SUN_MU_COUNT * 16 + NUM_NODES * MS_MU_COUNT * 16 + NUM_SHELLS * 32

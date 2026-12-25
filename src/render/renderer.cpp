@@ -5,6 +5,7 @@
 #include "sierra/dataset.hpp"
 
 #include <OpenImageDenoise/oidn.hpp>
+#define STBIW_ZLIB_COMPRESS sierra::render::deflate_blocks
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
 
@@ -641,10 +642,12 @@ template<class Pixel>
 bool write_png(const std::string& path, int w, int h, size_t count, Pixel pixel) {
     if (w<=0 || h<=0 || size_t(w)*h != count || count > size_t(INT32_MAX)/4) return false;
     std::vector<uint8_t> data(count*3);
-    for (size_t i=0; i<count; ++i) {
-        Vec3 c = clamp(pixel(i),0,1);
-        for (int j=0; j<3; ++j) data[3*i+j] = uint8_t(c[j]*255+0.5f);
-    }
+    parallel_rows(h,[&](int y) {
+        for (size_t i=size_t(y)*w, end=i+w; i<end; ++i) {
+            Vec3 c = clamp(pixel(i),0,1);
+            for (int j=0; j<3; ++j) data[3*i+j] = uint8_t(c[j]*255+0.5f);
+        }
+    });
     return stbi_write_png(path.c_str(),w,h,3,data.data(),3*w) != 0;
 }
 
