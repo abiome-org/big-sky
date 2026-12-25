@@ -54,7 +54,8 @@ struct SunSkySpec {
 struct RenderOptions {
     int spp = 96;
     int max_bounces = 6;
-    bool denoise = true;             // Intel OIDN 2.3.3 CPU denoising with albedo + normal AOVs
+    bool denoise = true;             // Intel OIDN 2.3.3 denoising with albedo + normal AOVs
+    bool gpu_denoise = false;        // Denoise on an NVIDIA GPU, which does not repeat the CPU's result bit for bit
     bool render_nir = false;         // Also integrate 850 nm NIR band for false-color CIR
     bool render_aovs = false;        // Also save albedo/normal/depth/semantic diagnostic maps
     bool render_thermal = false;     // Also integrate brightness-temperature / fire thermal AOV (K)

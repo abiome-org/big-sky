@@ -559,55 +559,72 @@ struct Tracer {
 // ripples are finer than a pixel. Filtering it first lets the network trust its edges, or it would have to guess at
 // foliage and draw it in strokes. The normals stay as traced: filtered as well, they lose the leaves of sunlit crowns.
 // Only clouds, whose opacity `cloud` holds when there are any, have normals too noisy to trust.
-void denoise(int width, int height, int threads, std::vector<Vec3>& color, std::vector<Vec3>& output,
+void denoise(int width, int height, int threads, bool gpu, std::vector<Vec3>& color, std::vector<Vec3>& output,
              std::vector<float>& nir, std::vector<Vec3>& albedo, std::vector<Vec3>& normal,
              const std::vector<float>& cloud) {
-    auto device = oidn::newDevice(oidn::DeviceType::CPU);
+    auto device = oidn::newDevice(gpu ? oidn::DeviceType::CUDA : oidn::DeviceType::CPU);
     auto check = [&] {
         const char* message = nullptr;
         if (device.getError(message) != oidn::Error::None)
-            throw std::runtime_error(std::string("OIDN failure: ")+(message ? message : "unknown"));
+            throw std::runtime_error(std::string(gpu ? "OIDN failure on the GPU: " : "OIDN failure: ")+
+                                     (message ? message : "unknown"));
     };
     check();
-    if (threads) device.set("numThreads",threads);
+    if (threads && !gpu) device.set("numThreads",threads);
     device.commit();
     check();
     static_assert(sizeof(Vec3) == 3*sizeof(float));
-    auto clean = [&](const char* name, std::vector<Vec3>& data) {
+    // The CPU filters images where they are, a GPU copies of them in its own memory.
+    auto upload = [&](auto& image) {
+        size_t bytes = image.size()*sizeof(image[0]);
+        auto buffer = gpu ? device.newBuffer(bytes,oidn::Storage::Device) : device.newBuffer(image.data(),bytes);
+        check();
+        if (gpu) buffer.write(0,bytes,image.data());
+        return buffer;
+    };
+    auto download = [&](oidn::BufferRef& buffer, auto& image) {
+        if (gpu) buffer.read(0,image.size()*sizeof(image[0]),image.data());
+        check();
+    };
+    auto clean = [&](const char* name, oidn::BufferRef& buffer) {
         auto filter = device.newFilter("RT");
-        for (auto image : {name,"output"}) filter.setImage(image,data.data(),oidn::Format::Float3,width,height);
+        for (auto image : {name,"output"}) filter.setImage(image,buffer,oidn::Format::Float3,width,height);
         filter.commit();
         filter.execute();
         check();
     };
-    clean("albedo",albedo);
+    auto clean_albedo = upload(albedo);
+    clean("albedo",clean_albedo);
     if (!cloud.empty()) {
         auto smooth = normal;
-        clean("normal",smooth);
+        auto buffer = upload(smooth);
+        clean("normal",buffer);
+        download(buffer,smooth);
         for (size_t i=0; i<normal.size(); ++i) normal[i] = lerp(normal[i],smooth[i],cloud[i]);
     }
     auto filter = device.newFilter("RT");
     check();
-    auto bind = [&](const char* name, std::vector<Vec3>& data) {
-        filter.setImage(name,data.data(),oidn::Format::Float3,width,height);
+    auto noisy = upload(color), normals = upload(normal), filtered = upload(output);
+    auto bind = [&](const char* name, oidn::BufferRef& buffer) {
+        filter.setImage(name,buffer,oidn::Format::Float3,width,height);
     };
-    bind("color",color);
-    bind("albedo",albedo);
-    bind("normal",normal);
-    bind("output",output);
+    bind("color",noisy);
+    bind("albedo",clean_albedo);
+    bind("normal",normals);
+    bind("output",filtered);
     filter.set("hdr",true);
     filter.set("cleanAux",true);
     filter.commit();
     check();
     filter.execute();
-    check();
+    download(filtered,output);
     if (!nir.empty()) {
-        for (auto name : {"color","output"})
-            filter.setImage(name,nir.data(),oidn::Format::Float,width,height);
+        auto band = upload(nir);
+        for (auto name : {"color","output"}) filter.setImage(name,band,oidn::Format::Float,width,height);
         filter.commit();
         check();
         filter.execute();
-        check();
+        download(band,nir);
     }
 }
 
@@ -830,6 +847,9 @@ RenderResult render_scene(const RenderScene& scene, const CameraSpec& camera, co
         !std::isfinite(camera.focus_dist) || camera.focus_dist<0 ||
         !std::isfinite(camera.sensor_altitude_m) || camera.sensor_altitude_m<0)
         throw std::invalid_argument("Invalid camera or render options");
+    // Asked before the trace, whose work would be lost without the GPU.
+    if (opts.denoise && opts.gpu_denoise && !oidn::newDevice(oidn::DeviceType::CUDA))
+        throw std::runtime_error("Denoising on the GPU needs an NVIDIA GPU that OpenImageDenoise supports");
     Projection projection(camera);
 
     RenderResult out;
@@ -984,7 +1004,7 @@ RenderResult render_scene(const RenderScene& scene, const CameraSpec& camera, co
             albedo[i] = albedo[i]*(1-g.opacity)+g.albedo;
             normal[i] = normal[i]*(1-g.opacity)+g.normal;
         }
-        denoise(w,h,opts.num_threads,out.beauty_hdr,out.denoised_hdr,out.nir_850,albedo,normal,cloud);
+        denoise(w,h,opts.num_threads,opts.gpu_denoise,out.beauty_hdr,out.denoised_hdr,out.nir_850,albedo,normal,cloud);
         if (!rse.empty()) {
             float weight = camera.orthographic
                                ? smoothstep(12.f,32.f,float(opts.spp))*.94f

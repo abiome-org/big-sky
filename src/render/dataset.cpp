@@ -135,7 +135,7 @@ void provenance(std::ostream& out, const std::string& image, const CompiledTile&
     out << R"(},"atmosphere":{"preset":)" << quote(t.atmosphere_preset) << R"(,"sun_elevation_deg":)"
         << sky.sun_elevation_deg << R"(,"sun_azimuth_deg":)" << sky.sun_azimuth_deg << R"(},"render":{"spp":)"
         << opts.spp << R"(,"max_bounces":)" << opts.max_bounces << R"(,"denoise":)" << opts.denoise << R"(,"seed":)"
-        << opts.seed << '}';
+        << opts.seed << (opts.gpu_denoise ? R"(,"gpu_denoise":true})" : "}");
     if (sensor) {
         out << R"(,"sensor":{"profile":)" << quote(sensor_profile_name(sensor->profile))
             << R"(,"sharpen_strength":)" << sensor->sharpen_strength
