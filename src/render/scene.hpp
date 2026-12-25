@@ -422,11 +422,18 @@ inline Interpolants curve(const CurveSet& set, const RTCHit& h, const Mat4& xf, 
     return s;
 }
 
-class World {
+// The part of a world that does not depend on the camera: a BVH for each prototype, by the address of its geometry.
+struct Models {
     Handle<RTCDevice, rtcReleaseDevice> device{rtcNewDevice(nullptr), rtcReleaseDevice};
+    std::unordered_map<const void*, std::unique_ptr<PrototypeScene>> built;
+    bool visibility = false;
+};
+
+class World {
+    RTCDevice device;
+    std::unordered_map<const void*, std::unique_ptr<PrototypeScene>>& models;
     const MaterialLibrary& materials;
     Vec3d origin;
-    std::unordered_map<const void*, std::unique_ptr<PrototypeScene>> models;
     Scene root;
     std::unique_ptr<Scene> backdrop; // apart from `root`, so that bounds, counts and silhouettes never see it
     size_t shared_children = 0;
@@ -436,7 +443,7 @@ class World {
         if (!ok) throw std::runtime_error("Invalid geometry or instance hierarchy");
     }
     auto geometry(RTCGeometryType type) {
-        Handle<RTCGeometry, rtcReleaseGeometry> g(rtcNewGeometry(device.get(), type), rtcReleaseGeometry);
+        Handle<RTCGeometry, rtcReleaseGeometry> g(rtcNewGeometry(device, type), rtcReleaseGeometry);
         if (!g) throw std::runtime_error("Embree geometry creation failed");
         return g;
     }
@@ -498,7 +505,7 @@ class World {
     void add_children(PrototypeScene& model, const std::vector<Prototype>& prototypes,
                       const std::vector<InstanceGroup>& instances) {
         if (instances.empty()) return;
-        auto children = std::make_unique<Scene>(device.get());
+        auto children = std::make_unique<Scene>(device);
         // Only local transforms and state belong in the shared BVH. The root
         // placement owns the material library and the individual tree's state.
         groups(*children, prototypes, instances, {}, {}, nullptr, true);
@@ -525,7 +532,7 @@ class World {
             check(!nested || p.sub_instances.empty());
             auto& model = models[&p];
             if (!model) {
-                model = std::make_unique<PrototypeScene>(device.get());
+                model = std::make_unique<PrototypeScene>(device);
                 for (const auto& m : p.meshes) add(*model, m, field);
                 for (const auto& c : p.curves) add(*model, c, field);
                 add_children(*model, prototypes, p.sub_instances);
@@ -541,7 +548,7 @@ class World {
         const auto& asset = *a.asset;
         auto& model = models[a.asset];
         if (!model) {
-            model = std::make_unique<PrototypeScene>(device.get());
+            model = std::make_unique<PrototypeScene>(device);
             const auto* road_field = asset.asset_name == "road" ? field : nullptr;
             for (const auto& m : asset.meshes) add(*model, m, road_field);
             for (const auto& c : asset.curves) add(*model, c);
@@ -587,14 +594,18 @@ class World {
         return hit;
     }
 public:
-    World(const RenderScene& input, Vec3d anchor, bool measure_visibility = false)
-        : materials(input.materials), origin(anchor), root(device.get()), visibility(measure_visibility) {
+    // Builds the models that `shared` does not hold yet.
+    World(Models& shared, const RenderScene& input, Vec3d anchor)
+        : device(shared.device.get()), models(shared.built), materials(input.materials), origin(anchor), root(device),
+          visibility(shared.visibility) {
         for (const auto& a : input.assets) place(root, a, input.terrain.event_field.get());
         auto& terrain = models[&input.terrain];
-        terrain = std::make_unique<PrototypeScene>(device.get());
-        add(*terrain, input.terrain);
-        for (const auto& c : input.terrain_curves) add(*terrain, c, input.terrain.event_field.get());
-        terrain->commit(visibility);
+        if (!terrain) {
+            terrain = std::make_unique<PrototypeScene>(device);
+            add(*terrain, input.terrain);
+            for (const auto& c : input.terrain_curves) add(*terrain, c, input.terrain.event_field.get());
+            terrain->commit(visibility);
+        }
         Mat4 xf = Mat4d{}.relative_to(origin);
         place(root, *terrain, xf, {}, nullptr);
         groups(root, input.terrain_prototypes, input.terrain_instances, xf, {}, nullptr, false,
@@ -603,12 +614,12 @@ public:
         for (const auto& [key,model] : models)
             if (model->children) shared_children += model->children->placements.size();
         if (!input.backdrop.empty()) {
-            backdrop = std::make_unique<Scene>(device.get());
+            backdrop = std::make_unique<Scene>(device);
             for (const auto& a : input.backdrop.assets) place(*backdrop, a, nullptr);
             groups(*backdrop, input.backdrop.prototypes, input.backdrop.instances, xf, {}, nullptr);
             backdrop->commit(false);
         }
-        if (rtcGetDeviceError(device.get()) != RTC_ERROR_NONE)
+        if (rtcGetDeviceError(device) != RTC_ERROR_NONE)
             throw std::runtime_error("Embree scene build failed");
     }
 
