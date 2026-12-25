@@ -1,0 +1,10 @@
+Package {
+    name: "core"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "abi", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

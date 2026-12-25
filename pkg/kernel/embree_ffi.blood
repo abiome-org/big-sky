@@ -1,0 +1,343 @@
+namespace kernel
+
+// ============================================================================
+// Zero-Loss Embree 4.4.0 + Intel OIDN 2.3.3 CUDA + Sierra Scene FFI Bridge
+//
+// Backed by lazy `dlopen` in `pkg/kernel/embree_bridge.c` (`bs_ffi_*`).
+// Implements `optics.SierraRayBridge` (`SierraRayBridge.Live`) so `pkg/optics/`
+// stays 100% FFI-free and WASM32 builds remain zero-import pure!
+// ============================================================================
+
+/// Thread-safe, lock-free Embree 4.4.0 + OIDN 2.3.3 + Sierra Scene foreign service.
+pub shareable extern service EmbreeBridge {
+    fn available() -> i32 = "bs_ffi_available";
+    fn device_new() -> u64 = "bs_ffi_embree_device_new";
+    fn device_free(dev: u64) = "bs_ffi_embree_device_free";
+    fn scene_from_sierra_handle(
+        dev: u64,
+        sierra_scene_handle: u64,
+        anchor_x: f64,
+        anchor_y: f64,
+        anchor_z: f64,
+        enable_visibility_filter: i32,
+    ) -> u64 = "bs_ffi_embree_scene_from_sierra_handle";
+    fn scene_free(embree_scene: u64) = "bs_ffi_embree_scene_free";
+    fn scene_bounds(embree_scene: u64, mut out_min3: [f32], mut out_max3: [f32]) = "bs_ffi_embree_scene_bounds";
+    fn scene_backdrop_bounds(embree_scene: u64, mut out_min3: [f32], mut out_max3: [f32]) = "bs_ffi_embree_scene_backdrop_bounds";
+    fn scene_counts(embree_scene: u64, mut out_counts2: [u64]) = "bs_ffi_embree_scene_counts";
+    fn intersect1(
+        embree_scene: u64,
+        ox: f32,
+        oy: f32,
+        oz: f32,
+        dx: f32,
+        dy: f32,
+        dz: f32,
+        tnear: f32,
+        tfar: f32,
+        mut out_hit: [optics.BsEmbreeHit],
+    ) -> i32 = "bs_ffi_embree_intersect1";
+    fn occluded1(
+        embree_scene: u64,
+        ox: f32,
+        oy: f32,
+        oz: f32,
+        dx: f32,
+        dy: f32,
+        dz: f32,
+        tnear: f32,
+        tfar: f32,
+    ) -> i32 = "bs_ffi_embree_occluded1";
+    fn oidn_cuda_available() -> i32 = "bs_ffi_oidn_cuda_available";
+    fn oidn_last_used_cuda() -> i32 = "bs_ffi_oidn_last_used_cuda";
+    fn oidn_denoise_ex(
+        width: u32,
+        height: u32,
+        use_cuda: i32,
+        color_rgb: [f32],
+        albedo_rgb: [f32],
+        normal_xyz: [f32],
+        nir_opt: [f32],
+        cloud_op_opt: [f32],
+        mut out_rgb: [f32],
+        mut out_nir_opt: [f32],
+    ) -> i32 = "bs_ffi_oidn_denoise_ex";
+    fn oidn_shutdown() = "bs_ffi_oidn_shutdown";
+
+    fn load_asset(
+        so_path: [u8],
+        seed: u64,
+        params_kv: [u8],
+        env7: [f32],
+        with_terrain_hint: i32,
+    ) -> u64 = "bs_ffi_scene_load_asset";
+    fn load_tile(tile_json_path: [u8], knowledge_dir: [u8]) -> u64 = "bs_ffi_scene_load_tile";
+    fn sierra_scene_free(handle: u64) = "bs_ffi_scene_free";
+    fn material_count(handle: u64) -> u64 = "bs_ffi_scene_material_count";
+    fn copy_materials(handle: u64, mut out_mats: [core.SierraMaterial]) -> i32 = "bs_ffi_scene_copy_materials";
+    fn default_camera_ex(
+        handle: u64,
+        view_name: [u8],
+        width: i32,
+        height: i32,
+        vfov_override_deg: f32,
+        mut out_pos_look6: [f64],
+        mut out_up_vfov_gsd5: [f32],
+        mut out_ortho1: [i32],
+    ) -> i32 = "bs_ffi_scene_default_camera_ex";
+    fn scene_stats(handle: u64, mut out_stats5: [u64]) -> i32 = "bs_ffi_scene_stats";
+    fn last_error(mut out_buf: [u8]) -> i32 = "bs_ffi_last_error";
+}
+
+/// Live Embree 4.4.0 + Intel OIDN 2.3.3 CUDA/CPU layer implementing `optics.SierraRayBridge`.
+pub layer SierraRayBridge.Live: optics.SierraRayBridge needs { EmbreeBridge } {
+    fn intersect1(
+        scene_handle: u64,
+        orig: core.Vec3f,
+        dir: core.Vec3f,
+        tnear: f32,
+        tfar: f32,
+    ) -> optics.BsEmbreeHit {
+        let buf: [optics.BsEmbreeHit; 1] = [optics.BsEmbreeHit.default()]
+        let rc = EmbreeBridge.intersect1(
+            scene_handle,
+            orig.x, orig.y, orig.z,
+            dir.x, dir.y, dir.z,
+            tnear, tfar,
+            mut buf,
+        )
+        if rc <= 0i32 {
+            return optics.BsEmbreeHit.default()
+        }
+        buf[0]
+    }
+
+    fn occluded1(
+        scene_handle: u64,
+        orig: core.Vec3f,
+        dir: core.Vec3f,
+        tnear: f32,
+        tfar: f32,
+    ) -> bool {
+        EmbreeBridge.occluded1(
+            scene_handle,
+            orig.x, orig.y, orig.z,
+            dir.x, dir.y, dir.z,
+            tnear, tfar,
+        ) == 1i32
+    }
+
+    fn denoise_oidn(
+        width: u32,
+        height: u32,
+        use_cuda: bool,
+        color_rgb: [f32],
+        albedo_rgb: [f32],
+        normal_xyz: [f32],
+        nir_opt: [f32],
+        cloud_opacity_opt: [f32],
+        mut out_rgb: [f32],
+        mut out_nir_opt: [f32],
+    ) -> i32 {
+        EmbreeBridge.oidn_denoise_ex(
+            width,
+            height,
+            if use_cuda { 1i32 } else { 0i32 },
+            color_rgb,
+            albedo_rgb,
+            normal_xyz,
+            nir_opt,
+            cloud_opacity_opt,
+            mut out_rgb,
+            mut out_nir_opt,
+        )
+    }
+}
+
+/// Geometry & instancing counts reported by `libsierra_scene_bridge.so`.
+@derive(Copy, Show, Default)
+pub struct EmbreeSceneStats {
+    pub unique_tris: u64
+    pub virtual_tris: u64
+    pub unique_curves: u64
+    pub virtual_curves: u64
+    pub instances: u64
+}
+
+pub fn embree_available() -> bool needs { EmbreeBridge } {
+    EmbreeBridge.available() == 1i32
+}
+
+pub fn embree_last_error() -> str needs { EmbreeBridge } {
+    let buf: Vec<u8> = Vec.filled(512u64, 0u8)
+    let n = EmbreeBridge.last_error(mut buf)
+    if n <= 0i32 {
+        return ""
+    }
+    let take = std.num.min(n.to_u64(), buf.len())
+    std.text.from_utf8_slice(buf[0..take]) catch {
+        Malformed { .. } => "<non-utf8 embree bridge error>"
+    }
+}
+
+pub fn embree_copy_materials(scene_handle: u64) -> Vec<core.SierraMaterial> needs { EmbreeBridge } {
+    let n = EmbreeBridge.material_count(scene_handle)
+    if n == 0u64 {
+        return core.SierraMaterialLibrary.default_library().materials
+    }
+    let mats: Vec<core.SierraMaterial> = Vec.filled(n, core.sierra_material_default())
+    let got = EmbreeBridge.copy_materials(scene_handle, mut mats)
+    if got <= 0i32 {
+        return core.SierraMaterialLibrary.default_library().materials
+    }
+    mats
+}
+
+pub fn embree_get_bounds(embree_scene: u64) -> (core.Aabbf, core.Aabbf) needs { EmbreeBridge } {
+    let bmin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let bmax: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    EmbreeBridge.scene_bounds(embree_scene, mut bmin, mut bmax)
+    let root_box = core.Aabbf {
+        min: core.vec3f(bmin[0], bmin[1], bmin[2]),
+        max: core.vec3f(bmax[0], bmax[1], bmax[2]),
+    }
+
+    let kmin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let kmax: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    EmbreeBridge.scene_backdrop_bounds(embree_scene, mut kmin, mut kmax)
+    let has_back = (kmin[0] != 0.0f32 || kmin[1] != 0.0f32 || kmin[2] != 0.0f32
+        || kmax[0] != 0.0f32 || kmax[1] != 0.0f32 || kmax[2] != 0.0f32)
+    let back_box = if has_back {
+        core.Aabbf {
+            min: core.vec3f(kmin[0], kmin[1], kmin[2]),
+            max: core.vec3f(kmax[0], kmax[1], kmax[2]),
+        }
+    } else {
+        core.aabbf_empty()
+    }
+    (root_box, back_box)
+}
+
+pub fn embree_get_counts(embree_scene: u64) -> (u64, u64) needs { EmbreeBridge } {
+    let cnt: [u64; 2] = [0u64, 0u64]
+    EmbreeBridge.scene_counts(embree_scene, mut cnt)
+    (cnt[0], cnt[1])
+}
+
+pub fn embree_get_scene_stats(sierra_scene: u64) -> EmbreeSceneStats needs { EmbreeBridge } {
+    let st: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+    let rc = EmbreeBridge.scene_stats(sierra_scene, mut st)
+    if rc != 0i32 {
+        return EmbreeSceneStats.default()
+    }
+    EmbreeSceneStats {
+        unique_tris: st[0],
+        virtual_tris: st[1],
+        unique_curves: st[2],
+        virtual_curves: st[3],
+        instances: st[4],
+    }
+}
+
+/// Query exact auto-framed camera matching `src/cli/main.cpp::frame()` and `src/cli/sierra_tile.cpp::camera_for()`.
+pub fn embree_default_camera(
+    sierra_scene: u64,
+    view_name: str,
+    width: u32,
+    height: u32,
+    vfov_override_deg: f32,
+    is_tile: bool,
+) -> Option<optics.SierraCamera> needs { EmbreeBridge } {
+    let vbytes: [u8] = view_name
+    let pl: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let uvg: [f32; 5] = [0.0f32, 0.0f32, 1.0f32, 38.0f32, 0.0f32]
+    let ortho: [i32; 1] = [0i32]
+    let rc = EmbreeBridge.default_camera_ex(
+        sierra_scene,
+        vbytes,
+        width.to_i32(),
+        height.to_i32(),
+        vfov_override_deg,
+        mut pl,
+        mut uvg,
+        mut ortho,
+    )
+    if rc != 0i32 {
+        return .None
+    }
+    let cam = optics.SierraCamera.default_spec()
+    cam.position = core.vec3d(pl[0], pl[1], pl[2])
+    cam.look_at = core.vec3d(pl[3], pl[4], pl[5])
+    cam.up = core.Vec3f { x: uvg[0], y: uvg[1], z: uvg[2] }
+    cam.vfov_deg = uvg[3]
+    cam.gsd_meters = uvg[4]
+    cam.orthographic = ortho[0] != 0i32
+    cam.width = width
+    cam.height = height
+    if is_tile && cam.orthographic {
+        cam.sensor_altitude_m = pl[2]
+    }
+    .Some(cam)
+}
+
+test "embree_oidn_live_bridge_smoke" {
+    provide { std.tasks.PoolTasks, EmbreeBridge, SierraRayBridge.Live } {
+        if !embree_available() {
+            return
+        }
+        let path: [u8] = "build/assets/douglas_fir.so"
+        let empty_kv: [u8] = ""
+        let empty_env: Vec<f32> = []
+        let scene_h = EmbreeBridge.load_asset(path, 1337u64, empty_kv, empty_env.view_of(), 1i32)
+        if scene_h == 0u64 {
+            return
+        }
+        defer EmbreeBridge.sierra_scene_free(scene_h)
+
+        let mats = embree_copy_materials(scene_h)
+        assert mats.len() >= 30u64
+        let .Some(cam) = embree_default_camera(scene_h, "hero", 64u32, 36u32, 0.0f32, false) else {
+            assert false
+            return
+        }
+        let proj = optics.SierraProjection.new(cam)
+        let embree_h = EmbreeBridge.scene_from_sierra_handle(0u64, scene_h, proj.anchor.x, proj.anchor.y, proj.anchor.z, 0i32)
+        assert embree_h != 0u64
+        defer EmbreeBridge.scene_free(embree_h)
+
+        let (root_bounds, back_bounds) = embree_get_bounds(embree_h)
+        let (root_inst, child_inst) = embree_get_counts(embree_h)
+        assert root_inst > 0u64
+
+        let sky_spec = atmo.SierraSunSkySpec.default_spec()
+        sky_spec.atmosphere = atmo.sierra_make_atmosphere_preset(.AlpineClear)
+
+        let options = optics.SierraRenderOptions.default_options()
+        options.spp = 2u32
+        options.max_bounces = 4u32
+        options.denoise = true
+        options.use_cuda_oidn = true
+        options.seed = 1337u64
+
+        let res = optics.sierra_render_scene(
+            embree_h,
+            root_bounds,
+            back_bounds,
+            root_inst,
+            child_inst,
+            mats.view_of(),
+            sky_spec,
+            cam,
+            options,
+        )
+        assert res.width == 64u32 && res.height == 36u32
+        assert res.total_rays > 2304u64
+        // Center column hits the Douglas fir tree (depth > 0, non-zero radiance)
+        let mid = 18u64 * 64u64 + 32u64
+        assert res.depth[mid] > 0.0f32
+        assert core.sierra_luminance(res.denoised_hdr[mid]) > 0.0f32
+        // Top-left hits clear alpine sky
+        assert res.depth[0] == 0.0f32
+        assert res.denoised_hdr[0].z > res.denoised_hdr[0].x
+    }
+}

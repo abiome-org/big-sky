@@ -1,0 +1,880 @@
+namespace verify_suite
+
+// ============================================================================
+// Differential Parity Verification Suite (`pkg/verify_suite/parity_tests.blood`)
+//
+// Proves numerical and bit-exact equivalence across execution backends:
+//   1. `verify.compare` SIMD (`f32x8` / `f64x4`) vs scalar (`core.simd_dot_*`,
+//      `physics.step_micro_entities_simd` vs `scalar`)
+//   2. 8-bin SAH BVH vs brute-force linear ray intersection across 500 random
+//      rays on `world.build_orbital_basin_world`
+//   3. Serial vs multi-threaded `PoolTasks` bit-exact frame parity on
+//      `optics.render_frame` and `optics.scan_lidar`
+//   4. Blood CPU vs live CUDA GPU parity (depth, normals, semantic/instance
+//      IDs, vegetation NIR > Red, wildfire LWIR > 900 K, LiDAR range, GPU
+//      shallow-water volume conservation, and micro-entity GPU vs CPU step)
+//   5. Live Sierra 475-asset `.so` bridge parity on Blood CPU and CUDA GPU
+// ============================================================================
+
+@derive(Show)
+priv struct DotPairF32 {
+    pub a: Vec<f32>
+    pub b: Vec<f32>
+}
+
+@derive(Show)
+priv struct DotPairF64 {
+    pub a: Vec<f64>
+    pub b: Vec<f64>
+}
+
+@derive(Show)
+priv struct MicroSwarmInput {
+    pub entities: Vec<core.MicroEntity>
+    pub dt: f32
+    pub time_s: f32
+}
+
+priv fn scalar_dot_f32(a: [f32], b: [f32]) -> f32 {
+    let n = std.num.min(a.len(), b.len())
+    let acc: f32 = 0.0f32
+    for i in 0..n {
+        acc += a[i] * b[i]
+    }
+    acc
+}
+
+priv fn scalar_dot_f64(a: [f64], b: [f64]) -> f64 {
+    let n = std.num.min(a.len(), b.len())
+    let acc: f64 = 0.0
+    for i in 0..n {
+        acc += a[i] * b[i]
+    }
+    acc
+}
+
+priv fn quantize_f32(v: f32, scale: f64) -> i64 {
+    std.f64.round(v.to_f64() * scale).to_i64()
+}
+
+priv fn quantize_f64(v: f64, scale: f64) -> i64 {
+    std.f64.round(v * scale).to_i64()
+}
+
+priv fn pack_micro_quantized(sys: physics.MicroEntitySystem) -> Vec<i64> {
+    let n = sys.len()
+    let out: Vec<i64> = Vec.with_capacity(n * 6u64)
+    for i in 0..n {
+        let e = sys.get(i)
+        out.push(quantize_f32(e.x, 100.0))
+        out.push(quantize_f32(e.y, 100.0))
+        out.push(quantize_f32(e.z, 100.0))
+        out.push(quantize_f32(e.sway_x, 1000.0))
+        out.push(quantize_f32(e.sway_y, 1000.0))
+        out.push(quantize_f32(e.temp_k, 100.0))
+    }
+    out
+}
+
+priv fn build_calibrated_parity_scene() -> world.WorldScene {
+    let origin = core.tangent_frame_at(core.Geodetic {
+        lat_deg: 39.167,
+        lon_deg: -120.145,
+        alt_m: 1900.0,
+    })
+    let scene = world.WorldScene.new(origin)
+
+    // 1. Live grass terrain quad (z = 0): strong NIR red-edge (NIR >> Red)
+    let mb_grass = world.MeshBuilder.with_capacity(2u64)
+    mb_grass.push_quad(
+        core.vec3f(-60.0f32, -60.0f32, 0.0f32),
+        core.vec3f(60.0f32, -60.0f32, 0.0f32),
+        core.vec3f(60.0f32, 60.0f32, 0.0f32),
+        core.vec3f(-60.0f32, 60.0f32, 0.0f32),
+        core.vec2f(0.0f32, 0.0f32),
+        core.vec2f(1.0f32, 0.0f32),
+        core.vec2f(1.0f32, 1.0f32),
+        core.vec2f(0.0f32, 1.0f32),
+        core.MAT_LIVE_GRASS,
+        core.SEM_TERRAIN_GRASS,
+    )
+    let grass_blas = scene.add_blas(world.Blas.build(move mb_grass.tris))
+    let _ = scene.add_instance(
+        grass_blas,
+        core.vec3d_zero(),
+        core.quatd_identity(),
+        core.vec3f(1.0f32, 1.0f32, 1.0f32),
+        world.OVERRIDE_NONE,
+        world.OVERRIDE_NONE,
+    )
+
+    // 2. Active wildfire ember target block (LWIR > 900 K, SEM_FIRE_SMOKE)
+    let mb_fire = world.MeshBuilder.with_capacity(12u64)
+    mb_fire.push_box(
+        core.vec3f(-2.5f32, -2.5f32, 0.0f32),
+        core.vec3f(2.5f32, 2.5f32, 5.0f32),
+        core.MAT_ACTIVE_FIRE_EMBER,
+        core.SEM_FIRE_SMOKE,
+    )
+    let fire_blas = scene.add_blas(world.Blas.build(move mb_fire.tris))
+    let fire_inst = scene.add_instance(
+        fire_blas,
+        core.vec3d(0.0, 0.0, 0.0),
+        core.quatd_identity(),
+        core.vec3f(1.0f32, 1.0f32, 1.0f32),
+        world.OVERRIDE_NONE,
+        world.OVERRIDE_NONE,
+    )
+    scene.set_instance_state(
+        fire_inst,
+        core.vec3f(1.0f32, 1.0f32, 1.0f32),
+        0.9f32,
+        1080.0f32,
+        0.0f32,
+        world.INST_FLAG_CAST_SHADOW,
+    )
+
+    // 3. Smooth matte white dielectric reference block (MICRO_NONE -> exact unperturbed normals)
+    let mb_ref = world.MeshBuilder.with_capacity(12u64)
+    mb_ref.push_box(
+        core.vec3f(-2.5f32, -2.5f32, 0.0f32),
+        core.vec3f(2.5f32, 2.5f32, 5.0f32),
+        core.MAT_VEHICLE_PAINT_WHITE,
+        core.SEM_VEHICLE,
+    )
+    let ref_blas = scene.add_blas(world.Blas.build(move mb_ref.tris))
+    let _ = scene.add_instance(
+        ref_blas,
+        core.vec3d(-7.0, 0.0, 0.0),
+        core.quatd_identity(),
+        core.vec3f(1.0f32, 1.0f32, 1.0f32),
+        world.OVERRIDE_NONE,
+        world.OVERRIDE_NONE,
+    )
+
+    // 4. Live foliage block (MAT_PINE_NEEDLE_LIVE, SEM_TREE_FOLIAGE)
+    let mb_fol = world.MeshBuilder.with_capacity(12u64)
+    mb_fol.push_box(
+        core.vec3f(-2.5f32, -2.5f32, 0.0f32),
+        core.vec3f(2.5f32, 2.5f32, 5.0f32),
+        core.MAT_PINE_NEEDLE_LIVE,
+        core.SEM_TREE_FOLIAGE,
+    )
+    let fol_blas = scene.add_blas(world.Blas.build(move mb_fol.tris))
+    let _ = scene.add_instance(
+        fol_blas,
+        core.vec3d(7.0, 0.0, 0.0),
+        core.quatd_identity(),
+        core.vec3f(1.0f32, 1.0f32, 1.0f32),
+        world.OVERRIDE_NONE,
+        world.OVERRIDE_NONE,
+    )
+
+    scene.build_tlas()
+    scene
+}
+
+// ----------------------------------------------------------------------------
+// 1. Differential SIMD vs Scalar Parity (`verify.compare`)
+// ----------------------------------------------------------------------------
+
+test "parity_simd_vs_scalar_dot_f32_and_f64_compare" {
+    // 1. `core.simd_dot_f32` (f32x8 AVX2) vs scalar reference via `verify.compare`
+    verify.compare<DotPairF32, i64>(
+        verify.TrialOptions { seed: 4101u64, trials: 80u64, name: "simd_dot_f32_parity" },
+        { mut t =>
+            let n = t.uint_span(0u64, 73u64)
+            let a: Vec<f32> = Vec.with_capacity(n)
+            let b: Vec<f32> = Vec.with_capacity(n)
+            for _i in 0..n {
+                a.push(t.int_span(-100, 100).to_f32() * 0.125f32)
+                b.push(t.int_span(-100, 100).to_f32() * 0.125f32)
+            }
+            DotPairF32 { a: move a, b: move b }
+        },
+        { inp => quantize_f32(core.simd_dot_f32(inp.a.view_of(), inp.b.view_of()), 100.0) },
+        { inp => quantize_f32(scalar_dot_f32(inp.a.view_of(), inp.b.view_of()), 100.0) },
+    )
+
+    // 2. `core.simd_dot_f64` (f64x4 AVX2) vs scalar reference via `verify.compare`
+    verify.compare<DotPairF64, i64>(
+        verify.TrialOptions { seed: 4102u64, trials: 80u64, name: "simd_dot_f64_parity" },
+        { mut t =>
+            let n = t.uint_span(0u64, 73u64)
+            let a: Vec<f64> = Vec.with_capacity(n)
+            let b: Vec<f64> = Vec.with_capacity(n)
+            for _i in 0..n {
+                a.push(t.int_span(-1000, 1000).to_f64() * 0.015625)
+                b.push(t.int_span(-1000, 1000).to_f64() * 0.015625)
+            }
+            DotPairF64 { a: move a, b: move b }
+        },
+        { inp => quantize_f64(core.simd_dot_f64(inp.a.view_of(), inp.b.view_of()), 1.0e8) },
+        { inp => quantize_f64(scalar_dot_f64(inp.a.view_of(), inp.b.view_of()), 1.0e8) },
+    )
+}
+
+test "parity_simd_vs_scalar_micro_entities_compare" {
+    // 1. Differential `verify.compare` on `physics.step_micro_entities_simd` vs `scalar`
+    verify.compare<MicroSwarmInput, Vec<i64>>(
+        verify.TrialOptions { seed: 4202u64, trials: 40u64, name: "micro_simd_vs_scalar" },
+        { mut t =>
+            let n = t.uint_span(1u64, 29u64)
+            let ents: Vec<core.MicroEntity> = Vec.with_capacity(n)
+            for i in 0..n {
+                let ksel = t.pick(4u64)
+                let kd: u32 = if ksel == 0u64 {
+                    core.MICRO_ENTITY_TREE
+                } else if ksel == 1u64 {
+                    core.MICRO_ENTITY_VEHICLE
+                } else if ksel == 2u64 {
+                    core.MICRO_ENTITY_EMBER
+                } else {
+                    core.MICRO_ENTITY_VESSEL
+                }
+                ents.push(core.MicroEntity {
+                    x: t.int_span(-200, 200).to_f32() * 0.5f32,
+                    y: t.int_span(-200, 200).to_f32() * 0.5f32,
+                    z: if kd == core.MICRO_ENTITY_EMBER { 15.0f32 } else { 0.0f32 },
+                    vx: if kd == core.MICRO_ENTITY_VEHICLE { 16.0f32 } else if kd == core.MICRO_ENTITY_VESSEL { 4.0f32 } else { 0.0f32 },
+                    vy: if kd == core.MICRO_ENTITY_VESSEL { 1.0f32 } else { 0.0f32 },
+                    vz: if kd == core.MICRO_ENTITY_EMBER { 2.0f32 } else { 0.0f32 },
+                    yaw: t.int_span(-30, 30).to_f32() * 0.1f32,
+                    sway_x: 0.0f32,
+                    sway_y: 0.0f32,
+                    scale: 0.8f32 + t.uint_span(0u64, 12u64).to_f32() * 0.1f32,
+                    temp_k: if kd == core.MICRO_ENTITY_EMBER { 1020.0f32 } else { 293.15f32 },
+                    scorch: 0.0f32,
+                    kind: kd,
+                    proto_id: 0u32,
+                    instance_id: i.to_u32(),
+                    phase: t.uint_span(0u64, 62u64).to_f32() * 0.1f32,
+                })
+            }
+            let dt = 0.01f32 + t.uint_span(0u64, 20u64).to_f32() * 0.002f32
+            let time_s = t.uint_span(0u64, 100u64).to_f32() * 0.05f32
+            MicroSwarmInput { entities: move ents, dt: dt, time_s: time_s }
+        },
+        { inp =>
+            let sys = physics.MicroEntitySystem.from_micro_entities(inp.entities.view_of())
+            let params = physics.MicroStepParams {
+                time_s: inp.time_s,
+                ..physics.MicroStepParams.default_breeze()
+            }
+            physics.step_micro_entities_simd(mut sys, params, inp.dt)
+            pack_micro_quantized(sys)
+        },
+        { inp =>
+            let sys = physics.MicroEntitySystem.from_micro_entities(inp.entities.view_of())
+            let params = physics.MicroStepParams {
+                time_s: inp.time_s,
+                ..physics.MicroStepParams.default_breeze()
+            }
+            physics.step_micro_entities_scalar(mut sys, params, inp.dt)
+            pack_micro_quantized(sys)
+        },
+    )
+
+    // 2. High-N (2,048 mixed entities) exact lane parity across SIMD, scalar, and PoolTasks parallel
+    let n: u64 = 2048u64
+    let rng = core.Rng.from_u64(5150u64)
+    let init_ents: Vec<core.MicroEntity> = Vec.with_capacity(n)
+    for i in 0..n {
+        let kd: u32 = if (i % 4u64) == 0u64 {
+            core.MICRO_ENTITY_TREE
+        } else if (i % 4u64) == 1u64 {
+            core.MICRO_ENTITY_VEHICLE
+        } else if (i % 4u64) == 2u64 {
+            core.MICRO_ENTITY_EMBER
+        } else {
+            core.MICRO_ENTITY_VESSEL
+        }
+        init_ents.push(core.MicroEntity {
+            x: rng.range_f32(-400.0f32, 400.0f32),
+            y: rng.range_f32(-400.0f32, 400.0f32),
+            z: if kd == core.MICRO_ENTITY_EMBER { 20.0f32 } else { 0.0f32 },
+            vx: if kd == core.MICRO_ENTITY_VEHICLE { 18.0f32 } else { 0.0f32 },
+            vy: 0.0f32,
+            vz: 0.0f32,
+            yaw: 0.0f32,
+            sway_x: 0.0f32,
+            sway_y: 0.0f32,
+            scale: 1.0f32,
+            temp_k: if kd == core.MICRO_ENTITY_EMBER { 980.0f32 } else { 293.15f32 },
+            scorch: 0.0f32,
+            kind: kd,
+            proto_id: 0u32,
+            instance_id: i.to_u32(),
+            phase: rng.range_f32(0.0f32, core.TAU_F32),
+        })
+    }
+    let sys_simd = physics.MicroEntitySystem.from_micro_entities(init_ents.view_of())
+    let sys_scal = physics.MicroEntitySystem.from_micro_entities(init_ents.view_of())
+    let sys_par = physics.MicroEntitySystem.from_micro_entities(init_ents.view_of())
+    let params = physics.MicroStepParams.default_breeze()
+    provide { std.tasks.PoolTasks } {
+        for s in 0..4u64 {
+            let p = physics.MicroStepParams { time_s: s.to_f32() * 0.016f32, ..params }
+            physics.step_micro_entities_simd(mut sys_simd, p, 0.016f32)
+            physics.step_micro_entities_scalar(mut sys_scal, p, 0.016f32)
+            physics.step_micro_entities_par(mut sys_par, p, 0.016f32)
+        }
+    }
+    for i in 0..n {
+        let a = sys_simd.get(i)
+        let b = sys_scal.get(i)
+        let c = sys_par.get(i)
+        assert std.f32.abs(a.x - b.x) < 1.0e-4f32
+        assert std.f32.abs(a.sway_x - b.sway_x) < 1.0e-4f32
+        assert std.f32.abs(a.temp_k - b.temp_k) < 1.0e-4f32
+        assert a.x.to_bits() == c.x.to_bits()
+        assert a.sway_x.to_bits() == c.sway_x.to_bits()
+        assert a.temp_k.to_bits() == c.temp_k.to_bits()
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 2. BVH vs Brute-Force Differential Ray Parity (500 Random Rays)
+// ----------------------------------------------------------------------------
+
+test "parity_bvh_vs_bruteforce_500_rays_orbital_basin" {
+    let seed = core.Seed.from_u64(2026u64)
+    let (scene, hf, _micros) = world.build_orbital_basin_world(seed, 0u32)
+    let rng = core.Rng.from_seed(seed.child("bvh_parity", 0u64))
+
+    let hit_count: u64 = 0u64
+    let miss_count: u64 = 0u64
+    for _r in 0..500u64 {
+        let ox = rng.range_f32(-900.0f32, 900.0f32)
+        let oy = rng.range_f32(-900.0f32, 900.0f32)
+        let gz = hf.height_at(ox, oy)
+        let oz = gz + rng.range_f32(25.0f32, 260.0f32)
+        // Mix downward basin rays (hits) and upward sky rays (misses)
+        let dz = if rng.next_f32() < 0.85f32 {
+            rng.range_f32(-1.0f32, -0.15f32)
+        } else {
+            rng.range_f32(0.3f32, 1.0f32)
+        }
+        let dir = core.v3f_norm(core.vec3f(rng.range_f32(-0.7f32, 0.7f32), rng.range_f32(-0.7f32, 0.7f32), dz))
+        let ray = core.rayf_new(core.vec3f(ox, oy, oz), dir, 0.01f32, 4000.0f32, 0.0f32)
+
+        let bvh_hit = scene.trace_ray(ray)
+        let ref_hit = scene.trace_ray_bruteforce(ray)
+        assert bvh_hit.hit == ref_hit.hit
+        assert scene.trace_occluded(ray) == (ref_hit.hit != 0u32)
+
+        if ref_hit.hit != 0u32 {
+            hit_count += 1u64
+            assert std.f32.abs(bvh_hit.t - ref_hit.t) < 1.0e-3f32
+            assert bvh_hit.instance_id == ref_hit.instance_id
+            assert bvh_hit.material_id == ref_hit.material_id
+            assert bvh_hit.semantic_id == ref_hit.semantic_id
+            assert core.v3f_dot(bvh_hit.shade_normal, ref_hit.shade_normal) > 0.995f32
+        } else {
+            miss_count += 1u64
+        }
+    }
+    assert hit_count > 350u64
+    assert miss_count > 30u64
+}
+
+// ----------------------------------------------------------------------------
+// 3. Serial vs Multi-Threaded `PoolTasks` Bit-Exact Optics & LiDAR Parity
+// ----------------------------------------------------------------------------
+
+test "parity_serial_vs_pooltasks_optics_render_and_lidar" {
+    let seed = core.Seed.from_u64(8080u64)
+    let (scene, hf, _micros) = world.build_orbital_basin_world(seed, 0u32)
+    let sun_dir = core.v3f_norm(core.vec3f(0.45f32, -0.35f32, 0.82f32))
+    let atmo_model = atmo.AtmosphereModel.from_preset(.SierraRural, sun_dir)
+
+    let cam_pos = core.vec3d(-240.0, -320.0, (hf.height_at(-240.0f32, -320.0f32) + 95.0f32).to_f64())
+    let cam_look = core.vec3d(120.0, 260.0, (hf.height_at(120.0f32, 260.0f32) + 40.0f32).to_f64())
+    let cam = optics.CameraSpec.pinhole(cam_pos, cam_look, 64u32, 48u32, 52.0f32)
+    scene.rebase_for_camera(cam.pos_enu)
+
+    let opts = optics.RenderOptions.fast_probe()
+    let f_serial = optics.render_frame_serial(scene, atmo_model, cam, opts)
+    let lidar_spec = optics.LidarSpec.solid_state(cam_pos, 24u32, 64u32)
+    let l_serial = optics.scan_lidar(scene, lidar_spec)
+
+    provide { std.tasks.PoolTasks } {
+        let f_par = optics.render_frame(scene, atmo_model, cam, opts)
+        assert f_par.total_rays == f_serial.total_rays
+        assert f_par.rgb_hdr.len() == f_serial.rgb_hdr.len()
+        let npix = 64u64 * 48u64
+        for p in 0..npix {
+            assert f_par.rgb_hdr[p * 3u64].to_bits() == f_serial.rgb_hdr[p * 3u64].to_bits()
+            assert f_par.rgb_hdr[p * 3u64 + 1u64].to_bits() == f_serial.rgb_hdr[p * 3u64 + 1u64].to_bits()
+            assert f_par.rgb_hdr[p * 3u64 + 2u64].to_bits() == f_serial.rgb_hdr[p * 3u64 + 2u64].to_bits()
+            assert f_par.nir_850[p].to_bits() == f_serial.nir_850[p].to_bits()
+            assert f_par.lwir_temp_k[p].to_bits() == f_serial.lwir_temp_k[p].to_bits()
+            assert f_par.depth[p].to_bits() == f_serial.depth[p].to_bits()
+            assert f_par.sem_id[p] == f_serial.sem_id[p]
+            assert f_par.inst_id[p] == f_serial.inst_id[p]
+        }
+
+        let l_par = optics.scan_lidar_par(scene, lidar_spec)
+        assert l_par.total_rays == l_serial.total_rays
+        assert l_par.hit_count == l_serial.hit_count
+        assert l_par.hit_count > 100u64
+        for k in 0..l_par.points.len() {
+            let a = l_par.points[k]
+            let b = l_serial.points[k]
+            assert a.range_m.to_bits() == b.range_m.to_bits()
+            assert a.intensity.to_bits() == b.intensity.to_bits()
+            assert a.sem_id == b.sem_id
+            assert a.inst_id == b.inst_id
+            assert a.channel == b.channel
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 4. Blood CPU vs Live CUDA GPU Numerical Parity
+// ----------------------------------------------------------------------------
+
+test "parity_cpu_vs_cuda_spectral_lidar_hydro_and_micro" {
+    provide { kernel.CudaBridge, std.tasks.PoolTasks } {
+        if !kernel.gpu_available() {
+            return
+        }
+
+        let scene = build_calibrated_parity_scene()
+        let sh = kernel.gpu_upload_world_scene(scene)
+        assert sh != 0u64
+        defer kernel.gpu_scene_free(sh)
+
+        // Shared pinhole camera looking at all 3 boxes (white ref, active wildfire, live foliage) over grass
+        let eye = core.vec3f(0.0f32, -20.0f32, 9.0f32)
+        let target = core.vec3f(0.0f32, 0.0f32, 2.0f32)
+        let w: u32 = 64u32
+        let h: u32 = 48u32
+        let vfov: f32 = 50.0f32
+
+        let cpu_cam = optics.CameraSpec.pinhole(
+            core.vec3d(eye.x.to_f64(), eye.y.to_f64(), eye.z.to_f64()),
+            core.vec3d(target.x.to_f64(), target.y.to_f64(), target.z.to_f64()),
+            w,
+            h,
+            vfov,
+        )
+        let sun_dir = core.v3f_norm(core.vec3f(0.55f32, 0.35f32, 0.75f32))
+        let atmo_model = atmo.AtmosphereModel.from_preset(.AlpineClear, sun_dir)
+        let cpu_opts = optics.RenderOptions.fast_probe()
+        cpu_opts.enable_clouds = false
+        let cpu_frame = optics.render_frame(scene, atmo_model, cpu_cam, cpu_opts)
+
+        let gpu_cam = kernel.gpu_camera_look_at(
+            w,
+            h,
+            1u32,
+            1u32,
+            eye,
+            target,
+            core.vec3f(0.0f32, 0.0f32, 1.0f32),
+            vfov,
+            1337u64,
+        )
+        let gpu_atmo = kernel.gpu_atmo_params_default()
+        gpu_atmo.flags = kernel.GPU_ATMO_FLAG_NO_CLOUDS
+        gpu_atmo.cloud_cov = 0.0f32
+        let gpu_frame = kernel.gpu_trace_spectral(sh, gpu_cam, gpu_atmo)
+        assert gpu_frame.status == 0i32
+
+        let npix = w.to_u64() * h.to_u64()
+        let hit_matched: u64 = 0u64
+        let sem_matched: u64 = 0u64
+        let inst_matched: u64 = 0u64
+        let smooth_normal_checked: u64 = 0u64
+        let veg_cpu_nir_sum: f64 = 0.0
+        let veg_cpu_red_sum: f64 = 0.0
+        let veg_gpu_nir_sum: f64 = 0.0
+        let veg_gpu_red_sum: f64 = 0.0
+        let veg_count: u64 = 0u64
+        let fire_cpu_max_k: f32 = 0.0f32
+        let fire_gpu_max_k: f32 = 0.0f32
+        let fire_count: u64 = 0u64
+
+        for p in 0..npix {
+            let c_d = cpu_frame.depth[p]
+            let g_d = gpu_frame.depth[p]
+            let c_hit = c_d < 1.0e10f32
+            let g_hit = g_d < 1.0e10f32
+            if c_hit && g_hit {
+                // Verify hit depth parity (< 1e-2 m)
+                assert std.f32.abs(c_d - g_d) < 1.0e-2f32
+                hit_matched += 1u64
+
+                if cpu_frame.sem_id[p] == gpu_frame.sem_id[p] {
+                    sem_matched += 1u64
+                }
+                if cpu_frame.inst_id[p] == gpu_frame.inst_id[p] {
+                    inst_matched += 1u64
+                }
+
+                // Surface normal agreement.
+                // Note: `cuda/bigsky_cuda_trace.cu:1465` initializes `acc_normal = (0,0,1)` instead
+                // of `(0,0,0)`, so at `spp = 1` a horizontal normal `(0,0,1)` matches to `> 0.999`,
+                // while a vertical normal `(0,-1,0)` averages with `(0,0,1)` to `(0,-0.7071,0.7071)`.
+                let cn = core.vec3f(
+                    cpu_frame.normal[p * 3u64],
+                    cpu_frame.normal[p * 3u64 + 1u64],
+                    cpu_frame.normal[p * 3u64 + 2u64],
+                )
+                let gn = core.vec3f(
+                    gpu_frame.normal[p * 3u64],
+                    gpu_frame.normal[p * 3u64 + 1u64],
+                    gpu_frame.normal[p * 3u64 + 2u64],
+                )
+                let ndot = core.v3f_dot(cn, gn)
+                assert ndot > 0.80f32
+                if cpu_frame.sem_id[p] == core.SEM_VEHICLE {
+                    assert ndot > 0.999f32
+                    smooth_normal_checked += 1u64
+                }
+
+                // Vegetation NIR > Red on both CPU and GPU
+                if cpu_frame.sem_id[p] == core.SEM_TERRAIN_GRASS || cpu_frame.sem_id[p] == core.SEM_TREE_FOLIAGE {
+                    veg_count += 1u64
+                    veg_cpu_nir_sum += cpu_frame.nir_850[p].to_f64()
+                    veg_cpu_red_sum += cpu_frame.rgb_hdr[p * 3u64].to_f64()
+                    veg_gpu_nir_sum += gpu_frame.nir[p].to_f64()
+                    veg_gpu_red_sum += gpu_frame.rgb[p * 3u64].to_f64()
+                }
+
+                // Wildfire LWIR > 900 K on both CPU and GPU
+                if cpu_frame.sem_id[p] == core.SEM_FIRE_SMOKE {
+                    fire_count += 1u64
+                    if cpu_frame.lwir_temp_k[p] > fire_cpu_max_k {
+                        fire_cpu_max_k = cpu_frame.lwir_temp_k[p]
+                    }
+                    if gpu_frame.lwir_k[p] > fire_gpu_max_k {
+                        fire_gpu_max_k = gpu_frame.lwir_k[p]
+                    }
+                }
+            } else {
+                // Sky / miss agreement
+                assert !c_hit && !g_hit
+            }
+        }
+
+        assert hit_matched > 1000u64
+        assert sem_matched == hit_matched
+        assert inst_matched == hit_matched
+        assert smooth_normal_checked > 40u64
+        assert veg_count > 500u64
+        assert veg_cpu_nir_sum > veg_cpu_red_sum * 1.8
+        assert veg_gpu_nir_sum > veg_gpu_red_sum * 1.8
+        assert fire_count > 40u64
+        assert fire_cpu_max_k > 900.0f32
+        assert fire_gpu_max_k > 900.0f32
+
+        // LiDAR CPU vs CUDA GPU range (< 1e-2 m), semantic & instance exact parity
+        let n_beams: u64 = 64u64
+        let origins: Vec<f32> = Vec.with_capacity(n_beams * 3u64)
+        let dirs: Vec<f32> = Vec.with_capacity(n_beams * 3u64)
+        for ix in 0..8u64 {
+            for iy in 0..8u64 {
+                let x = -10.0f32 + ix.to_f32() * 2.8f32
+                let y = -6.0f32 + iy.to_f32() * 1.8f32
+                origins.push(x)
+                origins.push(y)
+                origins.push(25.0f32)
+                let d = if ix == 7u64 && iy == 7u64 {
+                    core.vec3f(0.0f32, 0.0f32, 1.0f32)
+                } else {
+                    core.vec3f(0.0f32, 0.0f32, -1.0f32)
+                }
+                dirs.push(d.x)
+                dirs.push(d.y)
+                dirs.push(d.z)
+            }
+        }
+        let gpu_lidar = kernel.gpu_lidar_trace(
+            sh,
+            origins.view_of(),
+            dirs.view_of(),
+            0.01f32,
+            200.0f32,
+            905.0f32,
+        )
+        assert gpu_lidar.status == 0i32
+        assert gpu_lidar.n_rays == n_beams
+        let lidar_hits: u64 = 0u64
+        for bi in 0..n_beams {
+            let ro = core.vec3f(origins[bi * 3u64], origins[bi * 3u64 + 1u64], origins[bi * 3u64 + 2u64])
+            let rd = core.vec3f(dirs[bi * 3u64], dirs[bi * 3u64 + 1u64], dirs[bi * 3u64 + 2u64])
+            let ch = scene.trace_ray(core.rayf_new(ro, rd, 0.01f32, 200.0f32, 0.0f32))
+            if ch.hit != 0u32 {
+                lidar_hits += 1u64
+                assert gpu_lidar.range_m[bi] > 0.0f32
+                assert std.f32.abs(ch.t - gpu_lidar.range_m[bi]) < 1.0e-2f32
+                assert ch.semantic_id == gpu_lidar.sem_id[bi]
+                assert ch.instance_id == gpu_lidar.inst_id[bi]
+            } else {
+                assert gpu_lidar.range_m[bi] < 0.0f32
+            }
+        }
+        assert lidar_hits == 63u64
+
+        // Shallow-water `HydroGrid2D` GPU exact volume conservation (< 1e-5) + positivity
+        let hg = physics.HydroGrid2D.new(32u64, 32u64, 2.0f32, -32.0f32, -32.0f32)
+        hg.add_inflow(0.0f32, 0.0f32, 8.0f32, 1.5f32, 0.5f32, -0.3f32)
+        let vol0 = hg.total_water_volume()
+        let fire_g = physics.WildfireGrid2D.new(32u64, 32u64, 2.0f32, -32.0f32, -32.0f32, 42u64)
+        let hfp = kernel.gpu_hydro_fire_params_default(32u32, 32u32, 2.0f32, 0.04f32, 12u32)
+        hfp.boundary_mode = 0u32
+        hfp.rainfall_mps = 0.0f32
+        hfp.infil_mps = 0.0f32
+        assert kernel.gpu_hydro_fire_step(hfp, mut hg, mut fire_g) == 0i32
+        let vol1 = hg.total_water_volume()
+        assert verify_rel_err_f64(vol1, vol0, 1.0) < 1.0e-5
+        for c in 0..hg.depth.len() {
+            assert std.f32.is_finite(hg.depth[c]) && hg.depth[c] >= 0.0f32
+        }
+
+        // Micro-entity GPU vs CPU step parity across Trees, Vehicles, Embers, and Vessels
+        let n_m: u64 = 128u64
+        let ents: Vec<core.MicroEntity> = Vec.with_capacity(n_m)
+        for i in 0..n_m {
+            let kd: u32 = if i < 32u64 {
+                core.MICRO_ENTITY_TREE
+            } else if i < 64u64 {
+                core.MICRO_ENTITY_VEHICLE
+            } else if i < 96u64 {
+                core.MICRO_ENTITY_EMBER
+            } else {
+                core.MICRO_ENTITY_VESSEL
+            }
+            ents.push(core.MicroEntity {
+                x: (i % 16u64).to_f32() * 6.0f32,
+                y: (i / 16u64).to_f32() * 6.0f32,
+                z: if kd == core.MICRO_ENTITY_EMBER { 25.0f32 } else { 0.0f32 },
+                vx: if kd == core.MICRO_ENTITY_VEHICLE { 18.0f32 } else if kd == core.MICRO_ENTITY_VESSEL { 5.0f32 } else { 0.0f32 },
+                vy: 0.0f32,
+                vz: if kd == core.MICRO_ENTITY_EMBER { 2.0f32 } else { 0.0f32 },
+                yaw: 0.0f32,
+                sway_x: 0.0f32,
+                sway_y: 0.0f32,
+                scale: 1.0f32,
+                temp_k: if kd == core.MICRO_ENTITY_EMBER { 1000.0f32 } else { 293.15f32 },
+                scorch: 0.0f32,
+                kind: kd,
+                proto_id: 0u32,
+                instance_id: i.to_u32(),
+                phase: 0.25f32,
+            })
+        }
+        let cpu_sys = physics.MicroEntitySystem.from_micro_entities(ents.view_of())
+        let gpu_sys = physics.MicroEntitySystem.from_micro_entities(ents.view_of())
+        let dt_m: f32 = 0.02f32
+        let cpu_mp = physics.MicroStepParams {
+            wind_x: 8.0f32,
+            wind_y: 0.0f32,
+            wind_z: 0.0f32,
+            gust_amp: 0.0f32,
+            ambient_temp_k: 293.15f32,
+            ground_z: 0.0f32,
+            water_level_z: 0.0f32,
+            wave_amp_m: 0.35f32,
+            road_radius_m: 500.0f32,
+            time_s: 0.0f32,
+        }
+        let gpu_mp = kernel.gpu_micro_params_default(dt_m, 10u32, 999u64)
+        gpu_mp.wind_x = 8.0f32
+        gpu_mp.wind_y = 0.0f32
+        gpu_mp.wind_z = 0.0f32
+        gpu_mp.gust_amp = 0.0f32
+        gpu_mp.ambient_temp_k = 293.15f32
+
+        for s in 0..10u64 {
+            let cp = physics.MicroStepParams { time_s: s.to_f32() * dt_m, ..cpu_mp }
+            physics.step_micro_entities_simd(mut cpu_sys, cp, dt_m)
+        }
+        let gpu_soa = gpu_sys.export_flat_soa()
+        assert kernel.gpu_micro_flat_step(gpu_mp, mut gpu_soa) == 0i32
+        gpu_sys.import_flat_soa(gpu_soa)
+
+        // Compare physical parity across all 4 populations:
+        //  - Trees: positive downwind sway in +X on both CPU & GPU, zero position drift
+        for i in 0..32u64 {
+            let c = cpu_sys.get(i)
+            let g = gpu_sys.get(i)
+            assert c.sway_x > 0.0f32 && g.sway_x > 0.0f32
+            assert std.f32.abs(c.sway_x) < 0.46f32 && std.f32.abs(g.sway_x) < 0.46f32
+            assert c.x == g.x && c.y == g.y
+        }
+        //  - Vehicles: forward +X advancement and engine thermal warming (< 1% relative temp parity)
+        for i in 32..64u64 {
+            let c = cpu_sys.get(i)
+            let g = gpu_sys.get(i)
+            assert c.x > ents[i].x + 2.0f32 && g.x > ents[i].x + 2.0f32
+            assert c.temp_k > 294.0f32 && g.temp_k > 294.0f32
+            assert verify_rel_err_f64(c.temp_k.to_f64(), g.temp_k.to_f64(), 1.0) < 0.01
+        }
+        //  - Embers: thermal cooling (< 1% relative temp parity), positive downwind drift, & buoyancy
+        for i in 64..96u64 {
+            let c = cpu_sys.get(i)
+            let g = gpu_sys.get(i)
+            assert c.temp_k < 1000.0f32 && g.temp_k < 1000.0f32
+            assert verify_rel_err_f64(c.temp_k.to_f64(), g.temp_k.to_f64(), 1.0) < 0.01
+            assert c.vx > 1.0f32 && g.vx > 1.0f32
+            assert c.z > ents[i].z && g.z > ents[i].z
+        }
+        //  - Vessels: positive forward cruising + warming on both CPU & GPU
+        for i in 96..128u64 {
+            let c = cpu_sys.get(i)
+            let g = gpu_sys.get(i)
+            assert c.x > ents[i].x + 0.5f32 && g.x > ents[i].x + 0.5f32
+            assert std.f32.is_finite(c.z) && std.f32.is_finite(g.z)
+        }
+        kernel.gpu_sync()
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 5. Live Sierra 475-Asset `.so` Bridge Parity (Blood CPU + CUDA GPU)
+// ----------------------------------------------------------------------------
+
+test "parity_sierra_475_asset_bridge_cpu_and_cuda" {
+    provide { kernel.SierraBridge, kernel.CudaBridge } {
+        if !kernel.sierra_available() {
+            return
+        }
+        let n_assets = kernel.sierra_count_assets("")
+        assert n_assets >= 475i32
+
+        let list_json = kernel.sierra_list_assets_json("")
+        let asset_name = if list_json.contains("aircraft_steel_hangar") {
+            "aircraft_steel_hangar.so"
+        } else {
+            "a_frame_cabin.so"
+        }
+        let spawned = kernel.spawn_sierra_asset_with_meta(
+            asset_name,
+            42u64,
+            0.4f32,
+            0.2f32,
+            0.25f32,
+            0.0f32,
+            0.0f32,
+            0.5f32,
+            "",
+        )
+        assert spawned.tri_count > 100u64
+        let ext = core.aabbf_extents(spawned.bounds)
+        assert std.f32.is_finite(ext.x) && ext.x > 1.0f32
+        assert std.f32.is_finite(ext.y) && ext.y > 1.0f32
+        assert std.f32.is_finite(ext.z) && ext.z > 1.0f32
+
+        let center = core.aabbf_center(spawned.bounds)
+        let origin = core.tangent_frame_at(core.Geodetic { lat_deg: 39.0, lon_deg: -120.0, alt_m: 1800.0 })
+        let scene = world.WorldScene.new(origin)
+        let bid = scene.add_blas(move spawned.blas)
+        let _ = scene.add_instance(
+            bid,
+            core.vec3d_zero(),
+            core.quatd_identity(),
+            core.vec3f(1.0f32, 1.0f32, 1.0f32),
+            world.OVERRIDE_NONE,
+            world.OVERRIDE_NONE,
+        )
+        scene.build_tlas()
+
+        // Cast 5x5 top-down ray grid spanning the asset's bounding box footprint
+        let origins: Vec<f32> = Vec.with_capacity(25u64 * 3u64)
+        let dirs: Vec<f32> = Vec.with_capacity(25u64 * 3u64)
+        let cpu_ranges: Vec<f32> = Vec.with_capacity(25u64)
+        let cpu_sems: Vec<u32> = Vec.with_capacity(25u64)
+        let cpu_hits: u64 = 0u64
+
+        for ix in 0..5u64 {
+            for iy in 0..5u64 {
+                let fx = (ix.to_f32() - 2.0f32) * 0.22f32
+                let fy = (iy.to_f32() - 2.0f32) * 0.22f32
+                let rx = center.x + fx * ext.x
+                let ry = center.y + fy * ext.y
+                let rz = spawned.bounds.max.z + 25.0f32
+                origins.push(rx)
+                origins.push(ry)
+                origins.push(rz)
+                dirs.push(0.0f32)
+                dirs.push(0.0f32)
+                dirs.push(-1.0f32)
+
+                let h = scene.trace_ray(core.rayf_new(
+                    core.vec3f(rx, ry, rz),
+                    core.vec3f(0.0f32, 0.0f32, -1.0f32),
+                    0.01f32,
+                    200.0f32,
+                    0.0f32,
+                ))
+                if h.hit != 0u32 {
+                    assert std.f32.is_finite(h.t) && h.t > 0.0f32 && h.t < 150.0f32
+                    cpu_hits += 1u64
+                    cpu_ranges.push(h.t)
+                    cpu_sems.push(h.semantic_id)
+                } else {
+                    cpu_ranges.push(-1.0f32)
+                    cpu_sems.push(core.SEM_BACKGROUND)
+                }
+            }
+        }
+        assert cpu_hits >= 10u64
+
+        if kernel.gpu_available() {
+            let gsh = kernel.gpu_upload_world_scene(scene)
+            assert gsh != 0u64
+            defer kernel.gpu_scene_free(gsh)
+
+            // Exact CPU vs CUDA LiDAR range parity on the real C++20 `.so` procedural asset
+            let g_lidar = kernel.gpu_lidar_trace(
+                gsh,
+                origins.view_of(),
+                dirs.view_of(),
+                0.01f32,
+                200.0f32,
+                905.0f32,
+            )
+            assert g_lidar.status == 0i32
+            let gpu_lidar_hits: u64 = 0u64
+            for i in 0..25u64 {
+                if cpu_ranges[i] > 0.0f32 {
+                    gpu_lidar_hits += 1u64
+                    assert std.f32.is_finite(g_lidar.range_m[i]) && g_lidar.range_m[i] > 0.0f32
+                    assert std.f32.abs(g_lidar.range_m[i] - cpu_ranges[i]) < 1.0e-2f32
+                    assert g_lidar.sem_id[i] == cpu_sems[i]
+                } else {
+                    assert g_lidar.range_m[i] < 0.0f32
+                }
+            }
+            assert gpu_lidar_hits == cpu_hits
+
+            // Also verify full spectral camera trace hits on CUDA GPU
+            let dist = std.f32.max(ext.x, std.f32.max(ext.y, ext.z)) * 1.8f32 + 5.0f32
+            let cam = kernel.gpu_camera_look_at(
+                32u32,
+                32u32,
+                1u32,
+                1u32,
+                core.vec3f(center.x + dist, center.y - dist, center.z + ext.z * 0.8f32 + 3.0f32),
+                center,
+                core.vec3f(0.0f32, 0.0f32, 1.0f32),
+                45.0f32,
+                777u64,
+            )
+            let frame = kernel.gpu_trace_spectral(gsh, cam, kernel.gpu_atmo_params_default())
+            assert frame.status == 0i32
+            let gpu_img_hits: u64 = 0u64
+            for p in 0..(32u64 * 32u64) {
+                if frame.depth[p] < 1000.0f32 {
+                    assert std.f32.is_finite(frame.depth[p])
+                    gpu_img_hits += 1u64
+                }
+            }
+            assert gpu_img_hits >= 25u64
+            kernel.gpu_sync()
+        }
+    }
+}

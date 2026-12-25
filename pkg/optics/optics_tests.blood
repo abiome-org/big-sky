@@ -1,0 +1,1215 @@
+namespace optics
+
+// ============================================================================
+// Comprehensive Verification Suite for `pkg/optics` (Layer D)
+//
+// Covers:
+//  - All 5 lens models (Pinhole, Ortho, Brown-Conrady, Equidistant & Kannala
+//    Fisheye), vignette, thin-lens DoF, forward/inverse projection, CUDA ABI
+//  - All 3 shutter modes (Global, Rolling CMOS row skew, Pushbroom TDI jitter)
+//  - Fast-probe vs Reference 16-band path trace on `build_orbital_basin_world`
+//    with multi-threaded `PoolTasks` bit-for-bit serial parity, blue sky, green NIR
+//    red-edge, and hot wildfire LWIR thermal signature
+//  - All 12 `MICRO_*` micro-detail perturbations & all 7 `MAT_CLASS_*` BSDFs
+//  - Detector Sim v2: MTF/PSF, guided 4:1 pansharpening, glare, Bayer CFA,
+//    Philox Poisson/dark/read/PRNU noise, ADC, AgX/Maxar/MaxarPan/Natural,
+//    CIR, NDVI `[-1, 1]`, SWIR false-color, & Inferno LWIR thermal
+//  - All 6 Non-Camera Sensors: LiDAR (serial & parallel), DVS event camera,
+//    SAR backscatter + shadow + layover, analytical 3D scene flow & 2D optical
+//    flow, 6-DoF pose bounding boxes + occlusion, & IMU/GNSS/Airdata telemetry
+//  - Pure-Blood PNG (`deflate_zlib` + `crc32` + `inflate_zlib` pixel-exact
+//    roundtrip), PPM, & raw IEEE-754 f32 writers via `MemFs`
+// ============================================================================
+
+priv fn make_quad_blas(half_x: f32, half_y: f32, mat_id: u32, sem_id: u32) -> world.Blas {
+    let n = core.vec3f(0.0, 0.0, 1.0)
+    let t0 = world.TriPrim {
+        v0: core.vec3f(-half_x, -half_y, 0.0),
+        v1: core.vec3f(half_x, -half_y, 0.0),
+        v2: core.vec3f(half_x, half_y, 0.0),
+        n0: n, n1: n, n2: n,
+        uv0: core.vec2f(0.0, 0.0), uv1: core.vec2f(1.0, 0.0), uv2: core.vec2f(1.0, 1.0),
+        mat_id: mat_id, sem_id: sem_id,
+    }
+    let t1 = world.TriPrim {
+        v0: core.vec3f(-half_x, -half_y, 0.0),
+        v1: core.vec3f(half_x, half_y, 0.0),
+        v2: core.vec3f(-half_x, half_y, 0.0),
+        n0: n, n1: n, n2: n,
+        uv0: core.vec2f(0.0, 0.0), uv1: core.vec2f(1.0, 1.0), uv2: core.vec2f(0.0, 1.0),
+        mat_id: mat_id, sem_id: sem_id,
+    }
+    world.Blas.build([t0, t1])
+}
+
+priv fn push_box_face(
+    mut tris: Vec<world.TriPrim>,
+    a: core.Vec3f,
+    b: core.Vec3f,
+    c: core.Vec3f,
+    d: core.Vec3f,
+    n: core.Vec3f,
+    mat_id: u32,
+    sem_id: u32,
+) {
+    tris.push(world.TriPrim {
+        v0: a, v1: b, v2: c, n0: n, n1: n, n2: n,
+        uv0: core.vec2f(0.0, 0.0), uv1: core.vec2f(1.0, 0.0), uv2: core.vec2f(1.0, 1.0),
+        mat_id: mat_id, sem_id: sem_id,
+    })
+    tris.push(world.TriPrim {
+        v0: a, v1: c, v2: d, n0: n, n1: n, n2: n,
+        uv0: core.vec2f(0.0, 0.0), uv1: core.vec2f(1.0, 1.0), uv2: core.vec2f(0.0, 1.0),
+        mat_id: mat_id, sem_id: sem_id,
+    })
+}
+
+priv fn make_box_blas(hx: f32, hy: f32, hz: f32, mat_id: u32, sem_id: u32) -> world.Blas {
+    let tris: Vec<world.TriPrim> = Vec.with_capacity(12u64)
+    let p000 = core.vec3f(-hx, -hy, 0.0)
+    let p100 = core.vec3f(hx, -hy, 0.0)
+    let p110 = core.vec3f(hx, hy, 0.0)
+    let p010 = core.vec3f(-hx, hy, 0.0)
+    let p001 = core.vec3f(-hx, -hy, hz * 2.0)
+    let p101 = core.vec3f(hx, -hy, hz * 2.0)
+    let p111 = core.vec3f(hx, hy, hz * 2.0)
+    let p011 = core.vec3f(-hx, hy, hz * 2.0)
+
+    push_box_face(mut tris, p001, p101, p111, p011, core.vec3f(0.0, 0.0, 1.0), mat_id, sem_id)
+    push_box_face(mut tris, p000, p010, p110, p100, core.vec3f(0.0, 0.0, -1.0), mat_id, sem_id)
+    push_box_face(mut tris, p000, p100, p101, p001, core.vec3f(0.0, -1.0, 0.0), mat_id, sem_id)
+    push_box_face(mut tris, p110, p010, p011, p111, core.vec3f(0.0, 1.0, 0.0), mat_id, sem_id)
+    push_box_face(mut tris, p100, p110, p111, p101, core.vec3f(1.0, 0.0, 0.0), mat_id, sem_id)
+    push_box_face(mut tris, p010, p000, p001, p011, core.vec3f(-1.0, 0.0, 0.0), mat_id, sem_id)
+    world.Blas.build(move tris)
+}
+
+priv fn read_u32_be(buf: [u8], off: u64) -> u32 {
+    (buf[off].to_u32() << 24u32)
+        | (buf[off + 1u64].to_u32() << 16u32)
+        | (buf[off + 2u64].to_u32() << 8u32)
+        | buf[off + 3u64].to_u32()
+}
+
+// ============================================================================
+// 1. Camera Optics v2: All 5 Lens Models, DoF, Vignette, Projection, & CUDA ABI
+// ============================================================================
+
+test "camera_five_lens_models_vignette_dof_and_projection" {
+    assert optics_pkg_ready()
+    assert CameraSpec.is_gpu_ready()
+    assert CameraBasis.is_gpu_ready()
+    assert DetectorSpec.is_gpu_ready()
+    assert LidarSpec.is_gpu_ready()
+    assert DvsSpec.is_gpu_ready()
+    assert SarSpec.is_gpu_ready()
+    assert ImuTelemetrySpec.is_gpu_ready()
+
+    // Brown-Conrady forward/inverse distortion roundtrip
+    let (xd, yd) = distort_brown_conrady(0.28, -0.19, -0.18, 0.04, 0.002, -0.003, -0.01)
+    let (xu, yu) = undistort_brown_conrady(xd, yd, -0.18, 0.04, 0.002, -0.003, -0.01)
+    assert std.f32.abs(xu - 0.28) < 1e-5
+    assert std.f32.abs(yu - (-0.19)) < 1e-5
+
+    // Verify all 5 lens models generate unit rays and roundtrip via project_point_to_camera
+    let lenses: [u32; 5] = [
+        LENS_PINHOLE,
+        LENS_ORTHO,
+        LENS_BROWN_CONRADY,
+        LENS_FISHEYE_EQUIDISTANT,
+        LENS_FISHEYE_KANNALA,
+    ]
+    let rng = core.Rng.from_u64(42u64)
+    let li: u64 = 0u64
+    while li < 5u64 {
+        let cam = CameraSpec.pinhole(core.vec3d(10.0, -40.0, 15.0), core.vec3d(10.0, 0.0, 15.0), 128u32, 96u32, 70.0)
+        cam.lens_model = lenses[li]
+        cam.ortho_gsd_m = 0.25
+        cam.k1 = if lenses[li] == LENS_BROWN_CONRADY { -0.15 } else if lenses[li] == LENS_FISHEYE_KANNALA { -0.08 } else { 0.0 }
+        cam.k2 = 0.02
+        cam.p1 = 0.001
+        cam.p2 = -0.002
+        cam.vignette = 1u32
+
+        let basis = camera_basis(cam)
+        // Orthonormality check
+        assert std.f32.abs(core.v3f_dot(basis.right, basis.up)) < 1e-5
+        assert std.f32.abs(core.v3f_dot(basis.right, basis.fwd)) < 1e-5
+        assert std.f32.abs(core.v3f_dot(basis.up, basis.fwd)) < 1e-5
+
+        let (r_center, v_center) = generate_primary_ray(cam, basis, 64u32, 48u32, 0.5, 0.5, mut rng)
+        let (r_corner, v_corner) = generate_primary_ray(cam, basis, 12u32, 10u32, 0.5, 0.5, mut rng)
+        assert std.f32.abs(core.v3f_len(r_center.dir) - 1.0) < 1e-5
+        assert std.f32.abs(core.v3f_len(r_corner.dir) - 1.0) < 1e-5
+        if lenses[li] != LENS_ORTHO {
+            assert v_center > v_corner && v_corner > 0.1
+        } else {
+            // Ortho rays are strictly parallel with exact pixel spacing
+            assert core.v3f_dot(r_center.dir, r_corner.dir) > 0.99999
+            let dx = core.v3f_dot(core.v3f_sub(r_center.origin, r_corner.origin), basis.right)
+            assert std.f32.abs(dx - 52.0 * 0.25) < 1e-4
+        }
+
+        // Project a 3D point along the corner ray back to pixel coordinates!
+        let p_local = core.v3f_add(r_corner.origin, core.v3f_scale(r_corner.dir, 25.0))
+        let p_world = core.vec3d(
+            cam.pos_enu.x + p_local.x.to_f64(),
+            cam.pos_enu.y + p_local.y.to_f64(),
+            cam.pos_enu.z + p_local.z.to_f64(),
+        )
+        let (in_front, px_proj, py_proj, _d) = project_point_to_camera(cam, basis, p_world)
+        assert in_front
+        assert std.f32.abs(px_proj - 12.5) < 0.05
+        assert std.f32.abs(py_proj - 10.5) < 0.05
+        li += 1u64
+    }
+
+    // Kannala-Brandt distortion vs Equidistant fisheye differs off-axis
+    let cam_eq = CameraSpec.pinhole(core.vec3d(0.0, 0.0, 10.0), core.vec3d(0.0, 10.0, 10.0), 100u32, 100u32, 140.0)
+    cam_eq.lens_model = LENS_FISHEYE_EQUIDISTANT
+    let cam_kb = cam_eq
+    cam_kb.lens_model = LENS_FISHEYE_KANNALA
+    cam_kb.k1 = -0.14
+    let b_eq = camera_basis(cam_eq)
+    let (ray_eq, _) = generate_primary_ray(cam_eq, b_eq, 10u32, 10u32, 0.5, 0.5, mut rng)
+    let (ray_kb, _) = generate_primary_ray(cam_kb, b_eq, 10u32, 10u32, 0.5, 0.5, mut rng)
+    assert core.v3f_dot(ray_eq.dir, ray_kb.dir) < 0.999
+
+    // Thin-lens DoF rays from different aperture samples converge exactly at `focus_dist_m`
+    let cam_dof = CameraSpec.pinhole(core.vec3d(0.0, 0.0, 5.0), core.vec3d(0.0, 20.0, 5.0), 64u32, 64u32, 50.0)
+    cam_dof.aperture_radius_m = 0.08
+    cam_dof.focus_dist_m = 18.0
+    let b_dof = camera_basis(cam_dof)
+    let (d0, _) = generate_primary_ray(cam_dof, b_dof, 32u32, 32u32, 0.5, 0.5, mut rng)
+    let (d1, _) = generate_primary_ray(cam_dof, b_dof, 32u32, 32u32, 0.5, 0.5, mut rng)
+    assert core.v3f_len(core.v3f_sub(d0.origin, d1.origin)) > 1e-4
+    let f0 = core.v3f_add(d0.origin, core.v3f_scale(d0.dir, 18.0 / core.v3f_dot(d0.dir, b_dof.fwd)))
+    let f1 = core.v3f_add(d1.origin, core.v3f_scale(d1.dir, 18.0 / core.v3f_dot(d1.dir, b_dof.fwd)))
+    assert core.v3f_len(core.v3f_sub(f0, f1)) < 1e-4
+
+    // CUDA parameter layout conversion check
+    let cp = camera_to_cuda_params(cam_dof, b_dof, 8u32, 4u32)
+    assert cp.width == 64u32 && cp.height == 64u32 && cp.spp == 8u32 && cp.max_bounces == 4u32
+    assert std.f32.abs(cp.cam_fwd[1] - 1.0) < 1e-5
+}
+
+// ============================================================================
+// 2. Temporal Shutter Kinematics (Global, Rolling CMOS Skew, Pushbroom Jitter)
+// ============================================================================
+
+test "camera_three_shutter_modes_rolling_skew_and_pushbroom_jitter" {
+    let rng = core.Rng.from_u64(777u64)
+
+    // 1. Global shutter: time jittered over [time_s, time_s + exposure_s]
+    let cam_g = CameraSpec.pinhole(core.vec3d(0.0, 0.0, 10.0), core.vec3d(0.0, 100.0, 10.0), 100u32, 100u32, 45.0)
+    cam_g.shutter_mode = SHUTTER_GLOBAL
+    cam_g.time_s = 2.0
+    cam_g.exposure_s = 0.02
+    cam_g.vel_enu = core.vec3f(50.0, 0.0, 0.0)
+    let bg = camera_basis(cam_g)
+    let (rg0, _) = generate_primary_ray(cam_g, bg, 50u32, 50u32, 0.5, 0.5, mut rng)
+    let (rg1, _) = generate_primary_ray(cam_g, bg, 50u32, 50u32, 0.5, 0.5, mut rng)
+    assert rg0.time_s >= 2.0 && rg0.time_s <= 2.02001
+    assert rg1.time_s != rg0.time_s
+    assert std.f32.abs(rg0.origin.x - 50.0 * (rg0.time_s - 2.0)) < 1e-4
+
+    // 2. Rolling CMOS shutter: row-dependent readout time & linear/angular skew!
+    let cam_r = cam_g
+    cam_r.shutter_mode = SHUTTER_ROLLING_CMOS
+    cam_r.exposure_s = 0.03
+    cam_r.vel_enu = core.vec3f(80.0, 0.0, 0.0)
+    cam_r.ang_vel_rad_s = core.vec3f(0.0, 0.0, 2.0)
+    let (r_top, _) = generate_primary_ray(cam_r, bg, 50u32, 0u32, 0.5, 0.5, mut rng)
+    let (r_bot, _) = generate_primary_ray(cam_r, bg, 50u32, 99u32, 0.5, 0.5, mut rng)
+    let expected_dt = 0.03 * (99.0 / 100.0)
+    assert std.f32.abs((r_bot.time_s - r_top.time_s) - expected_dt) < 1e-5
+    assert std.f32.abs((r_bot.origin.x - r_top.origin.x) - 80.0 * expected_dt) < 1e-3
+    // Yaw rate 2 rad/s over 0.0297 s rotates bottom row ray direction by ~0.0594 rad!
+    let ang_skew = std.f32.acos(core.clamp_f32(core.v3f_dot(r_top.dir, r_bot.dir), -1.0, 1.0))
+    assert ang_skew > 0.03
+
+    // 3. Pushbroom TDI orbital line-scan with micro-jitter PSD
+    let cam_pb = CameraSpec.ortho(core.vec3d(0.0, 0.0, 500000.0), core.vec3d(0.0, 0.0, 0.0), 64u32, 64u32, 0.5)
+    cam_pb.shutter_mode = SHUTTER_PUSHBROOM_TDI
+    cam_pb.exposure_s = 0.25
+    cam_pb.vel_enu = core.vec3f(0.0, 7600.0, 0.0)
+    cam_pb.jitter_urad = 0.0
+    let bpb = camera_basis(cam_pb)
+    let (pb_clean, _) = generate_primary_ray(cam_pb, bpb, 32u32, 40u32, 0.5, 0.5, mut rng)
+
+    let cam_pb_jit = cam_pb
+    cam_pb_jit.jitter_urad = 120.0
+    let (pb_jit, _) = generate_primary_ray(cam_pb_jit, bpb, 32u32, 40u32, 0.5, 0.5, mut rng)
+    let (pb_jit2, _) = generate_primary_ray(cam_pb_jit, bpb, 32u32, 40u32, 0.5, 0.5, mut rng)
+    // Deterministic jitter: identical on repeated call, measurably perturbed vs clean
+    assert core.v3f_len(core.v3f_sub(pb_jit.dir, pb_jit2.dir)) < 1e-7
+    let jit_angle = core.v3f_len(core.v3f_sub(pb_jit.dir, pb_clean.dir))
+    assert jit_angle > 1e-5 && jit_angle < 5e-4
+}
+
+// ============================================================================
+// 3. 16-Band Path Tracer: Fast-Probe vs Reference on `build_orbital_basin_world`
+// ============================================================================
+
+test "tracer_orbital_basin_fast_probe_reference_parallel_and_spectral_physics" {
+    let seed = core.Seed.from_u64(2026u64)
+    let (scene, hf, _micros) = world.build_orbital_basin_world(seed, 0u32)
+    let sun_dir = core.v3f_norm(core.vec3f(0.45, -0.35, 0.82))
+    let atmo_clear = atmo.AtmosphereModel.from_preset(.AlpineClear, sun_dir)
+
+    // Oblique view looking across the forested Sierra basin & blue daytime sky
+    let cam_pos = core.vec3d(-320.0, -450.0, (hf.height_at(-320.0, -450.0) + 120.0).to_f64())
+    let cam_look = core.vec3d(120.0, 420.0, (hf.height_at(120.0, 420.0) + 180.0).to_f64())
+    let cam = CameraSpec.pinhole(cam_pos, cam_look, 64u32, 48u32, 55.0)
+    scene.rebase_for_camera(cam.pos_enu)
+
+    let opts_fp = RenderOptions.fast_probe()
+    let fp_serial = render_frame_serial(scene, atmo_clear, cam, opts_fp)
+
+    let par_ms: f64 = 0.0
+    let fp_par = provide { std.tasks.PoolTasks } {
+        let t0 = std.perf.now_ns()
+        let out = render_frame(scene, atmo_clear, cam, opts_fp)
+        let t1 = std.perf.now_ns()
+        par_ms = (t1 - t0).to_f64() * 1e-6
+        out
+    }
+
+    // Exact bit-for-bit parallel vs serial determinism!
+    assert fp_par.total_rays == fp_serial.total_rays
+    assert fp_par.total_rays >= 64u64 * 48u64
+    let npix = 64u64 * 48u64
+    let max_diff: f32 = 0.0
+    let sky_count: u64 = 0u64
+    let sky_b_sum: f64 = 0.0
+    let sky_r_sum: f64 = 0.0
+    let veg_count: u64 = 0u64
+    let veg_nir_sum: f64 = 0.0
+    let veg_r_sum: f64 = 0.0
+    let non_black: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < npix {
+        let r = fp_par.rgb_hdr[i * 3u64]
+        let g = fp_par.rgb_hdr[i * 3u64 + 1u64]
+        let b = fp_par.rgb_hdr[i * 3u64 + 2u64]
+        assert std.f32.is_finite(r) && std.f32.is_finite(g) && std.f32.is_finite(b)
+        assert std.f32.is_finite(fp_par.nir_850[i]) && std.f32.is_finite(fp_par.lwir_temp_k[i])
+        let dr = std.f32.abs(r - fp_serial.rgb_hdr[i * 3u64])
+        if dr > max_diff { max_diff = dr }
+        if r + g + b > 0.01 { non_black += 1u64 }
+
+        let sid = fp_par.sem_id[i]
+        if sid == core.SEM_BACKGROUND && fp_par.depth[i] > 1e20 {
+            sky_count += 1u64
+            sky_b_sum += b.to_f64()
+            sky_r_sum += r.to_f64()
+        }
+        if sid == core.SEM_TREE_FOLIAGE || sid == core.SEM_TERRAIN_GRASS {
+            veg_count += 1u64
+            veg_nir_sum += fp_par.nir_850[i].to_f64()
+            veg_r_sum += r.to_f64()
+        }
+        i += 1u64
+    }
+    assert max_diff == 0.0
+    assert non_black > npix / 2u64
+    // Daytime clear sky must be genuinely blue (B > R)
+    assert sky_count > 100u64
+    assert sky_b_sum > sky_r_sum * 1.4
+    // Live vegetation must exhibit strong NIR red-edge (NIR > Red)
+    assert veg_count > 20u64
+    assert veg_nir_sum > veg_r_sum * 2.0
+    assert par_ms >= 0.0
+
+    // Reference tier with multi-bounce + 3D volumetric clouds
+    let atmo_cloudy = atmo.AtmosphereModel.from_preset(.GoldenCumulus, sun_dir)
+    let opts_ref = RenderOptions.reference(2u32)
+    opts_ref.max_bounces = 3u32
+    let cam_ref = CameraSpec.pinhole(cam_pos, cam_look, 32u32, 24u32, 55.0)
+    let ref_frame = provide { std.tasks.PoolTasks } {
+        render_frame(scene, atmo_cloudy, cam_ref, opts_ref)
+    }
+    assert ref_frame.total_rays > 32u64 * 24u64 * 2u64
+    assert ref_frame.path_rgb.z > 0.0
+
+    // Nadir view over SE burning wildfire ridge `(940, -680)` -> hot LWIR > ambient!
+    let fire_z = hf.height_at(940.0, -680.0).to_f64()
+    let cam_fire = CameraSpec.ortho(
+        core.vec3d(940.0, -680.0, fire_z + 250.0),
+        core.vec3d(940.0, -680.0, fire_z),
+        48u32, 48u32, 6.0,
+    )
+    scene.rebase_for_camera(cam_fire.pos_enu)
+    let fire_frame = provide { std.tasks.PoolTasks } {
+        render_frame(scene, atmo_clear, cam_fire, opts_fp)
+    }
+    let max_lwir_k: f32 = 0.0
+    let min_lwir_k: f32 = 1e9
+    let max_mwir: f32 = 0.0
+    let fi: u64 = 0u64
+    while fi < 48u64 * 48u64 {
+        let tk = fire_frame.lwir_temp_k[fi]
+        if tk > 100.0 {
+            if tk > max_lwir_k { max_lwir_k = tk }
+            if tk < min_lwir_k { min_lwir_k = tk }
+        }
+        if fire_frame.mwir_4000[fi] > max_mwir { max_mwir = fire_frame.mwir_4000[fi] }
+        fi += 1u64
+    }
+    // Active wildfire embers (~840..1080 K) must clearly exceed cool ambient forest (~290 K)
+    assert max_lwir_k > 480.0
+    assert max_lwir_k > min_lwir_k + 150.0
+    assert max_mwir > 10.0
+}
+
+// ============================================================================
+// 4. All 12 MICRO_* Perturbations & 7 MAT_CLASS_* BSDFs Verification
+// ============================================================================
+
+test "tracer_all_micro_details_and_bsdf_classes" {
+    let origin = core.tangent_frame_at(core.Geodetic { lat_deg: 39.0, lon_deg: -120.0, alt_m: 1500.0 })
+    let scene = world.WorldScene.new(origin)
+
+    // Lay out a 4x3 calibrated material showcase patch grid
+    let mats: [u32; 12] = [
+        core.MAT_DEFAULT,
+        core.MAT_PINE_BARK,
+        core.MAT_PINE_NEEDLE_LIVE,
+        core.MAT_OCEAN_WATER,
+        core.MAT_ASPHALT,
+        core.MAT_CONCRETE,
+        core.MAT_ROOF_SHINGLE,
+        core.MAT_STANDING_SEAM_STEEL,
+        core.MAT_SIERRA_SOIL,
+        core.MAT_SNOW_FRESH,
+        core.MAT_BRICK_WALL,
+        core.MAT_KERB_RED_WHITE,
+    ]
+    let sems: [u32; 12] = [
+        core.SEM_TERRAIN_GROUND,
+        core.SEM_TREE_WOOD,
+        core.SEM_TREE_FOLIAGE,
+        core.SEM_WATER_SURFACE,
+        core.SEM_ROAD_SURFACE,
+        core.SEM_BUILDING_WALL,
+        core.SEM_BUILDING_ROOF,
+        core.SEM_INFRASTRUCTURE,
+        core.SEM_TERRAIN_GROUND,
+        core.SEM_TERRAIN_ROCK,
+        core.SEM_BUILDING_WALL,
+        core.SEM_TRACK_KERB,
+    ]
+
+    let idx: u64 = 0u64
+    while idx < 12u64 {
+        let b_id = scene.add_blas(make_quad_blas(2.0, 2.0, mats[idx], sems[idx]))
+        let gx = ((idx % 4u64).to_f64() - 1.5) * 4.5
+        let gy = ((idx / 4u64).to_f64() - 1.0) * 4.5
+        let _ = scene.add_instance(b_id, core.vec3d(gx, gy, 0.0), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), world.OVERRIDE_NONE, world.OVERRIDE_NONE)
+        idx += 1u64
+    }
+    // Add thin architectural glass panel & active fire ember patch
+    let glass_id = scene.add_blas(make_quad_blas(1.5, 1.5, core.MAT_ARCHITECTURAL_GLASS, core.SEM_BUILDING_GLASS))
+    let _ = scene.add_instance(glass_id, core.vec3d(-3.0, 8.0, 1.0), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), world.OVERRIDE_NONE, world.OVERRIDE_NONE)
+    let fire_id = scene.add_blas(make_quad_blas(1.5, 1.5, core.MAT_ACTIVE_FIRE_EMBER, core.SEM_FIRE_SMOKE))
+    let _ = scene.add_instance(fire_id, core.vec3d(3.0, 8.0, 0.0), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), world.OVERRIDE_NONE, world.OVERRIDE_NONE)
+    scene.build_tlas()
+
+    let sun_dir = core.v3f_norm(core.vec3f(0.4, 0.3, 0.86))
+    let atmo_m = atmo.AtmosphereModel.from_preset(.AlpineClear, sun_dir)
+
+    let cam = CameraSpec.ortho(core.vec3d(0.0, 1.5, 25.0), core.vec3d(0.0, 1.5, 0.0), 48u32, 48u32, 0.45)
+    let opts_micro = RenderOptions.reference(1u32)
+    opts_micro.max_bounces = 3u32
+    opts_micro.enable_clouds = false
+    opts_micro.enable_micro_detail = true
+
+    let opts_flat = opts_micro
+    opts_flat.enable_micro_detail = false
+
+    let f_micro = render_frame_serial(scene, atmo_m, cam, opts_micro)
+    let f_flat = render_frame_serial(scene, atmo_m, cam, opts_flat)
+
+    // Micro-detail must measurably perturb normals across the material patches
+    let norm_diff_sum: f32 = 0.0
+    let max_temp_k: f32 = 0.0
+    let npix = 48u64 * 48u64
+    let p: u64 = 0u64
+    while p < npix {
+        let dn = std.f32.abs(f_micro.normal[p * 3u64] - f_flat.normal[p * 3u64])
+            + std.f32.abs(f_micro.normal[p * 3u64 + 1u64] - f_flat.normal[p * 3u64 + 1u64])
+        norm_diff_sum += dn
+        if f_micro.lwir_temp_k[p] > max_temp_k { max_temp_k = f_micro.lwir_temp_k[p] }
+        p += 1u64
+    }
+    assert norm_diff_sum > 25.0
+    assert max_temp_k > 850.0
+}
+
+// ============================================================================
+// 5. Detector Sim v2: MTF, Guided Pansharpen, Noise, Bayer, Tone Maps, & NDVI
+// ============================================================================
+
+test "detector_mtf_pansharpen_noise_bayer_profiles_and_ndvi" {
+    // Build a synthetic radiometric frame with:
+    //  - Left half: sharp alternating high-freq checkerboard (for MTF measurement)
+    //  - Upper-right: lush vegetation (low Red, high NIR -> NDVI > 0.6)
+    //  - Lower-right: deep ocean water (low NIR, higher Blue -> NDVI < 0.0) + bright sun glint
+    let w: u32 = 48u32
+    let h: u32 = 48u32
+    let npix = w.to_u64() * h.to_u64()
+    let rgb: Vec<f32> = Vec.with_capacity(npix * 3u64)
+    let nir: Vec<f32> = Vec.with_capacity(npix)
+    let sw1: Vec<f32> = Vec.with_capacity(npix)
+    let sw2: Vec<f32> = Vec.with_capacity(npix)
+    let mwir: Vec<f32> = Vec.with_capacity(npix)
+    let lwir: Vec<f32> = Vec.with_capacity(npix)
+    let alb: Vec<f32> = Vec.with_capacity(npix * 3u64)
+    let nrm: Vec<f32> = Vec.with_capacity(npix * 3u64)
+    let dep: Vec<f32> = Vec.with_capacity(npix)
+    let sem: Vec<u32> = Vec.with_capacity(npix)
+    let iid: Vec<u32> = Vec.with_capacity(npix)
+    let ctr: Vec<f32> = Vec.with_capacity(npix)
+
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            let r: f32 = 0.2
+            let g: f32 = 0.2
+            let b: f32 = 0.2
+            let n: f32 = 0.2
+            let s2: f32 = 0.1
+            let tk: f32 = 294.0
+            if x < 24u32 {
+                // High-frequency 1-px Nyquist checkerboard
+                let hi = ((x + y) & 1u32) == 0u32
+                let v: f32 = if hi { 0.80 } else { 0.10 }
+                r = v
+                g = v
+                b = v
+                n = v
+            } else if y < 24u32 {
+                // Lush vegetation
+                r = 0.06
+                g = 0.16
+                b = 0.05
+                n = 0.52
+                s2 = 0.09
+                tk = 291.0
+            } else {
+                // Water + bright specular glint at (36, 36)
+                r = 0.03
+                g = 0.06
+                b = 0.10
+                n = 0.015
+                s2 = 0.005
+                tk = 286.0
+                if x == 36u32 && y == 36u32 {
+                    r = 3.5
+                    g = 3.4
+                    b = 3.2
+                    n = 2.8
+                }
+            }
+            rgb.push(r)
+            rgb.push(g)
+            rgb.push(b)
+            nir.push(n)
+            sw1.push(s2 * 1.4)
+            sw2.push(s2)
+            mwir.push(0.4)
+            lwir.push(tk)
+            alb.push(r)
+            alb.push(g)
+            alb.push(b)
+            nrm.push(0.0)
+            nrm.push(0.0)
+            nrm.push(1.0)
+            dep.push(50.0)
+            sem.push(1u32)
+            iid.push(0u32)
+            ctr.push(1.0)
+            x += 1u32
+        }
+        y += 1u32
+    }
+
+    let frame = RenderFrame {
+        width: w, height: h,
+        rgb_hdr: move rgb, nir_850: move nir, swir1_1610: move sw1, swir2_2200: move sw2,
+        mwir_4000: move mwir, lwir_temp_k: move lwir,
+        albedo: move alb, normal: move nrm, depth: move dep, sem_id: move sem, inst_id: move iid,
+        cloud_trans: move ctr, total_rays: npix, gsd_m: 0.3,
+        path_rgb: core.vec3f(0.01, 0.015, 0.025), path_nir: 0.005,
+    }
+
+    let out_clean = apply_detector(frame, DetectorSpec.clean_reference())
+    let out_maxar = apply_detector(frame, DetectorSpec.satellite_maxar())
+    let out_naip = apply_detector(frame, DetectorSpec.aerial_naip())
+    let out_drone = apply_detector(frame, DetectorSpec.drone_cmos())
+
+    // MaxarPan grayscale check
+    let pan_spec = DetectorSpec.satellite_maxar()
+    pan_spec.color_profile = COLOR_MAXAR_PAN
+    let out_pan = apply_detector(frame, pan_spec)
+    let p_chk = (10u64 * w.to_u64() + 30u64) * 3u64
+    assert std.f32.abs(out_pan.rgb_display[p_chk] - out_pan.rgb_display[p_chk + 1u64]) < 1e-5
+    assert std.f32.abs(out_pan.rgb_display[p_chk] - out_pan.rgb_display[p_chk + 2u64]) < 1e-5
+
+    // MTF blur reduces Nyquist checkerboard contrast in left half vs clean reference
+    let idx_a = (12u64 * w.to_u64() + 10u64) * 3u64
+    let idx_b = (12u64 * w.to_u64() + 11u64) * 3u64
+    let c_clean = std.f32.abs(out_clean.rgb_display[idx_a] - out_clean.rgb_display[idx_b])
+    let c_maxar = std.f32.abs(out_maxar.rgb_display[idx_a] - out_maxar.rgb_display[idx_b])
+    assert c_clean > 0.20
+    assert c_maxar < c_clean * 0.75
+
+    // Verify NDVI strictly in [-1, 1], high on vegetation, negative on water!
+    let k: u64 = 0u64
+    while k < npix {
+        assert out_clean.ndvi[k] >= -1.0 && out_clean.ndvi[k] <= 1.0
+        assert out_maxar.ndvi[k] >= -1.0 && out_maxar.ndvi[k] <= 1.0
+        assert out_drone.rgb_display[k * 3u64] >= 0.0 && out_drone.rgb_display[k * 3u64] <= 1.0
+        assert out_naip.cir_display[k * 3u64] >= 0.0 && out_naip.cir_display[k * 3u64] <= 1.0
+        assert out_maxar.swir_falsecolor[k * 3u64] >= 0.0 && out_maxar.swir_falsecolor[k * 3u64] <= 1.0
+        assert out_maxar.thermal_rgb[k * 3u64] >= 0.0 && out_maxar.thermal_rgb[k * 3u64] <= 1.0
+        k += 1u64
+    }
+    let veg_idx = 12u64 * w.to_u64() + 36u64
+    let wat_idx = 40u64 * w.to_u64() + 40u64
+    assert out_clean.ndvi[veg_idx] > 0.65
+    assert out_clean.ndvi[wat_idx] < 0.0
+
+    // Deterministic noise & SNR metrics
+    let out_maxar2 = apply_detector(frame, DetectorSpec.satellite_maxar())
+    assert out_maxar.rgb_display[veg_idx * 3u64] == out_maxar2.rgb_display[veg_idx * 3u64]
+    assert out_maxar.mean_snr_db > 10.0 && out_maxar.mean_snr_db < 90.0
+    assert out_clean.mean_snr_db > out_maxar.mean_snr_db
+    assert out_clean.dynamic_range_stops > 3.0
+
+    // CUDA SensorPostParams alignment check
+    let cp = detector_to_cuda_params(frame, DetectorSpec.satellite_maxar())
+    assert cp.width == w && cp.height == h && cp.bit_depth == 11u32 && cp.tone_map_mode == 2u32
+}
+
+// ============================================================================
+// 6. Non-Camera Sensor 1: Spinning & Solid-State LiDAR (Serial & Parallel)
+// ============================================================================
+
+test "lidar_spinning_and_solid_state_hits_terrain_and_trees" {
+    let seed = core.Seed.from_u64(31415u64)
+    let (scene, hf, micros) = world.build_orbital_basin_world(seed, 0u32)
+
+    // Place spinning LiDAR near a conifer tree at 4 m AGL so it hits both terrain AND trees!
+    let anchor = core.vec3d(0.0, 0.0, 0.0)
+    let found_tree = false
+    let mi: u64 = 0u64
+    while mi < micros.len() {
+        if micros[mi].kind == core.MICRO_ENTITY_TREE {
+            anchor = core.vec3d(
+                (micros[mi].x + 12.0).to_f64(),
+                micros[mi].y.to_f64(),
+                (hf.height_at(micros[mi].x + 12.0, micros[mi].y) + 4.5).to_f64(),
+            )
+            found_tree = true
+            break
+        }
+        mi += 1u64
+    }
+    assert found_tree
+
+    let spec = LidarSpec.ouster_os1_64(anchor, 96u32)
+    spec.channels = 24u32
+    spec.max_range_m = 250.0
+    let scan_s = scan_lidar(scene, spec)
+    let scan_p = provide { std.tasks.PoolTasks } {
+        scan_lidar_par(scene, spec)
+    }
+
+    assert scan_s.total_rays == 24u64 * 96u64
+    assert scan_s.hit_count == scan_p.hit_count
+    assert scan_s.hit_count > 400u64
+
+    let terrain_hits: u64 = 0u64
+    let tree_hits: u64 = 0u64
+    let i: u64 = 0u64
+    while i < scan_s.points.len() {
+        let pt = scan_s.points[i]
+        assert pt.range_m >= spec.min_range_m && pt.range_m <= spec.max_range_m
+        assert pt.intensity >= 0.0 && pt.intensity <= 1.0
+        assert std.f32.abs(pt.range_m - scan_p.points[i].range_m) < 1e-6
+        if pt.sem_id == core.SEM_TERRAIN_GROUND || pt.sem_id == core.SEM_TERRAIN_GRASS || pt.sem_id == core.SEM_TERRAIN_ROCK {
+            terrain_hits += 1u64
+        }
+        if pt.sem_id == core.SEM_TREE_FOLIAGE || pt.sem_id == core.SEM_TREE_WOOD {
+            tree_hits += 1u64
+        }
+        i += 1u64
+    }
+    assert terrain_hits > 100u64
+    assert tree_hits > 5u64
+
+    // Solid-state 1550 nm with range noise
+    let ss_spec = LidarSpec.solid_state(anchor, 16u32, 32u32)
+    ss_spec.range_noise_sigma_m = 0.03
+    let ss_scan = scan_lidar(scene, ss_spec)
+    assert ss_scan.total_rays == 16u64 * 32u64
+    assert ss_scan.hit_count > 50u64
+}
+
+// ============================================================================
+// 7. Non-Camera Sensor 2: Neuromorphic DVS Event Camera
+// ============================================================================
+
+test "dvs_event_camera_detects_moving_target" {
+    let origin = core.tangent_frame_at(core.Geodetic { lat_deg: 37.0, lon_deg: -122.0, alt_m: 100.0 })
+    let scene = world.WorldScene.new(origin)
+    let g_id = scene.add_blas(make_quad_blas(40.0, 40.0, core.MAT_ASPHALT, core.SEM_ROAD_SURFACE))
+    let b_id = scene.add_blas(make_box_blas(1.8, 1.8, 1.5, core.MAT_VEHICLE_PAINT_WHITE, core.SEM_VEHICLE))
+    let _ = scene.add_instance(g_id, core.vec3d(0.0, 0.0, 0.0), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), world.OVERRIDE_NONE, world.OVERRIDE_NONE)
+    let veh_slot = scene.add_instance(b_id, core.vec3d(-4.0, 0.0, 0.0), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), world.OVERRIDE_NONE, world.OVERRIDE_NONE)
+    scene.build_tlas()
+
+    let sun_dir = core.v3f_norm(core.vec3f(0.3, -0.3, 0.9))
+    let atmo_m = atmo.AtmosphereModel.from_preset(.AlpineClear, sun_dir)
+    let cam = CameraSpec.ortho(core.vec3d(0.0, 0.0, 25.0), core.vec3d(0.0, 0.0, 0.0), 48u32, 48u32, 0.35)
+    let opts = RenderOptions.fast_probe()
+
+    let f0 = render_frame_serial(scene, atmo_m, cam, opts)
+    // Identical frames -> zero events!
+    let dvs_spec = DvsSpec.default_spec()
+    let dvs_static = compute_dvs_from_frames(f0, f0, dvs_spec)
+    assert dvs_static.events.len() == 0u64
+
+    // Move white box +4.5 m in X -> leading edge brightens (ON +1), trailing edge darkens (OFF -1)!
+    scene.set_instance_transform(veh_slot, core.vec3d(0.5, 0.0, 0.0), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0))
+    scene.refit_tlas()
+    let f1 = render_frame_serial(scene, atmo_m, cam, opts)
+
+    let dvs_mov = compute_dvs_from_frames(f0, f1, dvs_spec)
+    assert dvs_mov.on_count > 10u64
+    assert dvs_mov.off_count > 10u64
+    assert dvs_mov.events.len() == dvs_mov.on_count + dvs_mov.off_count
+    let i: u64 = 0u64
+    while i < dvs_mov.events.len() {
+        let ev = dvs_mov.events[i]
+        assert ev.t_us >= dvs_spec.t0_us && ev.t_us <= dvs_spec.t0_us + dvs_spec.dt_us
+        assert ev.polarity == 1i8 || ev.polarity == -1i8
+        i += 1u64
+    }
+}
+
+// ============================================================================
+// 8. Non-Camera Sensor 3: SAR Radar Backscatter + Shadow + Layover
+// ============================================================================
+
+test "sar_backscatter_corner_reflector_water_and_shadow" {
+    let origin = core.tangent_frame_at(core.Geodetic { lat_deg: 38.0, lon_deg: -120.0, alt_m: 500.0 })
+    let scene = world.WorldScene.new(origin)
+    // Soil terrain strip + calm water patch on near side + tall steel building in center casting shadow!
+    let soil_id = scene.add_blas(make_quad_blas(120.0, 120.0, core.MAT_SIERRA_SOIL, core.SEM_TERRAIN_GROUND))
+    let water_id = scene.add_blas(make_quad_blas(35.0, 50.0, core.MAT_OCEAN_WATER, core.SEM_WATER_SURFACE))
+    let bldg_id = scene.add_blas(make_box_blas(12.0, 18.0, 22.0, core.MAT_STANDING_SEAM_STEEL, core.SEM_BUILDING_WALL))
+
+    let _ = scene.add_instance(soil_id, core.vec3d(0.0, 0.0, 0.0), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), world.OVERRIDE_NONE, world.OVERRIDE_NONE)
+    let _ = scene.add_instance(water_id, core.vec3d(-50.0, 0.0, 0.05), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), world.OVERRIDE_NONE, world.OVERRIDE_NONE)
+    let _ = scene.add_instance(bldg_id, core.vec3d(10.0, 0.0, 0.0), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), world.OVERRIDE_NONE, world.OVERRIDE_NONE)
+    scene.build_tlas()
+
+    // Side-looking X-band SAR at (-400, 0, 260) looking +X across the 180 m swath
+    let sar_spec = SarSpec.x_band(core.vec3d(-400.0, 0.0, 260.0), core.vec3d(0.0, 0.0, 0.0), 64u32, 32u32, 180.0)
+    let sar = simulate_sar(scene, sar_spec)
+    assert sar.intensity_db.len() == 64u64 * 32u64
+    assert sar.max_slant_range_m > sar.min_slant_range_m
+
+    let max_db: f32 = -100.0
+    let min_db: f32 = 100.0
+    let shadow_bins: u64 = 0u64
+    let layover_bins: u64 = 0u64
+    let i: u64 = 0u64
+    while i < sar.intensity_db.len() {
+        let db = sar.intensity_db[i]
+        assert std.f32.is_finite(db)
+        if db > max_db { max_db = db }
+        if db < min_db { min_db = db }
+        if sar.shadow_mask[i] != 0u8 { shadow_bins += 1u64 }
+        if sar.layover_count[i] > 2u32 { layover_bins += 1u64 }
+        i += 1u64
+    }
+    // Steel corner reflector produces strong positive/high-dB return; shadow & water produce dark low-dB return
+    assert max_db > -2.0
+    assert min_db < -16.0
+    assert max_db - min_db > 18.0
+    assert shadow_bins > 20u64
+    assert layover_bins > 0u64
+}
+
+// ============================================================================
+// 9. Non-Camera Sensor 4: Analytical 3D Scene Flow & 2D Optical Flow
+// ============================================================================
+
+test "scene_flow_and_optical_flow_analytical_accuracy" {
+    let origin = core.tangent_frame_at(core.Geodetic { lat_deg: 37.0, lon_deg: -122.0, alt_m: 100.0 })
+    let scene = world.WorldScene.new(origin)
+    // Vertical wall at y = +20 m facing -Y (depth along +Y camera axis = 20 m!)
+    let n_wall = core.vec3f(0.0, -1.0, 0.0)
+    let wall = world.Blas.build([
+        world.TriPrim {
+            v0: core.vec3f(-30.0, 20.0, -30.0), v1: core.vec3f(30.0, 20.0, -30.0), v2: core.vec3f(30.0, 20.0, 30.0),
+            n0: n_wall, n1: n_wall, n2: n_wall,
+            uv0: core.vec2f(0.0, 0.0), uv1: core.vec2f(1.0, 0.0), uv2: core.vec2f(1.0, 1.0),
+            mat_id: core.MAT_CONCRETE, sem_id: core.SEM_BUILDING_WALL,
+        },
+        world.TriPrim {
+            v0: core.vec3f(-30.0, 20.0, -30.0), v1: core.vec3f(30.0, 20.0, 30.0), v2: core.vec3f(-30.0, 20.0, 30.0),
+            n0: n_wall, n1: n_wall, n2: n_wall,
+            uv0: core.vec2f(0.0, 0.0), uv1: core.vec2f(1.0, 1.0), uv2: core.vec2f(0.0, 1.0),
+            mat_id: core.MAT_CONCRETE, sem_id: core.SEM_BUILDING_WALL,
+        },
+    ])
+    let w_id = scene.add_blas(move wall)
+    let inst_slot = scene.add_instance(w_id, core.vec3d_zero(), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), world.OVERRIDE_NONE, world.OVERRIDE_NONE)
+    scene.build_tlas()
+
+    let sun_dir = core.v3f_norm(core.vec3f(0.2, -0.6, 0.77))
+    let atmo_m = atmo.AtmosphereModel.from_preset(.AlpineClear, sun_dir)
+
+    let cam0 = CameraSpec.pinhole(core.vec3d(0.0, 0.0, 0.0), core.vec3d(0.0, 20.0, 0.0), 64u32, 64u32, 60.0)
+    // Camera moves +1.0 m right (+X), while wall moves +3.0 m right over dt=0.5s (vel = +6.0 m/s)
+    // Relative horizontal shift of wall in camera frame = +3.0 - 1.0 = +2.0 m at Z = 20 m!
+    let cam1 = CameraSpec.pinhole(core.vec3d(1.0, 0.0, 0.0), core.vec3d(1.0, 20.0, 0.0), 64u32, 64u32, 60.0)
+    let frame = render_frame_serial(scene, atmo_m, cam0, RenderOptions.fast_probe())
+
+    let mv = InstanceVelocity {
+        instance_id: inst_slot,
+        vel_enu: core.vec3f(6.0, 0.0, 0.0),
+        ang_vel_rad_s: core.vec3f_zero(),
+        pivot_enu: core.vec3d(0.0, 20.0, 0.0),
+    }
+    let flow = compute_scene_flow(frame, cam0, cam1, 0.5, [mv])
+    let b0 = camera_basis(cam0)
+    let expected_u = b0.focal_px * (2.0 / 20.0)
+
+    let center = 32u64 * 64u64 + 32u64
+    assert flow.valid_mask[center] == 1u8
+    assert std.f32.abs(flow.scene_flow_3d[center * 3u64] - 3.0) < 1e-4
+    assert std.f32.abs(flow.scene_flow_3d[center * 3u64 + 1u64]) < 1e-4
+    assert std.f32.abs(flow.flow_2d_u[center] - expected_u) < 0.02
+    assert std.f32.abs(flow.flow_2d_v[center]) < 0.02
+}
+
+// ============================================================================
+// 10. Non-Camera Sensor 5: 6-DoF Pose Bounding Boxes & Occlusion
+// ============================================================================
+
+test "pose_boxes_6dof_projection_and_occlusion" {
+    let origin = core.tangent_frame_at(core.Geodetic { lat_deg: 37.0, lon_deg: -122.0, alt_m: 100.0 })
+    let scene = world.WorldScene.new(origin)
+    let fg_id = scene.add_blas(make_box_blas(1.2, 1.2, 1.0, core.MAT_VEHICLE_PAINT_RED, core.SEM_VEHICLE))
+    let wall_id = scene.add_blas(make_box_blas(5.0, 0.5, 4.0, core.MAT_CONCRETE, core.SEM_BUILDING_WALL))
+    let hidden_id = scene.add_blas(make_box_blas(0.8, 0.8, 0.8, core.MAT_VEHICLE_PAINT_WHITE, core.SEM_VEHICLE))
+
+    let fg_slot = scene.add_instance(fg_id, core.vec3d(-4.0, 16.0, 0.0), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), world.OVERRIDE_NONE, world.OVERRIDE_NONE)
+    let _ = scene.add_instance(wall_id, core.vec3d(4.0, 15.0, 0.0), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), world.OVERRIDE_NONE, world.OVERRIDE_NONE)
+    let hid_slot = scene.add_instance(hidden_id, core.vec3d(4.0, 22.0, 0.2), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), world.OVERRIDE_NONE, world.OVERRIDE_NONE)
+    scene.build_tlas()
+
+    let sun_dir = core.v3f_norm(core.vec3f(0.3, -0.5, 0.8))
+    let atmo_m = atmo.AtmosphereModel.from_preset(.AlpineClear, sun_dir)
+    let cam = CameraSpec.pinhole(core.vec3d(0.0, 0.0, 2.0), core.vec3d(0.0, 16.0, 1.5), 96u32, 64u32, 60.0)
+    let frame = render_frame_serial(scene, atmo_m, cam, RenderOptions.fast_probe())
+    let boxes = extract_pose_boxes(scene, cam, frame)
+
+    let saw_fg = false
+    let saw_hid = false
+    let i: u64 = 0u64
+    while i < boxes.len() {
+        let bx = boxes[i]
+        if bx.instance_id == fg_slot {
+            saw_fg = true
+            assert bx.sem_id == core.SEM_VEHICLE
+            assert bx.visible_pixels > 20u32
+            assert bx.occluded == 0u32
+            assert bx.visibility_ratio > 0.2
+            assert bx.bbox2d_max_x > bx.bbox2d_min_x
+            assert bx.bbox2d_max_y > bx.bbox2d_min_y
+            assert std.f32.abs(bx.distance_m - 16.5) < 1.5
+        }
+        if bx.instance_id == hid_slot {
+            saw_hid = true
+            assert bx.visible_pixels == 0u32
+            assert bx.occluded == 1u32
+        }
+        i += 1u64
+    }
+    assert saw_fg
+    assert saw_hid
+}
+
+// ============================================================================
+// 11. Non-Camera Sensor 6: Synchronized IMU / GNSS / ISA Airdata Telemetry
+// ============================================================================
+
+test "telemetry_imu_gnss_and_isa_airdata" {
+    let origin = core.tangent_frame_at(core.Geodetic { lat_deg: 39.0968, lon_deg: -120.0324, alt_m: 1897.0 })
+    let clean_spec = ImuTelemetrySpec {
+        accel_noise_mps2: 0.0,
+        gyro_noise_rad_s: 0.0,
+        accel_bias_mps2: core.vec3f_zero(),
+        gyro_bias_rad_s: core.vec3f_zero(),
+        gnss_pos_sigma_m: 0.0,
+        gnss_vel_sigma_mps: 0.0,
+        baro_alt_sigma_m: 0.0,
+        airspeed_sigma_mps: 0.0,
+        seed: 1u64,
+    }
+    let sl_air = core.AirSample {
+        wind_x: 0.0, wind_y: 0.0, wind_z: 0.0,
+        density_kg_m3: 1.225, pressure_pa: 101325.0, temperature_k: 288.15,
+        cloud_lwc_g_m3: 0.0, visibility_m: 50000.0,
+    }
+    // Stationary level platform reads +g on +Z accelerometer & exact origin lat/lon
+    let tel0 = synthesize_telemetry(
+        origin, core.vec3d_zero(), core.vec3d_zero(), core.vec3d_zero(),
+        core.quatd_identity(), core.vec3d_zero(), sl_air, 0.0, 0u64, clean_spec,
+    )
+    assert std.f32.abs(tel0.accel_body_mps2.z - 9.80665) < 1e-4
+    assert std.f64.abs(tel0.gnss_geo.lat_deg - 39.0968) < 1e-6
+    assert std.f64.abs(tel0.gnss_geo.lon_deg - (-120.0324)) < 1e-6
+    assert std.f32.abs(tel0.baro_alt_m) < 0.5
+
+    // High-altitude flight (5 km -> lower rho -> IAS < TAS, positive pitch -> positive AoA)
+    let hi_air = core.AirSample {
+        wind_x: 10.0, wind_y: 0.0, wind_z: 0.0,
+        density_kg_m3: 0.736, pressure_pa: 54020.0, temperature_k: 255.65,
+        cloud_lwc_g_m3: 0.0, visibility_m: 80000.0,
+    }
+    let tel_hi = synthesize_telemetry(
+        origin, core.vec3d(1000.0, 500.0, 3103.0), core.vec3d(110.0, 0.0, -5.0),
+        core.vec3d(0.0, 0.0, 0.0), core.quatd_identity(), core.vec3d(0.01, -0.02, 0.03),
+        hi_air, 12.5, 100u64, ImuTelemetrySpec.tactical_mems(),
+    )
+    assert tel_hi.tas_mps > 95.0 && tel_hi.tas_mps < 105.0
+    assert tel_hi.ias_mps < tel_hi.tas_mps * 0.85
+    assert tel_hi.aoa_rad > 0.03
+    assert tel_hi.baro_alt_m > 4800.0 && tel_hi.baro_alt_m < 5200.0
+    assert std.f32.abs(tel_hi.oat_k - 255.65) < 1e-3
+}
+
+// ============================================================================
+// 12. Pure-Blood PNG, PPM, & Raw F32 Encoders (Magic / IHDR / IDAT / CRC / Roundtrip)
+// ============================================================================
+
+test "png_ppm_raw_encoders_roundtrip_and_checksums" {
+    // Verify std.hash.crc32 matches ISO-3309 / PNG test vector ("123456789" -> 0xcbf43926)
+    let vec_bytes: [u8] = "123456789"
+    assert std.hash.crc32(vec_bytes) == 0xcbf43926u32
+
+    // Encode a 16x12 deterministic RGB test pattern to PNG
+    let w: u32 = 16u32
+    let h: u32 = 12u32
+    let rgb: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 3u64)
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            rgb.push(((x * 15u32) & 255u32).to_u8())
+            rgb.push(((y * 21u32) & 255u32).to_u8())
+            rgb.push((((x + y) * 9u32) & 255u32).to_u8())
+            x += 1u32
+        }
+        y += 1u32
+    }
+
+    let png = encode_png_rgb8(w, h, rgb.view_of())
+    assert png.len() > 45u64
+    // Check 8-byte PNG signature
+    assert png[0] == 137u8 && png[1] == 80u8 && png[2] == 78u8 && png[3] == 71u8
+    assert png[4] == 13u8 && png[5] == 10u8 && png[6] == 26u8 && png[7] == 10u8
+
+    // Check IHDR length (13), type ("IHDR"), width, height, bit depth=8, color=2, and CRC-32
+    assert read_u32_be(png.view_of(), 8u64) == 13u32
+    assert png[12] == 73u8 && png[13] == 72u8 && png[14] == 68u8 && png[15] == 82u8
+    assert read_u32_be(png.view_of(), 16u64) == w
+    assert read_u32_be(png.view_of(), 20u64) == h
+    assert png[24] == 8u8 && png[25] == 2u8
+    let ihdr_slice = png.slice(12u64, 29u64)
+    let ihdr_crc = read_u32_be(png.view_of(), 29u64)
+    assert std.hash.crc32(ihdr_slice.view_of()) == ihdr_crc
+
+    // Check IDAT chunk, CRC-32, and lossless zlib roundtrip decompression of EVERY pixel!
+    let idat_off: u64 = 33u64
+    let idat_len = read_u32_be(png.view_of(), idat_off).to_u64()
+    assert png[idat_off + 4u64] == 73u8 && png[idat_off + 5u64] == 68u8
+    assert png[idat_off + 6u64] == 65u8 && png[idat_off + 7u64] == 84u8
+    let idat_crc_slice = png.slice(idat_off + 4u64, idat_off + 8u64 + idat_len)
+    let idat_crc = read_u32_be(png.view_of(), idat_off + 8u64 + idat_len)
+    assert std.hash.crc32(idat_crc_slice.view_of()) == idat_crc
+
+    let zbytes = png.slice(idat_off + 8u64, idat_off + 8u64 + idat_len)
+    let inflated_res = try std.compress.deflate.inflate_zlib(zbytes.view_of(), std.compress.deflate.Options.default())
+    assert inflated_res.is_ok()
+    let inflated = inflated_res.ok() ?? []
+    let expected_raw_len = h.to_u64() * (1u64 + w.to_u64() * 3u64)
+    assert inflated.len() == expected_raw_len
+    let ry: u64 = 0u64
+    while ry < h.to_u64() {
+        let row_off = ry * (1u64 + w.to_u64() * 3u64)
+        assert inflated[row_off] == 0u8
+        let rx: u64 = 0u64
+        while rx < w.to_u64() * 3u64 {
+            assert inflated[row_off + 1u64 + rx] == rgb[ry * w.to_u64() * 3u64 + rx]
+            rx += 1u64
+        }
+        ry += 1u64
+    }
+
+    // Check IEND chunk & canonical PNG IEND CRC-32 (0xAE426082)
+    let iend_off = idat_off + 12u64 + idat_len
+    assert read_u32_be(png.view_of(), iend_off) == 0u32
+    assert png[iend_off + 4u64] == 73u8 && png[iend_off + 5u64] == 69u8
+    assert png[iend_off + 6u64] == 78u8 && png[iend_off + 7u64] == 68u8
+    assert read_u32_be(png.view_of(), iend_off + 8u64) == 0xAE426082u32
+    assert iend_off + 12u64 == png.len()
+
+    // Test all save_*_png / save_ppm / save_raw_f32 writers in-memory via MemFs
+    let f32_rgb: Vec<f32> = [0.1, 0.5, 0.9, 0.8, 0.2, 0.3, 0.0, 1.0, 0.4, 0.5, 0.5, 0.5]
+    let temps: Vec<f32> = [270.0, 295.0, 450.0, 950.0]
+    let ndvis: Vec<f32> = [-0.5, 0.0, 0.45, 0.85]
+    let sems: Vec<u32> = [0u32, 3u32, 11u32, 20u32]
+    let depths: Vec<f32> = [5.0, 25.0, 120.0, 1e30]
+    let dvs = DvsFrame { width: 2u32, height: 2u32, events: [], on_count: 1u64, off_count: 1u64, polarity_map: [1i8, -1i8, 0i8, 1i8] }
+    let sar = SarImage {
+        range_bins: 2u32, azimuth_bins: 2u32,
+        intensity_linear: [0.01, 0.5, 2.0, 0.004],
+        intensity_db: [-20.0, -3.0, 3.0, -24.0],
+        shadow_mask: [0u8, 0u8, 0u8, 1u8],
+        layover_count: [1u32, 2u32, 4u32, 0u32],
+        min_slant_range_m: 100.0, max_slant_range_m: 200.0,
+    }
+    let onto = core.OntologyRegistry.default_registry()
+
+    let io_ok = false
+    provide { std.sys.MemFs } {
+        let wrote = try {
+            save_png_rgb_f32("/rgb.png", 2u32, 2u32, f32_rgb.view_of())?
+            save_thermal_png("/thermal.png", 2u32, 2u32, temps.view_of(), 260.0, 1000.0)?
+            save_ndvi_png("/ndvi.png", 2u32, 2u32, ndvis.view_of())?
+            save_semantic_png("/sem.png", 2u32, 2u32, sems.view_of(), onto)?
+            save_depth_png("/depth.png", 2u32, 2u32, depths.view_of(), 200.0)?
+            save_dvs_png("/dvs.png", dvs)?
+            save_sar_png("/sar.png", sar, -24.0, 6.0)?
+            save_ppm_rgb_f32("/rgb.ppm", 2u32, 2u32, f32_rgb.view_of())?
+            save_raw_f32("/temps.f32", temps.view_of())?
+
+            let r_rgb = std.sys.Fs.read("/rgb.png")?
+            let r_th = std.sys.Fs.read("/thermal.png")?
+            let r_nd = std.sys.Fs.read("/ndvi.png")?
+            let r_sm = std.sys.Fs.read("/sem.png")?
+            let r_dp = std.sys.Fs.read("/depth.png")?
+            let r_dv = std.sys.Fs.read("/dvs.png")?
+            let r_sr = std.sys.Fs.read("/sar.png")?
+            let r_pm = std.sys.Fs.read("/rgb.ppm")?
+            let r_rw = std.sys.Fs.read("/temps.f32")?
+
+            r_rgb[0] == 137u8
+                && r_th[0] == 137u8
+                && r_nd[0] == 137u8
+                && r_sm[0] == 137u8
+                && r_dp[0] == 137u8
+                && r_dv[0] == 137u8
+                && r_sr[0] == 137u8
+                && r_pm[0] == 80u8 && r_pm[1] == 54u8
+                && r_rw.len() == 16u64
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        io_ok = wrote
+    }
+    assert io_ok
+}
+
+// ============================================================================
+// 13. CUDA C11 ABI Exact Byte-Size Verification (136 / 104 / 88 Bytes)
+// ============================================================================
+
+test "cuda_abi_struct_sizes_match_bigsky_cuda_h" {
+    let cam_decl = abi.C.c_decl(Option<CudaCameraParams>.None)
+    let atmo_decl = abi.C.c_decl(Option<CudaAtmoParams>.None)
+    let post_decl = abi.C.c_decl(Option<CudaSensorPostParams>.None)
+
+    assert cam_decl.contains("== 136")
+    assert atmo_decl.contains("== 104")
+    assert post_decl.contains("== 88")
+
+    let sun_dir = core.v3f_norm(core.vec3f(0.4, -0.3, 0.86))
+    let atmo_m = atmo.AtmosphereModel.from_preset(.GoldenCumulus, sun_dir)
+    let ca = atmo_to_cuda_params(atmo_m, true)
+    assert ca.cloud_cov > 0.0
+    assert ca.flags == 0u32
+    assert ca.earth_radius_m > 6.3e6
+}
+
+// ============================================================================
+// 14. Water Wave Glint Animation & Backlit Thin Foliage Transmission
+// ============================================================================
+
+test "tracer_water_wave_animation_and_backlit_thin_foliage" {
+    let origin = core.tangent_frame_at(core.Geodetic { lat_deg: 39.0, lon_deg: -120.0, alt_m: 1500.0 })
+    let scene = world.WorldScene.new(origin)
+    let water_id = scene.add_blas(make_quad_blas(10.0, 10.0, core.MAT_OCEAN_WATER, core.SEM_WATER_SURFACE))
+    let leaf_id = scene.add_blas(make_quad_blas(5.0, 5.0, core.MAT_PINE_NEEDLE_LIVE, core.SEM_TREE_FOLIAGE))
+    let _ = scene.add_instance(water_id, core.vec3d(0.0, 0.0, 0.0), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), world.OVERRIDE_NONE, world.OVERRIDE_NONE)
+    let _ = scene.add_instance(leaf_id, core.vec3d(0.0, 0.0, 10.0), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), world.OVERRIDE_NONE, world.OVERRIDE_NONE)
+    scene.build_tlas()
+
+    let sun_dir = core.v3f_norm(core.vec3f(0.3, 0.0, 0.95))
+    let atmo_m = atmo.AtmosphereModel.from_preset(.AlpineClear, sun_dir)
+
+    // Look straight up from z=4 through sunlit foliage canopy at z=10 (sun is at +Z above!)
+    let cam_up = CameraSpec.pinhole(core.vec3d(0.0, 0.0, 4.0), core.vec3d(0.0, 0.0, 10.0), 16u32, 16u32, 40.0)
+    let opts = RenderOptions.fast_probe()
+    let f_leaf = render_frame_serial(scene, atmo_m, cam_up, opts)
+    let c = 8u64 * 16u64 + 8u64
+    assert f_leaf.sem_id[c] == core.SEM_TREE_FOLIAGE
+    // Backlit leaf must transmit bright NIR > Red and green > blue!
+    assert f_leaf.nir_850[c] > f_leaf.rgb_hdr[c * 3u64] * 2.0
+    assert f_leaf.rgb_hdr[c * 3u64 + 1u64] > f_leaf.rgb_hdr[c * 3u64 + 2u64]
+
+    // Look down at water surface at t=0.0 vs t=1.5 -> JONSWAP/Gerstner wave normals animate!
+    let cam_w0 = CameraSpec.ortho(core.vec3d(0.0, 0.0, 5.0), core.vec3d(0.0, 0.0, 0.0), 16u32, 16u32, 0.5)
+    cam_w0.time_s = 0.0
+    let cam_w1 = cam_w0
+    cam_w1.time_s = 1.5
+    let fw0 = render_frame_serial(scene, atmo_m, cam_w0, opts)
+    let fw1 = render_frame_serial(scene, atmo_m, cam_w1, opts)
+    let wave_diff: f32 = 0.0
+    let i: u64 = 0u64
+    while i < 16u64 * 16u64 {
+        wave_diff += std.f32.abs(fw0.normal[i * 3u64] - fw1.normal[i * 3u64])
+        i += 1u64
+    }
+    assert wave_diff > 2.0
+}
+
+// ============================================================================
+// 15. Guided 4:1 Pansharpening Edge Preservation & Veiling Glare Bloom
+// ============================================================================
+
+test "detector_guided_pansharpen_edge_and_glare_bloom" {
+    let w: u32 = 32u32
+    let h: u32 = 32u32
+    let npix = w.to_u64() * h.to_u64()
+    let rgb: Vec<f32> = Vec.with_capacity(npix * 3u64)
+    let nir: Vec<f32> = Vec.with_capacity(npix)
+    let z1: Vec<f32> = Vec.with_capacity(npix)
+    let z3: Vec<f32> = Vec.with_capacity(npix * 3u64)
+    let u1: Vec<u32> = Vec.with_capacity(npix)
+
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            // Sharp vertical edge at x = 16, plus blazing specular glint at (8, 16)
+            let v: f32 = if x < 16u32 { 0.08 } else { 0.72 }
+            let r = v
+            let g = v
+            let b = v
+            if x == 8u32 && y == 16u32 {
+                r = 6.0
+                g = 6.0
+                b = 6.0
+            }
+            rgb.push(r)
+            rgb.push(g)
+            rgb.push(b)
+            nir.push(v)
+            z1.push(295.0)
+            z3.push(0.0)
+            z3.push(0.0)
+            z3.push(1.0)
+            u1.push(1u32)
+            x += 1u32
+        }
+        y += 1u32
+    }
+
+    let frame = RenderFrame {
+        width: w, height: h,
+        rgb_hdr: move rgb, nir_850: move nir,
+        swir1_1610: z1.clone(), swir2_2200: z1.clone(), mwir_4000: z1.clone(), lwir_temp_k: z1.clone(),
+        albedo: z3.clone(), normal: z3.clone(), depth: z1.clone(),
+        sem_id: u1.clone(), inst_id: u1.clone(), cloud_trans: z1.clone(),
+        total_rays: npix, gsd_m: 0.3, path_rgb: core.vec3f_zero(), path_nir: 0.0,
+    }
+
+    // Glare bloom raises radiance of neighbors around specular spike at (8, 16)
+    let spec_noglare = DetectorSpec.clean_reference()
+    let spec_glare = DetectorSpec.clean_reference()
+    spec_glare.glare_strength = 0.8
+    let out_ng = apply_detector(frame, spec_noglare)
+    let out_gl = apply_detector(frame, spec_glare)
+    let nb_idx = (16u64 * w.to_u64() + 10u64) * 3u64
+    assert out_gl.rgb_display[nb_idx] > out_ng.rgb_display[nb_idx] + 0.02
+
+    // Guided 4:1 pansharpening preserves native panchromatic step-edge sharpness at x=15 -> x=16
+    let spec_native = DetectorSpec.clean_reference()
+    spec_native.mtf_nyquist = 0.25
+    spec_native.pansharpen_ratio = 1.0
+    let out_native = apply_detector(frame, spec_native)
+
+    let spec_pan = DetectorSpec.clean_reference()
+    spec_pan.mtf_nyquist = 0.25
+    spec_pan.pansharpen_ratio = 4.0
+    let out_pan = apply_detector(frame, spec_pan)
+    let left_edge = (16u64 * w.to_u64() + 15u64) * 3u64
+    let right_edge = (16u64 * w.to_u64() + 16u64) * 3u64
+    let edge_jump_1x = out_native.rgb_display[right_edge] - out_native.rgb_display[left_edge]
+    let edge_jump_4x = out_pan.rgb_display[right_edge] - out_pan.rgb_display[left_edge]
+    assert edge_jump_1x > 0.10
+    assert edge_jump_4x > edge_jump_1x * 0.85
+}
+
+// ============================================================================
+// 16. Orbital 500 km LEO Floating-Origin Render + Multi-Threaded PoolTasks Benchmark
+// ============================================================================
+
+test "tracer_orbital_500km_floating_origin_and_parallel_benchmark" {
+    let seed = core.Seed.from_u64(500000u64)
+    let (scene, _hf, _micros) = world.build_orbital_basin_world(seed, 1u32)
+    let sun_dir = core.v3f_norm(core.vec3f(0.5, -0.3, 0.81))
+    let atmo_orb = atmo.AtmosphereModel.from_preset(.OrbitalLimb, sun_dir)
+
+    // 500 km LEO orthographic satellite capture (10 m GSD over 1.28 km x 0.96 km swath)
+    let cam_leo = CameraSpec.ortho(
+        core.vec3d(0.0, 0.0, 500000.0),
+        core.vec3d(0.0, 0.0, 0.0),
+        128u32, 96u32, 10.0,
+    )
+    cam_leo.altitude_asl_m = 500000.0
+    cam_leo.shutter_mode = SHUTTER_PUSHBROOM_TDI
+    cam_leo.exposure_s = 0.12
+    cam_leo.vel_enu = core.vec3f(0.0, 7612.0, 0.0)
+    cam_leo.jitter_urad = 8.0
+    scene.rebase_for_camera(cam_leo.pos_enu)
+
+    let (frame_leo, sensor_leo) = provide { std.tasks.PoolTasks } {
+        render_and_detect(scene, atmo_orb, cam_leo, RenderOptions.fast_probe(), DetectorSpec.satellite_maxar())
+    }
+    let npix = 128u64 * 96u64
+    let hits: u64 = 0u64
+    let i: u64 = 0u64
+    while i < npix {
+        if frame_leo.depth[i] < 1e20 {
+            hits += 1u64
+            // Distance from 500 km LEO to Sierra basin terrain is ~500,000 m +/- 1 km!
+            assert frame_leo.depth[i] > 498000.0 && frame_leo.depth[i] < 502000.0
+        }
+        assert std.f32.is_finite(sensor_leo.rgb_display[i * 3u64])
+        i += 1u64
+    }
+    assert hits > npix * 8u64 / 10u64
+    assert sensor_leo.mean_snr_db > 15.0
+}

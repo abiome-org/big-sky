@@ -1,0 +1,2528 @@
+namespace atmo
+
+// ============================================================================
+// BigSky Exact 1:1 Port — Unbiased Monte Carlo Multi-Scattering Volumetric Clouds
+//
+// Line-by-line port of `plugins/science/science_plugin.cpp` (lines 1-1416):
+//   - Curved-Earth double-precision spherical shell intersections (`shell_intersect`)
+//   - Non-periodic 2-level nested 512x512 weather clipmaps + 64x64 macro upper bounds
+//   - L2-resident 64^3 Perlin-Worley cauliflower dome LUT, 48^3 Worley floret detail LUT,
+//     and 32^3 divergence-free curl turbulence LUT (baked in parallel via `par_for_chunks_mut`)
+//   - Sweeping non-periodic high-altitude ice cirrus
+//   - Hierarchical 2-level DDA macro-grid + unbiased Woodcock delta tracking & coupled
+//     single-pass inverse-CDF first-scatter sampling
+//   - Mie dual-HG droplets with 2-step van de Hulst deep-bounce similarity ladder,
+//     clear-sky top escape, Lambertian ground-bounce bottom escape, & 3D density-gradient
+//     OIDN guide normals
+// ============================================================================
+
+pub const SIERRA_CLOUD_WN: u64 = 512
+pub const SIERRA_CLOUD_WM: u64 = 64
+pub const SIERRA_CLOUD_WB: u64 = 8
+pub const SIERRA_CLOUD_SN: u64 = 64
+pub const SIERRA_CLOUD_DN: u64 = 48
+pub const SIERRA_CLOUD_CN: u64 = 32
+
+priv const CLOUD_WATER_G_FWD: f32 = 0.82
+priv const CLOUD_WATER_G_BACK: f32 = -0.32
+priv const CLOUD_WATER_W_FWD: f32 = 0.86
+priv const CLOUD_WATER_G_EFF: f32 = 0.86 * 0.82 + 0.14 * (-0.32)
+priv const CLOUD_MID_G: f32 = 0.54
+priv const CLOUD_MID_SCALE: f32 = (1.0 - CLOUD_WATER_G_EFF) / (1.0 - 0.54)
+priv const CLOUD_DEEP_G: f32 = 0.28
+priv const CLOUD_DEEP_SCALE: f32 = (1.0 - CLOUD_WATER_G_EFF) / (1.0 - 0.28)
+priv const CLOUD_WATER_ALB: f32 = 0.99999
+priv const CLOUD_WATER_ALB_NIR: f32 = 0.9997
+priv const CLOUD_MID_ALB: f32 = 1.0 - (1.0 - 0.99999) / CLOUD_MID_SCALE
+priv const CLOUD_MID_ALB_NIR: f32 = 1.0 - (1.0 - 0.9997) / CLOUD_MID_SCALE
+priv const CLOUD_DEEP_ALB: f32 = 1.0 - (1.0 - 0.99999) / CLOUD_DEEP_SCALE
+priv const CLOUD_DEEP_ALB_NIR: f32 = 1.0 - (1.0 - 0.9997) / CLOUD_DEEP_SCALE
+priv const CLOUD_ICE_G: f32 = 0.76
+priv const CLOUD_ICE_ALB: f32 = 0.9999
+priv const CLOUD_ICE_ALB_NIR: f32 = 0.9995
+priv const CLOUD_MAX_RAY_SPAN: f64 = 95000.0
+priv const CLOUD_INV_PI: f32 = 0.31830988618379067154
+
+// ============================================================================
+// Phase Functions, Wrapping Math, Hashing, & Noise Primitives
+// ============================================================================
+
+@inline
+priv fn cloud_remap_clamp(v: f32, lo: f32, hi: f32, out_lo: f32, out_hi: f32) -> f32 {
+    if hi <= lo + 1e-6f32 {
+        return if v >= hi { out_hi } else { out_lo }
+    }
+    let t = core.clamp_f32((v - lo) / (hi - lo), 0.0f32, 1.0f32)
+    core.lerp_f32(out_lo, out_hi, t)
+}
+
+@inline
+priv fn cloud_hg_phase(g: f32, mu: f32) -> f32 {
+    let d = std.f32.max(1e-4f32, 1.0f32 + g * g - 2.0f32 * g * mu)
+    (1.0f32 - g * g) / (4.0f32 * core.PI_F32 * d * std.f32.sqrt(d))
+}
+
+@inline
+priv fn cloud_dual_hg(g_fwd: f32, g_back: f32, w_fwd: f32, mu: f32) -> f32 {
+    core.lerp_f32(cloud_hg_phase(g_back, mu), cloud_hg_phase(g_fwd, mu), w_fwd)
+}
+
+priv fn cloud_sample_hg(w: core.Vec3f, g: f32, mut rng: core.Rng) -> core.Vec3f {
+    let u1 = sierra_rng_uniform(mut rng)
+    let u2 = sierra_rng_uniform(mut rng)
+    let cos_t = if std.f32.abs(g) < 1e-3f32 {
+        1.0f32 - 2.0f32 * u1
+    } else {
+        let sqr = (1.0f32 - g * g) / (1.0f32 - g + 2.0f32 * g * u1)
+        core.clamp_f32((1.0f32 + g * g - sqr * sqr) / (2.0f32 * g), -1.0f32, 1.0f32)
+    }
+    let sin_t = std.f32.sqrt(std.f32.max(0.0f32, 1.0f32 - cos_t * cos_t))
+    let phi = core.TAU_F32 * u2
+    let b = SierraBasis.from_normal(w)
+    core.v3f_norm(
+        core.v3f_add(
+            core.v3f_add(core.v3f_scale(b.tangent, sin_t * std.f32.cos(phi)), core.v3f_scale(b.bitangent, sin_t * std.f32.sin(phi))),
+            core.v3f_scale(w, cos_t),
+        ),
+    )
+}
+
+@inline
+priv fn cloud_sample_dual_hg(w: core.Vec3f, g_fwd: f32, g_back: f32, w_fwd: f32, mut rng: core.Rng) -> core.Vec3f {
+    let g = if sierra_rng_uniform(mut rng) < w_fwd { g_fwd } else { g_back }
+    cloud_sample_hg(w, g, mut rng)
+}
+
+@overflow(wrap)
+@inline
+priv fn cloud_wrap_mod(a: i32, m: i32) -> i32 {
+    let r = a % m
+    if r < 0i32 { r + m } else { r }
+}
+
+@inline
+priv fn cloud_fade5(t: f32) -> f32 {
+    t * t * t * (t * (t * 6.0f32 - 15.0f32) + 10.0f32)
+}
+
+@overflow(wrap)
+@inline
+priv fn cloud_hash2i(x: i32, y: i32, seed: u64) -> u32 {
+    let ux = std.i32.cast_unsigned(x).to_u64()
+    let uy = std.i32.cast_unsigned(y).to_u64()
+    let k = seed ^ (ux * 0x9e3779b185ebca87u64) ^ (uy * 0xc2b2ae3d27d4eb4fu64)
+    (core.splitmix64(k) >> 32u64).to_u32()
+}
+
+@overflow(wrap)
+@inline
+priv fn cloud_hash3i(x: i32, y: i32, z: i32, seed: u64) -> u32 {
+    let ux = std.i32.cast_unsigned(x).to_u64()
+    let uy = std.i32.cast_unsigned(y).to_u64()
+    let uz = std.i32.cast_unsigned(z).to_u64()
+    let k = seed ^ (ux * 0x9e3779b185ebca87u64) ^ (uy * 0xc2b2ae3d27d4eb4fu64) ^ (uz * 0x165667b19e3779f9u64)
+    (core.splitmix64(k) >> 32u64).to_u32()
+}
+
+@inline
+priv fn cloud_grad2(h: u32, x: f32, y: f32) -> f32 {
+    let gx: [f32; 16] = [
+        1.0000, 0.9239, 0.7071, 0.3827,
+        0.0000, -0.3827, -0.7071, -0.9239,
+        -1.0000, -0.9239, -0.7071, -0.3827,
+        0.0000, 0.3827, 0.7071, 0.9239,
+    ]
+    let gy: [f32; 16] = [
+        0.0000, 0.3827, 0.7071, 0.9239,
+        1.0000, 0.9239, 0.7071, 0.3827,
+        0.0000, -0.3827, -0.7071, -0.9239,
+        -1.0000, -0.9239, -0.7071, -0.3827,
+    ]
+    let idx = (h & 15u32).to_u64()
+    gx[idx] * x + gy[idx] * y
+}
+
+priv fn cloud_noise2(x: f32, y: f32, seed: u64) -> f32 {
+    let fx_fl = std.f32.floor(x)
+    let fy_fl = std.f32.floor(y)
+    let ix = fx_fl.to_i32()
+    let iy = fy_fl.to_i32()
+    let fx = x - fx_fl
+    let fy = y - fy_fl
+    let u = cloud_fade5(fx)
+    let v = cloud_fade5(fy)
+    let c00 = cloud_grad2(cloud_hash2i(ix, iy, seed), fx, fy)
+    let c10 = cloud_grad2(cloud_hash2i(ix + 1i32, iy, seed), fx - 1.0f32, fy)
+    let c01 = cloud_grad2(cloud_hash2i(ix, iy + 1i32, seed), fx, fy - 1.0f32)
+    let c11 = cloud_grad2(cloud_hash2i(ix + 1i32, iy + 1i32, seed), fx - 1.0f32, fy - 1.0f32)
+    core.lerp_f32(core.lerp_f32(c00, c10, u), core.lerp_f32(c01, c11, u), v)
+}
+
+@overflow(wrap)
+priv fn cloud_fbm2(x: f32, y: f32, octaves: i32, seed: u64) -> f32 {
+    let sum: f32 = 0.0
+    let amp: f32 = 0.5
+    let norm: f32 = 0.0
+    let freq: f32 = 1.0
+    let c: f32 = 0.80
+    let s: f32 = 0.60
+    let px = x
+    let py = y
+    let o: i32 = 0
+    while o < octaves {
+        let o_seed = seed + std.i32.cast_unsigned(o).to_u64() * 0x9e3779b1u64
+        sum += amp * cloud_noise2(px * freq, py * freq, o_seed)
+        norm += amp
+        amp *= 0.5f32
+        freq *= 2.03f32
+        let nx = c * px - s * py
+        let ny = s * px + c * py
+        px = nx
+        py = ny
+        o += 1i32
+    }
+    if norm > 0.0f32 { sum / norm } else { 0.0f32 }
+}
+
+@inline
+priv fn cloud_grad3(h: u32, x: f32, y: f32, z: f32) -> f32 {
+    let m = h % 12u32
+    if m == 0u32 { return x + y }
+    if m == 1u32 { return -x + y }
+    if m == 2u32 { return x - y }
+    if m == 3u32 { return -x - y }
+    if m == 4u32 { return x + z }
+    if m == 5u32 { return -x + z }
+    if m == 6u32 { return x - z }
+    if m == 7u32 { return -x - z }
+    if m == 8u32 { return y + z }
+    if m == 9u32 { return -y + z }
+    if m == 10u32 { return y - z }
+    -y - z
+}
+
+priv fn tileable_perlin3(u: f32, v: f32, w: f32, period: i32, seed: u64) -> f32 {
+    let pf = period.to_f32()
+    let x = u * pf
+    let y = v * pf
+    let z = w * pf
+    let bx = std.f32.floor(x)
+    let by = std.f32.floor(y)
+    let bz = std.f32.floor(z)
+    let ix = bx.to_i32()
+    let iy = by.to_i32()
+    let iz = bz.to_i32()
+    let fx = x - bx
+    let fy = y - by
+    let fz = z - bz
+    let tu = cloud_fade5(fx)
+    let tv = cloud_fade5(fy)
+    let tw = cloud_fade5(fz)
+    let x0 = cloud_wrap_mod(ix, period)
+    let x1 = (x0 + 1i32) % period
+    let y0 = cloud_wrap_mod(iy, period)
+    let y1 = (y0 + 1i32) % period
+    let z0 = cloud_wrap_mod(iz, period)
+    let z1 = (z0 + 1i32) % period
+    let c000 = cloud_grad3(cloud_hash3i(x0, y0, z0, seed), fx, fy, fz)
+    let c100 = cloud_grad3(cloud_hash3i(x1, y0, z0, seed), fx - 1.0f32, fy, fz)
+    let c010 = cloud_grad3(cloud_hash3i(x0, y1, z0, seed), fx, fy - 1.0f32, fz)
+    let c110 = cloud_grad3(cloud_hash3i(x1, y1, z0, seed), fx - 1.0f32, fy - 1.0f32, fz)
+    let c001 = cloud_grad3(cloud_hash3i(x0, y0, z1, seed), fx, fy, fz - 1.0f32)
+    let c101 = cloud_grad3(cloud_hash3i(x1, y0, z1, seed), fx - 1.0f32, fy, fz - 1.0f32)
+    let c011 = cloud_grad3(cloud_hash3i(x0, y1, z1, seed), fx, fy - 1.0f32, fz - 1.0f32)
+    let c111 = cloud_grad3(cloud_hash3i(x1, y1, z1, seed), fx - 1.0f32, fy - 1.0f32, fz - 1.0f32)
+    let x00 = core.lerp_f32(c000, c100, tu)
+    let x10 = core.lerp_f32(c010, c110, tu)
+    let x01 = core.lerp_f32(c001, c101, tu)
+    let x11 = core.lerp_f32(c011, c111, tu)
+    core.lerp_f32(core.lerp_f32(x00, x10, tv), core.lerp_f32(x01, x11, tv), tw)
+}
+
+@overflow(wrap)
+priv fn tileable_perlin3_fbm(u: f32, v: f32, w: f32, base_period: i32, octaves: i32, seed: u64) -> f32 {
+    let sum: f32 = 0.0
+    let amp: f32 = 0.5
+    let norm: f32 = 0.0
+    let period = base_period
+    let o: i32 = 0
+    while o < octaves {
+        sum += amp * tileable_perlin3(u, v, w, period, seed + std.i32.cast_unsigned(o).to_u64() * 131u64)
+        norm += amp
+        amp *= 0.5f32
+        period *= 2i32
+        o += 1i32
+    }
+    if norm > 0.0f32 { sum / norm } else { 0.0f32 }
+}
+
+@overflow(wrap)
+priv fn tileable_worley_dome(u: f32, v: f32, w: f32, cells: i32, seed: u64) -> f32 {
+    let cf = cells.to_f32()
+    let x = u * cf
+    let y = v * cf
+    let z = w * cf
+    let bx = std.f32.floor(x)
+    let by = std.f32.floor(y)
+    let bz = std.f32.floor(z)
+    let ix = bx.to_i32()
+    let iy = by.to_i32()
+    let iz = bz.to_i32()
+    let fx = x - bx
+    let fy = y - by
+    let fz = z - bz
+    let d2_min: f32 = 4.0
+    let dz: i32 = -1i32
+    while dz <= 1i32 {
+        let cz = cloud_wrap_mod(iz + dz, cells)
+        let uz = std.i32.cast_unsigned(cz).to_u64() * 0x165667b19e3779f9u64
+        let dy: i32 = -1i32
+        while dy <= 1i32 {
+            let cy = cloud_wrap_mod(iy + dy, cells)
+            let uy = std.i32.cast_unsigned(cy).to_u64() * 0xc2b2ae3d27d4eb4fu64
+            let dx: i32 = -1i32
+            while dx <= 1i32 {
+                let cx = cloud_wrap_mod(ix + dx, cells)
+                let ux = std.i32.cast_unsigned(cx).to_u64() * 0x9e3779b185ebca87u64
+                let h = core.splitmix64(seed ^ ux ^ uy ^ uz)
+                let jx = 0.08f32 + 0.84f32 * ((h & 0xFFFFu64).to_f32() / 65535.0f32)
+                let jy = 0.08f32 + 0.84f32 * (((h >> 16u64) & 0xFFFFu64).to_f32() / 65535.0f32)
+                let jz = 0.08f32 + 0.84f32 * (((h >> 32u64) & 0xFFFFu64).to_f32() / 65535.0f32)
+                let rx = dx.to_f32() + jx - fx
+                let ry = dy.to_f32() + jy - fy
+                let rz = dz.to_f32() + jz - fz
+                let d2 = rx * rx + ry * ry + rz * rz
+                if d2 < d2_min {
+                    d2_min = d2
+                }
+                dx += 1i32
+            }
+            dy += 1i32
+        }
+        dz += 1i32
+    }
+    core.clamp_f32(1.0f32 - 1.05f32 * d2_min, 0.0f32, 1.0f32)
+}
+
+/// Exact in-place iterative quickselect (`std::nth_element`) for quantile calibration.
+priv fn nth_element_f32(mut v: [f32], k: u64) -> f32 {
+    let lo: u64 = 0
+    let hi = v.len() - 1
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if v[mid] < v[lo] {
+            let tmp = v[mid]
+            v[mid] = v[lo]
+            v[lo] = tmp
+        }
+        if v[hi] < v[lo] {
+            let tmp = v[hi]
+            v[hi] = v[lo]
+            v[lo] = tmp
+        }
+        if v[hi] < v[mid] {
+            let tmp = v[hi]
+            v[hi] = v[mid]
+            v[mid] = tmp
+        }
+        let pivot = v[mid]
+        let i = lo
+        let j = hi
+        while true {
+            while v[i] < pivot {
+                i += 1
+            }
+            while v[j] > pivot {
+                j -= 1
+            }
+            if i >= j {
+                break
+            }
+            let tmp = v[i]
+            v[i] = v[j]
+            v[j] = tmp
+            i += 1
+            j -= 1
+        }
+        if k <= j {
+            hi = j
+        } else {
+            lo = j + 1
+        }
+    }
+    v[k]
+}
+
+// ============================================================================
+// Weather Clipmaps, Volume Return Struct, & `SierraClouds` State
+// ============================================================================
+
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct SierraWeatherTexel {
+    pub w: f32
+    pub h: f32
+}
+
+pub struct SierraWeatherLevel {
+    pub half_extent: f32
+    pub cell_size: f32
+    pub macro_size: f32
+    pub tex: Vec<SierraWeatherTexel>
+    pub macro_grid: Vec<SierraWeatherTexel>
+}
+
+priv fn weather_level_empty() -> SierraWeatherLevel {
+    SierraWeatherLevel {
+        half_extent: 14000.0,
+        cell_size: 0.0,
+        macro_size: 0.0,
+        tex: [],
+        macro_grid: [],
+    }
+}
+
+@inline
+priv fn clamp_i32_to_u64(v: i32, max_val: i32) -> u64 {
+    if v <= 0i32 {
+        0u64
+    } else if v >= max_val {
+        max_val.to_u64()
+    } else {
+        v.to_u64()
+    }
+}
+
+@inline
+priv fn SierraWeatherLevel.sample(lvl: SierraWeatherLevel, x: f32, y: f32) -> SierraWeatherTexel {
+    let fx = (x + lvl.half_extent) / lvl.cell_size - 0.5f32
+    let fy = (y + lvl.half_extent) / lvl.cell_size - 0.5f32
+    let fxf = std.f32.floor(fx)
+    let fyf = std.f32.floor(fy)
+    let ix = fxf.to_i32()
+    let iy = fyf.to_i32()
+    let tx = fx - fxf
+    let ty = fy - fyf
+    let max_i = (SIERRA_CLOUD_WN - 1).to_i32()
+    let x0 = clamp_i32_to_u64(ix, max_i)
+    let x1 = clamp_i32_to_u64(ix + 1i32, max_i)
+    let y0 = clamp_i32_to_u64(iy, max_i)
+    let y1 = clamp_i32_to_u64(iy + 1i32, max_i)
+    let a = lvl.tex[y0 * SIERRA_CLOUD_WN + x0]
+    let b = lvl.tex[y0 * SIERRA_CLOUD_WN + x1]
+    let c = lvl.tex[y1 * SIERRA_CLOUD_WN + x0]
+    let d = lvl.tex[y1 * SIERRA_CLOUD_WN + x1]
+    let w0 = core.lerp_f32(a.w, b.w, tx)
+    let w1 = core.lerp_f32(c.w, d.w, tx)
+    let h0 = core.lerp_f32(a.h, b.h, tx)
+    let h1 = core.lerp_f32(c.h, d.h, tx)
+    SierraWeatherTexel { w: core.lerp_f32(w0, w1, ty), h: core.lerp_f32(h0, h1, ty) }
+}
+
+@inline
+priv fn SierraWeatherLevel.macro_at(lvl: SierraWeatherLevel, mx: i32, my: i32) -> SierraWeatherTexel {
+    let max_m = (SIERRA_CLOUD_WM - 1).to_i32()
+    let cx = clamp_i32_to_u64(mx, max_m)
+    let cy = clamp_i32_to_u64(my, max_m)
+    lvl.macro_grid[cy * SIERRA_CLOUD_WM + cx]
+}
+
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct SierraCloudVolume {
+    pub rgb: core.Vec3f
+    pub nir: f32
+    pub tr_rgb: core.Vec3f
+    pub tr_nir: f32
+}
+
+/// Exact 1:1 port of `CloudState` (`plugins/science/science_plugin.cpp`).
+pub struct SierraClouds {
+    pub spec: SierraAtmoSpec
+    pub sun: core.Vec3f
+    pub sun_rgb: core.Vec3f
+    pub sky_rgb: core.Vec3f
+    pub sun_nir: f32
+    pub sky_nir: f32
+    pub ground_rgb: core.Vec3f
+    pub ground_nir: f32
+
+    pub earth_r: f64
+    pub inv_2r: f64
+
+    pub offset: core.Vec2f
+    pub wind_axis: core.Vec2f
+    pub wind_perp: core.Vec2f
+    pub cirrus_axis: core.Vec2f
+    pub cirrus_perp: core.Vec2f
+
+    pub has_cumulus: bool
+    pub has_cirrus: bool
+    pub base_z: f32
+    pub top_z: f32
+    pub thick: f32
+    pub inv_thick: f32
+    pub scale: f32
+    pub max_sigma: f32
+    pub inv_shape_period: f32
+    pub inv_detail_period: f32
+    pub inv_fine_period: f32
+    pub inv_curl_period: f32
+    pub detail_period: f32
+    pub shear_strength: f32
+
+    pub weather_th: f32
+    pub weather_span: f32
+    pub overcast_floor: f32
+    pub seed_syn: u64
+    pub seed_w0: u64
+    pub seed_w1: u64
+    pub seed_w2: u64
+    pub seed_warp: u64
+    pub seed_tower: u64
+
+    pub cirrus_z: f32
+    pub cirrus_thick: f32
+    pub cirrus_scale: f32
+    pub cirrus_th: f32
+    pub seed_c0: u64
+    pub seed_c1: u64
+    pub seed_c2: u64
+
+    pub inner_w: SierraWeatherLevel
+    pub outer_w: SierraWeatherLevel
+    pub shape_lut: Vec<f32>
+    pub detail_lut: Vec<f32>
+    pub curl_lut: Vec<core.Vec3f>
+}
+
+// ============================================================================
+// Weather Evaluation & LUT Baking (Parallel via `par_for_chunks_mut` + Serial)
+// ============================================================================
+
+@derive(Copy)
+priv struct WeatherParams {
+    pub offset: core.Vec2f
+    pub wind_axis: core.Vec2f
+    pub wind_perp: core.Vec2f
+    pub scale: f32
+    pub seed_syn: u64
+    pub seed_w0: u64
+    pub seed_w1: u64
+    pub seed_w2: u64
+    pub seed_warp: u64
+    pub seed_tower: u64
+    pub weather_th: f32
+    pub weather_span: f32
+    pub overcast_floor: f32
+}
+
+@overflow(wrap)
+priv fn eval_raw_weather_params(wp: WeatherParams, wx: f32, wy: f32) -> (f32, f32) {
+    let px = wx + wp.offset.x
+    let py = wy + wp.offset.y
+    let u = px * wp.wind_axis.x + py * wp.wind_axis.y
+    let v = px * wp.wind_perp.x + py * wp.wind_perp.y
+
+    let inv_warp = 1.0f32 / (20.0f32 * wp.scale)
+    let dw_u = cloud_fbm2(u * inv_warp, v * inv_warp, 2i32, wp.seed_warp)
+    let dw_v = cloud_fbm2(u * inv_warp + 13.7f32, v * inv_warp - 8.3f32, 2i32, wp.seed_warp + 97u64)
+    let wu = u + dw_u * (7.5f32 * wp.scale)
+    let wv = v + dw_v * (7.5f32 * wp.scale)
+
+    let inv_syn = 1.0f32 / (44.0f32 * wp.scale)
+    let synoptic = 0.5f32 + 0.5f32 * cloud_fbm2(wu * inv_syn * 0.75f32, wv * inv_syn, 2i32, wp.seed_syn)
+
+    let inv_bank = 1.0f32 / (12.5f32 * wp.scale)
+    let bank = 0.5f32 + 0.5f32 * cloud_fbm2(wu * inv_bank * 0.68f32, wv * inv_bank * 1.10f32, 3i32, wp.seed_w0)
+
+    let inv_body = 1.0f32 / (4.4f32 * wp.scale)
+    let body = 0.5f32 + 0.5f32 * cloud_fbm2(wu * inv_body, wv * inv_body, 3i32, wp.seed_w1)
+
+    let inv_edge = 1.0f32 / (1.8f32 * wp.scale)
+    let edge = 0.5f32 + 0.5f32 * cloud_fbm2(wu * inv_edge + 5.1f32, wv * inv_edge - 3.9f32, 2i32, wp.seed_w2)
+
+    let raw = 0.22f32 * synoptic + 0.42f32 * bank + 0.26f32 * body + 0.10f32 * edge
+
+    let inv_tw = 1.0f32 / (5.8f32 * wp.scale)
+    let tw_local = 0.5f32 + 0.55f32 * cloud_fbm2(wu * inv_tw - 4.2f32, wv * inv_tw + 9.4f32, 2i32, wp.seed_tower)
+    let tower = core.clamp_f32(0.70f32 * tw_local + 0.30f32 * synoptic, 0.0f32, 1.0f32)
+    (raw, tower)
+}
+
+@inline
+priv fn raw_to_weather_params(wp: WeatherParams, raw: f32, tower: f32) -> SierraWeatherTexel {
+    let w = core.clamp_f32((raw - wp.weather_th) / wp.weather_span, 0.0f32, 1.0f32)
+    if w > 0.0f32 {
+        w = std.f32.pow(w, 0.72f32)
+    }
+    if wp.overcast_floor > 0.0f32 {
+        w = std.f32.max(w, core.clamp_f32(wp.overcast_floor + 0.38f32 * raw, 0.0f32, 1.0f32))
+    }
+    if w <= 1e-4f32 {
+        return SierraWeatherTexel { w: 0.0f32, h: 0.0f32 }
+    }
+    let h = core.clamp_f32(core.lerp_f32(0.28f32, 0.94f32, w) * core.lerp_f32(0.70f32, 1.18f32, tower), 0.24f32, 1.0f32)
+    SierraWeatherTexel { w: w, h: h }
+}
+
+priv fn build_macro_bounds(tex: [SierraWeatherTexel]) -> Vec<SierraWeatherTexel> {
+    let macro_grid: Vec<SierraWeatherTexel> = Vec.with_capacity(SIERRA_CLOUD_WM * SIERRA_CLOUD_WM)
+    let my: u64 = 0
+    while my < SIERRA_CLOUD_WM {
+        let y0 = if my * SIERRA_CLOUD_WB > 0 { my * SIERRA_CLOUD_WB - 1 } else { 0u64 }
+        let y1 = std.num.min(SIERRA_CLOUD_WN - 1, (my + 1) * SIERRA_CLOUD_WB)
+        let mx: u64 = 0
+        while mx < SIERRA_CLOUD_WM {
+            let x0 = if mx * SIERRA_CLOUD_WB > 0 { mx * SIERRA_CLOUD_WB - 1 } else { 0u64 }
+            let x1 = std.num.min(SIERRA_CLOUD_WN - 1, (mx + 1) * SIERRA_CLOUD_WB)
+            let mw: f32 = 0.0
+            let mh: f32 = 0.0
+            let y = y0
+            while y <= y1 {
+                let row = y * SIERRA_CLOUD_WN
+                let x = x0
+                while x <= x1 {
+                    let t = tex[row + x]
+                    if t.w > mw {
+                        mw = t.w
+                    }
+                    if t.h > mh {
+                        mh = t.h
+                    }
+                    x += 1
+                }
+                y += 1
+            }
+            macro_grid.push(SierraWeatherTexel { w: mw, h: mh })
+            mx += 1
+        }
+        my += 1
+    }
+    macro_grid
+}
+
+priv fn finalize_curl_from_pot(pot: [core.Vec3f]) -> Vec<core.Vec3f> {
+    let n = SIERRA_CLOUD_CN
+    let ni = n.to_i32()
+    let total = n * n * n
+    let curl_lut: Vec<core.Vec3f> = Vec.with_capacity(total)
+    let rms: f64 = 0.0
+    let z: i32 = 0
+    while z < ni {
+        let zp = cloud_wrap_mod(z + 1i32, ni).to_u64()
+        let zm = cloud_wrap_mod(z - 1i32, ni).to_u64()
+        let zu = z.to_u64()
+        let y: i32 = 0
+        while y < ni {
+            let yp = cloud_wrap_mod(y + 1i32, ni).to_u64()
+            let ym = cloud_wrap_mod(y - 1i32, ni).to_u64()
+            let yu = y.to_u64()
+            let x: i32 = 0
+            while x < ni {
+                let xp = cloud_wrap_mod(x + 1i32, ni).to_u64()
+                let xm = cloud_wrap_mod(x - 1i32, ni).to_u64()
+                let xu = x.to_u64()
+                let dpdx = core.v3f_sub(pot[(zu * n + yu) * n + xp], pot[(zu * n + yu) * n + xm])
+                let dpdy = core.v3f_sub(pot[(zu * n + yp) * n + xu], pot[(zu * n + ym) * n + xu])
+                let dpdz = core.v3f_sub(pot[(zp * n + yu) * n + xu], pot[(zm * n + yu) * n + xu])
+                let c = core.vec3f(dpdy.z - dpdz.y, dpdz.x - dpdx.z, dpdx.y - dpdy.x)
+                curl_lut.push(c)
+                rms += core.v3f_dot(c, c).to_f64()
+                x += 1i32
+            }
+            y += 1i32
+        }
+        z += 1i32
+    }
+    let inv_rms = (1.0 / std.f64.max(1e-5, std.f64.sqrt(rms / total.to_f64()))).to_f32()
+    let i: u64 = 0
+    while i < total {
+        curl_lut[i] = core.v3f_scale(curl_lut[i], inv_rms)
+        i += 1
+    }
+    curl_lut
+}
+
+priv fn normalize_lut_f32(mut lut: Vec<f32>) {
+    if lut.is_empty() {
+        return
+    }
+    let smin = lut[0]
+    let smax = lut[0]
+    let i: u64 = 1
+    while i < lut.len() {
+        if lut[i] < smin {
+            smin = lut[i]
+        }
+        if lut[i] > smax {
+            smax = lut[i]
+        }
+        i += 1
+    }
+    let denom = std.f32.max(1e-4f32, smax - smin)
+    let inv = 1.0f32 / denom
+    i = 0
+    while i < lut.len() {
+        lut[i] = core.clamp_f32((lut[i] - smin) * inv, 0.0f32, 1.0f32)
+        i += 1
+    }
+}
+
+priv fn build_luts_par(cloud_seed: u64) -> (Vec<f32>, Vec<f32>, Vec<core.Vec3f>) needs { std.tasks.Tasks } {
+    let s_p0 = core.splitmix64(cloud_seed ^ 0x1111222233334444u64)
+    let s_w0 = core.splitmix64(cloud_seed ^ 0x2222333344445555u64)
+    let s_w1 = core.splitmix64(cloud_seed ^ 0x3333444455556666u64)
+    let s_w2 = core.splitmix64(cloud_seed ^ 0x4444555566667777u64)
+    let s_d0 = core.splitmix64(cloud_seed ^ 0x5555666677778888u64)
+    let s_d1 = core.splitmix64(cloud_seed ^ 0x6666777788889999u64)
+    let s_d2 = core.splitmix64(cloud_seed ^ 0x777788889999aaaau64)
+    let s_c0 = core.splitmix64(cloud_seed ^ 0x88889999aaaabbbbu64)
+    let s_c1 = core.splitmix64(cloud_seed ^ 0x9999aaaabbbbccccu64)
+    let s_c2 = core.splitmix64(cloud_seed ^ 0xaaaabbbbccccddddu64)
+
+    // 1. 64^3 Perlin-Worley cauliflower domes
+    let s_slice = SIERRA_CLOUD_SN * SIERRA_CLOUD_SN
+    let s_total = SIERRA_CLOUD_SN * s_slice
+    let shape_lut: Vec<f32> = Vec.with_capacity(s_total)
+    let k: u64 = 0
+    while k < s_total {
+        shape_lut.push(0.0f32)
+        k += 1
+    }
+    std.tasks.par_for_chunks_mut(mut shape_lut, s_slice, { z, mut slice =>
+        let snf = SIERRA_CLOUD_SN.to_f32()
+        let w = (z.to_f32() + 0.5f32) / snf
+        let y: u64 = 0
+        while y < SIERRA_CLOUD_SN {
+            let v = (y.to_f32() + 0.5f32) / snf
+            let y_off = y * SIERRA_CLOUD_SN
+            let x: u64 = 0
+            while x < SIERRA_CLOUD_SN {
+                let u = (x.to_f32() + 0.5f32) / snf
+                let w0 = tileable_worley_dome(u, v, w, 4i32, s_w0)
+                let w1 = tileable_worley_dome(u, v, w, 8i32, s_w1)
+                let w2 = tileable_worley_dome(u, v, w, 16i32, s_w2)
+                let worley = 0.625f32 * w0 + 0.25f32 * w1 + 0.125f32 * w2
+                let perlin = 0.5f32 + 0.5f32 * tileable_perlin3_fbm(u, v, w, 4i32, 4i32, s_p0)
+                slice[y_off + x] = 0.72f32 * worley + 0.28f32 * perlin
+                x += 1
+            }
+            y += 1
+        }
+    })
+    normalize_lut_f32(mut shape_lut)
+
+    // 2. 48^3 inverted-Worley cauliflower floret detail
+    let d_slice = SIERRA_CLOUD_DN * SIERRA_CLOUD_DN
+    let d_total = SIERRA_CLOUD_DN * d_slice
+    let detail_lut: Vec<f32> = Vec.with_capacity(d_total)
+    k = 0
+    while k < d_total {
+        detail_lut.push(0.0f32)
+        k += 1
+    }
+    std.tasks.par_for_chunks_mut(mut detail_lut, d_slice, { z, mut slice =>
+        let dnf = SIERRA_CLOUD_DN.to_f32()
+        let w = (z.to_f32() + 0.5f32) / dnf
+        let y: u64 = 0
+        while y < SIERRA_CLOUD_DN {
+            let v = (y.to_f32() + 0.5f32) / dnf
+            let y_off = y * SIERRA_CLOUD_DN
+            let x: u64 = 0
+            while x < SIERRA_CLOUD_DN {
+                let u = (x.to_f32() + 0.5f32) / dnf
+                let d0 = tileable_worley_dome(u, v, w, 4i32, s_d0)
+                let d1 = tileable_worley_dome(u, v, w, 8i32, s_d1)
+                let d2 = tileable_worley_dome(u, v, w, 12i32, s_d2)
+                slice[y_off + x] = 0.65f32 * d0 + 0.25f32 * d1 + 0.10f32 * d2
+                x += 1
+            }
+            y += 1
+        }
+    })
+    normalize_lut_f32(mut detail_lut)
+
+    // 3. 32^3 divergence-free curl turbulence
+    let c_slice = SIERRA_CLOUD_CN * SIERRA_CLOUD_CN
+    let c_total = SIERRA_CLOUD_CN * c_slice
+    let pot: Vec<core.Vec3f> = Vec.with_capacity(c_total)
+    k = 0
+    while k < c_total {
+        pot.push(core.vec3f_zero())
+        k += 1
+    }
+    std.tasks.par_for_chunks_mut(mut pot, c_slice, { z, mut slice =>
+        let cnf = SIERRA_CLOUD_CN.to_f32()
+        let w = (z.to_f32() + 0.5f32) / cnf
+        let y: u64 = 0
+        while y < SIERRA_CLOUD_CN {
+            let v = (y.to_f32() + 0.5f32) / cnf
+            let y_off = y * SIERRA_CLOUD_CN
+            let x: u64 = 0
+            while x < SIERRA_CLOUD_CN {
+                let u = (x.to_f32() + 0.5f32) / cnf
+                slice[y_off + x] = core.vec3f(
+                    tileable_perlin3_fbm(u, v, w, 4i32, 2i32, s_c0),
+                    tileable_perlin3_fbm(u, v, w, 4i32, 2i32, s_c1),
+                    tileable_perlin3_fbm(u, v, w, 4i32, 2i32, s_c2),
+                )
+                x += 1
+            }
+            y += 1
+        }
+    })
+    let curl_lut = finalize_curl_from_pot(pot)
+    (move shape_lut, move detail_lut, move curl_lut)
+}
+
+priv fn build_luts_serial(cloud_seed: u64) -> (Vec<f32>, Vec<f32>, Vec<core.Vec3f>) {
+    let s_p0 = core.splitmix64(cloud_seed ^ 0x1111222233334444u64)
+    let s_w0 = core.splitmix64(cloud_seed ^ 0x2222333344445555u64)
+    let s_w1 = core.splitmix64(cloud_seed ^ 0x3333444455556666u64)
+    let s_w2 = core.splitmix64(cloud_seed ^ 0x4444555566667777u64)
+    let s_d0 = core.splitmix64(cloud_seed ^ 0x5555666677778888u64)
+    let s_d1 = core.splitmix64(cloud_seed ^ 0x6666777788889999u64)
+    let s_d2 = core.splitmix64(cloud_seed ^ 0x777788889999aaaau64)
+    let s_c0 = core.splitmix64(cloud_seed ^ 0x88889999aaaabbbbu64)
+    let s_c1 = core.splitmix64(cloud_seed ^ 0x9999aaaabbbbccccu64)
+    let s_c2 = core.splitmix64(cloud_seed ^ 0xaaaabbbbccccddddu64)
+
+    let snf = SIERRA_CLOUD_SN.to_f32()
+    let shape_lut: Vec<f32> = Vec.with_capacity(SIERRA_CLOUD_SN * SIERRA_CLOUD_SN * SIERRA_CLOUD_SN)
+    let z: u64 = 0
+    while z < SIERRA_CLOUD_SN {
+        let w = (z.to_f32() + 0.5f32) / snf
+        let y: u64 = 0
+        while y < SIERRA_CLOUD_SN {
+            let v = (y.to_f32() + 0.5f32) / snf
+            let x: u64 = 0
+            while x < SIERRA_CLOUD_SN {
+                let u = (x.to_f32() + 0.5f32) / snf
+                let w0 = tileable_worley_dome(u, v, w, 4i32, s_w0)
+                let w1 = tileable_worley_dome(u, v, w, 8i32, s_w1)
+                let w2 = tileable_worley_dome(u, v, w, 16i32, s_w2)
+                let worley = 0.625f32 * w0 + 0.25f32 * w1 + 0.125f32 * w2
+                let perlin = 0.5f32 + 0.5f32 * tileable_perlin3_fbm(u, v, w, 4i32, 4i32, s_p0)
+                shape_lut.push(0.72f32 * worley + 0.28f32 * perlin)
+                x += 1
+            }
+            y += 1
+        }
+        z += 1
+    }
+    normalize_lut_f32(mut shape_lut)
+
+    let dnf = SIERRA_CLOUD_DN.to_f32()
+    let detail_lut: Vec<f32> = Vec.with_capacity(SIERRA_CLOUD_DN * SIERRA_CLOUD_DN * SIERRA_CLOUD_DN)
+    z = 0
+    while z < SIERRA_CLOUD_DN {
+        let w = (z.to_f32() + 0.5f32) / dnf
+        let y: u64 = 0
+        while y < SIERRA_CLOUD_DN {
+            let v = (y.to_f32() + 0.5f32) / dnf
+            let x: u64 = 0
+            while x < SIERRA_CLOUD_DN {
+                let u = (x.to_f32() + 0.5f32) / dnf
+                let d0 = tileable_worley_dome(u, v, w, 4i32, s_d0)
+                let d1 = tileable_worley_dome(u, v, w, 8i32, s_d1)
+                let d2 = tileable_worley_dome(u, v, w, 12i32, s_d2)
+                detail_lut.push(0.65f32 * d0 + 0.25f32 * d1 + 0.10f32 * d2)
+                x += 1
+            }
+            y += 1
+        }
+        z += 1
+    }
+    normalize_lut_f32(mut detail_lut)
+
+    let cnf = SIERRA_CLOUD_CN.to_f32()
+    let pot: Vec<core.Vec3f> = Vec.with_capacity(SIERRA_CLOUD_CN * SIERRA_CLOUD_CN * SIERRA_CLOUD_CN)
+    z = 0
+    while z < SIERRA_CLOUD_CN {
+        let w = (z.to_f32() + 0.5f32) / cnf
+        let y: u64 = 0
+        while y < SIERRA_CLOUD_CN {
+            let v = (y.to_f32() + 0.5f32) / cnf
+            let x: u64 = 0
+            while x < SIERRA_CLOUD_CN {
+                let u = (x.to_f32() + 0.5f32) / cnf
+                pot.push(core.vec3f(
+                    tileable_perlin3_fbm(u, v, w, 4i32, 2i32, s_c0),
+                    tileable_perlin3_fbm(u, v, w, 4i32, 2i32, s_c1),
+                    tileable_perlin3_fbm(u, v, w, 4i32, 2i32, s_c2),
+                ))
+                x += 1
+            }
+            y += 1
+        }
+        z += 1
+    }
+    let curl_lut = finalize_curl_from_pot(pot)
+    (move shape_lut, move detail_lut, move curl_lut)
+}
+
+priv fn calibrate_weather_quantiles(
+    raw_inner: [SierraWeatherTexel],
+    wp: WeatherParams,
+    outer_ext: f32,
+    cumulus_coverage: f32,
+) -> (f32, f32, f32) {
+    let stats: Vec<f32> = Vec.with_capacity(65536 + 4096)
+    let i: u64 = 0
+    while i < raw_inner.len() {
+        stats.push(raw_inner[i].w)
+        i += 4
+    }
+    let step = 2.0f32 * outer_ext / 64.0f32
+    let j: u64 = 0
+    while j < 64 {
+        let wy = -outer_ext + (j.to_f32() + 0.5f32) * step
+        let ii: u64 = 0
+        while ii < 64 {
+            let wx = -outer_ext + (ii.to_f32() + 0.5f32) * step
+            let (r, _tw) = eval_raw_weather_params(wp, wx, wy)
+            stats.push(r)
+            ii += 1
+        }
+        j += 1
+    }
+    let cov = core.clamp_f32(cumulus_coverage, 0.0f32, 0.99f32)
+    let n_stats = stats.len()
+    let q_th_raw = std.f32.floor((1.0f32 - cov) * n_stats.to_f32()).to_u64()
+    let q_th = std.num.min(n_stats - 1, q_th_raw)
+    let weather_th = nth_element_f32(mut stats, q_th)
+    let q_hi_raw = std.f32.floor(0.96f32 * n_stats.to_f32()).to_u64()
+    let q_hi = std.num.min(n_stats - 1, q_hi_raw)
+    let th_hi = nth_element_f32(mut stats, q_hi)
+    let weather_span = std.f32.max(0.08f32, (th_hi - weather_th) * 0.72f32)
+    let overcast_floor = core.smoothstep_f32(0.84f32, 0.96f32, cov) * 0.48f32
+    (weather_th, weather_span, overcast_floor)
+}
+
+priv fn build_weather_par(
+    wp_in: WeatherParams,
+    cumulus_coverage: f32,
+) -> (f32, f32, f32, SierraWeatherLevel, SierraWeatherLevel) needs { std.tasks.Tasks } {
+    let inner_ext = std.f32.max(14000.0f32, 45.0f32 * wp_in.scale)
+    let outer_ext = std.f32.max(112000.0f32, inner_ext * 6.0f32)
+    let inner_cs = (2.0f32 * inner_ext) / SIERRA_CLOUD_WN.to_f32()
+    let outer_cs = (2.0f32 * outer_ext) / SIERRA_CLOUD_WN.to_f32()
+    let total = SIERRA_CLOUD_WN * SIERRA_CLOUD_WN
+    let chunk_rows: u64 = 4
+    let chunk_len = SIERRA_CLOUD_WN * chunk_rows
+
+    // Pass 1: inner raw + tower field in parallel
+    let raw_inner: Vec<SierraWeatherTexel> = Vec.with_capacity(total)
+    let zt = SierraWeatherTexel.default()
+    let k: u64 = 0
+    while k < total {
+        raw_inner.push(zt)
+        k += 1
+    }
+    std.tasks.par_for_chunks_mut(mut raw_inner, chunk_len, { chunk_idx, mut chunk =>
+        let y0 = chunk_idx * chunk_rows
+        let dy: u64 = 0
+        while dy < chunk_rows {
+            let y = y0 + dy
+            let wy = -inner_ext + (y.to_f32() + 0.5f32) * inner_cs
+            let row_off = dy * SIERRA_CLOUD_WN
+            let x: u64 = 0
+            while x < SIERRA_CLOUD_WN {
+                let wx = -inner_ext + (x.to_f32() + 0.5f32) * inner_cs
+                let (r, tw) = eval_raw_weather_params(wp_in, wx, wy)
+                chunk[row_off + x] = SierraWeatherTexel { w: r, h: tw }
+                x += 1
+            }
+            dy += 1
+        }
+    })
+
+    let (w_th, w_span, ov_floor) = calibrate_weather_quantiles(raw_inner, wp_in, outer_ext, cumulus_coverage)
+    let wp = WeatherParams {
+        weather_th: w_th,
+        weather_span: w_span,
+        overcast_floor: ov_floor,
+        ..wp_in
+    }
+
+    // Inner weather clipmap from precomputed raw_inner
+    let inner_tex: Vec<SierraWeatherTexel> = Vec.with_capacity(total)
+    k = 0
+    while k < total {
+        inner_tex.push(zt)
+        k += 1
+    }
+    std.tasks.par_for_chunks_mut(mut inner_tex, chunk_len, { chunk_idx, mut chunk =>
+        let base = chunk_idx * chunk_len
+        let i: u64 = 0
+        while i < chunk.len() {
+            let rt = raw_inner[base + i]
+            chunk[i] = raw_to_weather_params(wp, rt.w, rt.h)
+            i += 1
+        }
+    })
+    let inner_macro = build_macro_bounds(inner_tex)
+    let inner_lvl = SierraWeatherLevel {
+        half_extent: inner_ext,
+        cell_size: inner_cs,
+        macro_size: (2.0f32 * inner_ext) / SIERRA_CLOUD_WM.to_f32(),
+        tex: move inner_tex,
+        macro_grid: move inner_macro,
+    }
+
+    // Outer weather clipmap in parallel
+    let outer_tex: Vec<SierraWeatherTexel> = Vec.with_capacity(total)
+    k = 0
+    while k < total {
+        outer_tex.push(zt)
+        k += 1
+    }
+    std.tasks.par_for_chunks_mut(mut outer_tex, chunk_len, { chunk_idx, mut chunk =>
+        let y0 = chunk_idx * chunk_rows
+        let dy: u64 = 0
+        while dy < chunk_rows {
+            let y = y0 + dy
+            let wy = -outer_ext + (y.to_f32() + 0.5f32) * outer_cs
+            let row_off = dy * SIERRA_CLOUD_WN
+            let x: u64 = 0
+            while x < SIERRA_CLOUD_WN {
+                let wx = -outer_ext + (x.to_f32() + 0.5f32) * outer_cs
+                let (r, tw) = eval_raw_weather_params(wp, wx, wy)
+                chunk[row_off + x] = raw_to_weather_params(wp, r, tw)
+                x += 1
+            }
+            dy += 1
+        }
+    })
+    let outer_macro = build_macro_bounds(outer_tex)
+    let outer_lvl = SierraWeatherLevel {
+        half_extent: outer_ext,
+        cell_size: outer_cs,
+        macro_size: (2.0f32 * outer_ext) / SIERRA_CLOUD_WM.to_f32(),
+        tex: move outer_tex,
+        macro_grid: move outer_macro,
+    }
+    (w_th, w_span, ov_floor, move inner_lvl, move outer_lvl)
+}
+
+priv fn build_weather_serial(
+    wp_in: WeatherParams,
+    cumulus_coverage: f32,
+) -> (f32, f32, f32, SierraWeatherLevel, SierraWeatherLevel) {
+    let inner_ext = std.f32.max(14000.0f32, 45.0f32 * wp_in.scale)
+    let outer_ext = std.f32.max(112000.0f32, inner_ext * 6.0f32)
+    let inner_cs = (2.0f32 * inner_ext) / SIERRA_CLOUD_WN.to_f32()
+    let outer_cs = (2.0f32 * outer_ext) / SIERRA_CLOUD_WN.to_f32()
+    let total = SIERRA_CLOUD_WN * SIERRA_CLOUD_WN
+
+    let raw_inner: Vec<SierraWeatherTexel> = Vec.with_capacity(total)
+    let y: u64 = 0
+    while y < SIERRA_CLOUD_WN {
+        let wy = -inner_ext + (y.to_f32() + 0.5f32) * inner_cs
+        let x: u64 = 0
+        while x < SIERRA_CLOUD_WN {
+            let wx = -inner_ext + (x.to_f32() + 0.5f32) * inner_cs
+            let (r, tw) = eval_raw_weather_params(wp_in, wx, wy)
+            raw_inner.push(SierraWeatherTexel { w: r, h: tw })
+            x += 1
+        }
+        y += 1
+    }
+
+    let (w_th, w_span, ov_floor) = calibrate_weather_quantiles(raw_inner, wp_in, outer_ext, cumulus_coverage)
+    let wp = WeatherParams {
+        weather_th: w_th,
+        weather_span: w_span,
+        overcast_floor: ov_floor,
+        ..wp_in
+    }
+
+    let inner_tex: Vec<SierraWeatherTexel> = Vec.with_capacity(total)
+    let i: u64 = 0
+    while i < total {
+        let rt = raw_inner[i]
+        inner_tex.push(raw_to_weather_params(wp, rt.w, rt.h))
+        i += 1
+    }
+    let inner_macro = build_macro_bounds(inner_tex)
+    let inner_lvl = SierraWeatherLevel {
+        half_extent: inner_ext,
+        cell_size: inner_cs,
+        macro_size: (2.0f32 * inner_ext) / SIERRA_CLOUD_WM.to_f32(),
+        tex: move inner_tex,
+        macro_grid: move inner_macro,
+    }
+
+    let outer_tex: Vec<SierraWeatherTexel> = Vec.with_capacity(total)
+    y = 0
+    while y < SIERRA_CLOUD_WN {
+        let wy = -outer_ext + (y.to_f32() + 0.5f32) * outer_cs
+        let x: u64 = 0
+        while x < SIERRA_CLOUD_WN {
+            let wx = -outer_ext + (x.to_f32() + 0.5f32) * outer_cs
+            let (r, tw) = eval_raw_weather_params(wp, wx, wy)
+            outer_tex.push(raw_to_weather_params(wp, r, tw))
+            x += 1
+        }
+        y += 1
+    }
+    let outer_macro = build_macro_bounds(outer_tex)
+    let outer_lvl = SierraWeatherLevel {
+        half_extent: outer_ext,
+        cell_size: outer_cs,
+        macro_size: (2.0f32 * outer_ext) / SIERRA_CLOUD_WM.to_f32(),
+        tex: move outer_tex,
+        macro_grid: move outer_macro,
+    }
+    (w_th, w_span, ov_floor, move inner_lvl, move outer_lvl)
+}
+
+priv fn init_clouds_header(
+    p: SierraAtmoSpec,
+    anchor: core.Vec3d,
+    sun_dir: core.Vec3f,
+    s_rgb: core.Vec3f,
+    s_nir: f32,
+    a_rgb: core.Vec3f,
+    a_nir: f32,
+) -> (SierraClouds, WeatherParams) {
+    let sun = core.v3f_norm(sun_dir)
+    let earth_r = 6371000.0 + p.site_elevation_m.to_f64()
+    let inv_2r = 1.0 / (2.0 * earth_r)
+
+    let rng = sierra_rng_from_seed(sierra_seed_child_tag(sierra_seed_from_u64(p.cloud_seed), "clouds_v2", 0u64))
+    let ox = sierra_rng_range(mut rng, -1800.0f32, 1800.0f32)
+    let oy = sierra_rng_range(mut rng, -1800.0f32, 1800.0f32)
+    let wind_angle = sierra_rng_range(mut rng, 0.0f32, core.TAU_F32)
+    let cirrus_veer = sierra_rng_range(mut rng, 0.45f32, 1.15f32)
+    if std.f32.hypot(p.cloud_wind_x_m, p.cloud_wind_y_m) > 1e-2f32 {
+        wind_angle = std.f32.atan2(p.cloud_wind_y_m, p.cloud_wind_x_m)
+    }
+    let wind_axis = core.vec2f(std.f32.cos(wind_angle), std.f32.sin(wind_angle))
+    let wind_perp = core.vec2f(-wind_axis.y, wind_axis.x)
+    let cirrus_axis = core.vec2f(std.f32.cos(wind_angle + cirrus_veer), std.f32.sin(wind_angle + cirrus_veer))
+    let cirrus_perp = core.vec2f(-cirrus_axis.y, cirrus_axis.x)
+    let offset = core.vec2f(p.cloud_wind_x_m + anchor.x.to_f32() + ox, p.cloud_wind_y_m + anchor.y.to_f32() + oy)
+
+    let base_z = if p.cumulus_altitude_m > 0.0f32 { p.cumulus_altitude_m } else { 1600.0f32 }
+    let thick = if p.cumulus_thickness_m > 0.0f32 {
+        p.cumulus_thickness_m
+    } else {
+        std.f32.max(450.0f32, 3.2f32 * p.cumulus_scale_m)
+    }
+    let top_z = base_z + thick
+    let inv_thick = 1.0f32 / std.f32.max(100.0f32, thick)
+    let scale = std.f32.max(100.0f32, p.cumulus_scale_m)
+
+    let shape_period = scale * 2.9f32
+    let detail_period = scale * 0.68f32
+    let fine_period = scale * 0.28f32
+    let curl_period = scale * 1.25f32
+
+    let has_cumulus = p.cumulus_coverage > 0.0f32 && p.cumulus_od > 0.0f32
+    let max_sigma = if has_cumulus { (p.cumulus_od / std.f32.max(100.0f32, thick)) * 2.5f32 } else { 0.0f32 }
+
+    let has_cirrus = p.cirrus_coverage > 0.0f32 && p.cirrus_od > 0.0f32
+    let cirrus_z = p.cirrus_altitude_m
+    let cirrus_scale = std.f32.max(900.0f32, p.cirrus_scale_m * 1.7f32)
+    let cirrus_th = 1.0f32 - core.clamp_f32(p.cirrus_coverage, 0.0f32, 0.98f32)
+
+    let seed_syn = core.splitmix64(p.cloud_seed ^ 0x41c64e6d27d4eb2fu64)
+    let seed_w0 = core.splitmix64(p.cloud_seed ^ 0x9e3779b97f4a7c15u64)
+    let seed_w1 = core.splitmix64(p.cloud_seed ^ 0xbf58476d1ce4e5b9u64)
+    let seed_w2 = core.splitmix64(p.cloud_seed ^ 0x94d049bb133111ebu64)
+    let seed_warp = core.splitmix64(p.cloud_seed ^ 0x2545f4914f6cdd1du64)
+    let seed_tower = core.splitmix64(p.cloud_seed ^ 0xd6e8feb86659fd93u64)
+    let seed_c0 = core.splitmix64(p.cloud_seed ^ 0x51a7c391a3b4c5d7u64)
+    let seed_c1 = core.splitmix64(p.cloud_seed ^ 0x369dea0f31a53f85u64)
+    let seed_c2 = core.splitmix64(p.cloud_seed ^ 0x6c8e9cf570932bd5u64)
+
+    let wp = WeatherParams {
+        offset: offset,
+        wind_axis: wind_axis,
+        wind_perp: wind_perp,
+        scale: scale,
+        seed_syn: seed_syn,
+        seed_w0: seed_w0,
+        seed_w1: seed_w1,
+        seed_w2: seed_w2,
+        seed_warp: seed_warp,
+        seed_tower: seed_tower,
+        weather_th: 0.5f32,
+        weather_span: 0.25f32,
+        overcast_floor: 0.0f32,
+    }
+
+    let c = SierraClouds {
+        spec: p,
+        sun: sun,
+        sun_rgb: s_rgb,
+        sky_rgb: a_rgb,
+        sun_nir: s_nir,
+        sky_nir: a_nir,
+        ground_rgb: core.vec3f_zero(),
+        ground_nir: 0.0f32,
+        earth_r: earth_r,
+        inv_2r: inv_2r,
+        offset: offset,
+        wind_axis: wind_axis,
+        wind_perp: wind_perp,
+        cirrus_axis: cirrus_axis,
+        cirrus_perp: cirrus_perp,
+        has_cumulus: has_cumulus,
+        has_cirrus: has_cirrus,
+        base_z: base_z,
+        top_z: top_z,
+        thick: thick,
+        inv_thick: inv_thick,
+        scale: scale,
+        max_sigma: max_sigma,
+        inv_shape_period: 1.0f32 / shape_period,
+        inv_detail_period: 1.0f32 / detail_period,
+        inv_fine_period: 1.0f32 / fine_period,
+        inv_curl_period: 1.0f32 / curl_period,
+        detail_period: detail_period,
+        shear_strength: 0.11f32,
+        weather_th: 0.5f32,
+        weather_span: 0.25f32,
+        overcast_floor: 0.0f32,
+        seed_syn: seed_syn,
+        seed_w0: seed_w0,
+        seed_w1: seed_w1,
+        seed_w2: seed_w2,
+        seed_warp: seed_warp,
+        seed_tower: seed_tower,
+        cirrus_z: cirrus_z,
+        cirrus_thick: 550.0f32,
+        cirrus_scale: cirrus_scale,
+        cirrus_th: cirrus_th,
+        seed_c0: seed_c0,
+        seed_c1: seed_c1,
+        seed_c2: seed_c2,
+        inner_w: weather_level_empty(),
+        outer_w: weather_level_empty(),
+        shape_lut: [],
+        detail_lut: [],
+        curl_lut: [],
+    }
+    (move c, wp)
+}
+
+priv fn finalize_ground_bounce(mut c: SierraClouds) {
+    let mean_sun: f32 = 1.0
+    let mean_tau: f32 = 0.0
+    if c.has_cumulus {
+        let s_sum: f64 = 0.0
+        let t_sum: f64 = 0.0
+        let k_samples: u64 = 36
+        let i: u64 = 0
+        while i < k_samples {
+            let u = ((i % 6).to_f32() - 2.5f32) * 1800.0f32
+            let v = ((i / 6).to_f32() - 2.5f32) * 1800.0f32
+            let col_tau: f32 = 0.0
+            let dz = c.thick / 12.0f32
+            let k: u64 = 0
+            while k < 12 {
+                let z = c.base_z + (k.to_f32() + 0.5f32) * dz
+                col_tau += c.sample_cumulus(core.vec3f(u, v, z)) * dz
+                k += 1
+            }
+            t_sum += col_tau.to_f64()
+            if c.sun.z > 0.01f32 {
+                s_sum += c.cumulus_tr_det(core.vec3f(u, v, 0.0f32), c.sun, 35000.0f32).to_f64()
+            }
+            i += 1
+        }
+        mean_sun = (s_sum / k_samples.to_f64()).to_f32()
+        mean_tau = (t_sum / k_samples.to_f64()).to_f32()
+    }
+    let eddington_tr = 1.0f32 / (1.0f32 + 0.75f32 * (1.0f32 - CLOUD_WATER_G_EFF) * mean_tau)
+    let down_sun_tr = std.f32.max(mean_sun, eddington_tr)
+    let raw_alb = c.spec.surface_albedo.to_linear_srgb()
+    let alb_rgb = core.vec3f(
+        core.clamp_f32(raw_alb.x, 0.0f32, 1.0f32),
+        core.clamp_f32(raw_alb.y, 0.0f32, 1.0f32),
+        core.clamp_f32(raw_alb.z, 0.0f32, 1.0f32),
+    )
+    let alb_nir = core.clamp_f32(c.spec.surface_albedo.nir_850nm(), 0.0f32, 1.0f32)
+    let sun_fac = std.f32.max(0.0f32, c.sun.z) * down_sun_tr * CLOUD_INV_PI
+    let down_rgb = core.v3f_add(core.v3f_scale(c.sun_rgb, sun_fac), core.v3f_scale(c.sky_rgb, eddington_tr))
+    let down_nir = c.sun_nir * sun_fac + c.sky_nir * eddington_tr
+    c.ground_rgb = core.v3f_mul(alb_rgb, down_rgb)
+    c.ground_nir = alb_nir * down_nir
+}
+
+/// Parallel `SierraClouds` builder using `std.tasks.par_for_chunks_mut` across all CPU threads.
+pub fn SierraClouds.build(
+    atmo: SierraAtmoSpec,
+    anchor: core.Vec3d,
+    sun_dir: core.Vec3f,
+    sun_rgb: core.Vec3f,
+    sun_nir: f32,
+    sky_rgb: core.Vec3f,
+    sky_nir: f32,
+) -> SierraClouds needs { std.tasks.Tasks } {
+    let (c, wp) = init_clouds_header(atmo, anchor, sun_dir, sun_rgb, sun_nir, sky_rgb, sky_nir)
+    if c.has_cumulus {
+        let (sl, dl, cl) = build_luts_par(atmo.cloud_seed)
+        c.shape_lut = move sl
+        c.detail_lut = move dl
+        c.curl_lut = move cl
+        let (w_th, w_span, ov_floor, inner_w, outer_w) = build_weather_par(wp, atmo.cumulus_coverage)
+        c.weather_th = w_th
+        c.weather_span = w_span
+        c.overcast_floor = ov_floor
+        c.inner_w = move inner_w
+        c.outer_w = move outer_w
+    }
+    finalize_ground_bounce(mut c)
+    c
+}
+
+/// Serial fallback `SierraClouds` builder (requires no `Tasks` service).
+pub fn SierraClouds.build_serial(
+    atmo: SierraAtmoSpec,
+    anchor: core.Vec3d,
+    sun_dir: core.Vec3f,
+    sun_rgb: core.Vec3f,
+    sun_nir: f32,
+    sky_rgb: core.Vec3f,
+    sky_nir: f32,
+) -> SierraClouds {
+    let (c, wp) = init_clouds_header(atmo, anchor, sun_dir, sun_rgb, sun_nir, sky_rgb, sky_nir)
+    if c.has_cumulus {
+        let (sl, dl, cl) = build_luts_serial(atmo.cloud_seed)
+        c.shape_lut = move sl
+        c.detail_lut = move dl
+        c.curl_lut = move cl
+        let (w_th, w_span, ov_floor, inner_w, outer_w) = build_weather_serial(wp, atmo.cumulus_coverage)
+        c.weather_th = w_th
+        c.weather_span = w_span
+        c.overcast_floor = ov_floor
+        c.inner_w = move inner_w
+        c.outer_w = move outer_w
+    }
+    finalize_ground_bounce(mut c)
+    c
+}
+
+// ============================================================================
+// Curved-Earth Spherical Shell Intersections (`shell_intersect` / `shell_span`)
+// ============================================================================
+
+@inline
+pub fn SierraClouds.shell_altitude_exact(c: SierraClouds, p: core.Vec3d) -> f64 {
+    let r2_xy = p.x * p.x + p.y * p.y
+    let rz = p.z + c.earth_r
+    let r = std.f64.sqrt(r2_xy + rz * rz)
+    (r2_xy + p.z * p.z + 2.0 * c.earth_r * p.z) / (c.earth_r + r)
+}
+
+@inline
+pub fn SierraClouds.shell_altitude_approx(c: SierraClouds, p: core.Vec3f) -> f32 {
+    let px = p.x.to_f64()
+    let py = p.y.to_f64()
+    p.z + ((px * px + py * py) * c.inv_2r).to_f32()
+}
+
+priv fn sphere_roots_cloud(earth_r: f64, o: core.Vec3d, d: core.Vec3d, z_shell: f64) -> (bool, f64, f64) {
+    let b = d.x * o.x + d.y * o.y + d.z * (o.z + earth_r)
+    let q_c = o.x * o.x + o.y * o.y + (o.z - z_shell) * (2.0 * earth_r + o.z + z_shell)
+    let disc = b * b - q_c
+    if disc <= 0.0 {
+        return (false, 0.0, 0.0)
+    }
+    let sd = std.f64.sqrt(disc)
+    let q = -b - (if b >= 0.0 { sd } else { -sd })
+    let a0 = if std.f64.abs(q) > 1e-12 { q_c / q } else { -b - sd }
+    let a1 = q
+    if a0 <= a1 {
+        (true, a0, a1)
+    } else {
+        (true, a1, a0)
+    }
+}
+
+/// Exact double-precision curved-Earth spherical shell intersection `[lo, hi]` (1:1 port of `shell_span`).
+pub fn SierraClouds.shell_intersect(
+    c: SierraClouds,
+    origin: core.Vec3f,
+    dir: core.Vec3f,
+    lo: f32,
+    hi: f32,
+    max_d: f32,
+) -> (bool, f32, f32) {
+    let o = core.v3f_to_d(origin)
+    let d = core.v3f_to_d(dir)
+    let z_o = c.shell_altitude_exact(o)
+    let (hit_hi, hi0, hi1) = sphere_roots_cloud(c.earth_r, o, d, hi.to_f64())
+    if !hit_hi || hi1 <= 0.0 {
+        return (false, 0.0f32, 0.0f32)
+    }
+    let a: f64 = 0.0
+    let b: f64 = 0.0
+    if z_o < lo.to_f64() {
+        if z_o >= -10.0 {
+            let (hit_g, g0, _g1) = sphere_roots_cloud(c.earth_r, o, d, -50.0)
+            if hit_g && g0 > 0.0 {
+                return (false, 0.0f32, 0.0f32)
+            }
+        }
+        let (hit_lo, _lo0, lo1) = sphere_roots_cloud(c.earth_r, o, d, lo.to_f64())
+        if !hit_lo || lo1 <= 0.0 {
+            return (false, 0.0f32, 0.0f32)
+        }
+        a = lo1
+        b = hi1
+    } else if z_o > hi.to_f64() {
+        a = std.f64.max(0.0, hi0)
+        let (hit_lo, lo0, _lo1) = sphere_roots_cloud(c.earth_r, o, d, lo.to_f64())
+        if hit_lo && lo0 > a {
+            b = lo0
+        } else {
+            b = hi1
+        }
+    } else {
+        a = 0.0
+        b = hi1
+        let (hit_lo, lo0, _lo1) = sphere_roots_cloud(c.earth_r, o, d, lo.to_f64())
+        if hit_lo && lo0 > 0.0 {
+            b = std.f64.min(b, lo0)
+        }
+    }
+    let max_lim = if std.f32.is_finite(max_d) { max_d.to_f64() } else { 1e12 }
+    let end = std.f64.min(max_lim, std.f64.min(b, a + CLOUD_MAX_RAY_SPAN))
+    if end <= a + 1e-4 {
+        return (false, 0.0f32, 0.0f32)
+    }
+    (true, a.to_f32(), end.to_f32())
+}
+
+// ============================================================================
+// Weather / 3D LUT Sampling & Continuous 3D Density Evaluation
+// ============================================================================
+
+@inline
+priv fn SierraClouds.weather_params(c: SierraClouds) -> WeatherParams {
+    WeatherParams {
+        offset: c.offset,
+        wind_axis: c.wind_axis,
+        wind_perp: c.wind_perp,
+        scale: c.scale,
+        seed_syn: c.seed_syn,
+        seed_w0: c.seed_w0,
+        seed_w1: c.seed_w1,
+        seed_w2: c.seed_w2,
+        seed_warp: c.seed_warp,
+        seed_tower: c.seed_tower,
+        weather_th: c.weather_th,
+        weather_span: c.weather_span,
+        overcast_floor: c.overcast_floor,
+    }
+}
+
+@inline
+priv fn SierraClouds.sample_weather(c: SierraClouds, x: f32, y: f32) -> SierraWeatherTexel {
+    let r_inf = std.f32.max(std.f32.abs(x), std.f32.abs(y))
+    let blend_lo = c.inner_w.half_extent - 2000.0f32
+    if r_inf <= blend_lo {
+        return c.inner_w.sample(x, y)
+    }
+    if r_inf < c.inner_w.half_extent {
+        let f = core.smoothstep_f32(blend_lo, c.inner_w.half_extent, r_inf)
+        let a = c.inner_w.sample(x, y)
+        let b = c.outer_w.sample(x, y)
+        return SierraWeatherTexel { w: core.lerp_f32(a.w, b.w, f), h: core.lerp_f32(a.h, b.h, f) }
+    }
+    if r_inf < c.outer_w.half_extent {
+        return c.outer_w.sample(x, y)
+    }
+    let wp = c.weather_params()
+    let (raw, tw) = eval_raw_weather_params(wp, x, y)
+    raw_to_weather_params(wp, raw, tw)
+}
+
+@inline
+priv fn sample_lut3_pow2(lut: [f32], n: u64, uvw: core.Vec3f) -> f32 {
+    let nf = n.to_f32()
+    let mask = (n - 1).to_u32()
+    let fx = uvw.x * nf - 0.5f32
+    let fy = uvw.y * nf - 0.5f32
+    let fz = uvw.z * nf - 0.5f32
+    let bx = std.f32.floor(fx)
+    let by = std.f32.floor(fy)
+    let bz = std.f32.floor(fz)
+    let ix = std.i32.cast_unsigned(bx.to_i32())
+    let iy = std.i32.cast_unsigned(by.to_i32())
+    let iz = std.i32.cast_unsigned(bz.to_i32())
+    let tx = fx - bx
+    let ty = fy - by
+    let tz = fz - bz
+    let x0 = (ix & mask).to_u64()
+    let x1 = ((x0.to_u32() + 1u32) & mask).to_u64()
+    let y0 = (iy & mask).to_u64()
+    let y1 = ((y0.to_u32() + 1u32) & mask).to_u64()
+    let z0 = (iz & mask).to_u64()
+    let z1 = ((z0.to_u32() + 1u32) & mask).to_u64()
+    let z0y0 = (z0 * n + y0) * n
+    let z0y1 = (z0 * n + y1) * n
+    let z1y0 = (z1 * n + y0) * n
+    let z1y1 = (z1 * n + y1) * n
+    let c00 = core.lerp_f32(lut[z0y0 + x0], lut[z0y0 + x1], tx)
+    let c10 = core.lerp_f32(lut[z0y1 + x0], lut[z0y1 + x1], tx)
+    let c01 = core.lerp_f32(lut[z1y0 + x0], lut[z1y0 + x1], tx)
+    let c11 = core.lerp_f32(lut[z1y1 + x0], lut[z1y1 + x1], tx)
+    core.lerp_f32(core.lerp_f32(c00, c10, ty), core.lerp_f32(c01, c11, ty), tz)
+}
+
+@inline
+priv fn sample_lut3_gen(lut: [f32], n: u64, uvw: core.Vec3f) -> f32 {
+    let nf = n.to_f32()
+    let ni = n.to_i32()
+    let fx = uvw.x * nf - 0.5f32
+    let fy = uvw.y * nf - 0.5f32
+    let fz = uvw.z * nf - 0.5f32
+    let bx = std.f32.floor(fx)
+    let by = std.f32.floor(fy)
+    let bz = std.f32.floor(fz)
+    let ix = bx.to_i32()
+    let iy = by.to_i32()
+    let iz = bz.to_i32()
+    let tx = fx - bx
+    let ty = fy - by
+    let tz = fz - bz
+    let x0 = cloud_wrap_mod(ix, ni).to_u64()
+    let x1 = if x0 + 1 == n { 0u64 } else { x0 + 1 }
+    let y0 = cloud_wrap_mod(iy, ni).to_u64()
+    let y1 = if y0 + 1 == n { 0u64 } else { y0 + 1 }
+    let z0 = cloud_wrap_mod(iz, ni).to_u64()
+    let z1 = if z0 + 1 == n { 0u64 } else { z0 + 1 }
+    let z0y0 = (z0 * n + y0) * n
+    let z0y1 = (z0 * n + y1) * n
+    let z1y0 = (z1 * n + y0) * n
+    let z1y1 = (z1 * n + y1) * n
+    let c00 = core.lerp_f32(lut[z0y0 + x0], lut[z0y0 + x1], tx)
+    let c10 = core.lerp_f32(lut[z0y1 + x0], lut[z0y1 + x1], tx)
+    let c01 = core.lerp_f32(lut[z1y0 + x0], lut[z1y0 + x1], tx)
+    let c11 = core.lerp_f32(lut[z1y1 + x0], lut[z1y1 + x1], tx)
+    core.lerp_f32(core.lerp_f32(c00, c10, ty), core.lerp_f32(c01, c11, ty), tz)
+}
+
+@inline
+priv fn sample_curl3(lut: [core.Vec3f], uvw: core.Vec3f) -> core.Vec3f {
+    let n = SIERRA_CLOUD_CN
+    let nf = n.to_f32()
+    let mask = (n - 1).to_u32()
+    let fx = uvw.x * nf - 0.5f32
+    let fy = uvw.y * nf - 0.5f32
+    let fz = uvw.z * nf - 0.5f32
+    let bx = std.f32.floor(fx)
+    let by = std.f32.floor(fy)
+    let bz = std.f32.floor(fz)
+    let ix = std.i32.cast_unsigned(bx.to_i32())
+    let iy = std.i32.cast_unsigned(by.to_i32())
+    let iz = std.i32.cast_unsigned(bz.to_i32())
+    let tx = fx - bx
+    let ty = fy - by
+    let tz = fz - bz
+    let x0 = (ix & mask).to_u64()
+    let x1 = ((x0.to_u32() + 1u32) & mask).to_u64()
+    let y0 = (iy & mask).to_u64()
+    let y1 = ((y0.to_u32() + 1u32) & mask).to_u64()
+    let z0 = (iz & mask).to_u64()
+    let z1 = ((z0.to_u32() + 1u32) & mask).to_u64()
+    let z0y0 = (z0 * n + y0) * n
+    let z0y1 = (z0 * n + y1) * n
+    let z1y0 = (z1 * n + y0) * n
+    let z1y1 = (z1 * n + y1) * n
+    let c00 = core.v3f_lerp(lut[z0y0 + x0], lut[z0y0 + x1], tx)
+    let c10 = core.v3f_lerp(lut[z0y1 + x0], lut[z0y1 + x1], tx)
+    let c01 = core.v3f_lerp(lut[z1y0 + x0], lut[z1y0 + x1], tx)
+    let c11 = core.v3f_lerp(lut[z1y1 + x0], lut[z1y1 + x1], tx)
+    core.v3f_lerp(core.v3f_lerp(c00, c10, ty), core.v3f_lerp(c01, c11, ty), tz)
+}
+
+@inline
+priv fn SierraClouds.weather_majorant(c: SierraClouds, max_w: f32) -> f32 {
+    if max_w <= 1e-5f32 {
+        return 0.0f32
+    }
+    let d_bound = std.f32.min(1.0f32, std.f32.min(1.0f32, max_w * 2.2f32) * 1.16f32)
+    c.max_sigma * d_bound
+}
+
+/// Continuous 3D cumulus extinction (1/m) on the curved-Earth shell.
+pub fn SierraClouds.sample_cumulus(c: SierraClouds, p: core.Vec3f) -> f32 {
+    if !c.has_cumulus {
+        return 0.0f32
+    }
+    let z_shell = c.shell_altitude_approx(p)
+    let u_h = (z_shell - c.base_z) * c.inv_thick
+    if u_h <= 0.0f32 || u_h >= 1.0f32 {
+        return 0.0f32
+    }
+    let wt = c.sample_weather(p.x, p.y)
+    if wt.w <= 1e-4f32 || u_h >= wt.h {
+        return 0.0f32
+    }
+    let h = u_h / wt.h
+    let dz = z_shell - c.base_z
+    let ps = core.vec3f(
+        p.x + c.offset.x + c.wind_axis.x * (c.shear_strength * dz),
+        p.y + c.offset.y + c.wind_axis.y * (c.shear_strength * dz),
+        z_shell,
+    )
+
+    let shape = sample_lut3_pow2(c.shape_lut, SIERRA_CLOUD_SN, core.v3f_scale(ps, c.inv_shape_period))
+
+    let base_shift = 0.06f32 * (1.0f32 - shape)
+    let h_base = core.clamp_f32((h - base_shift) / (1.0f32 - base_shift), 0.0f32, 1.0f32)
+    let height_sig = core.smoothstep_f32(0.0f32, 0.12f32, h_base) * (1.0f32 - core.smoothstep_f32(0.46f32, 1.0f32, h))
+    let cov_h = core.clamp_f32(wt.w * height_sig, 0.0f32, 1.0f32)
+    if cov_h <= 1e-4f32 {
+        return 0.0f32
+    }
+
+    let base_cloud = cloud_remap_clamp(shape, 1.0f32 - cov_h, 1.0f32, 0.0f32, 1.0f32)
+    if base_cloud <= 1e-4f32 {
+        return 0.0f32
+    }
+
+    let curl = sample_curl3(c.curl_lut, core.v3f_scale(ps, c.inv_curl_period))
+    let curl_amp = c.detail_period * core.lerp_f32(0.20f32, 0.08f32, h)
+    let pd = core.v3f_add(ps, core.v3f_scale(curl, curl_amp))
+    let d_med = sample_lut3_gen(c.detail_lut, SIERRA_CLOUD_DN, core.v3f_scale(pd, c.inv_detail_period))
+    let fine_w = 0.28f32 * core.smoothstep_f32(0.14f32, 0.52f32, base_cloud)
+    let detail = d_med
+    if fine_w > 1e-4f32 {
+        let p_fine = core.v3f_add(ps, core.v3f_scale(curl, 0.45f32 * curl_amp))
+        let d_fine = sample_lut3_gen(c.detail_lut, SIERRA_CLOUD_DN, core.v3f_scale(p_fine, c.inv_fine_period))
+        detail = core.lerp_f32(d_med, d_fine, fine_w)
+    }
+
+    let erode_noise = core.lerp_f32(
+        0.35f32 * detail + 0.65f32 * (1.0f32 - detail),
+        1.0f32 - detail,
+        core.smoothstep_f32(0.08f32, 0.32f32, h),
+    )
+    let erode_amt = core.lerp_f32(0.50f32, 0.33f32, base_cloud)
+    let d = cloud_remap_clamp(base_cloud, erode_amt * erode_noise, 1.0f32, 0.0f32, 1.0f32)
+    if d <= 1e-5f32 {
+        return 0.0f32
+    }
+
+    let d_soft = d * core.lerp_f32(0.22f32, 1.0f32, d)
+    let density_mod = std.f32.min(1.0f32, cov_h * 2.2f32)
+    let lwc = core.lerp_f32(0.36f32, 1.15f32, core.smoothstep_f32(0.0f32, 0.52f32, h))
+        * core.lerp_f32(1.0f32, 0.88f32, core.smoothstep_f32(0.86f32, 1.0f32, h))
+    let density = core.clamp_f32(d_soft * density_mod * lwc, 0.0f32, 1.0f32)
+    c.max_sigma * density
+}
+
+/// Non-periodic sweeping high-altitude cirrus column optical depth.
+@overflow(wrap)
+pub fn SierraClouds.sample_cirrus_column(c: SierraClouds, xy: core.Vec2f) -> f32 {
+    if !c.has_cirrus {
+        return 0.0f32
+    }
+    let px = xy.x + c.offset.x * 0.55f32
+    let py = xy.y + c.offset.y * 0.55f32
+    let u = px * c.cirrus_axis.x + py * c.cirrus_axis.y
+    let v = px * c.cirrus_perp.x + py * c.cirrus_perp.y
+
+    let inv_macro = 1.0f32 / (8.5f32 * c.cirrus_scale)
+    let sweep = cloud_fbm2(u * inv_macro, v * inv_macro, 2i32, c.seed_c0)
+    let sweep2 = cloud_fbm2(u * inv_macro + 11.3f32, v * inv_macro - 7.1f32, 2i32, c.seed_c0 + 53u64)
+    let cu = u + sweep * (3.8f32 * c.cirrus_scale)
+    let cv = v + sweep2 * (4.2f32 * c.cirrus_scale)
+
+    let patch_n = 0.5f32 + 0.5f32 * cloud_fbm2(cu / (7.0f32 * c.cirrus_scale), cv / (5.5f32 * c.cirrus_scale), 3i32, c.seed_c1)
+    let env = core.smoothstep_f32(c.cirrus_th, c.cirrus_th + 0.34f32, patch_n)
+    if env <= 1e-4f32 {
+        return 0.0f32
+    }
+
+    let inv_f = 1.0f32 / (1.8f32 * c.cirrus_scale)
+    let warp = 0.55f32 * cloud_fbm2(cu * inv_f * 0.45f32, cv * inv_f * 0.9f32, 2i32, c.seed_c2 + 19u64)
+    let fib = 0.5f32 + 0.5f32 * cloud_fbm2(cu * inv_f * 0.48f32 + warp, cv * inv_f * 1.75f32 - 0.35f32 * warp, 4i32, c.seed_c2)
+    let wisps = core.smoothstep_f32(0.26f32, 0.80f32, fib)
+    c.spec.cirrus_od * 1.15f32 * env * wisps * std.f32.sqrt(wisps)
+}
+
+// ============================================================================
+// Hierarchical 2-Level Macro-Grid DDA Traversal (Zero-Allocation Generic)
+// ============================================================================
+
+priv fn clip_box_2d(ox: f32, oy: f32, dx: f32, dy: f32, ext: f32, t0: f32, t1: f32) -> (bool, f32, f32) {
+    let a = t0
+    let b = t1
+    if std.f32.abs(dx) < 1e-9f32 {
+        if ox < -ext || ox > ext {
+            return (false, 0.0f32, 0.0f32)
+        }
+    } else {
+        let inv = 1.0f32 / dx
+        let s0 = (-ext - ox) * inv
+        let s1 = (ext - ox) * inv
+        let lo = std.f32.min(s0, s1)
+        let hi = std.f32.max(s0, s1)
+        a = std.f32.max(a, lo)
+        b = std.f32.min(b, hi)
+        if b <= a {
+            return (false, 0.0f32, 0.0f32)
+        }
+    }
+    if std.f32.abs(dy) < 1e-9f32 {
+        if oy < -ext || oy > ext {
+            return (false, 0.0f32, 0.0f32)
+        }
+    } else {
+        let inv = 1.0f32 / dy
+        let s0 = (-ext - oy) * inv
+        let s1 = (ext - oy) * inv
+        let lo = std.f32.min(s0, s1)
+        let hi = std.f32.max(s0, s1)
+        a = std.f32.max(a, lo)
+        b = std.f32.min(b, hi)
+        if b <= a {
+            return (false, 0.0f32, 0.0f32)
+        }
+    }
+    (b > a, a, b)
+}
+
+priv fn dda_weather_level<S>(
+    c: SierraClouds,
+    lvl: SierraWeatherLevel,
+    origin: core.Vec3f,
+    dir: core.Vec3f,
+    t0: f32,
+    t1: f32,
+    pad_with_outer: bool,
+    mut state: S,
+    cb: (SierraClouds, mut S, f32, f32, f32) -> bool from {},
+) -> bool {
+    let start = core.v3f_add(origin, core.v3f_scale(dir, t0))
+    let gx = (start.x + lvl.half_extent) / lvl.macro_size
+    let gy = (start.y + lvl.half_extent) / lvl.macro_size
+    let wm_i = SIERRA_CLOUD_WM.to_i32()
+    let mx = clamp_i32_to_u64(std.f32.floor(gx).to_i32(), wm_i - 1i32).to_i32()
+    let my = clamp_i32_to_u64(std.f32.floor(gy).to_i32(), wm_i - 1i32).to_i32()
+
+    let step_x: i32 = if dir.x > 1e-8f32 { 1i32 } else if dir.x < -1e-8f32 { -1i32 } else { 0i32 }
+    let step_y: i32 = if dir.y > 1e-8f32 { 1i32 } else if dir.y < -1e-8f32 { -1i32 } else { 0i32 }
+
+    let t_delta_x = if step_x != 0i32 { std.f32.abs(lvl.macro_size / dir.x) } else { std.f32.INFINITY }
+    let t_delta_y = if step_y != 0i32 { std.f32.abs(lvl.macro_size / dir.y) } else { std.f32.INFINITY }
+
+    let next_x_world = -lvl.half_extent + (mx + (if step_x > 0i32 { 1i32 } else { 0i32 })).to_f32() * lvl.macro_size
+    let next_y_world = -lvl.half_extent + (my + (if step_y > 0i32 { 1i32 } else { 0i32 })).to_f32() * lvl.macro_size
+    let t_max_x = if step_x != 0i32 { t0 + (next_x_world - start.x) / dir.x } else { std.f32.INFINITY }
+    let t_max_y = if step_y != 0i32 { t0 + (next_y_world - start.y) / dir.y } else { std.f32.INFINITY }
+    if t_max_x < t0 {
+        t_max_x = t0
+    }
+    if t_max_y < t0 {
+        t_max_y = t0
+    }
+
+    let t_cur = t0
+    let iter: u64 = 0
+    while iter < 256 && t_cur < t1 {
+        let t_next = std.f32.min(t1, std.f32.min(t_max_x, t_max_y))
+        if t_next > t_cur {
+            let mc = lvl.macro_at(mx, my)
+            if pad_with_outer {
+                let mid = core.v3f_add(origin, core.v3f_scale(dir, 0.5f32 * (t_cur + t_next)))
+                let ox = std.f32.floor((mid.x + c.outer_w.half_extent) / c.outer_w.macro_size).to_i32()
+                let oy = std.f32.floor((mid.y + c.outer_w.half_extent) / c.outer_w.macro_size).to_i32()
+                let oc = c.outer_w.macro_at(ox, oy)
+                mc.w = std.f32.max(mc.w, oc.w)
+                mc.h = std.f32.max(mc.h, oc.h)
+            }
+            if mc.w > 1e-5f32 {
+                let z_a = c.shell_altitude_approx(core.v3f_add(origin, core.v3f_scale(dir, t_cur)))
+                let z_b = c.shell_altitude_approx(core.v3f_add(origin, core.v3f_scale(dir, t_next)))
+                let z_min = std.f32.min(z_a, z_b)
+                if dir.z < 0.0f32 {
+                    z_min -= 20.0f32
+                }
+                let cell_top = c.base_z + mc.h * c.thick + 4.0f32
+                if z_min <= cell_top {
+                    let maj = c.weather_majorant(mc.w)
+                    if maj > 1e-7f32 && cb(c, mut state, t_cur, t_next, maj) {
+                        return true
+                    }
+                }
+            }
+        }
+        t_cur = t_next
+        if t_max_x <= t_max_y {
+            mx += step_x
+            t_max_x += t_delta_x
+            if mx < 0i32 || mx >= wm_i {
+                break
+            }
+        } else {
+            my += step_y
+            t_max_y += t_delta_y
+            if my < 0i32 || my >= wm_i {
+                break
+            }
+        }
+        iter += 1
+    }
+    false
+}
+
+priv fn dda_run_outer<S>(
+    c: SierraClouds,
+    origin: core.Vec3f,
+    dir: core.Vec3f,
+    s0: f32,
+    s1: f32,
+    mut state: S,
+    cb: (SierraClouds, mut S, f32, f32, f32) -> bool from {},
+) -> bool {
+    if s1 <= s0 {
+        return false
+    }
+    let (hits_outer, oa, ob) = clip_box_2d(origin.x, origin.y, dir.x, dir.y, c.outer_w.half_extent, s0, s1)
+    if !hits_outer {
+        return cb(c, mut state, s0, s1, c.max_sigma)
+    }
+    if oa > s0 && cb(c, mut state, s0, oa, c.max_sigma) {
+        return true
+    }
+    if dda_weather_level(c, c.outer_w, origin, dir, oa, ob, false, mut state, cb) {
+        return true
+    }
+    if ob < s1 && cb(c, mut state, ob, s1, c.max_sigma) {
+        return true
+    }
+    false
+}
+
+priv fn dda_cumulus<S>(
+    c: SierraClouds,
+    origin: core.Vec3f,
+    dir: core.Vec3f,
+    t0: f32,
+    t1: f32,
+    mut state: S,
+    cb: (SierraClouds, mut S, f32, f32, f32) -> bool from {},
+) {
+    let (hits_inner, ia, ib) = clip_box_2d(origin.x, origin.y, dir.x, dir.y, c.inner_w.half_extent, t0, t1)
+    if !hits_inner {
+        let _ = dda_run_outer(c, origin, dir, t0, t1, mut state, cb)
+        return
+    }
+    if ia > t0 && dda_run_outer(c, origin, dir, t0, ia, mut state, cb) {
+        return
+    }
+    if dda_weather_level(c, c.inner_w, origin, dir, ia, ib, true, mut state, cb) {
+        return
+    }
+    if ib < t1 {
+        let _ = dda_run_outer(c, origin, dir, ib, t1, mut state, cb)
+    }
+}
+
+// ============================================================================
+// Deterministic Transmittance, Woodcock Delta Tracking, & Multi-Scattering Walk
+// ============================================================================
+
+@derive(Copy)
+priv struct TrDetState {
+    pub origin: core.Vec3f
+    pub dir: core.Vec3f
+    pub t0: f32
+    pub base_step: f32
+    pub tau: f32
+}
+
+priv fn tr_det_step(c: SierraClouds, mut st: TrDetState, a: f32, b: f32, _maj: f32) -> bool {
+    let mid_d = std.f32.max(0.0f32, 0.5f32 * (a + b) - st.t0)
+    let step_size = std.f32.max(st.base_step, 0.010f32 * mid_d)
+    let n = std.num.max(1u64, std.f32.ceil((b - a) / step_size).to_u64())
+    let ds = (b - a) / n.to_f32()
+    let i: u64 = 0
+    while i < n {
+        let p = core.v3f_add(st.origin, core.v3f_scale(st.dir, a + (i.to_f32() + 0.5f32) * ds))
+        st.tau += c.sample_cumulus(p) * ds
+        if st.tau > 14.0f32 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Deterministic macro-grid transmittance along arbitrary direction `dir`.
+pub fn SierraClouds.cumulus_tr_det(c: SierraClouds, origin: core.Vec3f, dir: core.Vec3f, max_d: f32) -> f32 {
+    if !c.has_cumulus {
+        return 1.0f32
+    }
+    let (hit, t0, t1) = c.shell_intersect(origin, dir, c.base_z, c.top_z, max_d)
+    if !hit {
+        return 1.0f32
+    }
+    let st = TrDetState {
+        origin: origin,
+        dir: dir,
+        t0: t0,
+        base_step: core.clamp_f32(0.05f32 * c.scale, 10.0f32, 22.0f32),
+        tau: 0.0f32,
+    }
+    dda_cumulus(c, origin, dir, t0, t1, mut st, tr_det_step)
+    std.f32.exp(-st.tau)
+}
+
+@inline
+priv fn cirrus_cdf(u: f32) -> f32 {
+    if u <= 0.5f32 { 2.0f32 * u * u } else { 1.0f32 - 2.0f32 * (1.0f32 - u) * (1.0f32 - u) }
+}
+
+pub fn SierraClouds.cirrus_tr_dir(c: SierraClouds, origin: core.Vec3f, dir: core.Vec3f, max_d: f32) -> f32 {
+    if !c.has_cirrus {
+        return 1.0f32
+    }
+    let lo = c.cirrus_z - 0.5f32 * c.cirrus_thick
+    let hi = c.cirrus_z + 0.5f32 * c.cirrus_thick
+    let (hit, t0, t1) = c.shell_intersect(origin, dir, lo, hi, max_d)
+    if !hit {
+        return 1.0f32
+    }
+    let mid_t = 0.5f32 * (t0 + t1)
+    let pm = core.v3f_add(origin, core.v3f_scale(dir, mid_t))
+    let col_tau = c.sample_cirrus_column(core.vec2f(pm.x, pm.y))
+    if col_tau <= 1e-6f32 {
+        return 1.0f32
+    }
+    let z0 = c.shell_altitude_approx(core.v3f_add(origin, core.v3f_scale(dir, t0)))
+    let z1 = c.shell_altitude_approx(core.v3f_add(origin, core.v3f_scale(dir, t1)))
+    let za = core.clamp_f32((z0 - lo) / c.cirrus_thick, 0.0f32, 1.0f32)
+    let zb = core.clamp_f32((z1 - lo) / c.cirrus_thick, 0.0f32, 1.0f32)
+    if za > zb {
+        let tmp = za
+        za = zb
+        zb = tmp
+    }
+    let path_dz = std.f32.abs(z1 - z0)
+    let cos_eff = path_dz / std.f32.max(1e-3f32, t1 - t0)
+    let frac = if cos_eff > 0.04f32 {
+        (cirrus_cdf(zb) - cirrus_cdf(za)) / cos_eff
+    } else {
+        std.f32.min(12.0f32, (t1 - t0) / c.cirrus_thick)
+    }
+    std.f32.exp(-col_tau * std.f32.max(0.0f32, frac))
+}
+
+/// Direct solar transmittance through cumulus + cirrus clouds along `(pos, dir)`.
+pub fn SierraClouds.cloud_direct(c: SierraClouds, pos: core.Vec3f, dir: core.Vec3f) -> f32 {
+    let d = core.v3f_norm(dir)
+    let tr = c.cumulus_tr_det(pos, d, 95000.0f32)
+    if tr > 1e-5f32 {
+        tr *= c.cirrus_tr_dir(pos, d, 95000.0f32)
+    }
+    tr
+}
+
+@derive(Copy)
+priv struct ScatterState {
+    pub origin: core.Vec3f
+    pub dir: core.Vec3f
+    pub sigma_scale: f32
+    pub rng: core.Rng
+    pub hit: bool
+    pub t_hit: f32
+}
+
+priv fn scatter_step(c: SierraClouds, mut st: ScatterState, a: f32, b: f32, maj: f32) -> bool {
+    let smaj = maj * st.sigma_scale
+    if smaj <= 1e-7f32 {
+        return false
+    }
+    let t = a
+    while true {
+        let u = std.f32.max(1e-7f32, 1.0f32 - sierra_rng_uniform(mut st.rng))
+        t += -std.f32.ln(u) / smaj
+        if t >= b {
+            break
+        }
+        let sig = c.sample_cumulus(core.v3f_add(st.origin, core.v3f_scale(st.dir, t))) * st.sigma_scale
+        if sierra_rng_uniform(mut st.rng) * smaj < sig {
+            st.t_hit = t
+            st.hit = true
+            return true
+        }
+    }
+    false
+}
+
+/// Unbiased Woodcock delta tracking inside `[t0, t1]`.
+priv fn cumulus_sample_scatter(
+    c: SierraClouds,
+    origin: core.Vec3f,
+    dir: core.Vec3f,
+    t0: f32,
+    t1: f32,
+    sigma_scale: f32,
+    mut rng: core.Rng,
+) -> (bool, f32) {
+    let st = ScatterState {
+        origin: origin,
+        dir: dir,
+        sigma_scale: sigma_scale,
+        rng: rng,
+        hit: false,
+        t_hit: 0.0f32,
+    }
+    dda_cumulus(c, origin, dir, t0, t1, mut st, scatter_step)
+    rng = st.rng
+    (st.hit, st.t_hit)
+}
+
+/// Fast, firefly-free stratified exponential solar transmittance along `p -> sun`.
+priv fn cumulus_sun_tr_nee(c: SierraClouds, p: core.Vec3f, sigma_scale: f32, bounce: i32, mut rng: core.Rng) -> f32 {
+    let (hit, s0, s1) = c.shell_intersect(p, c.sun, c.base_z, c.top_z, 35000.0f32)
+    if !hit {
+        return 1.0f32
+    }
+    let span = s1 - s0
+    if span <= 1e-3f32 {
+        return 1.0f32
+    }
+    let n_steps: i32 = if bounce < 2i32 { 10i32 } else if bounce < 6i32 { 6i32 } else { 5i32 }
+    let first_ds = if bounce == 0i32 {
+        core.clamp_f32(0.030f32 * c.scale, 5.5f32, 11.0f32)
+    } else if bounce == 1i32 {
+        core.clamp_f32(0.042f32 * c.scale, 8.0f32, 15.0f32)
+    } else {
+        core.clamp_f32(0.085f32 * c.scale, 16.0f32, 30.0f32)
+    }
+    let growth = if bounce < 2i32 { 1.56f32 } else { 1.82f32 }
+    let t = s0
+    let ds = first_ds
+    let tau: f32 = 0.0
+    let jitter = sierra_rng_uniform(mut rng)
+    let i: i32 = 0
+    while i < n_steps && t < s1 {
+        let seg = if i + 1i32 == n_steps { std.f32.min(s1 - t, ds * 2.2f32) } else { std.f32.min(s1 - t, ds) }
+        let t_sample = t + (0.2f32 + 0.6f32 * jitter) * seg
+        let sig = c.sample_cumulus(core.v3f_add(p, core.v3f_scale(c.sun, t_sample))) * sigma_scale
+        tau += sig * seg
+        if tau > 11.0f32 {
+            return 0.0f32
+        }
+        t += seg
+        ds *= growth
+        jitter += 0.61803399f32
+        if jitter >= 1.0f32 {
+            jitter -= 1.0f32
+        }
+        i += 1i32
+    }
+    if t < s1 && tau < 11.0f32 {
+        let rem = std.f32.min(s1 - t, 12000.0f32)
+        let tail_ds = 0.5f32 * rem
+        let k: i32 = 0
+        while k < 2i32 {
+            let t_sample = t + (k.to_f32() + jitter) * tail_ds
+            tau += c.sample_cumulus(core.v3f_add(p, core.v3f_scale(c.sun, t_sample))) * sigma_scale * tail_ds
+            if tau > 11.0f32 {
+                return 0.0f32
+            }
+            k += 1i32
+        }
+    }
+    std.f32.exp(-tau)
+}
+
+@inline
+priv fn cloud_sky_shape(w: core.Vec3f) -> f32 {
+    let z = core.saturate_f32(w.z)
+    0.70f32 + 0.90f32 * (1.0f32 - z) * (1.0f32 - z)
+}
+
+priv fn trace_cumulus_walk_from(c: SierraClouds, p_in: core.Vec3f, w_in: core.Vec3f, mut rng: core.Rng) -> (core.Vec3f, f32) {
+    let p = p_in
+    let w = w_in
+    let out_rgb = core.vec3f_zero()
+    let out_nir: f32 = 0.0
+    let thr_rgb = core.vec3f_splat(CLOUD_WATER_ALB)
+    let thr_nir = CLOUD_WATER_ALB_NIR
+
+    let bounce: i32 = 0
+    while bounce < 56i32 {
+        let stage: i32 = if bounce < 4i32 { 0i32 } else if bounce < 8i32 { 1i32 } else { 2i32 }
+        let sig_scale = if stage == 0i32 { 1.0f32 } else if stage == 1i32 { CLOUD_MID_SCALE } else { CLOUD_DEEP_SCALE }
+
+        // 1. Next-Event Estimation toward direct sun
+        if c.sun.z > 0.005f32 {
+            let tr_sun = cumulus_sun_tr_nee(c, p, sig_scale, bounce, mut rng)
+            if tr_sun > 1e-4f32 && c.has_cirrus {
+                tr_sun *= c.cirrus_tr_dir(p, c.sun, 95000.0f32)
+            }
+            if tr_sun > 1e-4f32 {
+                let mu = core.clamp_f32(core.v3f_dot(w, c.sun), -1.0f32, 1.0f32)
+                let ph = if stage == 0i32 {
+                    cloud_dual_hg(CLOUD_WATER_G_FWD, CLOUD_WATER_G_BACK, CLOUD_WATER_W_FWD, mu)
+                } else if stage == 1i32 {
+                    cloud_hg_phase(CLOUD_MID_G, mu)
+                } else {
+                    cloud_hg_phase(CLOUD_DEEP_G, mu)
+                }
+                out_rgb = core.v3f_add(out_rgb, core.v3f_mul(thr_rgb, core.v3f_scale(c.sun_rgb, tr_sun * ph)))
+                out_nir += thr_nir * (c.sun_nir * (tr_sun * ph))
+            }
+        }
+
+        // 2. Importance-sample next scattering direction
+        w = if stage == 0i32 {
+            cloud_sample_dual_hg(w, CLOUD_WATER_G_FWD, CLOUD_WATER_G_BACK, CLOUD_WATER_W_FWD, mut rng)
+        } else if stage == 1i32 {
+            cloud_sample_hg(w, CLOUD_MID_G, mut rng)
+        } else {
+            cloud_sample_hg(w, CLOUD_DEEP_G, mut rng)
+        }
+
+        // 3. Unbiased Russian Roulette after deep bounces
+        if bounce >= 20i32 {
+            let q: f32 = 0.93
+            if sierra_rng_uniform(mut rng) >= q {
+                break
+            }
+            let inv_q = 1.0f32 / q
+            thr_rgb = core.v3f_scale(thr_rgb, inv_q)
+            thr_nir *= inv_q
+        }
+
+        // 4. Trace next segment inside curved-Earth cloud shell via unbiased delta tracking
+        let next_b = bounce + 1i32
+        let next_stage: i32 = if next_b < 4i32 { 0i32 } else if next_b < 8i32 { 1i32 } else { 2i32 }
+        let next_scale = if next_stage == 0i32 { 1.0f32 } else if next_stage == 1i32 { CLOUD_MID_SCALE } else { CLOUD_DEEP_SCALE }
+        let (has_seg, seg0, seg1) = c.shell_intersect(p, w, c.base_z, c.top_z, 35000.0f32)
+        let scattered = false
+        let next_hit: f32 = 0.0
+        if has_seg {
+            let (s_ok, s_t) = cumulus_sample_scatter(c, p, w, seg0, seg1, next_scale, mut rng)
+            scattered = s_ok
+            next_hit = s_t
+        }
+        if scattered {
+            p = core.v3f_add(p, core.v3f_scale(w, next_hit))
+            let alb_rgb = if next_stage == 0i32 { CLOUD_WATER_ALB } else if next_stage == 1i32 { CLOUD_MID_ALB } else { CLOUD_DEEP_ALB }
+            let alb_nir = if next_stage == 0i32 { CLOUD_WATER_ALB_NIR } else if next_stage == 1i32 { CLOUD_MID_ALB_NIR } else { CLOUD_DEEP_ALB_NIR }
+            thr_rgb = core.v3f_scale(thr_rgb, alb_rgb)
+            thr_nir *= alb_nir
+        } else {
+            if w.z >= 0.0f32 {
+                let c_tr = if c.has_cirrus { c.cirrus_tr_dir(p, w, 95000.0f32) } else { 1.0f32 }
+                let shape = cloud_sky_shape(w)
+                out_rgb = core.v3f_add(out_rgb, core.v3f_mul(thr_rgb, core.v3f_scale(c.sky_rgb, shape * c_tr)))
+                out_nir += thr_nir * (c.sky_nir * (shape * c_tr))
+            } else {
+                out_rgb = core.v3f_add(out_rgb, core.v3f_mul(thr_rgb, c.ground_rgb))
+                out_nir += thr_nir * c.ground_nir
+            }
+            break
+        }
+        bounce += 1i32
+    }
+    (out_rgb, out_nir)
+}
+
+@derive(Copy, Default)
+priv struct CloudStepRec {
+    pub ta: f32
+    pub tb: f32
+    pub dtau: f32
+}
+
+@derive(Copy)
+priv struct CoupledState {
+    pub origin: core.Vec3f
+    pub dir: core.Vec3f
+    pub t0: f32
+    pub base_step: f32
+    pub jitter: f32
+    pub tau: f32
+    pub n_recs: u64
+    pub recs: [CloudStepRec; 128]
+}
+
+priv fn coupled_step(c: SierraClouds, mut st: CoupledState, a: f32, b: f32, _maj: f32) -> bool {
+    let mid_d = std.f32.max(0.0f32, 0.5f32 * (a + b) - st.t0)
+    let step_size = std.f32.max(st.base_step, 0.0085f32 * mid_d)
+    let n = std.num.max(1u64, std.f32.ceil((b - a) / step_size).to_u64())
+    let ds = (b - a) / n.to_f32()
+    let i: u64 = 0
+    while i < n {
+        let ta = a + i.to_f32() * ds
+        let tb = ta + ds
+        let t_s = ta + st.jitter * ds
+        let sig = c.sample_cumulus(core.v3f_add(st.origin, core.v3f_scale(st.dir, t_s)))
+        if sig > 1e-6f32 {
+            let dtau = sig * ds
+            st.tau += dtau
+            if st.n_recs < 128 {
+                st.recs[st.n_recs] = CloudStepRec { ta: ta, tb: tb, dtau: dtau }
+                st.n_recs += 1
+            } else {
+                st.recs[127].tb = tb
+                st.recs[127].dtau += dtau
+            }
+            if st.tau >= 11.0f32 {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Correlated single-pass primary-ray transmittance + exact inverse-CDF first-scatter sampling.
+priv fn eval_cumulus_coupled(
+    c: SierraClouds,
+    origin: core.Vec3f,
+    dir: core.Vec3f,
+    t0: f32,
+    t1: f32,
+    mut rng: core.Rng,
+) -> (core.Vec3f, f32, f32) {
+    let st = CoupledState {
+        origin: origin,
+        dir: dir,
+        t0: t0,
+        base_step: core.clamp_f32(0.045f32 * c.scale, 9.0f32, 20.0f32),
+        jitter: sierra_rng_uniform(mut rng),
+        tau: 0.0f32,
+        n_recs: 0u64,
+        recs: [CloudStepRec.default(); 128],
+    }
+    dda_cumulus(c, origin, dir, t0, t1, mut st, coupled_step)
+    let layer_tr = if st.tau >= 11.0f32 { 0.0f32 } else { std.f32.exp(-st.tau) }
+    let scatter_prob = 1.0f32 - layer_tr
+    if scatter_prob <= 1e-6f32 || st.n_recs == 0 {
+        return (core.vec3f_zero(), 0.0f32, layer_tr)
+    }
+
+    let u_hit = sierra_rng_uniform(mut rng)
+    let tau_target = -std.f32.ln(std.f32.max(1e-7f32, 1.0f32 - u_hit * scatter_prob))
+    let acc: f32 = 0.0
+    let t_hit = st.recs[st.n_recs - 1].tb
+    let i: u64 = 0
+    while i < st.n_recs {
+        let rec = st.recs[i]
+        if acc + rec.dtau >= tau_target {
+            let frac = if rec.dtau > 1e-7f32 {
+                core.clamp_f32((tau_target - acc) / rec.dtau, 0.0f32, 1.0f32)
+            } else {
+                0.5f32
+            }
+            t_hit = core.lerp_f32(rec.ta, rec.tb, frac)
+            break
+        }
+        acc += rec.dtau
+        i += 1
+    }
+
+    let (walk_rgb, walk_nir) = trace_cumulus_walk_from(c, core.v3f_add(origin, core.v3f_scale(dir, t_hit)), dir, mut rng)
+    (core.v3f_scale(walk_rgb, scatter_prob), walk_nir * scatter_prob, layer_tr)
+}
+
+priv fn eval_cumulus_stochastic(
+    c: SierraClouds,
+    origin: core.Vec3f,
+    dir: core.Vec3f,
+    max_d: f32,
+    mut rng: core.Rng,
+) -> (core.Vec3f, f32, f32) {
+    if !c.has_cumulus {
+        return (core.vec3f_zero(), 0.0f32, 1.0f32)
+    }
+    let (hit, t0, t1) = c.shell_intersect(origin, dir, c.base_z, c.top_z, max_d)
+    if !hit {
+        return (core.vec3f_zero(), 0.0f32, 1.0f32)
+    }
+    eval_cumulus_coupled(c, origin, dir, t0, t1, mut rng)
+}
+
+@overflow(wrap)
+priv fn eval_cumulus_det(c: SierraClouds, origin: core.Vec3f, dir: core.Vec3f, max_d: f32) -> (core.Vec3f, f32, f32) {
+    if !c.has_cumulus {
+        return (core.vec3f_zero(), 0.0f32, 1.0f32)
+    }
+    let (hit, t0, t1) = c.shell_intersect(origin, dir, c.base_z, c.top_z, max_d)
+    if !hit {
+        return (core.vec3f_zero(), 0.0f32, 1.0f32)
+    }
+    let ox = std.i64.cast_unsigned(std.f32.floor(origin.x * 2.0f32).to_i64())
+    let oy = std.i64.cast_unsigned(std.f32.floor(origin.y * 2.0f32).to_i64())
+    let dx = std.i64.cast_unsigned(std.f32.floor(dir.x * 4096.0f32).to_i64())
+    let dz = std.i64.cast_unsigned(std.f32.floor(dir.z * 4096.0f32).to_i64())
+    let key = c.spec.cloud_seed
+        ^ core.splitmix64(ox * 0x9e3779b185ebca87u64)
+        ^ core.splitmix64(oy * 0xc2b2ae3d27d4eb4fu64)
+        ^ core.splitmix64(dx * 0x165667b19e3779f9u64 + dz)
+    let local_rng = sierra_rng_from_u64(key)
+    let rgb = core.vec3f_zero()
+    let nir: f32 = 0.0
+    let tr_sum: f32 = 0.0
+    let s: u64 = 0
+    while s < 4 {
+        let (s_rgb, s_nir, s_tr) = eval_cumulus_coupled(c, origin, dir, t0, t1, mut local_rng)
+        rgb = core.v3f_add(rgb, s_rgb)
+        nir += s_nir
+        tr_sum += s_tr
+        s += 1
+    }
+    (core.v3f_scale(rgb, 0.25f32), nir * 0.25f32, tr_sum * 0.25f32)
+}
+
+priv fn eval_cirrus_stochastic(
+    c: SierraClouds,
+    origin: core.Vec3f,
+    dir: core.Vec3f,
+    max_d: f32,
+    mut rng: core.Rng,
+) -> (core.Vec3f, f32, f32) {
+    if !c.has_cirrus {
+        return (core.vec3f_zero(), 0.0f32, 1.0f32)
+    }
+    let lo = c.cirrus_z - 0.5f32 * c.cirrus_thick
+    let hi = c.cirrus_z + 0.5f32 * c.cirrus_thick
+    let (hit, t0, t1) = c.shell_intersect(origin, dir, lo, hi, max_d)
+    if !hit {
+        return (core.vec3f_zero(), 0.0f32, 1.0f32)
+    }
+    let layer_tr = c.cirrus_tr_dir(origin, dir, max_d)
+    let scatter_prob = 1.0f32 - layer_tr
+    if scatter_prob <= 1e-6f32 {
+        return (core.vec3f_zero(), 0.0f32, layer_tr)
+    }
+    let jitter = sierra_rng_uniform(mut rng)
+    let p = core.v3f_add(origin, core.v3f_scale(dir, core.lerp_f32(t0, t1, jitter)))
+    let lit_rgb = core.vec3f_zero()
+    let lit_nir: f32 = 0.0
+    if c.sun.z > 0.005f32 {
+        let tr_s = c.cirrus_tr_dir(p, c.sun, 95000.0f32)
+        let ph = cloud_hg_phase(CLOUD_ICE_G, core.clamp_f32(core.v3f_dot(dir, c.sun), -1.0f32, 1.0f32))
+        lit_rgb = core.v3f_add(lit_rgb, core.v3f_scale(c.sun_rgb, tr_s * ph))
+        lit_nir += c.sun_nir * (tr_s * ph)
+    }
+    let amb_rgb = core.v3f_add(core.v3f_scale(c.sky_rgb, 0.55f32), core.v3f_scale(c.ground_rgb, 0.45f32))
+    let amb_nir = c.sky_nir * 0.55f32 + c.ground_nir * 0.45f32
+    lit_rgb = core.v3f_add(lit_rgb, amb_rgb)
+    lit_nir += amb_nir
+    (core.v3f_scale(lit_rgb, CLOUD_ICE_ALB * scatter_prob), CLOUD_ICE_ALB_NIR * lit_nir * scatter_prob, layer_tr)
+}
+
+priv fn eval_cirrus_det(
+    c: SierraClouds,
+    origin: core.Vec3f,
+    dir: core.Vec3f,
+    max_d: f32,
+) -> (core.Vec3f, f32, f32) {
+    if !c.has_cirrus {
+        return (core.vec3f_zero(), 0.0f32, 1.0f32)
+    }
+    let lo = c.cirrus_z - 0.5f32 * c.cirrus_thick
+    let hi = c.cirrus_z + 0.5f32 * c.cirrus_thick
+    let (hit, t0, t1) = c.shell_intersect(origin, dir, lo, hi, max_d)
+    if !hit {
+        return (core.vec3f_zero(), 0.0f32, 1.0f32)
+    }
+    let layer_tr = c.cirrus_tr_dir(origin, dir, max_d)
+    let scatter_prob = 1.0f32 - layer_tr
+    if scatter_prob <= 1e-6f32 {
+        return (core.vec3f_zero(), 0.0f32, layer_tr)
+    }
+    let p = core.v3f_add(origin, core.v3f_scale(dir, core.lerp_f32(t0, t1, 0.5f32)))
+    let lit_rgb = core.vec3f_zero()
+    let lit_nir: f32 = 0.0
+    if c.sun.z > 0.005f32 {
+        let tr_s = c.cirrus_tr_dir(p, c.sun, 95000.0f32)
+        let ph = cloud_hg_phase(CLOUD_ICE_G, core.clamp_f32(core.v3f_dot(dir, c.sun), -1.0f32, 1.0f32))
+        lit_rgb = core.v3f_add(lit_rgb, core.v3f_scale(c.sun_rgb, tr_s * ph))
+        lit_nir += c.sun_nir * (tr_s * ph)
+    }
+    let amb_rgb = core.v3f_add(core.v3f_scale(c.sky_rgb, 0.55f32), core.v3f_scale(c.ground_rgb, 0.45f32))
+    let amb_nir = c.sky_nir * 0.55f32 + c.ground_nir * 0.45f32
+    lit_rgb = core.v3f_add(lit_rgb, amb_rgb)
+    lit_nir += amb_nir
+    (core.v3f_scale(lit_rgb, CLOUD_ICE_ALB * scatter_prob), CLOUD_ICE_ALB_NIR * lit_nir * scatter_prob, layer_tr)
+}
+
+/// Stochastic volumetric cloud evaluation (exact 1:1 port of `plug_cloud_volume` with `rng != nullptr`).
+pub fn SierraClouds.cloud_volume(
+    c: SierraClouds,
+    pos: core.Vec3f,
+    dir: core.Vec3f,
+    distance: f32,
+    mut rng: core.Rng,
+) -> SierraCloudVolume {
+    let d = core.v3f_norm(dir)
+    let rgb = core.vec3f_zero()
+    let nir: f32 = 0.0
+    let tr: f32 = 1.0
+    if d.z < 0.0f32 {
+        if c.has_cirrus {
+            let (l_rgb, l_nir, l_tr) = eval_cirrus_stochastic(c, pos, d, distance, mut rng)
+            rgb = core.v3f_add(rgb, core.v3f_scale(l_rgb, tr))
+            nir += l_nir * tr
+            tr *= l_tr
+        }
+        if c.has_cumulus && tr > 1e-4f32 {
+            let (l_rgb, l_nir, l_tr) = eval_cumulus_stochastic(c, pos, d, distance, mut rng)
+            rgb = core.v3f_add(rgb, core.v3f_scale(l_rgb, tr))
+            nir += l_nir * tr
+            tr *= l_tr
+        }
+    } else {
+        if c.has_cumulus {
+            let (l_rgb, l_nir, l_tr) = eval_cumulus_stochastic(c, pos, d, distance, mut rng)
+            rgb = core.v3f_add(rgb, core.v3f_scale(l_rgb, tr))
+            nir += l_nir * tr
+            tr *= l_tr
+        }
+        if c.has_cirrus && tr > 1e-4f32 {
+            let (l_rgb, l_nir, l_tr) = eval_cirrus_stochastic(c, pos, d, distance, mut rng)
+            rgb = core.v3f_add(rgb, core.v3f_scale(l_rgb, tr))
+            nir += l_nir * tr
+            tr *= l_tr
+        }
+    }
+    SierraCloudVolume { rgb: rgb, nir: nir, tr_rgb: core.vec3f_splat(tr), tr_nir: tr }
+}
+
+/// Deterministic volumetric cloud evaluation (exact 1:1 port of `plug_cloud_volume` with `rng == nullptr`).
+pub fn SierraClouds.cloud_volume_det(
+    c: SierraClouds,
+    pos: core.Vec3f,
+    dir: core.Vec3f,
+    distance: f32,
+) -> SierraCloudVolume {
+    let d = core.v3f_norm(dir)
+    let rgb = core.vec3f_zero()
+    let nir: f32 = 0.0
+    let tr: f32 = 1.0
+    if d.z < 0.0f32 {
+        if c.has_cirrus {
+            let (l_rgb, l_nir, l_tr) = eval_cirrus_det(c, pos, d, distance)
+            rgb = core.v3f_add(rgb, core.v3f_scale(l_rgb, tr))
+            nir += l_nir * tr
+            tr *= l_tr
+        }
+        if c.has_cumulus && tr > 1e-4f32 {
+            let (l_rgb, l_nir, l_tr) = eval_cumulus_det(c, pos, d, distance)
+            rgb = core.v3f_add(rgb, core.v3f_scale(l_rgb, tr))
+            nir += l_nir * tr
+            tr *= l_tr
+        }
+    } else {
+        if c.has_cumulus {
+            let (l_rgb, l_nir, l_tr) = eval_cumulus_det(c, pos, d, distance)
+            rgb = core.v3f_add(rgb, core.v3f_scale(l_rgb, tr))
+            nir += l_nir * tr
+            tr *= l_tr
+        }
+        if c.has_cirrus && tr > 1e-4f32 {
+            let (l_rgb, l_nir, l_tr) = eval_cirrus_det(c, pos, d, distance)
+            rgb = core.v3f_add(rgb, core.v3f_scale(l_rgb, tr))
+            nir += l_nir * tr
+            tr *= l_tr
+        }
+    }
+    SierraCloudVolume { rgb: rgb, nir: nir, tr_rgb: core.vec3f_splat(tr), tr_nir: tr }
+}
+
+// ============================================================================
+// Transmittance-Weighted 3D Density-Gradient OIDN Guide (`cloud_guide`)
+// ============================================================================
+
+@derive(Copy)
+priv struct GuideState {
+    pub pos: core.Vec3f
+    pub dir: core.Vec3f
+    pub t0: f32
+    pub base_step: f32
+    pub tr: f32
+    pub n_accum: core.Vec3f
+    pub w_sum: f32
+    pub hit_dist: f32
+    pub hit_w: f32
+}
+
+priv fn guide_step(c: SierraClouds, mut st: GuideState, a: f32, b: f32, _maj: f32) -> bool {
+    let mid_d = std.f32.max(0.0f32, 0.5f32 * (a + b) - st.t0)
+    let step_size = std.f32.max(st.base_step, 0.011f32 * mid_d)
+    let n = std.num.max(1u64, std.f32.ceil((b - a) / step_size).to_u64())
+    let ds = (b - a) / n.to_f32()
+    let eps = std.f32.max(6.0f32, 0.40f32 * step_size)
+    let i: u64 = 0
+    while i < n && st.tr > 0.02f32 {
+        let t = a + (i.to_f32() + 0.5f32) * ds
+        let p = core.v3f_add(st.pos, core.v3f_scale(st.dir, t))
+        let d = c.sample_cumulus(p)
+        if d > 1e-6f32 {
+            let step_tr = std.f32.exp(-d * ds)
+            let w = st.tr * (1.0f32 - step_tr)
+            let gx = c.sample_cumulus(core.vec3f(p.x + eps, p.y, p.z)) - c.sample_cumulus(core.vec3f(p.x - eps, p.y, p.z))
+            let gy = c.sample_cumulus(core.vec3f(p.x, p.y + eps, p.z)) - c.sample_cumulus(core.vec3f(p.x, p.y - eps, p.z))
+            let gz = c.sample_cumulus(core.vec3f(p.x, p.y, p.z + eps)) - c.sample_cumulus(core.vec3f(p.x, p.y, p.z - eps))
+            let grad = core.vec3f(-gx, -gy, -gz)
+            let gmag = core.v3f_len(grad)
+            if gmag > 1e-7f32 {
+                st.n_accum = core.v3f_add(st.n_accum, core.v3f_scale(grad, w / gmag))
+                st.w_sum += w
+            }
+            st.hit_dist += t * w
+            st.hit_w += w
+            st.tr *= step_tr
+        }
+        i += 1
+    }
+    st.tr <= 0.02f32
+}
+
+/// Exact 1:1 port of `plug_cloud_guide` (`CloudState::guide`).
+pub fn SierraClouds.cloud_guide(c: SierraClouds, pos: core.Vec3f, dir_in: core.Vec3f, distance: f32) -> SierraCloudGuide {
+    let dir = core.v3f_norm(dir_in)
+    let st = GuideState {
+        pos: pos,
+        dir: dir,
+        t0: 0.0f32,
+        base_step: core.clamp_f32(0.055f32 * c.scale, 10.0f32, 22.0f32),
+        tr: 1.0f32,
+        n_accum: core.vec3f_zero(),
+        w_sum: 0.0f32,
+        hit_dist: 0.0f32,
+        hit_w: 0.0f32,
+    }
+    if c.has_cumulus {
+        let (hit, t0, t1) = c.shell_intersect(pos, dir, c.base_z, c.top_z, distance)
+        if hit {
+            st.t0 = t0
+            dda_cumulus(c, pos, dir, t0, t1, mut st, guide_step)
+        }
+    }
+    st.tr *= c.cirrus_tr_dir(pos, dir, distance)
+    let op = core.saturate_f32(1.0f32 - st.tr)
+    if dir.z > 0.0f32 && st.hit_w > 1e-5f32 {
+        let avg_d = st.hit_dist / st.hit_w
+        op *= std.f32.exp(-avg_d / 65000.0f32)
+    }
+    let normal = if st.w_sum > 1e-5f32 && core.v3f_len(st.n_accum) > 1e-5f32 {
+        core.v3f_scale(core.v3f_norm(st.n_accum), op)
+    } else {
+        core.v3f_scale(core.vec3f(0.0f32, 0.0f32, if dir.z < 0.0f32 { 1.0f32 } else { -1.0f32 }), op)
+    }
+    SierraCloudGuide {
+        albedo: core.vec3f_splat(0.95f32 * op),
+        normal: normal,
+        opacity: op,
+    }
+}

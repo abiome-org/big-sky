@@ -1,0 +1,729 @@
+namespace physics
+
+// ============================================================================
+// Living micro-motion: hierarchical wind sway, moving instances & ray time
+//
+// Twin of `cuda/sierra_micro_materials_v2.cuh`, built on the integer-phase kernels
+// of `core/micro_materials_v2.blood`. Sway is a closed form of the tick, so any
+// sub-frame ray time can be evaluated without stepping state. Ticks are 1/65536 s;
+// frequency words are Hz * 65536; positions are tile-local metres.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Gust field
+// ----------------------------------------------------------------------------
+
+/// Four gust fronts advected downwind.
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct GustField {
+    pub dir_x: f32
+    pub dir_y: f32
+    pub speed_mps: f32
+    /// Gust amplitude over mean load.
+    pub intensity: f32
+    pub amp: [f32; 4]
+    /// Phase turns per 1/1024 m.
+    pub kx_word: [i32; 4]
+    pub ky_word: [i32; 4]
+    /// Phase turns per tick.
+    pub omega_word: [u32; 4]
+    pub phase0: [u32; 4]
+}
+
+priv const GUST_WAVELENGTH_M: [f32; 4] = [120.0, 63.0, 34.0, 17.0]
+priv const GUST_HEADING: [f32; 4] = [0.0, 0.035, -0.055, 0.085]
+priv const GUST_AMP: [f32; 4] = [0.40, 0.28, 0.20, 0.12]
+
+/// Build once per scene: rebuilding for a new wind restarts the fronts. Time-varying
+/// wind belongs in the `wind` given to the evaluators.
+@overflow(wrap)
+pub fn gust_field(wind: core.Vec3f, intensity: f32, seed: u32) -> GustField {
+    let speed = std.f32.sqrt(wind.x * wind.x + wind.y * wind.y)
+    let g = GustField {
+        dir_x: if speed > 1e-4 { wind.x / speed } else { 1.0 },
+        dir_y: if speed > 1e-4 { wind.y / speed } else { 0.0 },
+        speed_mps: speed,
+        intensity: intensity,
+        amp: GUST_AMP,
+        kx_word: [0, 0, 0, 0],
+        ky_word: [0, 0, 0, 0],
+        omega_word: [0, 0, 0, 0],
+        phase0: [0, 0, 0, 0],
+    }
+    for i in 0..4 {
+        let a = (GUST_HEADING[i] * 4294967296.0).to_i32().to_u32()
+        let c = core.mm_cos_turns(a)
+        let s = core.mm_sin_turns(a)
+        let turns = 1.0 / GUST_WAVELENGTH_M[i]
+        let kx = turns * (g.dir_x * c - g.dir_y * s)
+        let ky = turns * (g.dir_y * c + g.dir_x * s)
+        g.kx_word[i] = (kx * 4194304.0).to_i32()
+        g.ky_word[i] = (ky * 4194304.0).to_i32()
+        g.omega_word[i] = (turns * c * speed * 65536.0).to_i32().to_u32()
+        g.phase0[i] = core.mm_hash(seed + i.to_u32() * 0x9e3779b9u32)
+    }
+    g
+}
+
+@overflow(wrap)
+@inline
+priv fn lattice_1024(x: f32) -> u32 {
+    std.f32.floor(x * 1024.0).to_i32().to_u32()
+}
+
+/// (along, across) gust in [-1, 1] at a ground position.
+@overflow(wrap)
+pub fn gust_at(g: GustField, x: f32, y: f32, tick: u32) -> core.Vec2f {
+    let ix = lattice_1024(x)
+    let iy = lattice_1024(y)
+    let along: f32 = 0.0
+    let across: f32 = 0.0
+    for i in 0..4 {
+        let ph = g.kx_word[i].to_u32() * ix + g.ky_word[i].to_u32() * iy - g.omega_word[i] * tick + g.phase0[i]
+        along += g.amp[i] * core.mm_sin_turns(ph)
+        across += g.amp[i] * core.mm_cos_turns(ph + ph)
+    }
+    core.vec2f(along, across)
+}
+
+// ----------------------------------------------------------------------------
+// Swaying plants
+// ----------------------------------------------------------------------------
+
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct SwayInstance {
+    pub pos: core.Vec3f
+    pub height_m: f32
+    /// Tip deflection per metre of height per (m/s)^2.
+    pub compliance: f32
+    /// Tip deflection limit as a fraction of height.
+    pub max_lean: f32
+    pub crown_radius_m: f32
+    /// Bluff width that sheds the vortices.
+    pub shed_width_m: f32
+    pub trunk_word: u32
+    pub branch_word: u32
+    pub flutter_word: u32
+    pub phase: u32
+}
+
+@overflow(wrap)
+pub fn sway_tree(pos: core.Vec3f, height_m: f32, crown_radius_m: f32, instance_id: u32) -> SwayInstance {
+    let h = core.mm_hash(instance_id ^ 0x73a9u32)
+    let h1 = core.mm_hash_next(h)
+    let h2 = core.mm_hash_next(h1)
+    let tall = core.saturate_f32((height_m - 4.0) * 0.03125)
+    SwayInstance {
+        pos: pos,
+        height_m: height_m,
+        compliance: 3.2e-4 + 2.4e-4 * core.mm_hash_unit(h1),
+        max_lean: 0.22,
+        crown_radius_m: crown_radius_m,
+        shed_width_m: 0.30 + 0.5 * crown_radius_m,
+        trunk_word: 32768u32 - (tall * 12288.0).to_u32() - (h & 4095u32), // 0.25-0.50 Hz
+        branch_word: 52429u32 + h1 % 61440u32, // 0.80-1.74 Hz
+        flutter_word: 196608u32 + h2 % 311296u32, // 3.0-7.75 Hz
+        phase: h2,
+    }
+}
+
+@overflow(wrap)
+pub fn sway_shrub(pos: core.Vec3f, height_m: f32, instance_id: u32) -> SwayInstance {
+    let s = sway_tree(pos, height_m, 0.5 * height_m, instance_id)
+    s.compliance *= 6.0
+    s.max_lean = 0.35
+    s.trunk_word = 58982u32 + (s.phase & 32767u32) // 0.9-1.4 Hz
+    s
+}
+
+@overflow(wrap)
+pub fn sway_grass(pos: core.Vec3f, height_m: f32, instance_id: u32) -> SwayInstance {
+    let s = sway_tree(pos, height_m, 0.0, instance_id)
+    s.compliance *= 40.0
+    s.max_lean = 0.70
+    s.shed_width_m = 0.02
+    s.trunk_word = 78643u32 + (s.phase & 65535u32) // 1.2-2.2 Hz
+    s
+}
+
+/// Which part of a plant moves: `rel` is the rest position from the base.
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct SwayVertex {
+    pub rel: core.Vec3f
+    pub branch_id: u32
+    /// 0 on the trunk .. 1 at the branch tip.
+    pub branch: f32
+    /// 0 on wood .. 1 at the leaf tip.
+    pub leaf: f32
+}
+
+/// Wind driving a plant, from the coupled Eulerian air at two thirds of its height.
+pub fn sway_wind_from_air(air: SierraEulerianFluid3D, s: SwayInstance) -> core.Vec2f {
+    let v = air.velocity(core.vec3f(s.pos.x, s.pos.y, s.pos.z + 0.66 * s.height_m))
+    core.vec2f(v.x, v.y)
+}
+
+/// Horizontal deflection of the top of the stem.
+@overflow(wrap)
+pub fn sway_tip(s: SwayInstance, g: GustField, wind: core.Vec2f, tick: u32) -> core.Vec2f {
+    let speed = std.f32.sqrt(wind.x * wind.x + wind.y * wind.y)
+    let inv = 1.0 / std.f32.max(speed, 1e-3)
+    let dx = wind.x * inv
+    let dy = wind.y * inv
+    let gust = gust_at(g, s.pos.x, s.pos.y, tick)
+    // Crowns streamline: drag grows as U^2 in light air and as U in a gale.
+    let load = speed * speed / (1.0 + speed * 0.0833333333)
+    let raw = s.height_m * s.compliance * load
+    let reach = raw / (1.0 + raw / (s.max_lean * s.height_m))
+
+    let ph = tick * s.trunk_word + (s.phase >> 3u32)
+    let push = 1.0 + g.intensity * gust.x
+    let along = reach * (0.52 * push + 0.24 * core.mm_sin_turns(ph) * (0.6 + 0.4 * push))
+
+    // Shedding at St = 0.2 locks onto the nearest of the stem's first harmonics.
+    let ratio = 0.2 * speed * 65536.0 / (s.shed_width_m * s.trunk_word.to_f32())
+    let shed: f32 = 0.0
+    for n in 1u32..=3u32 {
+        let off = (ratio / n.to_f32() - 1.0) * 3.0
+        shed += core.mm_sin_turns(ph * n + (s.phase << 7u32)) / (n.to_f32() * (1.0 + off * off))
+    }
+    let across = reach * (0.13 * core.mm_cos_turns(ph + (s.phase >> 5u32)) + 0.16 * g.intensity * gust.y + 0.15 * shed)
+    core.vec2f(dx * along - dy * across, dy * along + dx * across)
+}
+
+/// Displacement of one vertex: cantilever trunk, then branch, then leaf.
+@overflow(wrap)
+pub fn sway_displacement(s: SwayInstance, g: GustField, wind: core.Vec2f, v: SwayVertex, tick: u32) -> core.Vec3f {
+    let tip = sway_tip(s, g, wind, tick)
+    let speed = std.f32.sqrt(wind.x * wind.x + wind.y * wind.y)
+    let inv = 1.0 / std.f32.max(speed, 1e-3)
+    let dx = wind.x * inv
+    let dy = wind.y * inv
+    let z = core.saturate_f32(v.rel.z / s.height_m)
+    let shape = 0.5 * z * z * (3.0 - z)
+    let ox = tip.x * shape
+    let oy = tip.y * shape
+    // The stem keeps its length, so a tip-loaded cantilever drops 0.6 d^2 / z.
+    let oz = -0.6 * (ox * ox + oy * oy) / std.f32.max(v.rel.z, 0.1 * s.height_m)
+
+    if v.branch > 0.0 {
+        let hb = core.mm_hash_combine(s.phase, v.branch_id)
+        let ph = tick * (s.branch_word + (hb & 4095u32)) + hb
+        let gust = gust_at(g, s.pos.x + v.rel.x, s.pos.y + v.rel.y, tick)
+        let a = s.crown_radius_m * 0.016 * speed / (1.0 + speed * 0.1)
+            * (0.75 + 0.5 * g.intensity * gust.x) * v.branch * v.branch
+        let sn = core.mm_sin_turns(ph)
+        let cs = core.mm_cos_turns(ph + (hb >> 2u32))
+        ox += a * (0.55 * sn * dx - 0.40 * cs * dy)
+        oy += a * (0.55 * sn * dy + 0.40 * cs * dx)
+        oz += a * 0.75 * cs
+        if v.leaf > 0.0 {
+            // 1.7 cycles per metre of phase spreads flutter without tearing a blade.
+            let pl = tick * (s.flutter_word + (hb & 16383u32)) + hb
+                + lattice_1024(v.rel.x) * 7130316u32
+                + lattice_1024(v.rel.y) * 6291456u32
+                + lattice_1024(v.rel.z) * 5452595u32
+            let f = 0.010 * speed / (1.0 + speed * 0.15) * v.leaf
+            ox += f * core.mm_sin_turns(pl)
+            oy += f * core.mm_cos_turns(pl + 0x15555555u32)
+            oz += f * 0.8 * core.mm_sin_turns(pl + pl)
+        }
+    }
+    core.vec3f(ox, oy, oz)
+}
+
+// ----------------------------------------------------------------------------
+// SIMD batch sway
+// ----------------------------------------------------------------------------
+
+/// Eight plants in structure-of-arrays form with their local wind.
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct SwayBlock8 {
+    pub x: [f32; 8]
+    pub y: [f32; 8]
+    pub height_m: [f32; 8]
+    pub compliance: [f32; 8]
+    pub max_lean: [f32; 8]
+    pub shed_width_m: [f32; 8]
+    pub wind_x: [f32; 8]
+    pub wind_y: [f32; 8]
+    pub trunk_word: [u32; 8]
+    pub phase: [u32; 8]
+    pub tip_x: [f32; 8]
+    pub tip_y: [f32; 8]
+}
+
+/// Pack plants for `sway_blocks_step`. Lanes past the end repeat the last plant.
+pub fn sway_blocks(plants: [SwayInstance], wind: core.Vec2f) -> Vec<SwayBlock8> {
+    let n = plants.len()
+    let out: Vec<SwayBlock8> = Vec.with_capacity((n + 7) / 8)
+    let zf: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let zu: [u32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let at: u64 = 0
+    while at < n {
+        let b = SwayBlock8 {
+            x: zf, y: zf, height_m: zf, compliance: zf, max_lean: zf, shed_width_m: zf,
+            wind_x: zf, wind_y: zf, trunk_word: zu, phase: zu, tip_x: zf, tip_y: zf,
+        }
+        for lane in 0..8 {
+            let s = plants[if at + lane < n { at + lane } else { n - 1 }]
+            b.x[lane] = s.pos.x
+            b.y[lane] = s.pos.y
+            b.height_m[lane] = s.height_m
+            b.compliance[lane] = s.compliance
+            b.max_lean[lane] = s.max_lean
+            b.shed_width_m[lane] = s.shed_width_m
+            b.wind_x[lane] = wind.x
+            b.wind_y[lane] = wind.y
+            b.trunk_word[lane] = s.trunk_word
+            b.phase[lane] = s.phase
+        }
+        out.push(b)
+        at += 8
+    }
+    out
+}
+
+@overflow(wrap)
+@inline
+priv fn sin_turns_x8(phase: simd<u32, 8>) -> simd<f32, 8> {
+    let bias = std.simd.u32x8.splat(0x20000000u32)
+    let q = (phase + bias) >> std.simd.u32x8.splat(30u32)
+    // Biased residual in [0, 2^30) converts without a signed reinterpretation.
+    let r = phase + bias - (q << std.simd.u32x8.splat(30u32))
+    let x = (std.simd.u32x8.to_f32(r) - std.simd.f32x8.splat(536870912.0)) * std.simd.f32x8.splat(1.4629180792671596e-9)
+    let z = x * x
+    let s = x + x * z * (std.simd.f32x8.splat(-1.6666654611e-1)
+        + z * (std.simd.f32x8.splat(8.3321608736e-3) + z * std.simd.f32x8.splat(-1.9515295891e-4)))
+    let c = std.simd.f32x8.splat(1.0) - std.simd.f32x8.splat(0.5) * z
+        + z * z * (std.simd.f32x8.splat(4.166664568298827e-2)
+        + z * (std.simd.f32x8.splat(-1.388731625493765e-3) + z * std.simd.f32x8.splat(2.443315711809948e-5)))
+    let one = std.simd.u32x8.splat(1u32)
+    let two = std.simd.u32x8.splat(2u32)
+    let m = std.simd.f32x8.select((q & one) == one, c, s)
+    std.simd.f32x8.select((q & two) == two, std.simd.f32x8.neg(m), m)
+}
+
+@overflow(wrap)
+@inline
+priv fn cos_turns_x8(phase: simd<u32, 8>) -> simd<f32, 8> {
+    sin_turns_x8(phase + std.simd.u32x8.splat(0x40000000u32))
+}
+
+@overflow(wrap)
+@inline
+priv fn lattice_1024_x8(x: simd<f32, 8>) -> simd<u32, 8> {
+    // The conversion truncates towards zero, so negative lanes step down to their floor.
+    let q = x * std.simd.f32x8.splat(1024.0)
+    let i = std.simd.f32x8.to_i32(q)
+    let below = std.simd.i32x8.to_f32(i) > q
+    let u = std.simd.i32x8.to_array(i)
+    let v = std.simd.u32x8.from_array([
+        u[0].to_u32(), u[1].to_u32(), u[2].to_u32(), u[3].to_u32(),
+        u[4].to_u32(), u[5].to_u32(), u[6].to_u32(), u[7].to_u32(),
+    ])
+    std.simd.u32x8.select(below, v - std.simd.u32x8.splat(1u32), v)
+}
+
+// Lane-wise `sway_tip`.
+@overflow(wrap)
+@inline
+priv fn sway_block_step(mut b: SwayBlock8, g: GustField, tick: u32) {
+    let one = std.simd.f32x8.splat(1.0)
+    let wx = std.simd.f32x8.from_array(b.wind_x)
+    let wy = std.simd.f32x8.from_array(b.wind_y)
+    let phase = std.simd.u32x8.from_array(b.phase)
+    let word = std.simd.u32x8.from_array(b.trunk_word)
+    let height = std.simd.f32x8.from_array(b.height_m)
+
+    let speed = std.simd.f32x8.sqrt(wx * wx + wy * wy)
+    let inv = one / std.simd.f32x8.max(speed, std.simd.f32x8.splat(1e-3))
+    let dx = wx * inv
+    let dy = wy * inv
+
+    let ix = lattice_1024_x8(std.simd.f32x8.from_array(b.x))
+    let iy = lattice_1024_x8(std.simd.f32x8.from_array(b.y))
+    let gust_x = std.simd.f32x8.splat(0.0)
+    let gust_y = std.simd.f32x8.splat(0.0)
+    for i in 0..4 {
+        let ph = std.simd.u32x8.splat(g.kx_word[i].to_u32()) * ix
+            + std.simd.u32x8.splat(g.ky_word[i].to_u32()) * iy
+            + std.simd.u32x8.splat(g.phase0[i] - g.omega_word[i] * tick)
+        let amp = std.simd.f32x8.splat(g.amp[i])
+        gust_x = gust_x + amp * sin_turns_x8(ph)
+        gust_y = gust_y + amp * cos_turns_x8(ph + ph)
+    }
+
+    let load = speed * speed / (one + speed * std.simd.f32x8.splat(0.0833333333))
+    let raw = height * std.simd.f32x8.from_array(b.compliance) * load
+    let reach = raw / (one + raw / (std.simd.f32x8.from_array(b.max_lean) * height))
+
+    let ph = std.simd.u32x8.splat(tick) * word + (phase >> std.simd.u32x8.splat(3u32))
+    let intensity = std.simd.f32x8.splat(g.intensity)
+    let push = one + intensity * gust_x
+    let along = reach * (std.simd.f32x8.splat(0.52) * push
+        + std.simd.f32x8.splat(0.24) * sin_turns_x8(ph) * (std.simd.f32x8.splat(0.6) + std.simd.f32x8.splat(0.4) * push))
+
+    let ratio = std.simd.f32x8.splat(0.2) * speed * std.simd.f32x8.splat(65536.0)
+        / (std.simd.f32x8.from_array(b.shed_width_m) * std.simd.u32x8.to_f32(word))
+    let shed = std.simd.f32x8.splat(0.0)
+    let shift = phase << std.simd.u32x8.splat(7u32)
+    for n in 1u32..=3u32 {
+        let nf = std.simd.f32x8.splat(n.to_f32())
+        let off = (ratio / nf - one) * std.simd.f32x8.splat(3.0)
+        shed = shed + sin_turns_x8(ph * std.simd.u32x8.splat(n) + shift) / (nf * (one + off * off))
+    }
+    let across = reach * (std.simd.f32x8.splat(0.13) * cos_turns_x8(ph + (phase >> std.simd.u32x8.splat(5u32)))
+        + std.simd.f32x8.splat(0.16) * intensity * gust_y
+        + std.simd.f32x8.splat(0.15) * shed)
+    b.tip_x = std.simd.f32x8.to_array(dx * along - dy * across)
+    b.tip_y = std.simd.f32x8.to_array(dy * along + dx * across)
+}
+
+/// Update every plant's stem deflection at `tick` with AVX2 lanes and no allocation.
+pub fn sway_blocks_step(mut blocks: [SwayBlock8], g: GustField, tick: u32) {
+    let i: u64 = 0
+    while i < blocks.len() {
+        sway_block_step(mut blocks[i], g, tick)
+        i += 1
+    }
+}
+
+/// `sway_blocks_step` across the task pool.
+pub fn sway_blocks_step_par(mut blocks: Vec<SwayBlock8>, g: GustField, tick: u32) needs { std.tasks.Tasks } {
+    if blocks.len() == 0 {
+        return
+    }
+    std.tasks.par_for_chunks_mut(mut blocks, 256u64, { _, mut chunk =>
+        let k: u64 = 0
+        while k < chunk.len() {
+            sway_block_step(mut chunk[k], g, tick)
+            k += 1
+        }
+    })
+}
+
+/// Refresh the per-plant wind lanes from the coupled Eulerian air.
+pub fn sway_blocks_sample_air(mut blocks: [SwayBlock8], air: SierraEulerianFluid3D, base_z_m: f32) {
+    let i: u64 = 0
+    while i < blocks.len() {
+        for lane in 0..8 {
+            let v = air.velocity(core.vec3f(
+                blocks[i].x[lane],
+                blocks[i].y[lane],
+                base_z_m + 0.66 * blocks[i].height_m[lane],
+            ))
+            blocks[i].wind_x[lane] = v.x
+            blocks[i].wind_y[lane] = v.y
+        }
+        i += 1
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Moving instances and ray time
+// ----------------------------------------------------------------------------
+
+pub const MOTION_VEHICLE: u32 = 0
+pub const MOTION_PEDESTRIAN: u32 = 1
+/// Whole plant leaning rigidly between its two poses.
+pub const MOTION_SWAY: u32 = 2
+
+/// A dynamic instance over one frame: `0` is shutter open, `1` the end of the interval.
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct MotionInstance {
+    pub pos0: core.Vec3f
+    pub kind: u32
+    pub rot0: core.Quatf
+    pub pos1: core.Vec3f
+    pub instance_id: u32
+    pub rot1: core.Quatf
+    /// World frame, m/s.
+    pub lin_vel: core.Vec3f
+    /// Wheel angle or stride phase at `pos0`, in turns.
+    pub cycle_phase: u32
+    /// World frame, rad/s.
+    pub ang_vel: core.Vec3f
+    /// Turns per tick.
+    pub cycle_word: i32
+    pub dt_s: f32
+    pub dt_ticks: u32
+    pub tick0: u32
+    /// Wheel radius, pedestrian leg length or plant height.
+    pub size_m: f32
+}
+
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct MotionPose {
+    pub pos: core.Vec3f
+    pub rot: core.Quatf
+    pub cycle_phase: u32
+    pub tick: u32
+}
+
+priv fn quat_mul(a: core.Quatf, b: core.Quatf) -> core.Quatf {
+    core.Quatf {
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+    }
+}
+
+priv fn quat_normalize(q: core.Quatf) -> core.Quatf {
+    let inv = 1.0 / std.f32.sqrt(std.f32.max(1e-20, q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z))
+    core.Quatf { w: q.w * inv, x: q.x * inv, y: q.y * inv, z: q.z * inv }
+}
+
+/// Shortest-arc slerp. The angle comes from the chord, which stays accurate for the
+/// sub-degree rotations of a single frame where acos(dot) has no bits left.
+pub fn quatf_slerp_chord(a: core.Quatf, b: core.Quatf, t: f32) -> core.Quatf {
+    let d = a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z
+    let sg: f32 = if d < 0.0 { -1.0 } else { 1.0 }
+    let ew = sg * b.w - a.w
+    let ex = sg * b.x - a.x
+    let ey = sg * b.y - a.y
+    let ez = sg * b.z - a.z
+    let chord = std.f32.sqrt(ew * ew + ex * ex + ey * ey + ez * ez)
+    let wa = 1.0 - t
+    let wb = t
+    if chord > 1e-4 {
+        let omega = 2.0 * core.mm_asin_unit(std.f32.min(1.0, 0.5 * chord))
+        let inv = 1.0 / core.mm_sin_quarter(omega)
+        wa = core.mm_sin_quarter((1.0 - t) * omega) * inv
+        wb = core.mm_sin_quarter(t * omega) * inv
+    }
+    wb *= sg
+    quat_normalize(core.Quatf {
+        w: wa * a.w + wb * b.w,
+        x: wa * a.x + wb * b.x,
+        y: wa * a.y + wb * b.y,
+        z: wa * a.z + wb * b.z,
+    })
+}
+
+/// Rotation by the world-frame vector `r` (radians), |r| <= pi.
+pub fn quatf_from_rotation(r: core.Vec3f) -> core.Quatf {
+    let half = 0.5 * core.v3f_len(r)
+    let k = if half > 1e-4 { 0.5 * core.mm_sin_quarter(half) / half } else { 0.5 }
+    quat_normalize(core.Quatf {
+        w: core.mm_sin_quarter(1.57079633 - half),
+        x: r.x * k,
+        y: r.y * k,
+        z: r.z * k,
+    })
+}
+
+// Fill the end pose. Midpoint heading keeps a turning car on its arc.
+priv fn motion_project(mut m: MotionInstance) {
+    let half = quatf_from_rotation(core.v3f_scale(m.ang_vel, 0.5 * m.dt_s))
+    let v = core.quatf_rotate(half, m.lin_vel)
+    m.pos1 = core.v3f_add(m.pos0, core.v3f_scale(v, m.dt_s))
+    m.rot1 = quat_normalize(quat_mul(quatf_from_rotation(core.v3f_scale(m.ang_vel, m.dt_s)), m.rot0))
+}
+
+@overflow(wrap)
+pub fn motion_vehicle(
+    pos: core.Vec3f,
+    rot: core.Quatf,
+    lin_vel: core.Vec3f,
+    ang_vel: core.Vec3f,
+    wheel_radius_m: f32,
+    dt_s: f32,
+    tick: u32,
+    instance_id: u32,
+) -> MotionInstance {
+    let forward = core.v3f_dot(core.quatf_rotate(rot, core.vec3f(1.0, 0.0, 0.0)), lin_vel)
+    let m = MotionInstance {
+        pos0: pos,
+        kind: MOTION_VEHICLE,
+        rot0: rot,
+        pos1: pos,
+        instance_id: instance_id,
+        rot1: rot,
+        lin_vel: lin_vel,
+        cycle_phase: core.mm_hash(instance_id),
+        ang_vel: ang_vel,
+        cycle_word: (forward / wheel_radius_m * 10430.378).to_i32(),
+        dt_s: dt_s,
+        dt_ticks: (dt_s * 65536.0 + 0.5).to_u32(),
+        tick0: tick,
+        size_m: wheel_radius_m,
+    }
+    motion_project(mut m)
+    m
+}
+
+pub fn motion_pedestrian(
+    pos: core.Vec3f,
+    rot: core.Quatf,
+    lin_vel: core.Vec3f,
+    ang_vel: core.Vec3f,
+    leg_m: f32,
+    dt_s: f32,
+    tick: u32,
+    instance_id: u32,
+) -> MotionInstance {
+    let m = motion_vehicle(pos, rot, lin_vel, ang_vel, leg_m, dt_s, tick, instance_id)
+    m.kind = MOTION_PEDESTRIAN
+    // A stride (two steps) lengthens with speed: 0.9 leg + 0.55 s * v.
+    let speed = core.v3f_len(lin_vel)
+    m.cycle_word = (speed / (0.9 * leg_m + 0.55 * speed) * 65536.0).to_i32()
+    m
+}
+
+/// Rotation that tilts +z onto the chord from the base to a deflected tip.
+pub fn sway_lean(tip: core.Vec2f, height_m: f32) -> core.Quatf {
+    let a = core.v3f_norm(core.vec3f(tip.x, tip.y, height_m))
+    quat_normalize(core.Quatf { w: 1.0 + a.z, x: -a.y, y: a.x, z: 0.0 })
+}
+
+/// A whole plant as a motion instance, for renderers that move instances rather than
+/// vertices.
+@overflow(wrap)
+pub fn motion_sway(
+    s: SwayInstance,
+    g: GustField,
+    wind: core.Vec2f,
+    dt_s: f32,
+    tick: u32,
+    instance_id: u32,
+) -> MotionInstance {
+    let dt_ticks = (dt_s * 65536.0 + 0.5).to_u32()
+    MotionInstance {
+        pos0: s.pos,
+        kind: MOTION_SWAY,
+        rot0: sway_lean(sway_tip(s, g, wind, tick), s.height_m),
+        pos1: s.pos,
+        instance_id: instance_id,
+        rot1: sway_lean(sway_tip(s, g, wind, tick + dt_ticks), s.height_m),
+        lin_vel: core.vec3f_zero(),
+        cycle_phase: 0u32,
+        ang_vel: core.vec3f_zero(),
+        cycle_word: 0i32,
+        dt_s: dt_s,
+        dt_ticks: dt_ticks,
+        tick0: tick,
+        size_m: s.height_m,
+    }
+}
+
+/// Advance a vehicle or pedestrian by one frame interval.
+@overflow(wrap)
+pub fn motion_step(mut m: MotionInstance) {
+    m.lin_vel = core.quatf_rotate(quatf_from_rotation(core.v3f_scale(m.ang_vel, m.dt_s)), m.lin_vel)
+    m.pos0 = m.pos1
+    m.rot0 = m.rot1
+    m.cycle_phase += m.cycle_word.to_u32() * m.dt_ticks
+    m.tick0 += m.dt_ticks
+    motion_project(mut m)
+}
+
+pub fn motion_step_all(mut ms: [MotionInstance]) {
+    let i: u64 = 0
+    while i < ms.len() {
+        motion_step(mut ms[i])
+        i += 1
+    }
+}
+
+/// `motion_step_all` across the task pool.
+pub fn motion_step_all_par(mut ms: Vec<MotionInstance>) needs { std.tasks.Tasks } {
+    if ms.len() == 0 {
+        return
+    }
+    std.tasks.par_for_chunks_mut(mut ms, 1024u64, { _, mut chunk =>
+        let k: u64 = 0
+        while k < chunk.len() {
+            motion_step(mut chunk[k])
+            k += 1
+        }
+    })
+}
+
+/// Pose at ray time `t_ray` in [0, 1]. The tick feeds the sway, wave and flasher
+/// evaluators, so everything in the frame samples the same instant.
+@overflow(wrap)
+pub fn motion_pose(m: MotionInstance, t_ray: f32) -> MotionPose {
+    let t = core.saturate_f32(t_ray)
+    let sub = (t * m.dt_ticks.to_f32()).to_u32()
+    MotionPose {
+        pos: core.v3f_lerp(m.pos0, m.pos1, t),
+        rot: quatf_slerp_chord(m.rot0, m.rot1, t),
+        cycle_phase: m.cycle_phase + m.cycle_word.to_u32() * sub,
+        tick: m.tick0 + sub,
+    }
+}
+
+/// Object to world at a ray time.
+pub fn MotionPose.point(p: MotionPose, local: core.Vec3f) -> core.Vec3f {
+    core.v3f_add(p.pos, core.quatf_rotate(p.rot, local))
+}
+
+/// World to object, for carrying a ray direction into the instance.
+pub fn MotionPose.inverse_dir(p: MotionPose, d: core.Vec3f) -> core.Vec3f {
+    core.quatf_rotate(core.Quatf { w: p.rot.w, x: -p.rot.x, y: -p.rot.y, z: -p.rot.z }, d)
+}
+
+pub fn MotionPose.inverse_point(p: MotionPose, world: core.Vec3f) -> core.Vec3f {
+    p.inverse_dir(core.v3f_sub(world, p.pos))
+}
+
+/// Bounds of the whole interval for a body of bounding radius `radius_m`.
+pub fn motion_bounds(m: MotionInstance, radius_m: f32) -> core.Aabbf {
+    let r = core.vec3f_splat(radius_m)
+    core.Aabbf {
+        min: core.v3f_sub(core.v3f_min(m.pos0, m.pos1), r),
+        max: core.v3f_add(core.v3f_max(m.pos0, m.pos1), r),
+    }
+}
+
+/// Joint angles (radians) and body offsets (metres) of a walking figure.
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct GaitPose {
+    pub hip_left: f32
+    pub hip_right: f32
+    pub knee_left: f32
+    pub knee_right: f32
+    pub shoulder_left: f32
+    pub shoulder_right: f32
+    pub bob_m: f32
+    pub lateral_m: f32
+}
+
+@overflow(wrap)
+pub fn gait_pose(phase: u32, leg_m: f32) -> GaitPose {
+    let s = core.mm_sin_turns(phase)
+    let c = core.mm_cos_turns(phase)
+    let fold_l = std.f32.max(0.0, c)
+    let fold_r = std.f32.max(0.0, -c)
+    GaitPose {
+        hip_left: 0.42 * s,
+        hip_right: -0.42 * s,
+        // The knee folds while its leg swings forward.
+        knee_left: 0.08 + 0.90 * fold_l * fold_l,
+        knee_right: 0.08 + 0.90 * fold_r * fold_r,
+        shoulder_left: -0.34 * s,
+        shoulder_right: 0.34 * s,
+        // Highest at mid-stance, when the legs pass, twice per stride.
+        bob_m: leg_m * 0.022 * core.mm_cos_turns(phase + phase),
+        lateral_m: leg_m * 0.020 * c,
+    }
+}
+
+/// Global shutter: sample `index` of `spp`, jittered by `u`, over the exposure.
+pub fn global_shutter_time(index: u32, spp: u32, u: f32, exposure_frac: f32) -> f32 {
+    core.saturate_f32(((index % spp).to_f32() + u) / spp.to_f32() * exposure_frac)
+}
+
+/// Rolling shutter: each row starts later by its share of the readout.
+pub fn rolling_shutter_time(row: f32, height: f32, readout_frac: f32, exposure_frac: f32, u: f32) -> f32 {
+    core.saturate_f32(row / height * readout_frac + exposure_frac * u)
+}

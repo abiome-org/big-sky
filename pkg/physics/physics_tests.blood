@@ -1,0 +1,1077 @@
+namespace physics
+
+// ============================================================================
+// Comprehensive Verification Suite for `pkg/physics` (Layer C)
+//
+// Covers:
+//  - Orbital: Kepler round-trip, two-body energy & H conservation (< 1e-7),
+//    sun-synchronous inclination (~97.4 deg @ 500 km), J2 nodal precession,
+//    conical Earth shadow umbra/penumbra, drag & SRP & thrust fuel burn,
+//    ECI<->ECEF & attitude modes & micro-jitter PSD, zero-alloc RK4 budget
+//  - Flight: steady level trim stability, 3D wind updraft gust response,
+//    supercooled cloud icing drag/lift penalty, landing gear bounce & braking,
+//    zero-alloc RK4 budget
+//  - Racing: Pacejka dry vs wet cornering grip, banked track gravity support,
+//    kerb rumble impulse, tire thermal heating (LWIR), zero-alloc step budget
+//  - Granular: 3D wind buoyancy/canopy drag/Jacobi divergence reduction,
+//    shallow-water exact volume conservation (< 1e-5) & parallel parity,
+//    JONSWAP wave height & analytical normal, Rothermel downwind/upslope
+//    wildfire asymmetry & ember launch, 10k micro-entity SIMD/scalar parity
+//    & zero-alloc budget, 100k micro-entity multi-threaded PoolTasks throughput
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Private `@budget(max_heap_allocs: 0)` Zero-Allocation Proof Wrappers
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_orbital_steps(mut st: OrbitalState, cfg: OrbitalConfig, steps: u64) -> f64 {
+    let i: u64 = 0
+    while i < steps {
+        orbital_step_rk4(mut st, core.vec3d_zero(), .NadirTrack, cfg, 2.0)
+        i += 1
+    }
+    specific_orbital_energy(st)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_flight_steps(
+    mut st: FlightState,
+    ctrl: FlightControl,
+    cfg: AeroConfig,
+    air: core.AirSample,
+    ground: core.SurfaceQuery,
+    steps: u64,
+) -> f64 {
+    let i: u64 = 0
+    while i < steps {
+        flight_step(mut st, ctrl, cfg, air, ground, 0.01)
+        i += 1
+    }
+    st.pos_enu.z
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_racing_steps(
+    mut st: RacingState,
+    ctrl: RacingControl,
+    cfg: CarConfig,
+    track: core.CorridorSample,
+    steps: u64,
+) -> f64 {
+    let i: u64 = 0
+    while i < steps {
+        racing_step(mut st, ctrl, cfg, track, 0.01)
+        i += 1
+    }
+    st.lap_s_m
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_wind_step(mut wf: WindField3D) -> f32 {
+    wf.step(0.05, 8u32)
+    wf.sample_wind(core.vec3f(8.0, 8.0, 4.0)).z
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_hydro_step(mut hg: HydroGrid2D) -> f64 {
+    hg.step(0.05)
+    hg.total_water_volume()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_wave_eval(ws: WaveSpectrum) -> f32 {
+    let r = ws.eval(12.5, -7.3, 4.2)
+    r.0 + r.1.z
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_wildfire_step(mut wf: WildfireGrid2D) -> f32 {
+    wf.step(core.vec2f(8.0, 0.0), 0.25)
+    wf.temp_k[wf.idx(wf.nx / 2u64, wf.ny / 2u64)]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_micro_simd_step(mut sys: MicroEntitySystem, params: MicroStepParams) -> f32 {
+    step_micro_entities_simd(mut sys, params, 0.016)
+    sys.blocks[0].sway_x[0]
+}
+
+// ----------------------------------------------------------------------------
+// 1. Orbital Astrodynamics Tests
+// ----------------------------------------------------------------------------
+
+test "orbital_kepler_cartesian_round_trip" {
+    let el = KeplerElements {
+        a_m: core.WGS84_A + 650000.0,
+        e: 0.045,
+        inc_rad: 51.6 * core.DEG_TO_RAD,
+        raan_rad: 124.0 * core.DEG_TO_RAD,
+        argp_rad: 73.5 * core.DEG_TO_RAD,
+        nu_rad: 215.0 * core.DEG_TO_RAD,
+    }
+    let rv = kepler_to_eci(el)
+    let rt = eci_to_kepler(rv.0, rv.1)
+    assert std.f64.abs(rt.a_m - el.a_m) < 1e-4
+    assert std.f64.abs(rt.e - el.e) < 1e-9
+    assert std.f64.abs(rt.inc_rad - el.inc_rad) < 1e-9
+    assert std.f64.abs(rt.raan_rad - el.raan_rad) < 1e-9
+    assert std.f64.abs(rt.argp_rad - el.argp_rad) < 1e-9
+    assert std.f64.abs(rt.nu_rad - el.nu_rad) < 1e-9
+}
+
+test "orbital_two_body_energy_and_angular_momentum_conservation_full_leo_orbit" {
+    let el = KeplerElements {
+        a_m: core.WGS84_A + 500000.0,
+        e: 0.02,
+        inc_rad: 53.0 * core.DEG_TO_RAD,
+        raan_rad: 30.0 * core.DEG_TO_RAD,
+        argp_rad: 40.0 * core.DEG_TO_RAD,
+        nu_rad: 0.0,
+    }
+    let st = orbital_state_from_kepler(el, 0.0, 420.0, 50.0)
+    let cfg = OrbitalConfig.two_body()
+    let e0 = specific_orbital_energy(st)
+    let h0 = specific_angular_momentum(st)
+    let h0_mag = core.v3d_len(h0)
+    let period = orbital_period_s(el.a_m)
+
+    // Propagate 1 full LEO orbit (~5676 s) in 568 RK4 steps (~10 s step)
+    let steps: u64 = 568
+    let dt = period / steps.to_f64()
+    let i: u64 = 0
+    while i < steps {
+        orbital_step_rk4(mut st, core.vec3d_zero(), .NadirTrack, cfg, dt)
+        i += 1
+    }
+
+    let e1 = specific_orbital_energy(st)
+    let h1 = specific_angular_momentum(st)
+    let h1_mag = core.v3d_len(h1)
+    let rel_e_err = std.f64.abs(e1 - e0) / std.f64.abs(e0)
+    let rel_h_err = std.f64.abs(h1_mag - h0_mag) / h0_mag
+    let h_dir_err = core.v3d_len(core.v3d_sub(h1, h0)) / h0_mag
+
+    assert rel_e_err < 1e-7
+    assert rel_h_err < 1e-7
+    assert h_dir_err < 1e-7
+}
+
+test "orbital_sun_synchronous_inclination_and_j2_nodal_precession" {
+    let sso = sun_synchronous_elements(500000.0, 10.5)
+    let inc_deg = sso.inc_rad * core.RAD_TO_DEG
+    // Exact sun-synchronous inclination at 500 km altitude is ~97.40 deg
+    assert std.f64.abs(inc_deg - 97.40) < 0.10
+
+    // Propagate SSO under J2-only over 2 full orbits and verify eastward nodal precession matches theory
+    let st = orbital_state_from_kepler(sso, 0.0, 450.0, 40.0)
+    let cfg = OrbitalConfig.j2_only()
+    let el0 = eci_to_kepler(st.pos_eci, st.vel_eci)
+    let period = orbital_period_s(sso.a_m)
+    let total_t = 2.0 * period
+    let steps: u64 = 1200
+    let dt = total_t / steps.to_f64()
+    let i: u64 = 0
+    while i < steps {
+        orbital_step_rk4(mut st, core.vec3d_zero(), .NadirTrack, cfg, dt)
+        i += 1
+    }
+    let el1 = eci_to_kepler(st.pos_eci, st.vel_eci)
+    let d_raan = wrap_angle_rad(el1.raan_rad - el0.raan_rad)
+    let expected = j2_nodal_precession_rate(sso.a_m, sso.e, sso.inc_rad) * total_t
+
+    // Retrograde SSO precesses eastward (positive d_raan ~ +0.00226 rad over 2 orbits)
+    assert d_raan > 0.0
+    assert std.f64.abs(d_raan - expected) / std.f64.abs(expected) < 0.03
+}
+
+test "orbital_eclipse_umbra_penumbra_and_perturbations" {
+    let sun = core.vec3d(1.0, 0.0, 0.0)
+    // Directly behind Earth at 500 km altitude -> deep umbra (0.0)
+    let pos_umbra = core.vec3d(-(core.WGS84_A + 500000.0), 0.0, 0.0)
+    assert eclipse_factor(pos_umbra, sun) == 0.0
+
+    // Directly on sunlit side -> full illumination (1.0)
+    let pos_sunlit = core.vec3d(core.WGS84_A + 500000.0, 0.0, 0.0)
+    assert eclipse_factor(pos_sunlit, sun) == 1.0
+
+    // High above shadow cylinder -> full illumination (1.0)
+    let pos_high = core.vec3d(-7000000.0, 0.0, 7500000.0)
+    assert eclipse_factor(pos_high, sun) == 1.0
+
+    // Penumbra limb transition -> strictly in (0, 1)
+    let pos_pen = core.vec3d(-7000000.0, core.WGS84_A + 5000.0, 0.0)
+    let f_pen = eclipse_factor(pos_pen, sun)
+    assert f_pen > 0.0 && f_pen < 1.0
+
+    // Verify full LEO perturbations (J2+J3+J4+drag+SRP) + thruster burn + ECI/ECEF + jitter
+    let el = sun_synchronous_elements(350000.0, 10.5)
+    let st = orbital_state_from_kepler(el, 100000.0, 300.0, 20.0)
+    let cfg = OrbitalConfig.full_leo()
+    let e_before = specific_orbital_energy(st)
+    let fuel_before = st.fuel_kg
+
+    // Prograde thrust along body +X (velocity direction in NadirTrack) burns fuel and raises orbital energy
+    let i: u64 = 0
+    while i < 60 {
+        orbital_step_rk4(mut st, core.vec3d(25.0, 0.0, 0.0), .NadirTrack, cfg, 1.0)
+        i += 1
+    }
+    assert st.fuel_kg < fuel_before
+    assert specific_orbital_energy(st) > e_before
+
+    // ECI <-> ECEF round-trip accuracy
+    let ecef = eci_to_ecef(st.pos_eci, st.gmst_rad)
+    let eci_rt = ecef_to_eci(ecef, st.gmst_rad)
+    assert core.v3d_len(core.v3d_sub(eci_rt, st.pos_eci)) < 1e-8
+
+    // NadirTrack boresight (+Z body) aligns with -pos_eci
+    let z_eci = core.quatd_rotate(st.att_q, core.vec3d(0.0, 0.0, 1.0))
+    let nadir = core.v3d_norm(core.v3d_neg(st.pos_eci))
+    assert core.v3d_dot(z_eci, nadir) > 0.999
+
+    // TargetPoint & SunPoint converge cleanly
+    let tgt_ecef = core.geodetic_to_ecef(core.Geodetic { lat_deg: 39.1, lon_deg: -120.0, alt_m: 1900.0 })
+    let tgt_v = core.vec3d(tgt_ecef.x, tgt_ecef.y, tgt_ecef.z)
+    let k: u64 = 0
+    while k < 120 {
+        orbital_step_rk4(mut st, core.vec3d_zero(), .TargetPoint { target_ecef: tgt_v }, cfg, 0.5)
+        k += 1
+    }
+    let los_hat = core.v3d_norm(core.v3d_sub(ecef_to_eci(tgt_v, st.gmst_rad), st.pos_eci))
+    let bore_hat = core.quatd_rotate(st.att_q, core.vec3d(0.0, 0.0, 1.0))
+    assert core.v3d_dot(bore_hat, los_hat) > 0.99
+
+    // Pushbroom micro-jitter determinism and bounded micro-radian magnitude
+    let j1 = micro_jitter_rad(42u64, 1.25, 3.0)
+    let j2 = micro_jitter_rad(42u64, 1.25, 3.0)
+    assert j1.x == j2.x && j1.y == j2.y && j1.z == j2.z
+    assert core.v3f_len(j1) > 0.0 && core.v3f_len(j1) < 1e-5
+
+    // Compile-time deriver metadata verification
+    assert OrbitalState.uses_f64()
+    assert OrbitalState.state_field_count() == 11u64
+    assert OrbitalState.dim_count() > 15u64
+}
+
+test "orbital_step_rk4_zero_alloc_budget" {
+    let el = sun_synchronous_elements(500000.0, 10.5)
+    let st = orbital_state_from_kepler(el, 0.0, 420.0, 40.0)
+    let cfg = OrbitalConfig.full_leo()
+    let e = zero_alloc_orbital_steps(mut st, cfg, 50u64)
+    assert e < 0.0
+}
+
+test "orbital_j3_j4_and_drag_decay_at_300km" {
+    let el = KeplerElements {
+        a_m: core.WGS84_A + 300000.0,
+        e: 0.005,
+        inc_rad: 51.6 * core.DEG_TO_RAD,
+        raan_rad: 15.0 * core.DEG_TO_RAD,
+        argp_rad: 20.0 * core.DEG_TO_RAD,
+        nu_rad: 0.5,
+    }
+    let st_j2 = orbital_state_from_kepler(el, 0.0, 250.0, 10.0)
+    let st_j4 = st_j2
+    let st_drag = st_j2
+
+    let cfg_j2 = OrbitalConfig.j2_only()
+    let cfg_j4 = OrbitalConfig { enable_j3: 1u32, enable_j4: 1u32, ..cfg_j2 }
+    let cfg_drag = OrbitalConfig { enable_drag: 1u32, ..cfg_j4 }
+
+    let i: u64 = 0
+    while i < 200 {
+        orbital_step_rk4(mut st_j2, core.vec3d_zero(), .NadirTrack, cfg_j2, 5.0)
+        orbital_step_rk4(mut st_j4, core.vec3d_zero(), .NadirTrack, cfg_j4, 5.0)
+        orbital_step_rk4(mut st_drag, core.vec3d_zero(), .NadirTrack, cfg_drag, 5.0)
+        i += 1
+    }
+    // J3+J4 visibly perturb position relative to J2-only over 1000 s
+    let sep_j4 = core.v3d_len(core.v3d_sub(st_j4.pos_eci, st_j2.pos_eci))
+    assert sep_j4 > 0.5
+    // Atmospheric drag at 300 km dissipates specific mechanical energy relative to conservative J2+J3+J4
+    assert specific_orbital_energy(st_drag) < specific_orbital_energy(st_j4)
+}
+
+// ----------------------------------------------------------------------------
+// 2. 6-DoF Aerodynamic Flight Dynamics Tests
+// ----------------------------------------------------------------------------
+
+priv fn calm_air(alt_m: f64) -> core.AirSample {
+    core.AirSample {
+        wind_x: 0.0,
+        wind_y: 0.0,
+        wind_z: 0.0,
+        density_kg_m3: isa_air_density_kg_m3(alt_m).to_f32(),
+        pressure_pa: 101325.0,
+        temperature_k: 288.15,
+        cloud_lwc_g_m3: 0.0,
+        visibility_m: 20000.0,
+    }
+}
+
+priv fn flat_runway() -> core.SurfaceQuery {
+    core.SurfaceQuery {
+        height_m: 0.0,
+        normal_x: 0.0,
+        normal_y: 0.0,
+        normal_z: 1.0,
+        roughness: 0.05,
+        grip: 0.95,
+        wetness: 0.0,
+        fuel_load_kg_m2: 0.0,
+        material_id: 0u32,
+        semantic_id: 0u32,
+    }
+}
+
+test "flight_level_trim_stability_and_zero_alloc" {
+    let cfg = AeroConfig.general_aviation()
+    let st = flight_trim_level(1500.0, 58.0, 0.35, cfg)
+    let ctrl = flight_trim_control(st, cfg)
+    let air = calm_air(1500.0)
+    let gnd = flat_runway()
+
+    // Zero-alloc proof over 100 steps
+    let z_mid = zero_alloc_flight_steps(mut st, ctrl, cfg, air, gnd, 100u64)
+    assert std.f64.abs(z_mid - 1500.0) < 2.0
+
+    // Continue for 9 more seconds (10 s total steady level flight)
+    let i: u64 = 0
+    while i < 900 {
+        flight_step(mut st, ctrl, cfg, air, gnd, 0.01)
+        i += 1
+    }
+    assert std.f64.abs(st.pos_enu.z - 1500.0) < 2.0
+    assert std.f32.abs(st.airspeed_mps - 58.0) < 1.0
+    assert std.f32.abs(st.g_load - 1.0) < 0.05
+    assert st.on_ground == 0u32
+    assert FlightState.uses_f64()
+    assert FlightControl.is_continuous()
+}
+
+test "flight_wind_gust_and_cloud_icing_response" {
+    let cfg = AeroConfig.general_aviation()
+    let st_calm = flight_trim_level(2000.0, 58.0, 0.0, cfg)
+    let st_gust = st_calm
+    let st_ice = st_calm
+    let ctrl = flight_trim_control(st_calm, cfg)
+    let gnd = flat_runway()
+
+    let air_calm = calm_air(2000.0)
+    let air_gust = core.AirSample { wind_z: 6.5, ..air_calm }
+    let air_ice = core.AirSample { temperature_k: 263.0, cloud_lwc_g_m3: 1.6, ..air_calm }
+
+    let i: u64 = 0
+    while i < 350 {
+        flight_step(mut st_calm, ctrl, cfg, air_calm, gnd, 0.01)
+        flight_step(mut st_gust, ctrl, cfg, air_gust, gnd, 0.01)
+        flight_step(mut st_ice, ctrl, cfg, air_ice, gnd, 0.01)
+        i += 1
+    }
+
+    // Strong updraft lifts the aircraft significantly higher than calm air
+    assert st_gust.pos_enu.z > st_calm.pos_enu.z + 5.0
+    // Supercooled cloud icing adds drag & cuts lift -> loses mechanical energy (lower & slower)
+    let e_calm = 0.5 * core.v3d_len_sq(st_calm.vel_enu) + core.GRAVITY_STD * st_calm.pos_enu.z
+    let e_ice = 0.5 * core.v3d_len_sq(st_ice.vel_enu) + core.GRAVITY_STD * st_ice.pos_enu.z
+    assert st_ice.pos_enu.z < st_calm.pos_enu.z - 2.0
+    assert e_ice < e_calm - 40.0
+}
+
+test "flight_ground_contact_bounce_and_braking" {
+    let cfg = AeroConfig.general_aviation()
+    let st = FlightState {
+        pos_enu: core.vec3d(0.0, 0.0, 2.2),
+        vel_enu: core.vec3d(28.0, 0.0, -3.0),
+        att_q: core.quatd_identity(),
+        omega_body: core.vec3d_zero(),
+        fuel_kg: 120.0,
+        throttle: 0.0,
+        airspeed_mps: 28.0,
+        aoa_rad: 0.0,
+        sideslip_rad: 0.0,
+        g_load: 1.0,
+        on_ground: 0u32,
+    }
+    let ctrl = FlightControl {
+        aileron: 0.0,
+        elevator: 0.0,
+        rudder: 0.0,
+        throttle: 0.0,
+        flaps: 0.0,
+        brake: 0.85,
+    }
+    let air = calm_air(0.0)
+    let gnd = flat_runway()
+
+    let touched: bool = false
+    let min_z: f64 = 100.0
+    let i: u64 = 0
+    while i < 300 {
+        flight_step(mut st, ctrl, cfg, air, gnd, 0.005)
+        if st.on_ground != 0u32 {
+            touched = true
+        }
+        if st.pos_enu.z < min_z {
+            min_z = st.pos_enu.z
+        }
+        i += 1
+    }
+    // Landing gear engages, prevents ground penetration, and brakes reduce forward speed
+    assert touched
+    assert min_z > 0.3
+    assert st.vel_enu.x < 22.0
+}
+
+test "flight_post_stall_smooth_recovery" {
+    let cfg = AeroConfig.general_aviation()
+    // High pitch angle (30 deg nose-up) at slow speed -> deep stall regime
+    let st = FlightState {
+        pos_enu: core.vec3d(0.0, 0.0, 2000.0),
+        vel_enu: core.vec3d(32.0, 0.0, -6.0),
+        att_q: core.quatd_from_euler_zyx(0.0, -0.45, 0.0),
+        omega_body: core.vec3d_zero(),
+        fuel_kg: 120.0,
+        throttle: 0.4,
+        airspeed_mps: 32.5,
+        aoa_rad: 0.5,
+        sideslip_rad: 0.0,
+        g_load: 1.0,
+        on_ground: 0u32,
+    }
+    let ctrl = FlightControl { aileron: 0.0, elevator: 0.0, rudder: 0.0, throttle: 0.4, flaps: 0.0, brake: 0.0 }
+    let air = calm_air(2000.0)
+    let gnd = flat_runway()
+    let i: u64 = 0
+    while i < 200 {
+        flight_step(mut st, ctrl, cfg, air, gnd, 0.01)
+        i += 1
+    }
+    assert std.f64.is_finite(st.pos_enu.z)
+    assert std.f32.is_finite(st.aoa_rad)
+    // Negative Cm_alpha pitches nose down smoothly, recovering AoA below initial deep stall
+    assert st.aoa_rad < 0.45
+}
+
+// ----------------------------------------------------------------------------
+// 3. Multibody Racing Vehicle & Pacejka Tire Dynamics Tests
+// ----------------------------------------------------------------------------
+
+priv fn dry_track_sample() -> core.CorridorSample {
+    core.CorridorSample {
+        s_m: 0.0,
+        lateral_offset_m: 0.0,
+        center_x: 0.0,
+        center_y: 0.0,
+        center_z: 0.0,
+        tangent: core.vec3f(1.0, 0.0, 0.0),
+        normal: core.vec3f(0.0, 0.0, 1.0),
+        banking_rad: 0.0,
+        half_width_m: 7.5,
+        grip: 1.0,
+        wetness: 0.0,
+        roughness: 0.05,
+        on_kerb: 0u32,
+        off_track: 0u32,
+    }
+}
+
+test "racing_pacejka_dry_vs_wet_cornering_and_tire_heating" {
+    let cfg = CarConfig.gt3_racecar()
+    let st_dry = racing_state_init(core.vec3d_zero(), 0.0, 34.0, cfg)
+    let st_wet = st_dry
+    let ctrl = RacingControl { steer: 0.45, throttle: 0.35, brake: 0.0 }
+    let dry = dry_track_sample()
+    let wet = core.CorridorSample { wetness: 0.9, ..dry }
+
+    let t0 = st_dry.tire_temp_k[0]
+    let i: u64 = 0
+    while i < 150 {
+        racing_step(mut st_dry, ctrl, cfg, dry, 0.01)
+        racing_step(mut st_wet, ctrl, cfg, wet, 0.01)
+        i += 1
+    }
+
+    // Dry slicks generate substantially higher turning yaw & lateral displacement than wet surface
+    assert st_dry.yaw > st_wet.yaw + 0.08
+    assert st_dry.pos_enu.y > st_wet.pos_enu.y + 1.0
+    // Hard cornering slip heats the loaded tires (visible in LWIR thermal)
+    assert st_dry.tire_temp_k[1] > t0 + 0.5
+    assert RacingState.uses_f64()
+    assert RacingControl.is_continuous()
+}
+
+test "racing_banked_track_support_kerb_rumble_and_zero_alloc" {
+    let cfg = CarConfig.gt3_racecar()
+    let st_flat = racing_state_init(core.vec3d_zero(), 0.0, 35.0, cfg)
+    let st_bank = st_flat
+    let ctrl = RacingControl { steer: 0.0, throttle: 0.2, brake: 0.0 }
+    let flat = dry_track_sample()
+    let banked = core.CorridorSample { banking_rad: 15.0 * core.DEG_TO_RAD_F32, ..flat }
+
+    let i: u64 = 0
+    while i < 200 {
+        racing_step(mut st_flat, ctrl, cfg, flat, 0.01)
+        racing_step(mut st_bank, ctrl, cfg, banked, 0.01)
+        i += 1
+    }
+    // 15-degree left banking pushes car inward (+Y) relative to flat straight track
+    assert st_bank.pos_enu.y > st_flat.pos_enu.y + 0.6
+
+    // Kerb rumble impulse modulates suspension compression
+    let kerb = core.CorridorSample { on_kerb: 1u32, ..flat }
+    let st_k = racing_state_init(core.vec3d_zero(), 0.0, 30.0, cfg)
+    let min_c: f32 = 1.0
+    let max_c: f32 = 0.0
+    let k: u64 = 0
+    while k < 40 {
+        racing_step(mut st_k, ctrl, cfg, kerb, 0.01)
+        if st_k.susp_comp[0] < min_c { min_c = st_k.susp_comp[0] }
+        if st_k.susp_comp[0] > max_c { max_c = st_k.susp_comp[0] }
+        k += 1
+    }
+    assert (max_c - min_c) > 0.005
+
+    // Zero-allocation proof on racing_step
+    let s_m = zero_alloc_racing_steps(mut st_flat, ctrl, cfg, flat, 60u64)
+    assert s_m > 30.0
+}
+
+// ----------------------------------------------------------------------------
+// 4. Granular Multi-Physics Tests (Wind, Hydro, Waves, Wildfire, Micro-Entities)
+// ----------------------------------------------------------------------------
+
+test "wind_field_3d_buoyancy_canopy_drag_projection_and_zero_alloc" {
+    let wf = WindField3D.new(16u64, 16u64, 10u64, 2.0, 2.0, core.vec3f_zero(), core.vec3f(6.0, 0.0, 0.0))
+    // Add canopy drag patch near ground (iz = 1)
+    let iy: u64 = 4
+    while iy < 12 {
+        let ix: u64 = 4
+        while ix < 12 {
+            wf.set_canopy_drag(ix, iy, 1u64, 0.45)
+            ix += 1
+        }
+        iy += 1
+    }
+    // Inject strong thermal hotspot in center
+    wf.add_heat_source(core.vec3f(16.0, 16.0, 4.0), 420.0)
+    let w_before = wf.sample_wind(core.vec3f(16.0, 16.0, 4.0)).z
+
+    // Step with zero-alloc budget check, then sustain combustion plume over 6 steps
+    let _ = zero_alloc_wind_step(mut wf)
+    let step_i: u64 = 0
+    while step_i < 6 {
+        wf.add_heat_source(core.vec3f(16.0, 16.0, 4.0), 180.0)
+        wf.step(0.05, 12u32)
+        step_i += 1
+    }
+
+    let w_after = wf.sample_wind(core.vec3f(17.0, 16.0, 5.0)).z
+    let u_canopy = wf.sample_wind(core.vec3f(16.0, 16.0, 3.0)).x
+    let u_above = wf.sample_wind(core.vec3f(16.0, 16.0, 15.0)).x
+    let div_rms = wf.divergence_rms()
+
+    // Buoyancy generates upward plume velocity; canopy slows wind relative to free air; projection keeps div small
+    assert w_after > w_before + 0.5
+    assert u_canopy < u_above - 0.5
+    assert div_rms < 1.5
+}
+
+test "hydro_grid_2d_volume_conservation_par_parity_and_zero_alloc" {
+    let hg = HydroGrid2D.new(32u64, 32u64, 2.0, 0.0, 0.0)
+    // Add sloped basin terrain so hydrostatic reconstruction is exercised on real topography
+    let iy: u64 = 0
+    while iy < hg.ny {
+        let ix: u64 = 0
+        while ix < hg.nx {
+            let dx = ix.to_f32() - 16.0
+            let dy = iy.to_f32() - 16.0
+            hg.bed_z[hg.idx(ix, iy)] = 0.015 * (dx * dx + dy * dy)
+            ix += 1
+        }
+        iy += 1
+    }
+    hg.add_inflow(24.0, 28.0, 10.0, 1.8, 1.5, -0.5)
+    let vol0 = hg.total_water_volume()
+    assert vol0 > 200.0
+
+    // Clone initial grid for parallel parity check
+    let hg_par = HydroGrid2D.new(32u64, 32u64, 2.0, 0.0, 0.0)
+    let c: u64 = 0
+    while c < hg.depth.len() {
+        hg_par.bed_z[c] = hg.bed_z[c]
+        hg_par.depth[c] = hg.depth[c]
+        hg_par.mom_x[c] = hg.mom_x[c]
+        hg_par.mom_y[c] = hg.mom_y[c]
+        c += 1
+    }
+
+    // Zero-alloc check on single-threaded SIMD hydro step
+    let v_after_1 = zero_alloc_hydro_step(mut hg)
+    assert std.f64.abs(v_after_1 - vol0) / vol0 < 1e-5
+
+    // Step 49 more times (50 total)
+    let s: u64 = 0
+    while s < 49 {
+        hg.step(0.05)
+        s += 1
+    }
+    let vol_end = hg.total_water_volume()
+    let rel_drift = std.f64.abs(vol_end - vol0) / vol0
+    assert rel_drift < 1e-5
+
+    // Parallel PoolTasks parity across all 50 steps
+    provide { std.tasks.PoolTasks } {
+        let p: u64 = 0
+        while p < 50 {
+            hg_par.step_par(0.05)
+            p += 1
+        }
+    }
+    let max_diff: f32 = 0.0
+    let j: u64 = 0
+    while j < hg.depth.len() {
+        let d = std.f32.abs(hg.depth[j] - hg_par.depth[j])
+        if d > max_diff { max_diff = d }
+        j += 1
+    }
+    assert max_diff < 1e-6
+}
+
+test "hydro_grid_2d_rainfall_and_exner_erosion" {
+    let hg = HydroGrid2D.new(20u64, 20u64, 2.0, 0.0, 0.0)
+    hg.rain_mm_hr = 360.0
+    hg.erodibility = 0.0005
+    hg.critical_shear_pa = 0.5
+    // Fast channel flow across the center
+    let iy: u64 = 8
+    while iy < 12 {
+        let ix: u64 = 2
+        while ix < 18 {
+            let id = hg.idx(ix, iy)
+            hg.depth[id] = 0.8
+            hg.mom_x[id] = 2.8
+            ix += 1
+        }
+        iy += 1
+    }
+    let vol0 = hg.total_water_volume()
+    let bed0 = hg.bed_z[hg.idx(10u64, 10u64)]
+
+    let s: u64 = 0
+    while s < 20 {
+        hg.step(0.05)
+        s += 1
+    }
+    let vol1 = hg.total_water_volume()
+    let expected_rain = (360.0 / 3600000.0) * 1.0 * (20.0 * 20.0 * 4.0)
+    // Rainfall adds exact expected water volume
+    assert std.f64.abs((vol1 - vol0) - expected_rain) < 0.02
+    // High-velocity channel flow mobilizes sediment & erodes bed
+    assert hg.sediment[hg.idx(10u64, 10u64)] > 0.0
+    assert hg.bed_z[hg.idx(10u64, 10u64)] < bed0
+    assert hg.sample_depth(20.0, 20.0) > 0.1
+}
+
+test "wave_spectrum_jonswap_height_normal_and_zero_alloc" {
+    let ws = WaveSpectrum.jonswap(10.0, 0.4, 40000.0, 2026u64)
+    let _ = zero_alloc_wave_eval(ws)
+
+    let r0 = ws.eval(15.0, 22.0, 3.5)
+    let n = r0.1
+    assert std.f32.abs(core.v3f_len(n) - 1.0) < 1e-4
+    assert n.z > 0.6
+
+    // Verify finite-difference slope sign matches analytical wave normal
+    let eps: f32 = 0.02
+    let rxp = ws.eval(15.0 + eps, 22.0, 3.5).0
+    let rxm = ws.eval(15.0 - eps, 22.0, 3.5).0
+    let ryp = ws.eval(15.0, 22.0 + eps, 3.5).0
+    let rym = ws.eval(15.0, 22.0 - eps, 3.5).0
+    let fd_dhdx = (rxp - rxm) / (2.0 * eps)
+    let fd_dhdy = (ryp - rym) / (2.0 * eps)
+    // Normal x/z should correlate with -dh/dx (Gerstner steepness shifts slightly, sign & scale match!)
+    assert std.f32.abs((-fd_dhdx) - (n.x / n.z)) < 0.12
+    assert std.f32.abs((-fd_dhdy) - (n.y / n.z)) < 0.12
+}
+
+test "wildfire_rothermel_downwind_asymmetry_hotspots_and_zero_alloc" {
+    let wf = WildfireGrid2D.new(31u64, 31u64, 4.0, 0.0, 0.0, 99u64)
+    let cx: u64 = 15
+    let cy: u64 = 15
+    wf.ignite(cx, cy)
+
+    // Verify zero-alloc step budget
+    let _ = zero_alloc_wildfire_step(mut wf)
+
+    // Propagate under strong +X wind for 25 s so active fire front marches well downwind inside grid
+    let wind = core.vec2f(10.0, 0.0)
+    let s: u64 = 0
+    while s < 50 {
+        wf.step(wind, 0.5)
+        s += 1
+    }
+
+    // Count downwind (+X) vs upwind (-X) heated/burned cells
+    let downwind_hot: u64 = 0
+    let upwind_hot: u64 = 0
+    let iy: u64 = 0
+    while iy < wf.ny {
+        let ix: u64 = 0
+        while ix < wf.nx {
+            let id = wf.idx(ix, iy)
+            if wf.arrival_s[id] >= 0.0 || wf.temp_k[id] > 420.0 {
+                if ix > cx {
+                    downwind_hot += 1
+                } else if ix < cx {
+                    upwind_hot += 1
+                }
+            }
+            ix += 1
+        }
+        iy += 1
+    }
+    assert downwind_hot > upwind_hot * 2u64
+    assert wf.burned_area_m2() > 32.0
+
+    // Hotspots & ember launch into MicroEntitySystem
+    let spots = wf.export_hotspots(600.0)
+    assert spots.len() > 0u64
+
+    let micro = MicroEntitySystem.with_capacity(64u64)
+    let launched = wf.launch_embers(mut micro, core.vec3f(10.0, 0.0, 1.5), 1.0, 16u64)
+    assert launched > 0u64
+    assert micro.len() == launched
+    assert micro.get(0u64).kind == core.MICRO_ENTITY_EMBER
+}
+
+test "wildfire_coupled_with_3d_wind_field" {
+    let air = WindField3D.new(16u64, 16u64, 8u64, 4.0, 4.0, core.vec3f_zero(), core.vec3f(8.0, 0.0, 0.0))
+    let wf = WildfireGrid2D.new(16u64, 16u64, 4.0, 0.0, 0.0, 314u64)
+    wf.ignite(5u64, 8u64)
+    wf.ignite(6u64, 8u64)
+
+    let i: u64 = 0
+    while i < 12 {
+        wf.step_coupled(mut air, 0.25)
+        air.step(0.1, 8u32)
+        i += 1
+    }
+    let plume_temp = air.sample_temp_k(core.vec3f(26.0, 34.0, 2.0))
+    assert plume_temp > air.ambient_temp_k + 5.0
+    assert wf.burned_area_m2() >= 32.0
+}
+
+priv fn make_mixed_micro_swarm(count: u64, seed: u64) -> MicroEntitySystem {
+    let sys = MicroEntitySystem.with_capacity(count)
+    let rng = core.Rng.from_u64(seed)
+    let i: u64 = 0
+    while i < count {
+        let mod4 = i % 4u64
+        let kind: u32 = if mod4 == 0u64 {
+            core.MICRO_ENTITY_TREE
+        } else if mod4 == 1u64 {
+            core.MICRO_ENTITY_VEHICLE
+        } else if mod4 == 2u64 {
+            core.MICRO_ENTITY_EMBER
+        } else {
+            core.MICRO_ENTITY_VESSEL
+        }
+        let px = rng.range_f32(-500.0, 500.0)
+        let py = rng.range_f32(-500.0, 500.0)
+        let pz: f32 = if kind == core.MICRO_ENTITY_EMBER { rng.range_f32(5.0, 35.0) } else { 0.0 }
+        let vx: f32 = if kind == core.MICRO_ENTITY_VEHICLE { 18.0 } else if kind == core.MICRO_ENTITY_VESSEL { 4.0 } else { 0.0 }
+        let vy: f32 = if kind == core.MICRO_ENTITY_VESSEL { 1.5 } else { 0.0 }
+        let tk: f32 = if kind == core.MICRO_ENTITY_EMBER { 1050.0 } else { 293.15 }
+        let ph = rng.range_f32(0.0, core.TAU_F32)
+        let sc = rng.range_f32(0.7, 1.8)
+        sys.push(core.MicroEntity {
+            x: px,
+            y: py,
+            z: pz,
+            vx: vx,
+            vy: vy,
+            vz: if kind == core.MICRO_ENTITY_EMBER { 2.0 } else { 0.0 },
+            yaw: if kind == core.MICRO_ENTITY_VEHICLE { 0.0 } else { 0.3 },
+            sway_x: 0.0,
+            sway_y: 0.0,
+            scale: sc,
+            temp_k: tk,
+            scorch: 0.0,
+            kind: kind,
+            proto_id: (i % 8u64).to_u32(),
+            instance_id: i.to_u32(),
+            phase: ph,
+        })
+        i += 1
+    }
+    sys
+}
+
+test "micro_entities_10k_simd_scalar_parity_and_zero_alloc" {
+    let n: u64 = 10000
+    let sys_simd = make_mixed_micro_swarm(n, 12345u64)
+    let sys_scal = make_mixed_micro_swarm(n, 12345u64)
+    let params = MicroStepParams.default_breeze()
+
+    // Zero-alloc @budget(max_heap_allocs: 0) proof over 10,000 entities
+    let _ = zero_alloc_micro_simd_step(mut sys_simd, params)
+    step_micro_entities_scalar(mut sys_scal, params, 0.016)
+
+    // Step 4 more frames to exercise oscillation, IDM motion, ember cooling, & vessel heave
+    let f: u64 = 0
+    while f < 4 {
+        let p = MicroStepParams { time_s: (f + 1u64).to_f32() * 0.016, ..params }
+        step_micro_entities_simd(mut sys_simd, p, 0.016)
+        step_micro_entities_scalar(mut sys_scal, p, 0.016)
+        f += 1
+    }
+
+    // Verify exact lane-by-lane parity across all 10,000 entities
+    let max_err: f32 = 0.0
+    let i: u64 = 0
+    while i < n {
+        let a = sys_simd.get(i)
+        let b = sys_scal.get(i)
+        let e1 = std.f32.abs(a.x - b.x) + std.f32.abs(a.y - b.y) + std.f32.abs(a.z - b.z)
+        let e2 = std.f32.abs(a.vx - b.vx) + std.f32.abs(a.vy - b.vy) + std.f32.abs(a.vz - b.vz)
+        let e3 = std.f32.abs(a.sway_x - b.sway_x) + std.f32.abs(a.sway_y - b.sway_y) + std.f32.abs(a.temp_k - b.temp_k)
+        let tot = e1 + e2 + e3
+        if tot > max_err { max_err = tot }
+        i += 1
+    }
+    assert max_err < 1e-4
+
+    // Physical sanity across all 4 entity classes
+    let tree = sys_simd.get(0u64)
+    let veh = sys_simd.get(1u64)
+    let emb = sys_simd.get(2u64)
+    let ves = sys_simd.get(3u64)
+    assert std.f32.abs(tree.sway_x) > 1e-5
+    assert veh.temp_k > 293.5
+    assert emb.temp_k < 1050.0
+    assert std.f32.abs(ves.z) > 1e-5
+
+    // Flat SoA export/import round-trip check (for CUDA kernel 4 handoff)
+    let flat = sys_simd.export_flat_soa()
+    assert flat.x.len() == n
+    assert flat.kind.len() == n
+    assert flat.x[42] == sys_simd.get(42u64).x
+    sys_simd.import_flat_soa(flat)
+    assert sys_simd.get(42u64).kind == sys_scal.get(42u64).kind
+}
+
+test "micro_entities_100k_parallel_pool_tasks" {
+    // 100,000 realistic conifer + vehicle + ember + vessel swarm stepped in parallel across PoolTasks
+    let n: u64 = 100000
+    let sys_par = MicroEntitySystem.with_capacity(n)
+    let rng = core.Rng.from_u64(9001u64)
+    // 80,000 conifers (uniform blocks hit fast AVX2 path!) + 20,000 mixed vehicles/embers/vessels
+    let i: u64 = 0
+    while i < n {
+        let kind: u32 = if i < 80000u64 {
+            core.MICRO_ENTITY_TREE
+        } else if i < 90000u64 {
+            core.MICRO_ENTITY_VEHICLE
+        } else if i < 95000u64 {
+            core.MICRO_ENTITY_EMBER
+        } else {
+            core.MICRO_ENTITY_VESSEL
+        }
+        sys_par.push(core.MicroEntity {
+            x: rng.range_f32(-2000.0, 2000.0),
+            y: rng.range_f32(-2000.0, 2000.0),
+            z: if kind == core.MICRO_ENTITY_EMBER { 20.0 } else { 0.0 },
+            vx: if kind == core.MICRO_ENTITY_VEHICLE { 20.0 } else if kind == core.MICRO_ENTITY_VESSEL { 5.0 } else { 0.0 },
+            vy: 0.0,
+            vz: 0.0,
+            yaw: 0.0,
+            sway_x: 0.0,
+            sway_y: 0.0,
+            scale: 1.0,
+            temp_k: if kind == core.MICRO_ENTITY_EMBER { 1000.0 } else { 293.15 },
+            scorch: 0.0,
+            kind: kind,
+            proto_id: 0u32,
+            instance_id: i.to_u32(),
+            phase: rng.range_f32(0.0, core.TAU_F32),
+        })
+        i += 1
+    }
+
+    let params = MicroStepParams.default_breeze()
+    provide { std.tasks.PoolTasks } {
+        // Warm up work-stealing pool
+        step_micro_entities_par(mut sys_par, params, 0.016)
+        let t0 = std.perf.now_ns()
+        let iters: u64 = 10
+        let s: u64 = 0
+        while s < iters {
+            step_micro_entities_par(mut sys_par, params, 0.016)
+            s += 1
+        }
+        let dt_ns = std.perf.now_ns() - t0
+        let ns_per_step = dt_ns / iters
+        assert ns_per_step < 100000000u64
+    }
+
+    // Verify all 4 populations updated cleanly across all 100,000 entities
+    assert std.f32.abs(sys_par.get(0u64).sway_x) > 1e-5
+    assert std.f32.abs(sys_par.get(79999u64).sway_x) > 1e-5
+    assert sys_par.get(80000u64).temp_k > 294.0
+    assert sys_par.get(90000u64).temp_k < 1000.0
+    assert std.f32.abs(sys_par.get(99999u64).sway_x) > 0.0
+}
+
+test "micro_entities_coupled_with_3d_wind_field_par" {
+    let wf = WindField3D.new(12u64, 12u64, 6u64, 10.0, 5.0, core.vec3f_zero(), core.vec3f(12.0, 3.0, 0.0))
+    let sys = MicroEntitySystem.with_capacity(1024u64)
+    let i: u64 = 0
+    while i < 1024 {
+        sys.push(core.MicroEntity {
+            x: 30.0 + (i % 32u64).to_f32() * 2.0,
+            y: 30.0 + (i / 32u64).to_f32() * 2.0,
+            z: 5.0,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            yaw: 0.0,
+            sway_x: 0.0,
+            sway_y: 0.0,
+            scale: 1.2,
+            temp_k: 293.15,
+            scorch: 0.0,
+            kind: core.MICRO_ENTITY_TREE,
+            proto_id: 0u32,
+            instance_id: i.to_u32(),
+            phase: i.to_f32() * 0.1,
+        })
+        i += 1
+    }
+    let params = MicroStepParams.default_breeze()
+    provide { std.tasks.PoolTasks } {
+        let s: u64 = 0
+        while s < 10 {
+            step_micro_entities_with_wind(mut sys, wf, params, 0.02)
+            s += 1
+        }
+    }
+    assert sys.get(0u64).sway_x > 0.005
+    assert sys.get(512u64).sway_x > 0.005
+}
+
+// ----------------------------------------------------------------------------
+// Release Benchmark Entrypoint (`blood bench`)
+// ----------------------------------------------------------------------------
+
+/// Benchmark 100,000 micro-entities stepped with AVX2 `f32x8` SIMD (`blood bench`).
+pub fn bench_micro_100k_simd(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 100000
+    let sys = MicroEntitySystem.with_capacity(n)
+    let rng = core.Rng.from_u64(777u64)
+    let i: u64 = 0
+    while i < n {
+        let kind: u32 = if i < 80000u64 {
+            core.MICRO_ENTITY_TREE
+        } else if i < 90000u64 {
+            core.MICRO_ENTITY_VEHICLE
+        } else if i < 95000u64 {
+            core.MICRO_ENTITY_EMBER
+        } else {
+            core.MICRO_ENTITY_VESSEL
+        }
+        sys.push(core.MicroEntity {
+            x: rng.range_f32(-2000.0, 2000.0),
+            y: rng.range_f32(-2000.0, 2000.0),
+            z: if kind == core.MICRO_ENTITY_EMBER { 20.0 } else { 0.0 },
+            vx: if kind == core.MICRO_ENTITY_VEHICLE { 20.0 } else { 0.0 },
+            vy: 0.0,
+            vz: 0.0,
+            yaw: 0.0,
+            sway_x: 0.0,
+            sway_y: 0.0,
+            scale: 1.0,
+            temp_k: if kind == core.MICRO_ENTITY_EMBER { 1000.0 } else { 293.15 },
+            scorch: 0.0,
+            kind: kind,
+            proto_id: 0u32,
+            instance_id: i.to_u32(),
+            phase: rng.range_f32(0.0, core.TAU_F32),
+        })
+        i += 1
+    }
+    let params = MicroStepParams.default_breeze()
+    let acc: u64 = 0u64
+    while b.step() {
+        step_micro_entities_simd(mut sys, params, 0.016)
+        acc = acc.wrapping_add(sys.blocks[0].sway_x[0].to_bits().to_u64())
+    }
+    acc
+}
+
+/// Benchmark 1,000 full-LEO RK4 orbital steps (J2+J3+J4 + drag + SRP + nadir attitude).
+pub fn bench_orbital_rk4_1k(mut b: std.perf.Bencher) -> u64 {
+    let el = sun_synchronous_elements(500000.0, 10.5)
+    let st = orbital_state_from_kepler(el, 0.0, 420.0, 40.0)
+    let config = OrbitalConfig.full_leo()
+    let acc: u64 = 0u64
+    while b.step() {
+        let i: u64 = 0
+        while i < 1000 {
+            orbital_step_rk4(mut st, core.vec3d_zero(), .NadirTrack, config, 1.0)
+            i += 1
+        }
+        acc = acc.wrapping_add(st.pos_eci.x.to_bits())
+    }
+    acc
+}
+
+/// Benchmark 1,000 6-DoF RK4 aerodynamic flight steps.
+pub fn bench_flight_6dof_1k(mut b: std.perf.Bencher) -> u64 {
+    let config = AeroConfig.general_aviation()
+    let st = flight_trim_level(1500.0, 58.0, 0.0, config)
+    let ctrl = flight_trim_control(st, config)
+    let air = calm_air(1500.0)
+    let gnd = flat_runway()
+    let acc: u64 = 0u64
+    while b.step() {
+        let i: u64 = 0
+        while i < 1000 {
+            flight_step(mut st, ctrl, config, air, gnd, 0.01)
+            i += 1
+        }
+        acc = acc.wrapping_add(st.pos_enu.x.to_bits())
+    }
+    acc
+}
+
+/// Benchmark 1,000 4-wheel Pacejka multibody racing steps (4,000 internal substeps).
+pub fn bench_racing_pacejka_1k(mut b: std.perf.Bencher) -> u64 {
+    let config = CarConfig.gt3_racecar()
+    let st = racing_state_init(core.vec3d_zero(), 0.0, 35.0, config)
+    let ctrl = RacingControl { steer: 0.25, throttle: 0.5, brake: 0.0 }
+    let track = dry_track_sample()
+    let acc: u64 = 0u64
+    while b.step() {
+        let i: u64 = 0
+        while i < 1000 {
+            racing_step(mut st, ctrl, config, track, 0.01)
+            i += 1
+        }
+        acc = acc.wrapping_add(st.lap_s_m.to_bits())
+    }
+    acc
+}
+
+/// Benchmark one SIMD 2D shallow-water hydro-erosion step on a 64x64 grid (4,096 cells).
+pub fn bench_hydro_64x64(mut b: std.perf.Bencher) -> u64 {
+    let hg = HydroGrid2D.new(64u64, 64u64, 2.0, 0.0, 0.0)
+    hg.add_inflow(64.0, 64.0, 20.0, 2.0, 1.0, 0.5)
+    let acc: u64 = 0u64
+    while b.step() {
+        hg.step(0.05)
+        acc = acc.wrapping_add(hg.depth[2048].to_bits().to_u64())
+    }
+    acc
+}

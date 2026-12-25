@@ -1,0 +1,467 @@
+namespace core
+
+// ============================================================================
+// Tests for `micro_materials_v2.blood`
+//
+// `cuda/test_micro_materials_v2.cu` recomputes `mm_parity_row` on the host and the
+// GPU. Set BIGSKY_PARITY_DIR to an existing directory to export the Blood values:
+//   BIGSKY_PARITY_DIR=/tmp/parity blood test --release -k micro_v2_parity_export
+//   test_micro_materials_v2 /tmp/parity
+// ============================================================================
+
+priv fn mm_close(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+@overflow(wrap)
+priv fn mm_draw(row: u32, k: u32) -> f32 {
+    mm_hash_unit(mm_hash(row * 64u32 + k))
+}
+
+priv fn mm_dir_from(u1: f32, u2: f32, min_z: f32) -> Vec3f {
+    let z = min_z + (0.999 - min_z) * u1
+    let r = std.f32.sqrt(1.0 - z * z)
+    let phi = (u2 * 4294967296.0).to_u32()
+    Vec3f { x: r * mm_cos_turns(phi), y: r * mm_sin_turns(phi), z: z }
+}
+
+priv fn mm_up() -> Vec3f {
+    Vec3f { x: 0.0, y: 0.0, z: 1.0 }
+}
+
+priv fn mm_white_paint() -> ClearcoatPaint {
+    let w = Vec4f { x: 1.0, y: 1.0, z: 1.0, w: 1.0 }
+    ClearcoatPaint { flop_color: w, ..paint_metallic(w, 7u32) }
+}
+
+priv fn mm_lab_leaf(edge: f32) -> LeafSite {
+    LeafSite {
+        instance_id: 11u32,
+        branch_id: 4u32,
+        leaf_pos: Vec3f { x: 1.2, y: -0.7, z: 6.5 },
+        crown_up: 0.9,
+        south: 0.8,
+        edge: edge,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_micro_materials(p: Vec3f) -> f32 {
+    let pt = paint_point(mm_white_paint(), grime_road_car(0.7, 0.4, 3u32), p, mm_up(), 1e-4)
+    let v = mm_dir_from(0.6, 0.2, 0.05)
+    let s = paint_sample(pt, v, Vec3f { x: 0.4, y: 0.3, z: 0.6 })
+    let leaf = leaf_optics(mm_lab_leaf(0.5), LeafClimate { season: 0.4, dust: 0.3, moisture: 0.2 })
+    let sun = canopy_sunfleck(vec2f(1.0, 2.0), vec2f(0.0, 0.0), 14.0, 3.0, 0.8, leaf.transmittance, 5u32)
+    let lamp = fixture_intensity(FIXTURE_POLICE_LIGHTBAR, Vec3f { x: 1.0, y: 0.0, z: 0.0 }, 9000u32, 2u32, 144u32)
+    s.weight.x + sun.y + lamp.x
+}
+
+test "micro_v2_kernels_match_std_math" {
+    let worst_sin: f64 = 0.0
+    let worst_exp: f64 = 0.0
+    let worst_asin: f64 = 0.0
+    let worst_ln: f64 = 0.0
+    for i in 0..4096u32 {
+        let ph = mm_hash(i)
+        let turns = ph.to_f64() / 4294967296.0
+        worst_sin = std.f64.max(worst_sin, std.f64.abs(mm_sin_turns(ph).to_f64() - std.f64.sin(TAU * turns)))
+        worst_sin = std.f64.max(worst_sin, std.f64.abs(mm_cos_turns(ph).to_f64() - std.f64.cos(TAU * turns)))
+        let x = i.to_f32() / 4096.0
+        let e = x * 20.0
+        worst_exp = std.f64.max(worst_exp, std.f64.abs(mm_exp_neg(e).to_f64() / std.f64.exp(-e.to_f64()) - 1.0))
+        worst_asin = std.f64.max(worst_asin, std.f64.abs(mm_asin_unit(x).to_f64() - std.f64.asin(x.to_f64())))
+        let l = 0.001 + x * 4.0
+        worst_ln = std.f64.max(worst_ln, std.f64.abs(mm_ln_pos(l).to_f64() - std.f64.ln(l.to_f64())))
+    }
+    assert worst_sin < 2e-7
+    assert worst_exp < 5e-7
+    assert worst_asin < 4e-7
+    assert worst_ln < 5e-7
+}
+
+test "micro_v2_phase_survives_hours_of_simulated_time" {
+    // 5 Hz for 10 h is a whole number of cycles; f32 seconds would be off by 1e-2 s.
+    let word: u32 = 5u32 * 65536u32
+    let tick = mm_tick_from_seconds(36000.0)
+    assert mm_sin_turns(tick.wrapping_mul(word)) == 0.0
+    let later = mm_tick_from_seconds(36000.05)
+    assert mm_close(mm_sin_turns(later.wrapping_mul(word)), 1.0, 1e-3)
+    // The tick itself wraps after 18.2 h without a jump in phase.
+    assert mm_tick_from_seconds(65536.0) == 0u32
+    assert mm_tick_from_seconds(72000.0) == 423624704u32
+    assert mm_sin_turns(mm_tick_from_seconds(72000.0).wrapping_mul(word)) == 0.0
+}
+
+test "micro_v2_clearcoat_conserves_energy" {
+    let paints = [
+        mm_white_paint(),
+        ClearcoatPaint { metallic: 1.0, coat_roughness: 0.03, ..mm_white_paint() },
+        ClearcoatPaint { metallic: 0.0, coat_roughness: 0.08, ..mm_white_paint() },
+    ]
+    let peak: f32 = 0.0
+    for k in 0..3 {
+        for dirt in 0..2 {
+            for a in 0..6 {
+                let v = mm_dir_from(0.02 + 0.19 * a.to_f32(), 0.13, 0.03)
+                let p = Vec3f { x: 0.4 + 0.0031 * a.to_f32(), y: 0.9, z: 0.30 }
+                let grime = grime_road_car(dirt.to_f32() * 0.8, 0.3, 5u32)
+                let pt = paint_point(paints[k], grime, p, mm_up(), 1e-4)
+                let sum: f64 = 0.0
+                for i in 0..8192u32 {
+                    let u = Vec3f { x: mm_draw(i, 0u32), y: mm_draw(i, 1u32), z: mm_draw(i, 2u32) }
+                    sum += paint_sample(pt, v, u).weight.y.to_f64()
+                }
+                peak = std.f32.max(peak, (sum / 8192.0).to_f32())
+            }
+        }
+    }
+    assert peak <= 1.0
+    assert peak > 0.85
+}
+
+test "micro_v2_clearcoat_is_reciprocal_and_sharp" {
+    let pt = paint_point(paint_metallic(Vec4f { x: 0.05, y: 0.10, z: 0.30, w: 0.3 }, 3u32),
+        grime_road_car(0.0, 0.0, 1u32), Vec3f { x: 0.2, y: 0.1, z: 0.9 }, mm_up(), 1e-4)
+    for i in 0..256u32 {
+        let v = mm_dir_from(mm_draw(i, 0u32), mm_draw(i, 1u32), 0.1)
+        let l = mm_dir_from(mm_draw(i, 2u32), mm_draw(i, 3u32), 0.1)
+        let f = paint_eval(pt, v, l).value.z / v3f_dot(pt.n_coat, l)
+        let r = paint_eval(pt, l, v).value.z / v3f_dot(pt.n_coat, v)
+        assert mm_close(f, r, 1e-3 * std.f32.max(1.0, f))
+    }
+    // The mirror direction of a 0.045 roughness coat outshines 10 degrees off it.
+    let v = v3f_norm(Vec3f { x: -0.5, y: 0.0, z: 0.86 })
+    let mirror = v3f_sub(v3f_scale(pt.n_coat, 2.0 * v3f_dot(pt.n_coat, v)), v)
+    let off = v3f_norm(v3f_add(mirror, Vec3f { x: 0.0, y: 0.18, z: 0.0 }))
+    assert paint_eval(pt, v, mirror).value.x > 100.0 * paint_eval(pt, v, off).value.x
+}
+
+test "micro_v2_flakes_sparkle_close_up_and_blend_far_away" {
+    let paint = paint_metallic(Vec4f { x: 0.4, y: 0.4, z: 0.42, w: 0.4 }, 9u32)
+    let clean = grime_road_car(0.0, 0.0, 1u32)
+    let tilted: u32 = 0u32
+    for i in 0..512u32 {
+        let p = Vec3f { x: mm_draw(i, 0u32), y: mm_draw(i, 1u32), z: 0.8 }
+        let near = paint_point(paint, clean, p, mm_up(), 1e-5)
+        let far = paint_point(paint, clean, p, mm_up(), 0.05)
+        if near.n_flake.z < 0.999 {
+            tilted += 1u32
+        }
+        assert far.n_flake.z == 1.0 && far.n_coat.z == 1.0
+        assert far.flake_alpha > near.flake_alpha && far.coat_alpha > near.coat_alpha
+    }
+    assert tilted > 80u32 && tilted < 400u32
+}
+
+test "micro_v2_road_dust_is_low_and_heaviest_at_wheels_and_tail" {
+    let g = grime_road_car(1.0, 0.5, 21u32)
+    let sill: f32 = 0.0
+    let arch: f32 = 0.0
+    let tail: f32 = 0.0
+    for i in 0..512u32 {
+        let y = mm_draw(i, 0u32) * 1.7 - 0.85
+        let x = mm_draw(i, 1u32) * 4.4 - 2.2
+        let high = grime_sample(g, Vec3f { x: x, y: y, z: 0.551 + mm_draw(i, 2u32) })
+        assert high.weight == 0.0
+        let jitter = 0.2 * mm_draw(i, 3u32)
+        let s = grime_sample(g, Vec3f { x: jitter, y: y, z: 0.35 })
+        assert s.roughness >= 0.75 && s.roughness <= 0.92
+        assert s.weight >= 0.0 && s.weight <= 0.96
+        sill += s.weight
+        arch += grime_sample(g, Vec3f { x: 1.65 + jitter, y: y, z: 0.35 }).weight
+        tail += grime_sample(g, Vec3f { x: -2.2 + 0.2 * jitter, y: y, z: 0.35 }).weight
+    }
+    assert arch > 1.2 * sill
+    assert tail > 1.2 * sill
+
+    let p = Vec3f { x: 1.4, y: 0.8, z: 0.15 }
+    let paint = paint_metallic(Vec4f { x: 0.3, y: 0.02, z: 0.02, w: 0.4 }, 9u32)
+    let clean = paint_to_surface(paint_point(paint, grime_road_car(0.0, 0.0, 1u32), p, mm_up(), 1e-3), mm_blank_surface())
+    let dirty = paint_to_surface(paint_point(paint, g, p, mm_up(), 1e-3), mm_blank_surface())
+    assert clean.coat_weight == 1.0
+    assert dirty.coat_weight < 0.5
+    assert dirty.roughness > clean.roughness && dirty.coat_roughness > clean.coat_roughness
+}
+
+priv fn mm_blank_surface() -> SierraEvaluatedSurface {
+    sierra_evaluate_surface_material(
+        sierra_material_default(), vec3f_zero(), vec3f_zero(), mm_up(), mm_up(),
+        Vec3f { x: 1.0, y: 0.0, z: 0.0 }, vec2f(0.0, 0.0), sierra_surface_attrs_default(),
+        sierra_instance_state_default(0u32), Vec4f { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }, 0.0,
+    )
+}
+
+test "micro_v2_colour_temperature" {
+    let kelvins: [f32; 7] = [2100.0, 2700.0, 3200.0, 4000.0, 5500.0, 6500.0, 9000.0]
+    let last: f32 = 1e9
+    for i in 0..7 {
+        let c = cct_to_linear_rgb(kelvins[i])
+        assert mm_close(sierra_luminance(c), 1.0, 2e-6)
+        let warmth = c.x / std.f32.max(1e-3, c.z)
+        assert warmth < last
+        last = warmth
+    }
+    // The blackbody and D65 loci run close together at 6500 K.
+    let white = cct_to_linear_rgb(6500.0)
+    assert mm_close(white.x, 1.0, 0.06) && mm_close(white.y, 1.0, 0.03) && mm_close(white.z, 1.0, 0.06)
+}
+
+test "micro_v2_street_lamps_emit_their_rated_lumens" {
+    let kinds = [FIXTURE_STREETLAMP_HPS, FIXTURE_STREETLAMP_LED]
+    let lumens: [f64; 2] = [9500.0, 9000.0]
+    for k in 0..2 {
+        let flux: f64 = 0.0
+        for i in 0..20000 {
+            let c = -0.1 + 1.1 * (i.to_f64() + 0.5) / 20000.0
+            let s = std.f64.sqrt(1.0 - c * c)
+            let d = Vec3f { x: s.to_f32(), y: 0.0, z: -c.to_f32() }
+            flux += sierra_luminance(mm_rgb(fixture_intensity(kinds[k], d, 0u32, 0u32, 0u32))).to_f64()
+        }
+        flux *= TAU * 1.1 / 20000.0
+        assert std.f64.abs(flux / lumens[k] - 1.0) < 1e-3
+    }
+    let level = Vec3f { x: 0.999, y: 0.0, z: -0.0447 }
+    assert fixture_intensity(FIXTURE_STREETLAMP_LED, level, 0u32, 0u32, 0u32).x == 0.0
+}
+
+test "micro_v2_vehicle_lights" {
+    let ahead = v3f_norm(Vec3f { x: 1.0, y: 0.0, z: -0.021 })
+    let above = v3f_norm(Vec3f { x: 1.0, y: 0.0, z: 0.03 })
+    let behind = Vec3f { x: -1.0, y: 0.0, z: 0.0 }
+    let led = fixture_intensity(FIXTURE_HEADLIGHT_LED, ahead, 0u32, 0u32, 0u32)
+    let halogen = fixture_intensity(FIXTURE_HEADLIGHT_HALOGEN, ahead, 0u32, 0u32, 0u32)
+    assert sierra_luminance(mm_rgb(led)) > 20000.0
+    assert sierra_luminance(mm_rgb(fixture_intensity(FIXTURE_HEADLIGHT_LED, above, 0u32, 0u32, 0u32))) < 600.0
+    assert fixture_intensity(FIXTURE_HEADLIGHT_LED, behind, 0u32, 0u32, 0u32).x == 0.0
+    assert halogen.x / halogen.z > 2.0 * led.x / led.z
+    assert halogen.w > halogen.x && led.w == 0.0
+
+    let axis = Vec3f { x: 1.0, y: 0.0, z: 0.0 }
+    let tail = fixture_intensity(FIXTURE_TAILLIGHT, axis, 0u32, 0u32, 0u32)
+    let brake = fixture_intensity(FIXTURE_BRAKE_LIGHT, axis, 0u32, 0u32, 0u32)
+    assert mm_close(brake.x / tail.x, 15.0, 1e-3) && brake.y == 0.0 && brake.z == 0.0
+    assert mm_close(sierra_luminance(mm_rgb(brake)), 120.0, 0.01)
+
+    let near = lens_bloom(led, 20.0, 0.9999)
+    assert near.x > lens_bloom(led, 20.0, 0.99).x && near.x > lens_bloom(led, 60.0, 0.9999).x
+}
+
+test "micro_v2_flashers_follow_the_clock" {
+    let axis = Vec3f { x: 1.0, y: 0.0, z: 0.0 }
+    let red: u32 = 0u32
+    let blue: u32 = 0u32
+    let signal: u32 = 0u32
+    // One lightbar cycle is 768 * 64 ticks; one turn-signal cycle is 43690.7 ticks.
+    for i in 0..3072u32 {
+        let l = lightbar_state(i * 16u32, 1u32, 144u32)
+        let r = lightbar_state(i * 16u32, 5u32, 144u32)
+        assert l.y == 0.0 && r.x == 0.0
+        assert l.x * r.y == 0.0
+        red += l.x.to_u32()
+        blue += r.y.to_u32()
+        if fixture_intensity(FIXTURE_TURN_SIGNAL, axis, i * 128u32, 0u32, 144u32).x > 0.0 {
+            signal += 1u32
+        }
+    }
+    assert red == 768u32 && blue == 768u32
+    assert signal > 1400u32 && signal < 1700u32
+    assert lightbar_state(100u32, 0u32, 144u32).x == lightbar_state(100u32 + 49152u32, 0u32, 144u32).x
+}
+
+test "micro_v2_windows_show_rooms_with_parallax" {
+    let room = vec2f(3.5, 3.0)
+    let lit: u32 = 0u32
+    for i in 0..1000 {
+        let uv = vec2f(3.5 * i.to_f32() + 1.7, 1.6)
+        let c = window_interior(uv, Vec3f { x: 0.0, y: 0.0, z: 1.0 }, room, 5.0, 0.4, 3u32)
+        if c.x > 0.0 {
+            lit += 1u32
+            assert c.x > c.z
+            let nits = sierra_luminance(mm_rgb(c))
+            assert nits > 0.5 && nits < 600.0
+        }
+    }
+    assert lit > 340u32 && lit < 460u32
+    // The same window point shows different room depth as the viewer moves.
+    let ceiling = window_interior(vec2f(1.7, 1.6), v3f_norm(Vec3f { x: 0.1, y: 0.8, z: 0.6 }), room, 5.0, 1.1, 3u32)
+    let floor = window_interior(vec2f(1.7, 1.6), v3f_norm(Vec3f { x: 0.1, y: -0.8, z: 0.6 }), room, 5.0, 1.1, 3u32)
+    assert std.f32.abs(ceiling.x - floor.x) > 0.5
+}
+
+test "micro_v2_leaves_vary_and_stay_physical" {
+    let summer = LeafClimate { season: 0.0, dust: 0.0, moisture: 0.0 }
+    let lo: f32 = 100.0
+    let hi: f32 = 0.0
+    let green_low: Option<LeafOptics> = .None
+    let green_high: Option<LeafOptics> = .None
+    for i in 0..4096u32 {
+        let site = LeafSite {
+            instance_id: i % 16u32,
+            branch_id: (i / 16u32) % 32u32,
+            leaf_pos: Vec3f { x: mm_draw(i, 0u32) * 4.0, y: mm_draw(i, 1u32) * 4.0, z: mm_draw(i, 2u32) * 9.0 },
+            crown_up: mm_draw(i, 3u32),
+            south: mm_draw(i, 4u32) * 2.0 - 1.0,
+            edge: mm_draw(i, 5u32),
+        }
+        let c = LeafClimate { season: mm_draw(i, 6u32), dust: mm_draw(i, 7u32), moisture: mm_draw(i, 8u32) }
+        let o = leaf_optics(site, c)
+        assert o.reflectance.x + o.transmittance.x < 1.0
+        assert o.reflectance.y + o.transmittance.y < 1.0
+        assert o.reflectance.z + o.transmittance.z < 1.0
+        assert o.reflectance.w + o.transmittance.w < 1.0
+        assert o.coat_weight >= 0.0 && o.coat_weight <= 1.0
+
+        let s = leaf_optics(site, summer)
+        assert s.senescence == 0.0
+        assert s.reflectance.y > s.reflectance.x && s.reflectance.y > s.reflectance.z
+        assert s.reflectance.w > 0.40 && s.reflectance.w < 0.60
+        if s.chlorophyll < lo {
+            lo = s.chlorophyll
+            green_low = .Some(s)
+        }
+        if s.chlorophyll > hi {
+            hi = s.chlorophyll
+            green_high = .Some(s)
+        }
+    }
+    assert lo < 32.0 && hi > 56.0
+    let .Some(pale) = green_low else { return }
+    let .Some(deep) = green_high else { return }
+    assert deep.reflectance.y < pale.reflectance.y
+    assert deep.reflectance.w > pale.reflectance.w
+}
+
+test "micro_v2_leaf_dust_rain_and_autumn" {
+    let clean = leaf_optics(mm_lab_leaf(0.2), LeafClimate { season: 0.0, dust: 0.0, moisture: 0.0 })
+    let dusty = leaf_optics(mm_lab_leaf(0.2), LeafClimate { season: 0.0, dust: 1.0, moisture: 0.0 })
+    let wet = leaf_optics(mm_lab_leaf(0.2), LeafClimate { season: 0.0, dust: 0.0, moisture: 1.0 })
+    assert dusty.reflectance.x > clean.reflectance.x
+    assert dusty.coat_weight < clean.coat_weight && dusty.roughness > clean.roughness
+    assert wet.roughness < clean.roughness && wet.coat_weight > clean.coat_weight
+
+    let autumn = LeafClimate { season: 0.45, dust: 0.0, moisture: 0.0 }
+    let midrib = leaf_optics(mm_lab_leaf(0.0), autumn)
+    let tip = leaf_optics(mm_lab_leaf(1.0), autumn)
+    let shaded = leaf_optics(LeafSite { crown_up: 0.0, south: -1.0, ..mm_lab_leaf(1.0) }, autumn)
+    assert tip.senescence > midrib.senescence && midrib.senescence > 0.0
+    assert tip.senescence > shaded.senescence
+    assert tip.reflectance.x > clean.reflectance.x * 1.5
+    assert tip.reflectance.x > tip.reflectance.z * 2.0
+}
+
+test "micro_v2_sunflecks_average_to_the_gap_fraction" {
+    let none = Vec4f { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+    let lais: [f32; 3] = [0.6, 2.0, 4.0]
+    for k in 0..3 {
+        let sum: f64 = 0.0
+        let bright: f32 = 0.0
+        for i in 0..200 {
+            for j in 0..200 {
+                let g = vec2f(i.to_f32() * 0.0831, j.to_f32() * 0.0831)
+                let e = canopy_sunfleck(g, vec2f(0.0, 0.0), 12.0, lais[k], 0.85, none, 77u32).x
+                assert e >= 0.0 && e <= 1.0
+                sum += e.to_f64()
+                bright = std.f32.max(bright, e)
+            }
+        }
+        let want = std.f64.exp(-0.5 * lais[k].to_f64() / 0.85)
+        assert std.f64.abs(sum / 40000.0 - want) < 0.03 * want + 0.003
+        assert bright > 0.9
+    }
+    let leaf = Vec4f { x: 0.03, y: 0.09, z: 0.01, w: 0.42 }
+    let shade = canopy_sunfleck(vec2f(3.0, 3.0), vec2f(0.0, 0.0), 12.0, 40.0, 0.85, leaf, 1u32)
+    let open = canopy_sunfleck(vec2f(3.0, 3.0), vec2f(0.0, 0.0), 12.0, 3.0, 0.85, leaf, 1u32)
+    assert shade.y >= shade.x && open.y >= open.x && open.w > open.y
+}
+
+test "micro_v2_abi_and_allocations" {
+    assert std.mem.size_of<ClearcoatPaint>() == 80
+    assert std.mem.size_of<VehicleGrime>() == 24
+    assert std.mem.size_of<LeafSite>() == 32
+    assert std.f32.is_finite(zero_alloc_micro_materials(Vec3f { x: 0.3, y: 0.8, z: 0.2 }))
+}
+
+// ----------------------------------------------------------------------------
+// Blood / CUDA parity export
+// ----------------------------------------------------------------------------
+
+priv fn push4(mut out: Vec<f32>, v: Vec4f) {
+    out.push(v.x)
+    out.push(v.y)
+    out.push(v.z)
+    out.push(v.w)
+}
+
+// Mirrored line by line by `core_row` in test_micro_materials_v2.cu.
+@overflow(wrap)
+priv fn mm_parity_row(row: u32, mut out: Vec<f32>) {
+    let d: [f32; 24] = [
+        mm_draw(row, 0u32), mm_draw(row, 1u32), mm_draw(row, 2u32), mm_draw(row, 3u32),
+        mm_draw(row, 4u32), mm_draw(row, 5u32), mm_draw(row, 6u32), mm_draw(row, 7u32),
+        mm_draw(row, 8u32), mm_draw(row, 9u32), mm_draw(row, 10u32), mm_draw(row, 11u32),
+        mm_draw(row, 12u32), mm_draw(row, 13u32), mm_draw(row, 14u32), mm_draw(row, 15u32),
+        mm_draw(row, 16u32), mm_draw(row, 17u32), mm_draw(row, 18u32), mm_draw(row, 19u32),
+        mm_draw(row, 20u32), mm_draw(row, 21u32), mm_draw(row, 22u32), mm_draw(row, 23u32),
+    ]
+    let h = mm_hash(row)
+    out.push(mm_sin_turns(h))
+    out.push(mm_exp_neg(d[0] * 20.0))
+    out.push(mm_asin_unit(d[1]))
+    out.push(mm_ln_pos(d[2] + 0.001))
+
+    let p = Vec3f { x: d[3] * 4.4 - 2.2, y: d[4] * 1.8 - 0.9, z: d[5] * 1.2 }
+    let v = mm_dir_from(d[6], d[7], 0.05)
+    let l = mm_dir_from(d[8], d[9], 0.05)
+    let paint = paint_metallic(Vec4f { x: d[10], y: d[11], z: d[12], w: 0.4 }, h)
+    let pt = paint_point(paint, grime_road_car(d[13], d[14], h), p, mm_up(), d[15] * 0.002)
+    out.push(pt.dust_weight)
+    out.push(pt.n_flake.x)
+    out.push(pt.flake_alpha)
+    let e = paint_eval(pt, v, l)
+    push4(mut out, e.value)
+    out.push(e.pdf)
+
+    let k = cct_to_linear_rgb(1700.0 + d[16] * 8000.0)
+    push4(mut out, mm_rgb_nir(k, 0.0))
+    let tick = h ^ 0x1234567u32
+    let aim = v3f_norm(Vec3f { x: 0.2 + d[17], y: d[18] - 0.5, z: -0.6 * d[19] })
+    push4(mut out, fixture_intensity(row % 8u32, aim, tick, row >> 3u32, row))
+    let into = v3f_norm(Vec3f { x: d[17] - 0.5, y: d[18] - 0.5, z: 0.3 + d[19] })
+    push4(mut out, window_interior(vec2f(d[20] * 40.0, d[21] * 12.0), into, vec2f(3.5, 3.0), 5.0, 0.7, 9u32))
+
+    let site = LeafSite {
+        instance_id: row,
+        branch_id: h & 255u32,
+        leaf_pos: Vec3f { x: d[3] * 6.0, y: d[4] * 6.0, z: d[5] * 14.0 },
+        crown_up: d[6],
+        south: d[7] * 2.0 - 1.0,
+        edge: d[8],
+    }
+    let leaf = leaf_optics(site, LeafClimate { season: d[9], dust: d[10], moisture: d[11] })
+    push4(mut out, leaf.reflectance)
+    push4(mut out, leaf.transmittance)
+    out.push(leaf.roughness)
+    out.push(leaf.chlorophyll)
+    push4(mut out, canopy_sunfleck(vec2f(d[12] * 8.0, d[13] * 8.0), vec2f(d[14] * 0.2, 0.0),
+        6.0 + 14.0 * d[15], 0.5 + 4.0 * d[16], 0.3 + 0.7 * d[17], leaf.transmittance, h))
+}
+
+test "micro_v2_parity_export" {
+    let out: Vec<f32> = Vec.with_capacity(4096 * 44)
+    for row in 0..4096u32 {
+        mm_parity_row(row, mut out)
+    }
+    assert out.len() == 4096 * 38
+    for x in out {
+        assert std.f32.is_finite(x)
+    }
+    provide { std.sys.Host } {
+        if std.sys.Env.var("BIGSKY_PARITY_DIR") is .Some(dir) {
+            let b = std.bytes.Bytes.with_capacity(out.len() * 4)
+            for x in out {
+                b.push_u32_le(x.to_bits())
+            }
+            std.sys.Fs.write("$dir/core.f32", std.bytes.Bytes.into_vec(move b))?
+        }
+    }
+}

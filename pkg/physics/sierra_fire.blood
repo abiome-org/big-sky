@@ -1,0 +1,1901 @@
+namespace physics
+
+// ============================================================================
+// 1:1 Port of BigSky C++20 `ThermalFireSolver` (`src/physics/thermal_fire.cpp`)
+// and `SmokeRelease` / `SmokeFire` (`src/core/smoke.cpp`, `include/sierra/smoke.hpp`)
+//
+// Rothermel surface & crown fire spread with wind + slope + moisture response,
+// multi-cell chronological crossing priority queue, radiative flux & 8–14 um
+// LWIR Planck brightness inversion, building-to-building radiative ignition
+// with obstacle ray occlusion, ballistic lofted firebrand spotting, tilted
+// quadratic B-spline combustion injection into 3D Eulerian air, and smoke
+// emission history recording.
+// ============================================================================
+
+pub const SIERRA_STEFAN_BOLTZMANN: f32 = 5.670374419e-8
+pub const SIERRA_STRUCTURE_LOAD_KG_M2: f32 = 42.0
+
+/// Fuel bed classification (`sierra::FuelClass`).
+@derive(Copy, Eq, Show, Default)
+pub enum SierraFuelClass {
+    @std.Default(default)
+    Grass
+    Brush
+    Timber
+    Structure
+}
+
+@inline
+pub fn SierraFuelClass.to_index(fc: SierraFuelClass) -> u64 {
+    match fc {
+        .Grass => 0u64
+        .Brush => 1u64
+        .Timber => 2u64
+        .Structure => 3u64
+    }
+}
+
+/// Smoke heat & aerosol release averaged over one time interval (`sierra::SmokeRelease`).
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct SierraSmokeRelease {
+    pub cell: u32
+    pub heat_kw_m2: f32
+    pub organic_g_m2_s: f32
+    pub black_g_m2_s: f32
+    pub depth_m: f32
+}
+
+pub fn SierraSmokeRelease.add(mut a: SierraSmokeRelease, r: SierraSmokeRelease) {
+    let heat = a.heat_kw_m2 + r.heat_kw_m2
+    a.depth_m = if heat > 0.0 {
+        (a.depth_m * a.heat_kw_m2 + r.depth_m * r.heat_kw_m2) / heat
+    } else {
+        std.f32.max(a.depth_m, r.depth_m)
+    }
+    a.heat_kw_m2 = heat
+    a.organic_g_m2_s += r.organic_g_m2_s
+    a.black_g_m2_s += r.black_g_m2_s
+}
+
+/// Heat and aerosol emission factors for flaming & smoldering combustion (`sierra::smoke_release`).
+pub fn sierra_smoke_release(
+    fuel: SierraFuelClass,
+    flaming: f32,
+    smoldering: f32,
+    moisture: f32,
+) -> SierraSmokeRelease {
+    let flame_org: f32 = match fuel {
+        .Grass => 5.0
+        .Brush => 9.0
+        .Timber => 18.0
+        .Structure => 14.0
+    }
+    let flame_blk: f32 = match fuel {
+        .Grass => 0.5
+        .Brush => 0.55
+        .Timber => 0.48
+        .Structure => 5.0
+    }
+    let smolder_org: f32 = match fuel {
+        .Grass => 15.0
+        .Brush => 28.0
+        .Timber => 44.0
+        .Structure => 35.0
+    }
+    let smolder_blk: f32 = match fuel {
+        .Grass => 0.1
+        .Brush => 0.1
+        .Timber => 0.08
+        .Structure => 0.5
+    }
+    SierraSmokeRelease {
+        cell: 0u32,
+        heat_kw_m2: 17500.0 * (flaming + 0.7 * smoldering) - 2260.0 * moisture * (flaming + smoldering),
+        organic_g_m2_s: flame_org * flaming + smolder_org * smoldering,
+        black_g_m2_s: flame_blk * flaming + smolder_blk * smoldering,
+        depth_m: 0.0,
+    }
+}
+
+/// Fire smoke emission history on a south-up horizontal raster (`sierra::SmokeFire`).
+pub struct SierraSmokeFire {
+    pub min_xy: core.Vec2f
+    pub spacing: core.Vec2f
+    pub cols: i32
+    pub rows: i32
+    pub start_s: f64
+    pub interval_s: f32
+    pub records: Vec<Vec<SierraSmokeRelease>>
+}
+
+pub fn SierraSmokeFire.new() -> SierraSmokeFire {
+    SierraSmokeFire {
+        min_xy: core.vec2f(0.0, 0.0),
+        spacing: core.vec2f(1.0, 1.0),
+        cols: 0i32,
+        rows: 0i32,
+        start_s: 0.0,
+        interval_s: 1.0,
+        records: Vec.new(),
+    }
+}
+
+pub fn SierraSmokeFire.empty(sf: SierraSmokeFire) -> bool {
+    let i: u64 = 0u64
+    while i < sf.records.len() {
+        if !sf.records[i].is_empty() {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Per-cell surface / canopy / structure fuel state (`sierra::physics::Fuel`).
+@derive(Copy, Show)
+pub struct SierraFuel {
+    pub fuel_type: SierraFuelClass
+    pub flaming_left: f32
+    pub smoldering_left: f32
+    pub flame_activity: f32
+    pub burnout_s: f32
+    pub kg_m2: f32
+    pub moisture: f32
+    pub canopy_base: f32
+    pub canopy_height: f32
+    pub canopy_kg_m2: f32
+    pub emissivity: f32
+    pub heat_capacity: f32
+    pub temperature_k: f32
+    pub consumed: f32
+    pub arrival: f32
+    pub spread: f32
+    pub char_m: f32
+    pub intensity_kw_m: f32
+    pub structure: i32
+    pub roof_z: f32
+}
+
+pub fn SierraFuel.default_grass() -> SierraFuel {
+    SierraFuel {
+        fuel_type: .Grass,
+        flaming_left: 0.0,
+        smoldering_left: 0.0,
+        flame_activity: 0.0,
+        burnout_s: -1.0,
+        kg_m2: 0.65,
+        moisture: 0.06,
+        canopy_base: 0.0,
+        canopy_height: 0.0,
+        canopy_kg_m2: 0.0,
+        emissivity: 0.95,
+        heat_capacity: 3400.0,
+        temperature_k: 293.0,
+        consumed: 0.0,
+        arrival: -1.0,
+        spread: 0.0,
+        char_m: 0.0,
+        intensity_kw_m: 0.0,
+        structure: -1i32,
+        roof_z: std.f32.NEG_INFINITY,
+    }
+}
+
+/// Flammable building with timber charring and structural collapse threshold (`sierra::physics::Structure`).
+pub struct SierraStructure {
+    pub instance_id: u32
+    pub bounds: core.Aabbf
+    pub footprint: Vec<i32>
+    pub fuel: SierraFuel
+    pub collapsed: bool
+    pub timber_half_width_m: f32
+    pub service_load_ratio: f32
+}
+
+pub fn SierraStructure.new() -> SierraStructure {
+    let f = SierraFuel.default_grass()
+    f.fuel_type = .Structure
+    SierraStructure {
+        instance_id: 0u32,
+        bounds: core.Aabbf { min: core.vec3f_zero(), max: core.vec3f_zero() },
+        footprint: Vec.new(),
+        fuel: f,
+        collapsed: false,
+        timber_half_width_m: 0.019,
+        service_load_ratio: 0.4,
+    }
+}
+
+/// Evaluate cubic section-modulus loss from timber charring (`physics_world.cpp`).
+pub fn SierraStructure.check_collapse(mut st: SierraStructure) -> bool {
+    let frac = core.saturate_f32(1.0 - st.fuel.char_m / st.timber_half_width_m)
+    if !st.collapsed && frac * frac * frac < st.service_load_ratio {
+        st.collapsed = true
+        return true
+    }
+    false
+}
+
+/// Ballistic lofted firebrand / ember (`sierra::physics::Firebrand`).
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct SierraFirebrand {
+    pub position: core.Vec3f
+    pub velocity: core.Vec3f
+    pub life_s: f32
+    pub terminal_mps: f32
+    pub temperature_k: f32
+    pub launch_s: f32
+}
+
+pub fn SierraFirebrand.new(
+    position: core.Vec3f,
+    velocity: core.Vec3f,
+    life_s: f32,
+    terminal_mps: f32,
+    temperature_k: f32,
+    launch_s: f32,
+) -> SierraFirebrand {
+    SierraFirebrand {
+        position: position,
+        velocity: velocity,
+        life_s: life_s,
+        terminal_mps: terminal_mps,
+        temperature_k: temperature_k,
+        launch_s: launch_s,
+    }
+}
+
+// ============================================================================
+// Rothermel Spread Law, Thermal Balance, & Plume Injection Internals
+// ============================================================================
+
+@inline
+priv fn fourth_f32(v: f32) -> f32 {
+    let v2 = v * v
+    v2 * v2
+}
+
+@inline
+priv fn fuel_active(f: SierraFuel) -> bool {
+    f.arrival >= 0.0 && f.consumed < 1.0
+}
+
+priv fn ignite_fuel_record(mut f: SierraFuel, time_s: f32) -> bool {
+    if f.arrival >= 0.0 || f.kg_m2 <= 0.0 || f.moisture >= 0.3 {
+        return false
+    }
+    f.arrival = time_s
+    f.temperature_k = std.f32.max(f.temperature_k, 700.0)
+    true
+}
+
+@derive(Copy, Default)
+priv struct FuelBedSpec {
+    pub sav: f32
+    pub bulk: f32
+    pub load: f32
+    pub flaming_s: f32
+    pub smoldering_s: f32
+    pub flame_share: f32
+}
+
+priv fn fuel_bed_spec(fc: SierraFuelClass) -> FuelBedSpec {
+    match fc {
+        .Grass => FuelBedSpec { sav: 2000.0, bulk: 3.2, load: 0.65, flaming_s: 12.0, smoldering_s: 80.0, flame_share: 0.87 }
+        .Brush => FuelBedSpec { sav: 1650.0, bulk: 4.1, load: 0.95, flaming_s: 19.0, smoldering_s: 140.0, flame_share: 0.77 }
+        .Timber => FuelBedSpec { sav: 1450.0, bulk: 5.2, load: 1.4, flaming_s: 24.0, smoldering_s: 210.0, flame_share: 0.69 }
+        .Structure => FuelBedSpec { sav: 1100.0, bulk: 35.0, load: SIERRA_STRUCTURE_LOAD_KG_M2, flaming_s: 520.0, smoldering_s: 1050.0, flame_share: 0.65 }
+    }
+}
+
+@derive(Copy, Default)
+priv struct FireBurn {
+    pub flame: f32
+    pub smolder: f32
+    pub residence: f32
+}
+
+@derive(Copy, Default)
+priv struct FireSpreadLaw {
+    pub base: f32
+    pub wind: f32
+    pub exponent: f32
+    pub slope: f32
+}
+
+@inline
+priv fn spread_law_rate(law: FireSpreadLaw, speed_in: f32, rise: f32) -> f32 {
+    let speed = std.f32.max(0.0, speed_in)
+    let forced = law.base * law.wind * std.f32.pow(speed, law.exponent)
+    let limit = 0.12 * speed
+    law.base * (1.0 + law.slope * rise * rise) + std.f32.min(forced, limit)
+}
+
+priv fn build_rothermel_law_for_bed(bed: FuelBedSpec) -> FireSpreadLaw {
+    let sav = bed.sav
+    let beta = bed.bulk / 512.0
+    let packing = beta / (3.348 * std.f32.pow(sav, -0.8189))
+    let a = 133.0 * std.f32.pow(sav, -0.7913)
+    let gamma = std.f32.pow(packing, a) * std.f32.exp(a * (1.0 - packing))
+        / (0.0594 + 495.0 / std.f32.pow(sav, 1.5))
+    let xi = std.f32.exp((0.792 + 0.681 * core.safe_sqrt_f32(sav)) * (beta + 0.1))
+        / (192.0 + 0.2595 * sav)
+    let base = gamma * 0.9445 * 18600.0 * 0.417 * xi / (60.0 * bed.bulk * std.f32.exp(-138.0 / sav))
+    let exponent = 0.02526 * std.f32.pow(sav, 0.54)
+    let wind = 7.47 * std.f32.exp(-0.133 * std.f32.pow(sav, 0.55))
+        * std.f32.pow(packing, -0.715 * std.f32.exp(-0.000359 * sav))
+        * std.f32.pow(60.0 / 0.3048, exponent)
+    let slope = 5.275 * std.f32.pow(beta, -0.3)
+    FireSpreadLaw { base: base, wind: wind, exponent: exponent, slope: slope }
+}
+
+priv fn build_rothermel_table() -> [FireSpreadLaw; 4] {
+    [
+        build_rothermel_law_for_bed(fuel_bed_spec(.Grass)),
+        build_rothermel_law_for_bed(fuel_bed_spec(.Brush)),
+        build_rothermel_law_for_bed(fuel_bed_spec(.Timber)),
+        build_rothermel_law_for_bed(fuel_bed_spec(.Structure)),
+    ]
+}
+
+@inline
+priv fn fuel_spread_law(table: [FireSpreadLaw; 4], f: SierraFuel) -> FireSpreadLaw {
+    let idx = f.fuel_type.to_index()
+    let bed = fuel_bed_spec(f.fuel_type)
+    let law = table[idx]
+    let m = core.saturate_f32(f.moisture / 0.3)
+    let damp = std.f32.max(0.0, 1.0 - m * (2.59 - m * (5.11 - 3.52 * m)))
+    law.base *= std.f32.min(f.kg_m2, bed.load) * damp / (581.0 + 2594.0 * f.moisture)
+    law
+}
+
+@inline
+priv fn structure_growth_integral(age: f32) -> f32 {
+    let growth_s: f32 = 180.0
+    let t = core.clamp_f32(age, 0.0, growth_s)
+    0.15 * t + 0.85 * t * t * t / (3.0 * growth_s * growth_s) + std.f32.max(0.0, age - growth_s)
+}
+
+priv fn fire_balance(
+    mut f: SierraFuel,
+    dt: f32,
+    external: f32,
+    ambient: f32,
+    wind: f32,
+    solar: f32,
+    rate: f32,
+    end: f32,
+) -> FireBurn {
+    let burned = FireBurn.default()
+    if dt <= 0.0 {
+        return burned
+    }
+    let h = 8.0 + 4.0 * wind
+    let cooling = h * (f.temperature_k - ambient)
+        + SIERRA_STEFAN_BOLTZMANN * f.emissivity * (fourth_f32(f.temperature_k) - fourth_f32(ambient))
+    let release: f32 = 0.0
+    if fuel_active(f) {
+        let bed = fuel_bed_spec(f.fuel_type)
+        let share = bed.flame_share * (1.0 - 0.55 * f.moisture)
+        if f.flaming_left + f.smoldering_left == 0.0 {
+            f.flaming_left = (1.0 - f.consumed) * share
+            f.smoldering_left = (1.0 - f.consumed) * (1.0 - share)
+        }
+        let load = core.safe_sqrt_f32(core.clamp_f32(f.kg_m2 / bed.load, 0.25, 4.0))
+        let ventilation = 1.0 + 0.18 * core.safe_sqrt_f32(wind)
+        let drying = 1.0 + 2.5 * f.moisture
+        burned.residence = bed.flaming_s * load * drying / ventilation
+        let slow = bed.smoldering_s * load * drying / core.safe_sqrt_f32(ventilation)
+
+        let exposure = dt
+        if f.fuel_type == .Structure {
+            let age = end - f.arrival
+            exposure = structure_growth_integral(age) - structure_growth_integral(age - dt)
+        }
+        burned.flame = -f.flaming_left * std.f32.expm1(-exposure / burned.residence)
+        burned.smolder = -f.smoldering_left * std.f32.expm1(-exposure / slow)
+        f.flaming_left -= burned.flame
+        f.smoldering_left -= burned.smolder
+        if f.flaming_left + f.smoldering_left < 0.001 {
+            burned.flame += f.flaming_left
+            burned.smolder += f.smoldering_left
+            f.flaming_left = 0.0
+            f.smoldering_left = 0.0
+            f.burnout_s = end
+        }
+        f.flame_activity = core.saturate_f32(f.flaming_left / share)
+        f.consumed = 1.0 - (f.flaming_left + f.smoldering_left)
+        release = 0.3 * 18.6e6 * f.kg_m2 * (burned.flame + burned.smolder) / dt
+        f.char_m += dt * rate * core.smoothstep_f32(510.0, 780.0, f.temperature_k)
+    }
+    let dloss = h + 4.0 * SIERRA_STEFAN_BOLTZMANN * f.emissivity * f.temperature_k * f.temperature_k * f.temperature_k
+    f.temperature_k = core.clamp_f32(
+        f.temperature_k + dt * (solar * 0.72 + external + release - cooling) / (f.heat_capacity + dt * dloss),
+        200.0,
+        1500.0,
+    )
+    burned
+}
+
+@inline
+priv fn bspline_footprint(offset: f32) -> f32 {
+    let u = std.f32.abs(offset)
+    if u < 0.5 {
+        return 0.75 - u * u
+    }
+    let edge = std.f32.max(0.0, 1.5 - u)
+    0.5 * edge * edge
+}
+
+@inline
+priv fn fuel_effective_moisture(f: SierraFuel, live_moisture: f32) -> f32 {
+    core.lerp_f32(f.moisture, live_moisture, core.saturate_f32(f.canopy_kg_m2 / std.f32.max(1e-6, f.kg_m2)))
+}
+
+priv fn inject_plume_heat(
+    mut air: SierraEulerianFluid3D,
+    p_in: core.Vec3f,
+    flow: core.Vec3f,
+    f: SierraFuel,
+    burn: FireBurn,
+    dx: f32,
+    dy: f32,
+    crown: bool,
+    live_moisture: f32,
+) {
+    let p = p_in
+    let mass = f.kg_m2 * dx * dy * (burn.flame + burn.smolder)
+    let heat = mass * (0.62 * 18600.0 - 2260.0 * fuel_effective_moisture(f, live_moisture))
+    let flame = 0.0775 * std.f32.pow(f.intensity_kw_m, 0.46)
+    let depth = std.f32.max(if f.structure >= 0i32 { 4.0 } else { 1.0 }, 0.55 * flame)
+    if crown {
+        p.z += f.canopy_base
+        depth = std.f32.max(depth, 0.5 * (f.canopy_height - f.canopy_base))
+    }
+    let tilt_scale = 1.0 / std.f32.max(5.0, 7.0 + flame + flow.z)
+    let tilt = core.Vec3f { x: flow.x * tilt_scale, y: flow.y * tilt_scale, z: 1.0 }
+
+    let target_idx: [i32; 72] = [0i32; 72]
+    let target_w: [f32; 72] = [0.0; 72]
+    let n: u64 = 0u64
+    let total: f32 = 0.0
+
+    let nx = air.grid.nx
+    let ny = air.grid.ny
+    let nz = air.grid.nz
+    let k: i32 = 0i32
+    while k < 4i32 {
+        let q = core.v3f_add(p, core.v3f_scale(tilt, depth * (k.to_f32() + 0.42)))
+        let cell = air.grid.locate(q)
+        if cell >= 0i32 {
+            let x = cell % nx
+            let y = (cell / nx) % ny
+            let z_raw = cell / (nx * ny)
+            let cpos = air.grid.center(cell)
+            let off_x = (q.x - cpos.x) / air.grid.dx
+            let off_y = (q.y - cpos.y) / air.grid.dx
+            let off_z = (q.z - cpos.z) / air.grid.dx
+            let wx: [f32; 3] = [bspline_footprint(off_x + 1.0), bspline_footprint(off_x), bspline_footprint(off_x - 1.0)]
+            let wy: [f32; 3] = [bspline_footprint(off_y + 1.0), bspline_footprint(off_y), bspline_footprint(off_y - 1.0)]
+            let z_adj = if off_z < 0.0 { z_raw - 1i32 } else { z_raw }
+            let z = if z_adj < 0i32 { 0i32 } else if z_adj > nz - 2i32 { nz - 2i32 } else { z_adj }
+            let hz0 = air.grid.height(z)
+            let hz1 = air.grid.height(z + 1i32)
+            let upper = core.saturate_f32((q.z - hz0) / (hz1 - hz0))
+            let wk = std.f32.exp(-k.to_f32())
+            let j_min = if y - 1i32 > 0i32 { y - 1i32 } else { 0i32 }
+            let j_max = if y + 1i32 < ny - 1i32 { y + 1i32 } else { ny - 1i32 }
+            let i_min = if x - 1i32 > 0i32 { x - 1i32 } else { 0i32 }
+            let i_max = if x + 1i32 < nx - 1i32 { x + 1i32 } else { nx - 1i32 }
+            let jj = j_min
+            while jj <= j_max {
+                let ii = i_min
+                while ii <= i_max {
+                    let w = wk * wx[(ii - x + 1i32).to_u64()] * wy[(jj - y + 1i32).to_u64()]
+                    let l: i32 = 0i32
+                    while l < 2i32 {
+                        let index = air.grid.index(ii, jj, z + l)
+                        let iu = index.to_u64()
+                        if air.solid[iu] == 0u8 {
+                            let lw = if l != 0i32 { upper } else { 1.0 - upper }
+                            let weight = w * lw * air.open_volume[iu]
+                            if weight != 0.0 && n < 72u64 {
+                                target_idx[n] = index
+                                target_w[n] = weight
+                                n += 1u64
+                                total += weight
+                            }
+                        }
+                        l += 1i32
+                    }
+                    ii += 1i32
+                }
+                jj += 1i32
+            }
+        }
+        k += 1i32
+    }
+    if n == 0u64 {
+        let i = air.grid.locate(p)
+        let stride = nx * ny
+        let total_cells = air.cells.len().to_i32()
+        while i >= 0i32 && i < total_cells && air.solid[i.to_u64()] != 0u8 {
+            i += stride
+        }
+        air.add_combustion(i, heat)
+        return
+    }
+    let j: u64 = 0u64
+    while j < n {
+        air.add_combustion(target_idx[j], heat * target_w[j] / total)
+        j += 1u64
+    }
+}
+
+@inline
+priv fn planck_lwir_radiance(temp_k: f32) -> f64 {
+    let t = temp_k.to_f64()
+    let sum: f64 = 0.0
+    let i: i32 = 0i32
+    while i < 12i32 {
+        let wl = 8.0 + 0.5 * (i.to_f64() + 0.5)
+        let wl5 = wl * wl * wl * wl * wl
+        sum += 1.0 / (wl5 * std.f64.expm1(14387.77 / (t * wl)))
+        i += 1i32
+    }
+    sum
+}
+
+@derive(Copy)
+priv struct FirePatch {
+    pub p: core.Vec3f
+    pub flow: core.Vec3f
+    pub burned: FireBurn
+    pub fuel: SierraFuel
+    pub first: bool
+}
+
+priv fn fire_patch_default() -> FirePatch {
+    FirePatch {
+        p: core.vec3f_zero(),
+        flow: core.vec3f_zero(),
+        burned: FireBurn.default(),
+        fuel: SierraFuel.default_grass(),
+        first: false,
+    }
+}
+
+@derive(Copy)
+priv struct BrandLanding {
+    pub cell: i32
+    pub arrival: f32
+    pub dead: bool
+    pub brand: SierraFirebrand
+}
+
+priv fn brand_landing_default() -> BrandLanding {
+    BrandLanding {
+        cell: -1i32,
+        arrival: 0.0,
+        dead: false,
+        brand: SierraFirebrand.new(core.vec3f_zero(), core.vec3f_zero(), 0.0, 3.0, 293.0, 0.0),
+    }
+}
+
+// ============================================================================
+// Max-Heap Priority Queue for Chronological Multi-Cell Crossing (Zero-Alloc Reuse)
+// Matches `std::priority_queue<std::pair<float, int>>` lexicographic ordering.
+// ============================================================================
+
+@inline
+priv fn heap_greater(ta: f32, ca: i32, tb: f32, cb: i32) -> bool {
+    ta > tb || (ta == tb && ca > cb)
+}
+
+priv fn heap_push(mut times: Vec<f32>, mut cells: Vec<i32>, t: f32, c: i32) {
+    times.push(t)
+    cells.push(c)
+    let i = times.len() - 1u64
+    while i > 0u64 {
+        let p = (i - 1u64) / 2u64
+        if heap_greater(times[i], cells[i], times[p], cells[p]) {
+            let tt = times[p]
+            let cc = cells[p]
+            times[p] = times[i]
+            cells[p] = cells[i]
+            times[i] = tt
+            cells[i] = cc
+            i = p
+        } else {
+            break
+        }
+    }
+}
+
+priv fn heap_pop(mut times: Vec<f32>, mut cells: Vec<i32>) -> (f32, i32) {
+    let top_t = times[0u64]
+    let top_c = cells[0u64]
+    let last = times.len() - 1u64
+    times[0u64] = times[last]
+    cells[0u64] = cells[last]
+    times.truncate(last)
+    cells.truncate(last)
+    let n = times.len()
+    let i: u64 = 0u64
+    while true {
+        let l = 2u64 * i + 1u64
+        let r = l + 1u64
+        let best = i
+        if l < n && heap_greater(times[l], cells[l], times[best], cells[best]) {
+            best = l
+        }
+        if r < n && heap_greater(times[r], cells[r], times[best], cells[best]) {
+            best = r
+        }
+        if best == i {
+            break
+        }
+        let tt = times[i]
+        let cc = cells[i]
+        times[i] = times[best]
+        cells[i] = cells[best]
+        times[best] = tt
+        cells[best] = cc
+        i = best
+    }
+    (top_t, top_c)
+}
+
+/// Wildfire & structure thermal solver (`sierra::physics::ThermalFireSolver`).
+pub struct SierraThermalFireSolver {
+    priv seed: u64
+    priv tick: u64
+    priv heat: Vec<f32>
+    priv front: Vec<i32>
+    priv passive_time_s: f64
+    priv surface_only: bool
+    priv slot_last: Vec<i32>
+    priv slot_idx: Vec<i32>
+    priv spread_table: [FireSpreadLaw; 4]
+
+    // Preallocated scratch buffers for zero-alloc steady-state stepping
+    priv heated: Vec<i32>
+    priv patches: Vec<FirePatch>
+    priv building_burn: Vec<FireBurn>
+    priv radiative: Vec<f32>
+    priv heap_time: Vec<f32>
+    priv heap_cell: Vec<i32>
+    priv impacts: Vec<BrandLanding>
+
+    pub fuels: Vec<SierraFuel>
+    pub structures: Vec<SierraStructure>
+    pub brands: Vec<SierraFirebrand>
+    pub smoke: SierraSmokeFire
+    pub record_smoke: bool
+    pub time_s: f64
+    pub solar_w_m2: f32
+    pub ambient_k: f32
+    pub char_rate_m_s: f32
+    pub brands_per_m2_s: f32
+    pub live_fuel_moisture: f32
+    pub spot_probability: f32
+    pub spread_scale: f32
+    pub severity_scale: f32
+    pub enable_crown_fire: bool
+    pub enable_spotting: bool
+    pub enable_structure_burn: bool
+    pub spot_ignitions: i32
+    pub radiant_ignitions: i32
+    pub landings: i32
+}
+
+pub fn SierraThermalFireSolver.new(
+    cells: u64,
+    seed: u64,
+    surface_only: bool,
+) -> SierraThermalFireSolver {
+    let fuels: Vec<SierraFuel> = Vec.with_capacity(cells)
+    let heat: Vec<f32> = Vec.with_capacity(cells)
+    let patches: Vec<FirePatch> = Vec.with_capacity(cells)
+    let def_fuel = SierraFuel.default_grass()
+    let def_patch = fire_patch_default()
+    let i: u64 = 0u64
+    while i < cells {
+        fuels.push(def_fuel)
+        heat.push(0.0)
+        patches.push(def_patch)
+        i += 1u64
+    }
+    SierraThermalFireSolver {
+        seed: seed,
+        tick: 0u64,
+        heat: move heat,
+        front: Vec.with_capacity(if surface_only { cells } else { 0u64 }),
+        passive_time_s: 0.0,
+        surface_only: surface_only,
+        slot_last: Vec.new(),
+        slot_idx: Vec.new(),
+        spread_table: build_rothermel_table(),
+        heated: Vec.with_capacity(cells),
+        patches: move patches,
+        building_burn: Vec.with_capacity(16u64),
+        radiative: Vec.with_capacity(16u64),
+        heap_time: Vec.with_capacity(256u64),
+        heap_cell: Vec.with_capacity(256u64),
+        impacts: Vec.with_capacity(64u64),
+        fuels: move fuels,
+        structures: Vec.new(),
+        brands: Vec.with_capacity(64u64),
+        smoke: SierraSmokeFire.new(),
+        record_smoke: false,
+        time_s: 0.0,
+        solar_w_m2: 500.0,
+        ambient_k: 293.0,
+        char_rate_m_s: 0.000012,
+        brands_per_m2_s: 0.18,
+        live_fuel_moisture: 0.85,
+        spot_probability: 1.0,
+        spread_scale: 1.0,
+        severity_scale: 1.0,
+        enable_crown_fire: true,
+        enable_spotting: true,
+        enable_structure_burn: true,
+        spot_ignitions: 0i32,
+        radiant_ignitions: 0i32,
+        landings: 0i32,
+    }
+}
+
+/// Radiative heat flux in W/m^2 between emitting and receiving surfaces (`ThermalFireSolver::flux`).
+pub fn SierraThermalFireSolver.flux(
+    source_k: f32,
+    target_k: f32,
+    emissivity: f32,
+    projected_area: f32,
+    distance: f32,
+) -> f32 {
+    let view = core.saturate_f32(projected_area / (core.PI_F32 * std.f32.max(1e-6, distance * distance)))
+    emissivity * SIERRA_STEFAN_BOLTZMANN * (fourth_f32(source_k) - fourth_f32(target_k)) * view
+}
+
+/// Band-integrated 8–14 um LWIR Planck brightness temperature inversion (`ThermalFireSolver::brightness`).
+pub fn SierraThermalFireSolver.brightness(
+    temperature_k: f32,
+    emissivity: f32,
+    reflected_k: f32,
+) -> f32 {
+    if temperature_k == reflected_k || emissivity >= 1.0 {
+        return temperature_k
+    }
+    if std.f32.abs(temperature_k - reflected_k) < 0.5 {
+        return core.lerp_f32(reflected_k, temperature_k, emissivity)
+    }
+    let e = emissivity.to_f64()
+    let target = e * planck_lwir_radiance(temperature_k) + (1.0 - e) * planck_lwir_radiance(reflected_k)
+    let lo = std.f32.min(temperature_k, reflected_k)
+    let hi = std.f32.max(temperature_k, reflected_k)
+    let j: i32 = 0i32
+    while j < 17i32 {
+        let mid = 0.5 * (lo + hi)
+        if planck_lwir_radiance(mid) < target {
+            lo = mid
+        } else {
+            hi = mid
+        }
+        j += 1i32
+    }
+    0.5 * (lo + hi)
+}
+
+/// Burn severity in `[0, 1]` scaled by fuel loading & canopy height (`ThermalFireSolver::severity`).
+pub fn SierraThermalFireSolver.severity(solver: SierraThermalFireSolver, f: SierraFuel) -> f32 {
+    if f.consumed <= 0.0 {
+        return 0.0
+    }
+    let energy: f32 = if f.structure >= 0i32 {
+        1.35
+    } else {
+        core.clamp_f32(
+            0.55 + 0.45 * (f.kg_m2 / 0.65) + 0.25 * core.saturate_f32(f.canopy_height / 12.0),
+            0.45,
+            1.50,
+        )
+    }
+    core.saturate_f32(f.consumed * energy * solver.severity_scale)
+}
+
+priv fn fire_ignite_at(mut solver: SierraThermalFireSolver, cell: i32, arrival_s: f32) -> bool {
+    if cell < 0i32 || cell.to_u64() >= solver.fuels.len() {
+        return false
+    }
+    let idx = cell.to_u64()
+    let st_id = solver.fuels[idx].structure
+    if st_id >= 0i32 {
+        if !solver.enable_structure_burn {
+            return false
+        }
+        let su = st_id.to_u64()
+        let bfuel = solver.structures[su].fuel
+        if !ignite_fuel_record(mut bfuel, arrival_s) {
+            return false
+        }
+        solver.structures[su].fuel = bfuel
+        if solver.surface_only {
+            let k: u64 = 0u64
+            while k < solver.structures[su].footprint.len() {
+                solver.front.push(solver.structures[su].footprint[k])
+                k += 1u64
+            }
+        }
+    } else {
+        let cfuel = solver.fuels[idx]
+        if !ignite_fuel_record(mut cfuel, arrival_s) {
+            return false
+        }
+        solver.fuels[idx] = cfuel
+        if solver.surface_only {
+            solver.front.push(cell)
+        }
+    }
+    true
+}
+
+pub fn SierraThermalFireSolver.ignite(mut solver: SierraThermalFireSolver, cell: i32) -> bool {
+    fire_ignite_at(mut solver, cell, solver.time_s.to_f32())
+}
+
+priv fn fire_record_smoke(
+    mut solver: SierraThermalFireSolver,
+    surface: SierraHydroErosionSolver,
+    cell: i32,
+    release_in: SierraSmokeRelease,
+) {
+    if solver.slot_last.is_empty() {
+        let n = solver.fuels.len()
+        solver.slot_last.reserve(n)
+        solver.slot_idx.reserve(n)
+        let i: u64 = 0u64
+        while i < n {
+            solver.slot_last.push(-1i32)
+            solver.slot_idx.push(0i32)
+            i += 1u64
+        }
+        solver.smoke.cols = surface.field.cols
+        solver.smoke.rows = surface.field.rows
+        solver.smoke.spacing = core.vec2f(surface.dx, surface.dy)
+        solver.smoke.min_xy = core.vec2f(
+            surface.field.min_xy.x - surface.dx * 0.5,
+            surface.field.min_xy.y - surface.dy * 0.5,
+        )
+    }
+    let now = (solver.time_s / solver.smoke.interval_s.to_f64() + 1e-6).to_i32()
+    let now_u = now.to_u64()
+    if now_u >= solver.smoke.records.len() {
+        while solver.smoke.records.len() <= now_u {
+            solver.smoke.records.push(Vec.new())
+        }
+        let kept: i32 = 900i32
+        let old = now - kept
+        while old >= 0i32 && !solver.smoke.records[old.to_u64()].is_empty() {
+            solver.smoke.records[old.to_u64()] = Vec.new()
+            old -= 1i32
+        }
+    }
+    let cu = cell.to_u64()
+    if solver.slot_last[cu] != now {
+        solver.slot_last[cu] = now
+        let slot = solver.smoke.records[now_u].len().to_i32()
+        solver.slot_idx[cu] = slot
+        let flipped_row = solver.smoke.rows - 1i32 - cell / solver.smoke.cols
+        let flipped_cell = (flipped_row * solver.smoke.cols + cell % solver.smoke.cols).to_u32()
+        let entry = SierraSmokeRelease.default()
+        entry.cell = flipped_cell
+        solver.smoke.records[now_u].push(entry)
+    }
+    let release = release_in
+    release.heat_kw_m2 /= solver.smoke.interval_s
+    release.organic_g_m2_s /= solver.smoke.interval_s
+    release.black_g_m2_s /= solver.smoke.interval_s
+    let slot_u = solver.slot_idx[cu].to_u64()
+    let cur = solver.smoke.records[now_u][slot_u]
+    cur.add(release)
+    solver.smoke.records[now_u][slot_u] = cur
+}
+
+@inline
+priv fn fire_local_air(
+    air: SierraEulerianFluid3D,
+    unresolved: core.Vec3f,
+    simulate_air: bool,
+    p_in: core.Vec3f,
+) -> core.Vec3f {
+    if !simulate_air {
+        return unresolved
+    }
+    let p = p_in
+    let j = air.grid.locate(p)
+    let stride = air.grid.nx * air.grid.ny
+    while j >= 0i32 && air.solid[j.to_u64()] != 0u8 {
+        p.z = air.grid.edge(j / stride + 1i32) + 0.01
+        j = air.grid.locate(p)
+    }
+    air.velocity(p)
+}
+
+priv fn fire_prepare_cell(
+    mut solver: SierraThermalFireSolver,
+    surface: SierraHydroErosionSolver,
+    air: SierraEulerianFluid3D,
+    unresolved: core.Vec3f,
+    simulate_air: bool,
+    char_rate: f32,
+    end: f32,
+    i: i32,
+    duration: f32,
+) -> FirePatch {
+    let iu = i.to_u64()
+    let f = solver.fuels[iu]
+    let xy = surface.point(i)
+    let p = core.Vec3f { x: xy.x, y: xy.y, z: surface.ground(i) + 0.55 }
+    let first = f.consumed == 0.0
+    if f.structure >= 0i32 {
+        let id = f.structure
+        let idu = id.to_u64()
+        let roof = f.roof_z
+        f = solver.structures[idu].fuel
+        f.structure = id
+        f.roof_z = roof
+        if !solver.structures[idu].collapsed {
+            p.z = if std.f32.is_finite(roof) { roof + 0.25 } else { solver.structures[idu].bounds.max.z + 0.25 }
+        }
+        solver.fuels[iu] = f
+        let flow = fire_local_air(air, unresolved, simulate_air, core.Vec3f { x: p.x, y: p.y, z: p.z + 1.0 })
+        return FirePatch { p: p, flow: flow, burned: solver.building_burn[idu], fuel: f, first: first }
+    }
+    let water = surface.cells[iu]
+    if water.depth > 0.015 || water.snow > 0.02 {
+        f.moisture = 0.5
+        f.temperature_k = core.lerp_f32(f.temperature_k, solver.ambient_k, core.saturate_f32(duration * 5.0))
+        if fuel_active(f) {
+            f.consumed = 1.0
+        }
+    }
+    let flow = fire_local_air(air, unresolved, simulate_air, core.Vec3f { x: p.x, y: p.y, z: p.z + 1.0 })
+    let burned = fire_balance(
+        mut f, duration, 0.0, solver.ambient_k, core.v3f_len(flow), solver.solar_w_m2, char_rate, end,
+    )
+    solver.fuels[iu] = f
+    FirePatch { p: p, flow: flow, burned: burned, fuel: f, first: first }
+}
+
+priv fn fire_try_spread_neighbor(
+    mut solver: SierraThermalFireSolver,
+    surface: SierraHydroErosionSolver,
+    law: FireSpreadLaw,
+    i: i32,
+    j: i32,
+    distance: f32,
+    along: f32,
+    building: bool,
+    crown: bool,
+    duration: f32,
+) {
+    let ju = j.to_u64()
+    let target = solver.fuels[ju]
+    if target.arrival >= 0.0
+        || (target.structure >= 0i32 && !solver.enable_structure_burn)
+        || (target.structure < 0i32 && (target.kg_m2 <= 0.0 || target.moisture >= 0.3))
+    {
+        return
+    }
+    let slope = std.f32.max(0.0, (surface.ground(j) - surface.ground(i)) / distance)
+    let advance: f32 = if building { 0.015 } else { solver.spread_scale * spread_law_rate(law, along, slope) }
+    if crown && advance * 0.18 * 60.0 > 3.0 {
+        advance *= 1.25
+    }
+    if advance <= 0.0 {
+        return
+    }
+    if solver.heat[ju] == 0.0 {
+        solver.heated.push(j)
+    }
+    let gain = duration * advance / distance
+    solver.heat[ju] = std.f32.max(solver.heat[ju], gain)
+    if gain + target.spread >= 1.0 {
+        let travel = (1.0 - target.spread) * distance / advance
+        heap_push(mut solver.heap_time, mut solver.heap_cell, std.f32.max(0.0, duration - travel), j)
+    }
+}
+
+priv fn fire_advance_cell(
+    mut solver: SierraThermalFireSolver,
+    surface: SierraHydroErosionSolver,
+    mut air: SierraEulerianFluid3D,
+    step_seed: core.Seed,
+    simulate_air: bool,
+    dt: f32,
+    i: i32,
+    duration: f32,
+    patch: FirePatch,
+) {
+    let iu = i.to_u64()
+    let f = solver.fuels[iu]
+    let p = patch.p
+    let flow = patch.flow
+    let burn = patch.burned
+    let first_burn = patch.first
+    let building = f.structure >= 0i32
+    if !fuel_active(f) && !(burn.flame + burn.smolder > 0.0) {
+        solver.fuels[iu].intensity_kw_m = 0.0
+        return
+    }
+    let flaming = !solver.surface_only || f.flame_activity >= 0.01
+    let law = FireSpreadLaw.default()
+    let wind_x = flow.x
+    let wind_y = flow.y
+    let area = surface.dx * surface.dy
+    let intensity: f32 = 0.0
+    let crown = false
+    let cols = surface.field.cols
+    let n_fuels = solver.fuels.len().to_i32()
+    if flaming {
+        law = fuel_spread_law(solver.spread_table, f)
+        let magnitude = core.safe_sqrt_f32(wind_x * wind_x + wind_y * wind_y)
+        let east = if (i % cols) + 1i32 < cols { i + 1i32 } else { i }
+        let west = if (i % cols) > 0i32 { i - 1i32 } else { i }
+        let north = if i >= cols { i - cols } else { i }
+        let south = if i + cols < n_fuels { i + cols } else { i }
+        let sx = (surface.ground(east) - surface.ground(west)) / (2.0 * surface.dx)
+        let sy = (surface.ground(north) - surface.ground(south)) / (2.0 * surface.dy)
+        let slope = std.f32.max(0.0, (wind_x * sx + wind_y * sy) / std.f32.max(0.01, magnitude))
+        let rate = solver.spread_scale * spread_law_rate(law, magnitude, slope)
+        intensity = if building {
+            18600.0 * f.kg_m2 * burn.flame * core.safe_sqrt_f32(area) / duration
+        } else {
+            18600.0 * f.kg_m2 * rate * f.flame_activity
+        }
+        let critical = std.f32.pow(0.01 * f.canopy_base * (460.0 + 2590.0 * solver.live_fuel_moisture), 1.5)
+        crown = solver.enable_crown_fire && !building && f.canopy_height > 0.0 && intensity > critical
+    }
+    f.intensity_kw_m = intensity
+    solver.fuels[iu].intensity_kw_m = intensity
+
+    let base_seed = if solver.surface_only { core.Seed.from_u64(solver.seed) } else { step_seed }
+    let rng = core.Rng.from_seed(core.Seed.child(base_seed, "column", i.to_u64()))
+
+    if burn.flame + burn.smolder > 0.0 {
+        if simulate_air {
+            inject_plume_heat(mut air, p, flow, f, burn, surface.dx, surface.dy, crown, solver.live_fuel_moisture)
+        }
+        if solver.record_smoke {
+            let release = sierra_smoke_release(
+                f.fuel_type,
+                f.kg_m2 * burn.flame,
+                f.kg_m2 * burn.smolder,
+                fuel_effective_moisture(f, solver.live_fuel_moisture),
+            )
+            release.depth_m = if building {
+                4.0
+            } else if crown {
+                f.canopy_height
+            } else {
+                std.f32.max(1.0, 0.0775 * std.f32.pow(intensity, 0.46))
+            }
+            fire_record_smoke(mut solver, surface, i, release)
+        }
+    }
+    if !flaming || !fuel_active(f) {
+        return
+    }
+    if crown {
+        p.z += rng.range_f32(f.canopy_base, f.canopy_height)
+    }
+    let yld: f32 = if building || crown { 1.0 } else { 0.035 }
+    let flux_scale = yld * core.saturate_f32(intensity / 3500.0) * f.flame_activity
+    let eff_brands: f32 = if solver.enable_spotting {
+        solver.brands_per_m2_s * core.saturate_f32(solver.spot_probability)
+    } else {
+        0.0
+    }
+    let brand_prob = -std.f32.expm1(-eff_brands * duration * area * flux_scale)
+    if solver.surface_only && first_burn {
+        let launches = eff_brands * area * burn.residence * flux_scale
+        brand_prob = -std.f32.expm1(-launches)
+    } else if solver.surface_only {
+        brand_prob = 0.0
+    }
+    if brand_prob > 0.0 && rng.next_f32() < brand_prob {
+        let kick = core.v3f_scale(rng.uniform_sphere_f32(), 2.0)
+        let lift = rng.range_f32(2.0, 7.0)
+        let base_v = if simulate_air { air.velocity(p) } else { air.wind }
+        let vel = core.v3f_add(core.v3f_add(base_v, kick), core.vec3f(0.0, 0.0, lift))
+        let life = rng.range_f32(8.0, 32.0)
+        let term = rng.range_f32(1.4, 4.5)
+        let temp = rng.range_f32(1050.0, 1570.0)
+        let launch_t = (solver.time_s + dt.to_f64() - duration.to_f64()).to_f32()
+        solver.brands.push(SierraFirebrand {
+            position: p,
+            velocity: vel,
+            life_s: life,
+            terminal_mps: term,
+            temperature_k: temp,
+            launch_s: launch_t,
+        })
+    }
+    if f.flame_activity < 0.01 {
+        return
+    }
+    let col = i % cols
+    if col + 1i32 < cols {
+        fire_try_spread_neighbor(mut solver, surface, law, i, i + 1i32, surface.dx, wind_x, building, crown, duration)
+    }
+    if col > 0i32 {
+        fire_try_spread_neighbor(mut solver, surface, law, i, i - 1i32, surface.dx, -wind_x, building, crown, duration)
+    }
+    if i + cols < n_fuels {
+        fire_try_spread_neighbor(mut solver, surface, law, i, i + cols, surface.dy, -wind_y, building, crown, duration)
+    }
+    if i >= cols {
+        fire_try_spread_neighbor(mut solver, surface, law, i, i - cols, surface.dy, wind_y, building, crown, duration)
+    }
+    let diagonal = std.f32.hypot(surface.dx, surface.dy)
+    let dxs: [i32; 2] = [-1i32, 1i32]
+    let dys: [i32; 2] = [-1i32, 1i32]
+    let ix: u64 = 0u64
+    while ix < 2u64 {
+        let dxi = dxs[ix]
+        let iy: u64 = 0u64
+        while iy < 2u64 {
+            let dyi = dys[iy]
+            let j = i + dxi + dyi * cols
+            if col + dxi >= 0i32 && col + dxi < cols && j >= 0i32 && j < n_fuels {
+                let along = (dxi.to_f32() * surface.dx * wind_x - dyi.to_f32() * surface.dy * wind_y) / diagonal
+                fire_try_spread_neighbor(mut solver, surface, law, i, j, diagonal, along, building, crown, duration)
+            }
+            iy += 1u64
+        }
+        ix += 1u64
+    }
+}
+
+priv fn fire_fly_brand(
+    mut e: SierraFirebrand,
+    surface: SierraHydroErosionSolver,
+    air: SierraEulerianFluid3D,
+    fuels: [SierraFuel],
+    simulate_air: bool,
+    time_s: f64,
+    ambient_k: f32,
+    steps: i32,
+    h: f32,
+    cooling: f32,
+) -> BrandLanding {
+    let landing = BrandLanding { cell: -1i32, arrival: 0.0, dead: false, brand: e }
+    let start_f = std.f64.max(0.0, e.launch_s.to_f64() - time_s) / h.to_f64()
+    let start = std.f64.ceil(start_f).to_i32()
+    let k = start
+    while k < steps {
+        let env_v = if simulate_air { air.velocity(e.position) } else { air.wind }
+        let slip = core.v3f_sub(env_v, e.velocity)
+        let drag = SIERRA_GRAVITY * core.v3f_len(slip) / (e.terminal_mps * e.terminal_mps)
+        let accel = core.v3f_sub(core.v3f_scale(slip, drag), core.vec3f(0.0, 0.0, SIERRA_GRAVITY))
+        let change = core.v3f_scale(accel, h / (1.0 + h * drag))
+        let delta = core.v3f_scale(core.v3f_add(e.velocity, core.v3f_scale(change, 0.5)), h)
+        e.position = core.v3f_add(e.position, delta)
+        e.velocity = core.v3f_add(e.velocity, change)
+        e.life_s -= h
+        e.temperature_k = ambient_k + (e.temperature_k - ambient_k) * cooling
+        let i = surface.locate(core.vec2f(e.position.x, e.position.y))
+        if i < 0i32 || e.life_s <= 0.0 {
+            landing.dead = true
+            landing.brand = e
+            return landing
+        }
+        let iu = i.to_u64()
+        let hit_surface = e.position.z <= surface.ground(i) + surface.cells[iu].depth
+            || (!simulate_air && surface.solid[iu] != 0u8 && e.position.z <= fuels[iu].roof_z)
+        if hit_surface {
+            landing.cell = i
+            landing.arrival = time_s.to_f32() + (k + 1i32).to_f32() * h
+            landing.dead = true
+            landing.brand = e
+            return landing
+        }
+        k += 1i32
+    }
+    landing.brand = e
+    landing
+}
+
+priv fn fire_fly_brand_with_obstacles(
+    mut e: SierraFirebrand,
+    surface: SierraHydroErosionSolver,
+    air: SierraEulerianFluid3D,
+    obstacles: SierraRigidBodySolver,
+    fuels: [SierraFuel],
+    simulate_air: bool,
+    time_s: f64,
+    ambient_k: f32,
+    steps: i32,
+    h: f32,
+    cooling: f32,
+) -> BrandLanding {
+    let landing = BrandLanding { cell: -1i32, arrival: 0.0, dead: false, brand: e }
+    let start_f = std.f64.max(0.0, e.launch_s.to_f64() - time_s) / h.to_f64()
+    let start = std.f64.ceil(start_f).to_i32()
+    let k = start
+    while k < steps {
+        let env_v = if simulate_air { air.velocity(e.position) } else { air.wind }
+        let slip = core.v3f_sub(env_v, e.velocity)
+        let drag = SIERRA_GRAVITY * core.v3f_len(slip) / (e.terminal_mps * e.terminal_mps)
+        let accel = core.v3f_sub(core.v3f_scale(slip, drag), core.vec3f(0.0, 0.0, SIERRA_GRAVITY))
+        let change = core.v3f_scale(accel, h / (1.0 + h * drag))
+        let delta = core.v3f_scale(core.v3f_add(e.velocity, core.v3f_scale(change, 0.5)), h)
+        let hit_obs = false
+        if simulate_air {
+            let hit = obstacles.ray(e.position, delta, core.v3f_len(delta), false)
+            if hit is .Some(sh) {
+                e.position = sh.position
+                hit_obs = true
+            } else {
+                e.position = core.v3f_add(e.position, delta)
+            }
+        } else {
+            e.position = core.v3f_add(e.position, delta)
+        }
+        e.velocity = core.v3f_add(e.velocity, change)
+        e.life_s -= h
+        e.temperature_k = ambient_k + (e.temperature_k - ambient_k) * cooling
+        let i = surface.locate(core.vec2f(e.position.x, e.position.y))
+        if i < 0i32 || e.life_s <= 0.0 {
+            landing.dead = true
+            landing.brand = e
+            return landing
+        }
+        let iu = i.to_u64()
+        let hit_surface = hit_obs
+            || e.position.z <= surface.ground(i) + surface.cells[iu].depth
+            || (!simulate_air && surface.solid[iu] != 0u8 && e.position.z <= fuels[iu].roof_z)
+        if hit_surface {
+            landing.cell = i
+            landing.arrival = time_s.to_f32() + (k + 1i32).to_f32() * h
+            landing.dead = true
+            landing.brand = e
+            return landing
+        }
+        k += 1i32
+    }
+    landing.brand = e
+    landing
+}
+
+priv fn fire_step_core(
+    mut solver: SierraThermalFireSolver,
+    dt: f32,
+    mut surface: SierraHydroErosionSolver,
+    mut air: SierraEulerianFluid3D,
+    simulate_air: bool,
+    use_obstacles: bool,
+    obstacles: SierraRigidBodySolver,
+) {
+    if !(dt > 0.0 && std.f32.is_finite(dt)) || surface.cells.len() != solver.fuels.len() {
+        return
+    }
+    let step_seed = core.Seed.child(core.Seed.from_u64(solver.seed), "thermal", solver.tick)
+    solver.tick += 1u64
+    let char_rate = solver.char_rate_m_s * solver.severity_scale
+    let speed = core.v3f_len(air.wind)
+    let end = (solver.time_s + dt.to_f64()).to_f32()
+    let unresolved = core.v3f_scale(air.wind, 0.55)
+
+    // Ensure building scratch buffers match structure count
+    let n_struct = solver.structures.len()
+    if n_struct > solver.building_burn.len() {
+        solver.building_burn.reserve(n_struct - solver.building_burn.len())
+        while solver.building_burn.len() < n_struct {
+            solver.building_burn.push(FireBurn.default())
+        }
+    }
+    if n_struct > solver.radiative.len() {
+        solver.radiative.reserve(n_struct - solver.radiative.len())
+        while solver.radiative.len() < n_struct {
+            solver.radiative.push(0.0)
+        }
+    }
+    let si: u64 = 0u64
+    while si < n_struct {
+        solver.radiative[si] = 0.0
+        si += 1u64
+    }
+
+    // Building-to-building visible facade radiative transfer
+    if solver.enable_structure_burn {
+        let ei: u64 = 0u64
+        while ei < n_struct {
+            let emitter_fuel = solver.structures[ei].fuel
+            if fuel_active(emitter_fuel) {
+                let emitter_bounds = solver.structures[ei].bounds
+                let emitter_id = solver.structures[ei].instance_id
+                let p = core.aabbf_center(emitter_bounds)
+                let e = core.aabbf_extents(emitter_bounds)
+                let rj: u64 = 0u64
+                while rj < n_struct {
+                    let rec_fuel = solver.structures[rj].fuel
+                    if !(fuel_active(rec_fuel) || (solver.surface_only && rec_fuel.arrival >= 0.0)) {
+                        let rec_bounds = solver.structures[rj].bounds
+                        let q = core.aabbf_center(rec_bounds)
+                        if core.v3f_len_sq(core.v3f_sub(p, q)) <= 14400.0 {
+                            let u = core.v3f_norm(core.v3f_sub(q, p))
+                            let area = e.z * (e.x * std.f32.abs(u.y) + e.y * std.f32.abs(u.x))
+                            let a = core.v3f_max(emitter_bounds.min, core.v3f_min(q, emitter_bounds.max))
+                            let b = core.v3f_max(rec_bounds.min, core.v3f_min(a, rec_bounds.max))
+                            let diff = core.v3f_sub(b, a)
+                            let dist = std.f32.max(1.0, core.v3f_len(diff))
+                            let occluded = false
+                            if use_obstacles {
+                                let ray_org = core.v3f_add(a, core.v3f_scale(core.v3f_norm(diff), 0.05))
+                                let hit = obstacles.ray(ray_org, diff, dist - 0.1, false)
+                                if hit is .Some(sh) {
+                                    let rec_id = solver.structures[rj].instance_id
+                                    if sh.instance_id != emitter_id && sh.instance_id != rec_id {
+                                        occluded = true
+                                    }
+                                }
+                            }
+                            if !occluded {
+                                solver.radiative[rj] += SierraThermalFireSolver.flux(
+                                    std.f32.max(1120.0, emitter_fuel.temperature_k),
+                                    rec_fuel.temperature_k,
+                                    emitter_fuel.emissivity * rec_fuel.emissivity,
+                                    area,
+                                    dist,
+                                )
+                            }
+                        }
+                    }
+                    rj += 1u64
+                }
+            }
+            ei += 1u64
+        }
+    }
+
+    let sj: u64 = 0u64
+    while sj < n_struct {
+        let f = solver.structures[sj].fuel
+        f.fuel_type = .Structure
+        let p = core.aabbf_center(solver.structures[sj].bounds)
+        p.z = solver.structures[sj].bounds.max.z + 1.0
+        let wmag = core.v3f_len(fire_local_air(air, unresolved, simulate_air, p))
+        solver.building_burn[sj] = fire_balance(
+            mut f, dt, solver.radiative[sj], solver.ambient_k, wmag, solver.solar_w_m2, char_rate, end,
+        )
+        if solver.enable_structure_burn && f.temperature_k > 565.0 && solver.radiative[sj] > 0.0
+            && ignite_fuel_record(mut f, solver.time_s.to_f32())
+        {
+            solver.radiant_ignitions += 1i32
+            if solver.surface_only {
+                let k: u64 = 0u64
+                while k < solver.structures[sj].footprint.len() {
+                    solver.front.push(solver.structures[sj].footprint[k])
+                    k += 1u64
+                }
+            }
+        }
+        solver.structures[sj].fuel = f
+        sj += 1u64
+    }
+
+    solver.heated.clear()
+    solver.heap_time.clear()
+    solver.heap_cell.clear()
+
+    // Passive insolation/cooling update in surface-only mode every 30 s
+    if solver.surface_only && solver.time_s + dt.to_f64() - solver.passive_time_s >= 30.0 {
+        let i: u64 = 0u64
+        while i < solver.fuels.len() {
+            let f = solver.fuels[i]
+            if f.structure < 0i32 && !fuel_active(f) {
+                let start: f64 = if f.arrival < 0.0 {
+                    solver.passive_time_s
+                } else {
+                    std.f64.max(solver.passive_time_s, f.burnout_s.to_f64())
+                }
+                if start < solver.time_s + dt.to_f64() {
+                    fire_balance(
+                        mut f,
+                        (solver.time_s + dt.to_f64() - start).to_f32(),
+                        0.0,
+                        solver.ambient_k,
+                        speed,
+                        solver.solar_w_m2,
+                        char_rate,
+                        end,
+                    )
+                    solver.fuels[i] = f
+                }
+            }
+            i += 1u64
+        }
+        solver.passive_time_s = solver.time_s + dt.to_f64()
+    }
+
+    let count = if solver.surface_only { solver.front.len() } else { solver.fuels.len() }
+    if count > solver.patches.len() {
+        solver.patches.reserve(count - solver.patches.len())
+        while solver.patches.len() < count {
+            solver.patches.push(fire_patch_default())
+        }
+    }
+    let pk: u64 = 0u64
+    while pk < count {
+        let cell_i = if solver.surface_only { solver.front[pk] } else { pk.to_i32() }
+        solver.patches[pk] = fire_prepare_cell(
+            mut solver, surface, air, unresolved, simulate_air, char_rate, end, cell_i, dt,
+        )
+        pk += 1u64
+    }
+
+    let remaining: u64 = 0u64
+    let ak: u64 = 0u64
+    while ak < count {
+        let cell_i = if solver.surface_only { solver.front[ak] } else { ak.to_i32() }
+        let patch = solver.patches[ak]
+        fire_advance_cell(mut solver, surface, mut air, step_seed, simulate_air, dt, cell_i, dt, patch)
+        if solver.surface_only && fuel_active(solver.fuels[cell_i.to_u64()]) {
+            solver.front[remaining] = cell_i
+            remaining += 1u64
+        }
+        ak += 1u64
+    }
+    if solver.surface_only {
+        solver.front.truncate(remaining)
+    }
+
+    // Chronological multi-cell crossing queue
+    while !solver.heap_time.is_empty() {
+        let top = heap_pop(mut solver.heap_time, mut solver.heap_cell)
+        let left = top.0
+        let j = top.1
+        if fire_ignite_at(mut solver, j, (solver.time_s + dt.to_f64() - left.to_f64()).to_f32())
+            && left > 0.0
+            && solver.fuels[j.to_u64()].structure < 0i32
+        {
+            let patch = fire_prepare_cell(
+                mut solver, surface, air, unresolved, simulate_air, char_rate, end, j, left,
+            )
+            fire_advance_cell(mut solver, surface, mut air, step_seed, simulate_air, dt, j, left, patch)
+        }
+    }
+
+    // Apply peak incident spread once
+    let hi: u64 = 0u64
+    while hi < solver.heated.len() {
+        let ju = solver.heated[hi].to_u64()
+        solver.fuels[ju].spread += solver.heat[ju]
+        solver.heat[ju] = 0.0
+        hi += 1u64
+    }
+
+    // Ballistic firebrand flight & spot ignition
+    let freq = if simulate_air { 35.0 } else { std.f32.max(6.0, speed / std.f32.min(surface.dx, surface.dy)) }
+    let steps_raw = std.f32.ceil(dt * freq).to_i32()
+    let steps = if steps_raw > 1i32 { steps_raw } else { 1i32 }
+    let h = dt / steps.to_f32()
+    let cooling = std.f32.exp(-0.035 * h)
+    let n_brands = solver.brands.len()
+    if n_brands > solver.impacts.len() {
+        solver.impacts.reserve(n_brands - solver.impacts.len())
+        while solver.impacts.len() < n_brands {
+            solver.impacts.push(brand_landing_default())
+        }
+    }
+    let bi: u64 = 0u64
+    while bi < n_brands {
+        let br = solver.brands[bi]
+        let landing = if use_obstacles {
+            fire_fly_brand_with_obstacles(
+                mut br, surface, air, obstacles, solver.fuels.view_of(),
+                simulate_air, solver.time_s, solver.ambient_k, steps, h, cooling,
+            )
+        } else {
+            fire_fly_brand(
+                mut br, surface, air, solver.fuels.view_of(),
+                simulate_air, solver.time_s, solver.ambient_k, steps, h, cooling,
+            )
+        }
+        solver.brands[bi] = br
+        solver.impacts[bi] = landing
+        bi += 1u64
+    }
+    let alive: u64 = 0u64
+    let bj: u64 = 0u64
+    while bj < n_brands {
+        let hit = solver.impacts[bj]
+        if hit.cell >= 0i32 {
+            solver.landings += 1i32
+            let hc = hit.cell.to_u64()
+            if solver.enable_spotting
+                && solver.brands[bj].temperature_k > 640.0
+                && surface.cells[hc].depth < 0.005
+                && fire_ignite_at(mut solver, hit.cell, hit.arrival)
+            {
+                solver.spot_ignitions += 1i32
+            }
+        }
+        if !hit.dead {
+            solver.brands[alive] = solver.brands[bj]
+            alive += 1u64
+        }
+        bj += 1u64
+    }
+    solver.brands.truncate(alive)
+    solver.time_s += dt.to_f64()
+}
+
+/// Advance wildfire, structure thermal balance, combustion injection, and firebrands
+/// without static obstacle ray occlusion (zero-alloc in steady state).
+pub fn SierraThermalFireSolver.step(
+    mut solver: SierraThermalFireSolver,
+    dt: f32,
+    mut surface: SierraHydroErosionSolver,
+    mut air: SierraEulerianFluid3D,
+    simulate_air: bool,
+) {
+    let empty_obs = SierraRigidBodySolver.empty_sentinel()
+    fire_step_core(mut solver, dt, mut surface, mut air, simulate_air, false, empty_obs)
+}
+
+/// Advance wildfire with static obstacle ray occlusion for radiative facade shielding
+/// and ballistic firebrand impacts.
+pub fn SierraThermalFireSolver.step_with_obstacles(
+    mut solver: SierraThermalFireSolver,
+    dt: f32,
+    mut surface: SierraHydroErosionSolver,
+    mut air: SierraEulerianFluid3D,
+    obstacles: SierraRigidBodySolver,
+    simulate_air: bool,
+) {
+    fire_step_core(mut solver, dt, mut surface, mut air, simulate_air, true, obstacles)
+}
+
+/// Parallel wildfire step via `std.tasks.par_for_chunks_mut` for cell thermal preparation
+/// and ballistic firebrand integration, with deterministic ordered front scatter (1:1 parity with `step`).
+pub fn SierraThermalFireSolver.step_par(
+    mut solver: SierraThermalFireSolver,
+    dt: f32,
+    mut surface: SierraHydroErosionSolver,
+    mut air: SierraEulerianFluid3D,
+    simulate_air: bool,
+) needs { std.tasks.Tasks } {
+    if !(dt > 0.0 && std.f32.is_finite(dt)) || surface.cells.len() != solver.fuels.len() {
+        return
+    }
+    let step_seed = core.Seed.child(core.Seed.from_u64(solver.seed), "thermal", solver.tick)
+    solver.tick += 1u64
+    let char_rate = solver.char_rate_m_s * solver.severity_scale
+    let speed = core.v3f_len(air.wind)
+    let end = (solver.time_s + dt.to_f64()).to_f32()
+    let unresolved = core.v3f_scale(air.wind, 0.55)
+
+    let n_struct = solver.structures.len()
+    if n_struct > solver.building_burn.len() {
+        solver.building_burn.reserve(n_struct - solver.building_burn.len())
+        while solver.building_burn.len() < n_struct {
+            solver.building_burn.push(FireBurn.default())
+        }
+    }
+    if n_struct > solver.radiative.len() {
+        solver.radiative.reserve(n_struct - solver.radiative.len())
+        while solver.radiative.len() < n_struct {
+            solver.radiative.push(0.0)
+        }
+    }
+    let si: u64 = 0u64
+    while si < n_struct {
+        solver.radiative[si] = 0.0
+        si += 1u64
+    }
+    if solver.enable_structure_burn {
+        let ei: u64 = 0u64
+        while ei < n_struct {
+            let emitter_fuel = solver.structures[ei].fuel
+            if fuel_active(emitter_fuel) {
+                let emitter_bounds = solver.structures[ei].bounds
+                let p = core.aabbf_center(emitter_bounds)
+                let e = core.aabbf_extents(emitter_bounds)
+                let rj: u64 = 0u64
+                while rj < n_struct {
+                    let rec_fuel = solver.structures[rj].fuel
+                    if !(fuel_active(rec_fuel) || (solver.surface_only && rec_fuel.arrival >= 0.0)) {
+                        let rec_bounds = solver.structures[rj].bounds
+                        let q = core.aabbf_center(rec_bounds)
+                        if core.v3f_len_sq(core.v3f_sub(p, q)) <= 14400.0 {
+                            let u = core.v3f_norm(core.v3f_sub(q, p))
+                            let area = e.z * (e.x * std.f32.abs(u.y) + e.y * std.f32.abs(u.x))
+                            let a = core.v3f_max(emitter_bounds.min, core.v3f_min(q, emitter_bounds.max))
+                            let b = core.v3f_max(rec_bounds.min, core.v3f_min(a, rec_bounds.max))
+                            let dist = std.f32.max(1.0, core.v3f_len(core.v3f_sub(b, a)))
+                            solver.radiative[rj] += SierraThermalFireSolver.flux(
+                                std.f32.max(1120.0, emitter_fuel.temperature_k),
+                                rec_fuel.temperature_k,
+                                emitter_fuel.emissivity * rec_fuel.emissivity,
+                                area,
+                                dist,
+                            )
+                        }
+                    }
+                    rj += 1u64
+                }
+            }
+            ei += 1u64
+        }
+    }
+    let sj: u64 = 0u64
+    while sj < n_struct {
+        let f = solver.structures[sj].fuel
+        f.fuel_type = .Structure
+        let p = core.aabbf_center(solver.structures[sj].bounds)
+        p.z = solver.structures[sj].bounds.max.z + 1.0
+        let wmag = core.v3f_len(fire_local_air(air, unresolved, simulate_air, p))
+        solver.building_burn[sj] = fire_balance(
+            mut f, dt, solver.radiative[sj], solver.ambient_k, wmag, solver.solar_w_m2, char_rate, end,
+        )
+        if solver.enable_structure_burn && f.temperature_k > 565.0 && solver.radiative[sj] > 0.0
+            && ignite_fuel_record(mut f, solver.time_s.to_f32())
+        {
+            solver.radiant_ignitions += 1i32
+            if solver.surface_only {
+                let k: u64 = 0u64
+                while k < solver.structures[sj].footprint.len() {
+                    solver.front.push(solver.structures[sj].footprint[k])
+                    k += 1u64
+                }
+            }
+        }
+        solver.structures[sj].fuel = f
+        sj += 1u64
+    }
+
+    solver.heated.clear()
+    solver.heap_time.clear()
+    solver.heap_cell.clear()
+
+    if solver.surface_only && solver.time_s + dt.to_f64() - solver.passive_time_s >= 30.0 {
+        let i: u64 = 0u64
+        while i < solver.fuels.len() {
+            let f = solver.fuels[i]
+            if f.structure < 0i32 && !fuel_active(f) {
+                let start: f64 = if f.arrival < 0.0 {
+                    solver.passive_time_s
+                } else {
+                    std.f64.max(solver.passive_time_s, f.burnout_s.to_f64())
+                }
+                if start < solver.time_s + dt.to_f64() {
+                    fire_balance(
+                        mut f,
+                        (solver.time_s + dt.to_f64() - start).to_f32(),
+                        0.0,
+                        solver.ambient_k,
+                        speed,
+                        solver.solar_w_m2,
+                        char_rate,
+                        end,
+                    )
+                    solver.fuels[i] = f
+                }
+            }
+            i += 1u64
+        }
+        solver.passive_time_s = solver.time_s + dt.to_f64()
+    }
+
+    // Parallel thermal balance preparation across cells
+    let count = if solver.surface_only { solver.front.len() } else { solver.fuels.len() }
+    if count > solver.patches.len() {
+        solver.patches.reserve(count - solver.patches.len())
+        while solver.patches.len() < count {
+            solver.patches.push(fire_patch_default())
+        }
+    }
+    let fuels_v = solver.fuels.view_of()
+    let front_v = solver.front.view_of()
+    let bburn_v = solver.building_burn.view_of()
+    let structs_v = solver.structures.view_of()
+    let is_surf = solver.surface_only
+    let amb = solver.ambient_k
+    let solar = solver.solar_w_m2
+    let chunk_p: u64 = if is_surf { 4096u64 } else { 512u64 }
+    if count > 0u64 {
+        let patches_slice = solver.patches.slice_mut(0u64, count)
+        std.tasks.par_for_chunks_mut(mut patches_slice, chunk_p, { chunk_idx, mut out_chunk =>
+            let base = chunk_idx * chunk_p
+            let m: u64 = 0u64
+            while m < out_chunk.len() {
+                let pk = base + m
+                let cell_i = if is_surf { front_v[pk] } else { pk.to_i32() }
+                let iu = cell_i.to_u64()
+                let f = fuels_v[iu]
+                let xy = surface.point(cell_i)
+                let p = core.Vec3f { x: xy.x, y: xy.y, z: surface.ground(cell_i) + 0.55 }
+                let first = f.consumed == 0.0
+                if f.structure >= 0i32 {
+                    let id = f.structure
+                    let idu = id.to_u64()
+                    let roof = f.roof_z
+                    f = structs_v[idu].fuel
+                    f.structure = id
+                    f.roof_z = roof
+                    if !structs_v[idu].collapsed {
+                        p.z = if std.f32.is_finite(roof) { roof + 0.25 } else { structs_v[idu].bounds.max.z + 0.25 }
+                    }
+                    let flow = fire_local_air(air, unresolved, simulate_air, core.Vec3f { x: p.x, y: p.y, z: p.z + 1.0 })
+                    out_chunk[m] = FirePatch { p: p, flow: flow, burned: bburn_v[idu], fuel: f, first: first }
+                } else {
+                    let water = surface.cells[iu]
+                    if water.depth > 0.015 || water.snow > 0.02 {
+                        f.moisture = 0.5
+                        f.temperature_k = core.lerp_f32(f.temperature_k, amb, core.saturate_f32(dt * 5.0))
+                        if fuel_active(f) {
+                            f.consumed = 1.0
+                        }
+                    }
+                    let flow = fire_local_air(air, unresolved, simulate_air, core.Vec3f { x: p.x, y: p.y, z: p.z + 1.0 })
+                    let burned = fire_balance(mut f, dt, 0.0, amb, core.v3f_len(flow), solar, char_rate, end)
+                    out_chunk[m] = FirePatch { p: p, flow: flow, burned: burned, fuel: f, first: first }
+                }
+                m += 1u64
+            }
+        })
+        let wb: u64 = 0u64
+        while wb < count {
+            let cell_i = if is_surf { solver.front[wb] } else { wb.to_i32() }
+            solver.fuels[cell_i.to_u64()] = solver.patches[wb].fuel
+            wb += 1u64
+        }
+    }
+
+    // Deterministic ordered scatter
+    let remaining: u64 = 0u64
+    let ak: u64 = 0u64
+    while ak < count {
+        let cell_i = if solver.surface_only { solver.front[ak] } else { ak.to_i32() }
+        let patch = solver.patches[ak]
+        fire_advance_cell(mut solver, surface, mut air, step_seed, simulate_air, dt, cell_i, dt, patch)
+        if solver.surface_only && fuel_active(solver.fuels[cell_i.to_u64()]) {
+            solver.front[remaining] = cell_i
+            remaining += 1u64
+        }
+        ak += 1u64
+    }
+    if solver.surface_only {
+        solver.front.truncate(remaining)
+    }
+
+    while !solver.heap_time.is_empty() {
+        let top = heap_pop(mut solver.heap_time, mut solver.heap_cell)
+        let left = top.0
+        let j = top.1
+        if fire_ignite_at(mut solver, j, (solver.time_s + dt.to_f64() - left.to_f64()).to_f32())
+            && left > 0.0
+            && solver.fuels[j.to_u64()].structure < 0i32
+        {
+            let patch = fire_prepare_cell(
+                mut solver, surface, air, unresolved, simulate_air, char_rate, end, j, left,
+            )
+            fire_advance_cell(mut solver, surface, mut air, step_seed, simulate_air, dt, j, left, patch)
+        }
+    }
+
+    let hi: u64 = 0u64
+    while hi < solver.heated.len() {
+        let ju = solver.heated[hi].to_u64()
+        solver.fuels[ju].spread += solver.heat[ju]
+        solver.heat[ju] = 0.0
+        hi += 1u64
+    }
+
+    // Parallel ballistic firebrand flight
+    let freq = if simulate_air { 35.0 } else { std.f32.max(6.0, speed / std.f32.min(surface.dx, surface.dy)) }
+    let steps_raw = std.f32.ceil(dt * freq).to_i32()
+    let steps = if steps_raw > 1i32 { steps_raw } else { 1i32 }
+    let h = dt / steps.to_f32()
+    let cooling = std.f32.exp(-0.035 * h)
+    let n_brands = solver.brands.len()
+    if n_brands > solver.impacts.len() {
+        solver.impacts.reserve(n_brands - solver.impacts.len())
+        while solver.impacts.len() < n_brands {
+            solver.impacts.push(brand_landing_default())
+        }
+    }
+    if n_brands > 0u64 {
+        let brands_v = solver.brands.view_of()
+        let fuels_ro = solver.fuels.view_of()
+        let t_now = solver.time_s
+        let imp_slice = solver.impacts.slice_mut(0u64, n_brands)
+        std.tasks.par_for_chunks_mut(mut imp_slice, 16u64, { chunk_idx, mut out_chunk =>
+            let base = chunk_idx * 16u64
+            let m: u64 = 0u64
+            while m < out_chunk.len() {
+                let br = brands_v[base + m]
+                out_chunk[m] = fire_fly_brand(
+                    mut br, surface, air, fuels_ro, simulate_air, t_now, amb, steps, h, cooling,
+                )
+                m += 1u64
+            }
+        })
+        let alive: u64 = 0u64
+        let bj: u64 = 0u64
+        while bj < n_brands {
+            let hit = solver.impacts[bj]
+            solver.brands[bj] = hit.brand
+            if hit.cell >= 0i32 {
+                solver.landings += 1i32
+                let hc = hit.cell.to_u64()
+                if solver.enable_spotting
+                    && hit.brand.temperature_k > 640.0
+                    && surface.cells[hc].depth < 0.005
+                    && fire_ignite_at(mut solver, hit.cell, hit.arrival)
+                {
+                    solver.spot_ignitions += 1i32
+                }
+            }
+            if !hit.dead {
+                solver.brands[alive] = hit.brand
+                alive += 1u64
+            }
+            bj += 1u64
+        }
+        solver.brands.truncate(alive)
+    }
+    solver.time_s += dt.to_f64()
+}
+
+/// Export wildfire state channels into `SierraTerrainEventField` (`ThermalFireSolver::export_field`).
+pub fn SierraThermalFireSolver.export_field(
+    solver: SierraThermalFireSolver,
+    mut out: SierraTerrainEventField,
+    post_fire: bool,
+) {
+    let n = solver.fuels.len()
+    hydro_resize_f32(mut out.fire_arrival_s, n)
+    hydro_resize_f32(mut out.burn_severity, n)
+    hydro_resize_f32(mut out.char_temp_k, n)
+    hydro_resize_f32(mut out.fireline_intensity_kw_m, n)
+    hydro_resize_f32(mut out.flame_length_m, n)
+    hydro_resize_f32(mut out.ash_cover, n)
+
+    let cache: Map<u64, f32> = Map.new()
+    let i: u64 = 0u64
+    while i < n {
+        let f = solver.fuels[i]
+        let source = if f.structure < 0i32 { f } else { solver.structures[f.structure.to_u64()].fuel }
+        let damage = solver.severity(source)
+        out.fire_arrival_s[i] = source.arrival
+        out.burn_severity[i] = damage
+        out.ash_cover[i] = damage * damage * core.lerp_f32(0.08, 0.25, core.smoothstep_f32(0.3, 2.0, source.kg_m2))
+        let temp_k: f32 = if post_fire {
+            solver.ambient_k
+        } else if !solver.surface_only {
+            SierraThermalFireSolver.brightness(source.temperature_k, source.emissivity, solver.ambient_k)
+        } else {
+            let key = (std.f32.to_bits(source.temperature_k).to_u64() << 32u64)
+                | std.f32.to_bits(source.emissivity).to_u64()
+            let cached = cache.lookup(key)
+            if cached is .Some(v) {
+                v
+            } else {
+                let v = SierraThermalFireSolver.brightness(source.temperature_k, source.emissivity, solver.ambient_k)
+                cache.insert(key, v)
+                v
+            }
+        }
+        out.char_temp_k[i] = temp_k
+        let inten: f32 = if post_fire { 0.0 } else { f.intensity_kw_m }
+        out.fireline_intensity_kw_m[i] = inten
+        out.flame_length_m[i] = 0.0775 * std.f32.pow(inten, 0.46)
+        i += 1u64
+    }
+}

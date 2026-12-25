@@ -1,0 +1,4062 @@
+namespace world
+
+// ============================================================================
+// Exact 1:1 Port of BigSky C++20 Geometry Representation & Operations
+// Reference: include/sierra/geometry.hpp, include/sierra/geom_ops.hpp,
+//            src/core/geom_ops.cpp (1,841 LOC)
+// ============================================================================
+
+// ============================================================================
+// Matrix, Vector, & Deterministic RNG Helpers Matching sierra::Mat4 / Rng
+// ============================================================================
+
+@inline
+pub fn sierra_mat4f_translation(t: core.Vec3f) -> core.Mat4f {
+    core.Mat4f {
+        m00: 1.0, m01: 0.0, m02: 0.0, m03: t.x,
+        m10: 0.0, m11: 1.0, m12: 0.0, m13: t.y,
+        m20: 0.0, m21: 0.0, m22: 1.0, m23: t.z,
+        m30: 0.0, m31: 0.0, m32: 0.0, m33: 1.0,
+    }
+}
+
+@inline
+pub fn sierra_mat4f_scale(s: core.Vec3f) -> core.Mat4f {
+    core.Mat4f {
+        m00: s.x, m01: 0.0, m02: 0.0, m03: 0.0,
+        m10: 0.0, m11: s.y, m12: 0.0, m13: 0.0,
+        m20: 0.0, m21: 0.0, m22: s.z, m23: 0.0,
+        m30: 0.0, m31: 0.0, m32: 0.0, m33: 1.0,
+    }
+}
+
+@inline
+pub fn sierra_mat4f_scale_uniform(s: f32) -> core.Mat4f {
+    sierra_mat4f_scale(core.vec3f(s, s, s))
+}
+
+@inline
+pub fn sierra_mat4f_rotation_x(rad: f32) -> core.Mat4f {
+    let c = std.f32.cos(rad)
+    let s = std.f32.sin(rad)
+    core.Mat4f {
+        m00: 1.0, m01: 0.0, m02: 0.0, m03: 0.0,
+        m10: 0.0, m11: c,   m12: -s,  m13: 0.0,
+        m20: 0.0, m21: s,   m22: c,   m23: 0.0,
+        m30: 0.0, m31: 0.0, m32: 0.0, m33: 1.0,
+    }
+}
+
+@inline
+pub fn sierra_mat4f_rotation_y(rad: f32) -> core.Mat4f {
+    let c = std.f32.cos(rad)
+    let s = std.f32.sin(rad)
+    core.Mat4f {
+        m00: c,   m01: 0.0, m02: s,   m03: 0.0,
+        m10: 0.0, m11: 1.0, m12: 0.0, m13: 0.0,
+        m20: -s,  m21: 0.0, m22: c,   m23: 0.0,
+        m30: 0.0, m31: 0.0, m32: 0.0, m33: 1.0,
+    }
+}
+
+@inline
+pub fn sierra_mat4f_rotation_z(rad: f32) -> core.Mat4f {
+    let c = std.f32.cos(rad)
+    let s = std.f32.sin(rad)
+    core.Mat4f {
+        m00: c,   m01: -s,  m02: 0.0, m03: 0.0,
+        m10: s,   m11: c,   m12: 0.0, m13: 0.0,
+        m20: 0.0, m21: 0.0, m22: 1.0, m23: 0.0,
+        m30: 0.0, m31: 0.0, m32: 0.0, m33: 1.0,
+    }
+}
+
+pub fn sierra_mat4f_rotation_axis(axis: core.Vec3f, rad: f32) -> core.Mat4f {
+    let a = core.v3f_norm(axis)
+    let c = std.f32.cos(rad)
+    let s = std.f32.sin(rad)
+    let t = 1.0 - c
+    core.Mat4f {
+        m00: t * a.x * a.x + c,       m01: t * a.x * a.y - s * a.z, m02: t * a.x * a.z + s * a.y, m03: 0.0,
+        m10: t * a.x * a.y + s * a.z, m11: t * a.y * a.y + c,       m12: t * a.y * a.z - s * a.x, m13: 0.0,
+        m20: t * a.x * a.z - s * a.y, m21: t * a.y * a.z + s * a.x, m22: t * a.z * a.z + c,       m23: 0.0,
+        m30: 0.0,                     m31: 0.0,                     m32: 0.0,                     m33: 1.0,
+    }
+}
+
+@inline
+pub fn sierra_mat4f_from_basis(
+    x_axis: core.Vec3f,
+    y_axis: core.Vec3f,
+    z_axis: core.Vec3f,
+    origin: core.Vec3f,
+) -> core.Mat4f {
+    core.Mat4f {
+        m00: x_axis.x, m01: y_axis.x, m02: z_axis.x, m03: origin.x,
+        m10: x_axis.y, m11: y_axis.y, m12: z_axis.y, m13: origin.y,
+        m20: x_axis.z, m21: y_axis.z, m22: z_axis.z, m23: origin.z,
+        m30: 0.0,      m31: 0.0,      m32: 0.0,      m33: 1.0,
+    }
+}
+
+@inline
+pub fn sierra_rng_range_int(mut r: core.Rng, lo: i32, hi: i32) -> i32 {
+    if hi <= lo {
+        return lo
+    }
+    let span = (hi - lo + 1i32).to_u64()
+    lo + (r.next_u64() % span).to_i32()
+}
+
+@inline
+pub fn sierra_rng_chance(mut r: core.Rng, probability: f32) -> bool {
+    r.next_f32() < probability
+}
+
+@inline
+pub fn sierra_rng_normal(mut r: core.Rng, mean: f32, stddev: f32) -> f32 {
+    mean + stddev * r.normal_f32()
+}
+
+@inline
+pub fn sierra_v3f_axis(idx: i32, size: f32) -> core.Vec3f {
+    if idx == 0i32 {
+        core.vec3f(size, 0.0, 0.0)
+    } else if idx == 1i32 {
+        core.vec3f(0.0, size, 0.0)
+    } else {
+        core.vec3f(0.0, 0.0, size)
+    }
+}
+
+@inline
+pub fn sierra_v3f_comp(v: core.Vec3f, idx: i32) -> f32 {
+    if idx == 0i32 {
+        v.x
+    } else if idx == 1i32 {
+        v.y
+    } else {
+        v.z
+    }
+}
+
+@inline
+pub fn sierra_v3f_div(a: core.Vec3f, b: core.Vec3f) -> core.Vec3f {
+    core.vec3f(a.x / b.x, a.y / b.y, a.z / b.z)
+}
+
+@inline
+pub fn sierra_v4f_xyz(v: core.Vec4f) -> core.Vec3f {
+    core.vec3f(v.x, v.y, v.z)
+}
+
+@inline
+pub fn sierra_v2f_left(p: core.Vec2f) -> core.Vec2f {
+    core.vec2f(-p.y, p.x)
+}
+
+@inline
+pub fn sierra_v2f_unit(p: core.Vec2f) -> core.Vec2f {
+    let l = std.f32.max(1e-7, core.v2f_len(p))
+    core.vec2f(p.x / l, p.y / l)
+}
+
+@inline
+pub fn sierra_v2f_cross(a: core.Vec2f, b: core.Vec2f) -> f32 {
+    a.x * b.y - a.y * b.x
+}
+
+@inline
+pub fn sierra_v2f_lerp(a: core.Vec2f, b: core.Vec2f, t: f32) -> core.Vec2f {
+    core.vec2f(core.lerp_f32(a.x, b.x, t), core.lerp_f32(a.y, b.y, t))
+}
+
+@inline
+pub fn sierra_orthogonal(n: core.Vec3f, t_in: core.Vec3f) -> core.Vec3f {
+    let t = core.v3f_cross(n, core.v3f_cross(t_in, n))
+    if core.v3f_len_sq(t) > 1e-16 {
+        core.v3f_norm(t)
+    } else {
+        core.SierraBasis.from_normal(n).tangent
+    }
+}
+
+@inline
+pub fn sierra_radial(u: f32) -> core.Vec3f {
+    let a: f32 = if u == 1.0 { 0.0 } else { core.SIERRA_TWO_PI * u }
+    core.vec3f(std.f32.cos(a), std.f32.sin(a), 0.0)
+}
+
+@inline
+pub fn sierra_aabb_valid(b: core.Aabbf) -> bool {
+    b.min.x <= b.max.x && b.min.y <= b.max.y && b.min.z <= b.max.z
+}
+
+// ============================================================================
+// Core Sierra Geometry Types (1:1 Port of include/sierra/geometry.hpp)
+// ============================================================================
+
+pub struct SierraPartInfo {
+    pub name: str
+    pub semantic_class: str
+}
+
+/// North-up, edge-inclusive terrain raster sharing a world-space footprint.
+pub struct SierraTerrainRaster {
+    pub min_xy: core.Vec2f
+    pub max_xy: core.Vec2f
+    pub albedo_rows: i32
+    pub albedo_cols: i32
+    pub landcover_rows: i32
+    pub landcover_cols: i32
+    pub albedo_rgbnir: Vec<core.Vec4f>
+    pub landcover: Vec<u8>
+    pub materials: [u32; 15]
+    pub moisture: Vec<f32>
+    pub moisture_rows: i32
+    pub moisture_cols: i32
+}
+
+pub fn SierraTerrainRaster.new(min_xy: core.Vec2f, max_xy: core.Vec2f) -> SierraTerrainRaster {
+    SierraTerrainRaster {
+        min_xy: min_xy,
+        max_xy: max_xy,
+        albedo_rows: 0i32,
+        albedo_cols: 0i32,
+        landcover_rows: 0i32,
+        landcover_cols: 0i32,
+        albedo_rgbnir: [],
+        landcover: [],
+        materials: [
+            0u32, 0u32, 0u32, 0u32, 0u32,
+            0u32, 0u32, 0u32, 0u32, 0u32,
+            0u32, 0u32, 0u32, 0u32, 0u32,
+        ],
+        moisture: [],
+        moisture_rows: 0i32,
+        moisture_cols: 0i32,
+    }
+}
+
+pub fn clone_terrain_raster(r: SierraTerrainRaster) -> SierraTerrainRaster {
+    let albedo: Vec<core.Vec4f> = Vec.with_capacity(r.albedo_rgbnir.len())
+    let i: u64 = 0u64
+    while i < r.albedo_rgbnir.len() {
+        albedo.push(r.albedo_rgbnir[i])
+        i += 1u64
+    }
+    let lc: Vec<u8> = Vec.with_capacity(r.landcover.len())
+    let j: u64 = 0u64
+    while j < r.landcover.len() {
+        lc.push(r.landcover[j])
+        j += 1u64
+    }
+    let moist: Vec<f32> = Vec.with_capacity(r.moisture.len())
+    let k: u64 = 0u64
+    while k < r.moisture.len() {
+        moist.push(r.moisture[k])
+        k += 1u64
+    }
+    SierraTerrainRaster {
+        min_xy: r.min_xy,
+        max_xy: r.max_xy,
+        albedo_rows: r.albedo_rows,
+        albedo_cols: r.albedo_cols,
+        landcover_rows: r.landcover_rows,
+        landcover_cols: r.landcover_cols,
+        albedo_rgbnir: move albedo,
+        landcover: move lc,
+        materials: r.materials,
+        moisture: move moist,
+        moisture_rows: r.moisture_rows,
+        moisture_cols: r.moisture_cols,
+    }
+}
+
+/// Exact 1:1 mirror of `sierra::Mesh`.
+pub struct SierraMesh {
+    pub name: str
+    pub positions: Vec<core.Vec3f>
+    pub normals: Vec<core.Vec3f>
+    pub tangents: Vec<core.Vec3f>
+    pub uvs: Vec<core.Vec2f>
+    pub attrs: Vec<core.SierraSurfaceAttrs>
+    pub indices: Vec<u32>
+    pub face_materials: Vec<u32>
+    pub face_parts: Vec<u16>
+    pub default_material: u32
+    pub default_part: u16
+    pub double_sided: bool
+    pub vertex_albedo: Vec<core.Vec4f>
+    pub albedo_blend: f32
+    pub terrain_raster: Option<SierraTerrainRaster>
+}
+
+pub fn SierraMesh.new() -> SierraMesh {
+    SierraMesh {
+        name: "",
+        positions: [],
+        normals: [],
+        tangents: [],
+        uvs: [],
+        attrs: [],
+        indices: [],
+        face_materials: [],
+        face_parts: [],
+        default_material: 0u32,
+        default_part: 0u16,
+        double_sided: false,
+        vertex_albedo: [],
+        albedo_blend: 1.0,
+        terrain_raster: .None,
+    }
+}
+
+pub fn SierraMesh.with_mat(mat: u32, part: u16) -> SierraMesh {
+    let m = SierraMesh.new()
+    m.default_material = mat
+    m.default_part = part
+    m
+}
+
+@inline
+pub fn SierraMesh.triangle_count(m: SierraMesh) -> u64 {
+    m.indices.len() / 3u64
+}
+
+@inline
+pub fn SierraMesh.is_empty(m: SierraMesh) -> bool {
+    m.positions.is_empty() || m.indices.is_empty()
+}
+
+pub fn clone_sierra_mesh(m: SierraMesh) -> SierraMesh {
+    let pos: Vec<core.Vec3f> = Vec.with_capacity(m.positions.len())
+    let i: u64 = 0u64
+    while i < m.positions.len() {
+        pos.push(m.positions[i])
+        i += 1u64
+    }
+    let nrm: Vec<core.Vec3f> = Vec.with_capacity(m.normals.len())
+    i = 0u64
+    while i < m.normals.len() {
+        nrm.push(m.normals[i])
+        i += 1u64
+    }
+    let tan: Vec<core.Vec3f> = Vec.with_capacity(m.tangents.len())
+    i = 0u64
+    while i < m.tangents.len() {
+        tan.push(m.tangents[i])
+        i += 1u64
+    }
+    let uv: Vec<core.Vec2f> = Vec.with_capacity(m.uvs.len())
+    i = 0u64
+    while i < m.uvs.len() {
+        uv.push(m.uvs[i])
+        i += 1u64
+    }
+    let attrs: Vec<core.SierraSurfaceAttrs> = Vec.with_capacity(m.attrs.len())
+    i = 0u64
+    while i < m.attrs.len() {
+        attrs.push(m.attrs[i])
+        i += 1u64
+    }
+    let idx: Vec<u32> = Vec.with_capacity(m.indices.len())
+    i = 0u64
+    while i < m.indices.len() {
+        idx.push(m.indices[i])
+        i += 1u64
+    }
+    let fmat: Vec<u32> = Vec.with_capacity(m.face_materials.len())
+    i = 0u64
+    while i < m.face_materials.len() {
+        fmat.push(m.face_materials[i])
+        i += 1u64
+    }
+    let fpart: Vec<u16> = Vec.with_capacity(m.face_parts.len())
+    i = 0u64
+    while i < m.face_parts.len() {
+        fpart.push(m.face_parts[i])
+        i += 1u64
+    }
+    let valb: Vec<core.Vec4f> = Vec.with_capacity(m.vertex_albedo.len())
+    i = 0u64
+    while i < m.vertex_albedo.len() {
+        valb.push(m.vertex_albedo[i])
+        i += 1u64
+    }
+    let rast: Option<SierraTerrainRaster> = if m.terrain_raster is .Some(r) {
+        .Some(clone_terrain_raster(r))
+    } else {
+        .None
+    }
+    SierraMesh {
+        name: m.name.clone(),
+        positions: move pos,
+        normals: move nrm,
+        tangents: move tan,
+        uvs: move uv,
+        attrs: move attrs,
+        indices: move idx,
+        face_materials: move fmat,
+        face_parts: move fpart,
+        default_material: m.default_material,
+        default_part: m.default_part,
+        double_sided: m.double_sided,
+        vertex_albedo: move valb,
+        albedo_blend: m.albedo_blend,
+        terrain_raster: move rast,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SierraCurveType {
+    FlatLinear
+    RoundBSpline
+}
+
+/// Exact 1:1 mirror of `sierra::CurveSet` (`Vec4(x, y, z, radius)` curve buffers).
+pub struct SierraCurveSet {
+    pub name: str
+    pub curve_type: SierraCurveType
+    pub vertices: Vec<core.Vec4f>
+    pub indices: Vec<u32>
+    pub vertex_tints: Vec<f32>
+    pub vertex_v: Vec<f32>
+    pub material: u32
+    pub part: u16
+}
+
+pub fn SierraCurveSet.new(curve_type: SierraCurveType, material: u32, part: u16) -> SierraCurveSet {
+    SierraCurveSet {
+        name: "",
+        curve_type: curve_type,
+        vertices: [],
+        indices: [],
+        vertex_tints: [],
+        vertex_v: [],
+        material: material,
+        part: part,
+    }
+}
+
+pub fn SierraCurveSet.add_strand(
+    mut cs: SierraCurveSet,
+    pts: [core.Vec3f],
+    radii: [f32],
+    tint: f32,
+) {
+    let n = pts.len()
+    if n < 2u64 || n != radii.len() {
+        return
+    }
+    let base = cs.vertices.len().to_u32()
+    if cs.curve_type == SierraCurveType.FlatLinear {
+        let inv_n = 1.0 / (n - 1u64).to_f32()
+        let i: u64 = 0u64
+        while i < n {
+            let p = pts[i]
+            cs.vertices.push(core.vec4f(p.x, p.y, p.z, radii[i]))
+            cs.vertex_tints.push(tint)
+            cs.vertex_v.push(i.to_f32() * inv_n)
+            i += 1u64
+        }
+        let j: u64 = 0u64
+        while j + 1u64 < n {
+            cs.indices.push(base + j.to_u32())
+            j += 1u64
+        }
+    } else {
+        // RoundBSpline duplicates endpoints so the spline interpolates start and end.
+        let total = n + 2u64
+        let inv_n = 1.0 / (total - 1u64).to_f32()
+        let p0 = pts[0]
+        cs.vertices.push(core.vec4f(p0.x, p0.y, p0.z, radii[0]))
+        cs.vertex_tints.push(tint)
+        cs.vertex_v.push(0.0)
+        let i: u64 = 0u64
+        while i < n {
+            let p = pts[i]
+            cs.vertices.push(core.vec4f(p.x, p.y, p.z, radii[i]))
+            cs.vertex_tints.push(tint)
+            cs.vertex_v.push((i + 1u64).to_f32() * inv_n)
+            i += 1u64
+        }
+        let pl = pts[n - 1u64]
+        cs.vertices.push(core.vec4f(pl.x, pl.y, pl.z, radii[n - 1u64]))
+        cs.vertex_tints.push(tint)
+        cs.vertex_v.push(1.0)
+        let j: u64 = 0u64
+        while j + 3u64 < total {
+            cs.indices.push(base + j.to_u32())
+            j += 1u64
+        }
+    }
+}
+
+@inline
+pub fn SierraCurveSet.segment_count(cs: SierraCurveSet) -> u64 {
+    cs.indices.len()
+}
+
+@inline
+pub fn SierraCurveSet.is_empty(cs: SierraCurveSet) -> bool {
+    cs.indices.is_empty()
+}
+
+pub fn clone_curve_set(cs: SierraCurveSet) -> SierraCurveSet {
+    let verts: Vec<core.Vec4f> = Vec.with_capacity(cs.vertices.len())
+    let i: u64 = 0u64
+    while i < cs.vertices.len() {
+        verts.push(cs.vertices[i])
+        i += 1u64
+    }
+    let idx: Vec<u32> = Vec.with_capacity(cs.indices.len())
+    i = 0u64
+    while i < cs.indices.len() {
+        idx.push(cs.indices[i])
+        i += 1u64
+    }
+    let tints: Vec<f32> = Vec.with_capacity(cs.vertex_tints.len())
+    i = 0u64
+    while i < cs.vertex_tints.len() {
+        tints.push(cs.vertex_tints[i])
+        i += 1u64
+    }
+    let vv: Vec<f32> = Vec.with_capacity(cs.vertex_v.len())
+    i = 0u64
+    while i < cs.vertex_v.len() {
+        vv.push(cs.vertex_v[i])
+        i += 1u64
+    }
+    SierraCurveSet {
+        name: cs.name.clone(),
+        curve_type: cs.curve_type,
+        vertices: move verts,
+        indices: move idx,
+        vertex_tints: move tints,
+        vertex_v: move vv,
+        material: cs.material,
+        part: cs.part,
+    }
+}
+
+/// Hierarchical connected skeleton node matching `sierra::TubeGraph::Node`.
+@derive(Copy, Show)
+pub struct SierraTubeNode {
+    pub pos: core.Vec3f
+    pub radius: f32
+    pub parent: i32
+    pub material: u32
+    pub part: u16
+    pub order: u8
+    pub age: f32
+    pub flare: f32
+}
+
+pub fn SierraTubeNode.new(pos: core.Vec3f, radius: f32, parent: i32) -> SierraTubeNode {
+    SierraTubeNode {
+        pos: pos,
+        radius: radius,
+        parent: parent,
+        material: core.SIERRA_BUILTIN_PONDEROSA_BARK_OUTER,
+        part: 10u16,
+        order: 0u8,
+        age: 1.0,
+        flare: 0.0,
+    }
+}
+
+pub struct SierraTubeGraph {
+    pub name: str
+    pub nodes: Vec<SierraTubeNode>
+}
+
+pub fn SierraTubeGraph.new(name: str) -> SierraTubeGraph {
+    SierraTubeGraph { name: name.clone(), nodes: [] }
+}
+
+pub fn SierraTubeGraph.add_node(mut g: SierraTubeGraph, n: SierraTubeNode) -> i32 {
+    let id = g.nodes.len().to_i32()
+    g.nodes.push(n)
+    id
+}
+
+@derive(Copy, Eq, Show)
+pub enum SierraCutoutKind {
+    FlattenPad
+    ChannelTrough
+    TunnelHole
+    EmbankmentBerm
+}
+
+/// Terrain modification / excavation volume matching `sierra::CutoutVolume`.
+@derive(Copy, Show)
+pub struct SierraCutoutVolume {
+    pub kind: SierraCutoutKind
+    pub center: core.Vec3f
+    pub axis_x: core.Vec3f
+    pub axis_y: core.Vec3f
+    pub half_extents: core.Vec3f
+    pub radius: f32
+    pub target_z: f32
+    pub blend_width: f32
+    pub surface_material: u32
+}
+
+pub fn SierraCutoutVolume.flatten_pad(
+    center: core.Vec3f,
+    half_extents: core.Vec3f,
+    target_z: f32,
+    blend_width: f32,
+    surface_material: u32,
+) -> SierraCutoutVolume {
+    SierraCutoutVolume {
+        kind: SierraCutoutKind.FlattenPad,
+        center: center,
+        axis_x: core.vec3f(1.0, 0.0, 0.0),
+        axis_y: core.vec3f(0.0, 1.0, 0.0),
+        half_extents: half_extents,
+        radius: 0.0,
+        target_z: target_z,
+        blend_width: blend_width,
+        surface_material: surface_material,
+    }
+}
+
+pub fn SierraCutoutVolume.channel_trough(
+    center: core.Vec3f,
+    half_extents: core.Vec3f,
+    floor_z: f32,
+    blend_width: f32,
+    surface_material: u32,
+) -> SierraCutoutVolume {
+    SierraCutoutVolume {
+        kind: SierraCutoutKind.ChannelTrough,
+        center: center,
+        axis_x: core.vec3f(1.0, 0.0, 0.0),
+        axis_y: core.vec3f(0.0, 1.0, 0.0),
+        half_extents: half_extents,
+        radius: 0.0,
+        target_z: floor_z,
+        blend_width: blend_width,
+        surface_material: surface_material,
+    }
+}
+
+pub fn SierraCutoutVolume.embankment_berm(
+    center: core.Vec3f,
+    half_extents: core.Vec3f,
+    crest_z: f32,
+    blend_width: f32,
+    surface_material: u32,
+) -> SierraCutoutVolume {
+    SierraCutoutVolume {
+        kind: SierraCutoutKind.EmbankmentBerm,
+        center: center,
+        axis_x: core.vec3f(1.0, 0.0, 0.0),
+        axis_y: core.vec3f(0.0, 1.0, 0.0),
+        half_extents: half_extents,
+        radius: 0.0,
+        target_z: crest_z,
+        blend_width: blend_width,
+        surface_material: surface_material,
+    }
+}
+
+pub fn SierraCutoutVolume.tunnel_hole(
+    center: core.Vec3f,
+    axis_x: core.Vec3f,
+    axis_y: core.Vec3f,
+    half_len: f32,
+    radius: f32,
+) -> SierraCutoutVolume {
+    SierraCutoutVolume {
+        kind: SierraCutoutKind.TunnelHole,
+        center: center,
+        axis_x: core.v3f_norm(axis_x),
+        axis_y: core.v3f_norm(axis_y),
+        half_extents: core.vec3f(half_len, radius, radius),
+        radius: radius,
+        target_z: center.z,
+        blend_width: 0.0,
+        surface_material: 0u32,
+    }
+}
+
+pub struct SierraInstanceGroup {
+    pub prototype_index: u32
+    pub transforms: Vec<core.Mat4f>
+    pub states: Vec<core.SierraInstanceState>
+}
+
+pub fn SierraInstanceGroup.new(proto_idx: u32) -> SierraInstanceGroup {
+    SierraInstanceGroup {
+        prototype_index: proto_idx,
+        transforms: [],
+        states: [],
+    }
+}
+
+pub fn SierraInstanceGroup.add(
+    mut g: SierraInstanceGroup,
+    xf: core.Mat4f,
+    st: core.SierraInstanceState,
+) {
+    g.transforms.push(xf)
+    g.states.push(st)
+}
+
+pub fn SierraInstanceGroup.add_default(mut g: SierraInstanceGroup, xf: core.Mat4f) {
+    g.transforms.push(xf)
+    g.states.push(core.sierra_instance_state_default(0u32))
+}
+
+@inline
+pub fn SierraInstanceGroup.count(g: SierraInstanceGroup) -> u64 {
+    g.transforms.len()
+}
+
+pub fn clone_instance_group(g: SierraInstanceGroup) -> SierraInstanceGroup {
+    let xfs: Vec<core.Mat4f> = Vec.with_capacity(g.transforms.len())
+    let i: u64 = 0u64
+    while i < g.transforms.len() {
+        xfs.push(g.transforms[i])
+        i += 1u64
+    }
+    let sts: Vec<core.SierraInstanceState> = Vec.with_capacity(g.states.len())
+    i = 0u64
+    while i < g.states.len() {
+        sts.push(g.states[i])
+        i += 1u64
+    }
+    SierraInstanceGroup {
+        prototype_index: g.prototype_index,
+        transforms: move xfs,
+        states: move sts,
+    }
+}
+
+/// Reusable two-level instanced prototype matching `sierra::Prototype`.
+pub struct SierraPrototype {
+    pub name: str
+    pub meshes: Vec<SierraMesh>
+    pub curves: Vec<SierraCurveSet>
+    pub sub_instances: Vec<SierraInstanceGroup>
+}
+
+pub fn SierraPrototype.new(name: str) -> SierraPrototype {
+    SierraPrototype {
+        name: name.clone(),
+        meshes: [],
+        curves: [],
+        sub_instances: [],
+    }
+}
+
+pub fn clone_prototype(p: SierraPrototype) -> SierraPrototype {
+    let meshes: Vec<SierraMesh> = Vec.with_capacity(p.meshes.len())
+    let i: u64 = 0u64
+    while i < p.meshes.len() {
+        meshes.push(clone_sierra_mesh(p.meshes[i]))
+        i += 1u64
+    }
+    let curves: Vec<SierraCurveSet> = Vec.with_capacity(p.curves.len())
+    i = 0u64
+    while i < p.curves.len() {
+        curves.push(clone_curve_set(p.curves[i]))
+        i += 1u64
+    }
+    let subs: Vec<SierraInstanceGroup> = Vec.with_capacity(p.sub_instances.len())
+    i = 0u64
+    while i < p.sub_instances.len() {
+        subs.push(clone_instance_group(p.sub_instances[i]))
+        i += 1u64
+    }
+    SierraPrototype {
+        name: p.name.clone(),
+        meshes: move meshes,
+        curves: move curves,
+        sub_instances: move subs,
+    }
+}
+
+@derive(Copy, Show)
+pub struct SierraTerrainHint {
+    pub enabled: bool
+    pub patch_radius: f32
+    pub slope_deg: f32
+    pub relief_amplitude: f32
+    pub ground_material: u32
+    pub accent_material: u32
+    pub accent_radius: f32
+    pub scatter_grass: bool
+    pub grass_density: f32
+    pub preferred_camera_dist: f32
+    pub preferred_target_z: f32
+}
+
+pub fn SierraTerrainHint.default_hint() -> SierraTerrainHint {
+    SierraTerrainHint {
+        enabled: true,
+        patch_radius: 28.0,
+        slope_deg: 3.0,
+        relief_amplitude: 0.45,
+        ground_material: core.SIERRA_BUILTIN_SIERRA_SOIL,
+        accent_material: core.SIERRA_BUILTIN_PINE_DUFF_LITTER,
+        accent_radius: 4.0,
+        scatter_grass: true,
+        grass_density: 1.0,
+        preferred_camera_dist: 14.0,
+        preferred_target_z: 2.0,
+    }
+}
+
+@derive(Copy, Show, Default)
+pub struct SierraAssetStats {
+    pub unique_vertices: u64
+    pub unique_triangles: u64
+    pub unique_curve_segments: u64
+    pub virtual_triangles: u64
+    pub virtual_curve_segments: u64
+    pub total_instances: u64
+    pub skeleton_nodes: u64
+    pub memory_bytes: u64
+}
+
+pub struct SierraAssetGeometry {
+    pub asset_name: str
+    pub category: str
+    pub parts: Vec<SierraPartInfo>
+    pub prototypes: Vec<SierraPrototype>
+    pub meshes: Vec<SierraMesh>
+    pub curves: Vec<SierraCurveSet>
+    pub skeletons: Vec<SierraTubeGraph>
+    pub instances: Vec<SierraInstanceGroup>
+    pub cutouts: Vec<SierraCutoutVolume>
+    pub custom_materials: core.SierraMaterialLibrary
+    pub terrain_hint: SierraTerrainHint
+    pub bounds: core.Aabbf
+    pub estimated_mass_kg: f64
+}
+
+pub fn SierraAssetGeometry.new(name: str, category: str) -> SierraAssetGeometry {
+    SierraAssetGeometry {
+        asset_name: name.clone(),
+        category: category.clone(),
+        parts: [],
+        prototypes: [],
+        meshes: [],
+        curves: [],
+        skeletons: [],
+        instances: [],
+        cutouts: [],
+        custom_materials: core.SierraMaterialLibrary.default_library(),
+        terrain_hint: SierraTerrainHint.default_hint(),
+        bounds: core.aabbf_empty(),
+        estimated_mass_kg: 0.0,
+    }
+}
+
+pub fn SierraAssetGeometry.register_part(
+    mut asset: SierraAssetGeometry,
+    name: str,
+    semantic_class: str,
+) -> u16 {
+    if asset.parts.is_empty() {
+        asset.parts.push(SierraPartInfo { name: "default", semantic_class: "unknown" })
+    }
+    let id = asset.parts.len().to_u16()
+    asset.parts.push(SierraPartInfo { name: name.clone(), semantic_class: semantic_class.clone() })
+    id
+}
+
+pub fn SierraAssetGeometry.add_prototype(mut asset: SierraAssetGeometry, move proto: SierraPrototype) -> u32 {
+    let idx = asset.prototypes.len().to_u32()
+    asset.prototypes.push(move proto)
+    idx
+}
+
+pub struct SierraTerrainBuildResult {
+    pub terrain_mesh: SierraMesh
+    pub ground_curves: Vec<SierraCurveSet>
+    pub scatter_prototypes: Vec<SierraPrototype>
+    pub scatter_instances: Vec<SierraInstanceGroup>
+}
+
+// ============================================================================
+// Geometry Operation Option Structs (1:1 Port of include/sierra/geom_ops.hpp)
+// ============================================================================
+
+@derive(Copy, Show)
+pub struct SierraTubeMeshOptions {
+    pub radial_segments_base: i32
+    pub radial_segments_min: i32
+    pub subdivisions_per_segment: i32
+    pub bark_ridge_depth: f32
+    pub bark_ridge_freq: f32
+    pub bark_vertical_scale: f32
+    pub root_flare_height: f32
+    pub root_flare_lobes: f32
+    pub cap_tips: bool
+    pub branch_collar: f32
+}
+
+pub fn SierraTubeMeshOptions.default_options() -> SierraTubeMeshOptions {
+    SierraTubeMeshOptions {
+        radial_segments_base: 16i32,
+        radial_segments_min: 5i32,
+        subdivisions_per_segment: 2i32,
+        bark_ridge_depth: 0.0,
+        bark_ridge_freq: 12.0,
+        bark_vertical_scale: 2.5,
+        root_flare_height: 1.6,
+        root_flare_lobes: 5.0,
+        cap_tips: true,
+        branch_collar: 0.0,
+    }
+}
+
+@derive(Copy, Show)
+pub struct SierraSweepKnot {
+    pub position: core.Vec3f
+    pub scale: core.Vec2f
+}
+
+pub fn SierraSweepKnot.new(pos: core.Vec3f) -> SierraSweepKnot {
+    SierraSweepKnot { position: pos, scale: core.vec2f(1.0, 1.0) }
+}
+
+pub fn SierraSweepKnot.with_scale(pos: core.Vec3f, scale: core.Vec2f) -> SierraSweepKnot {
+    SierraSweepKnot { position: pos, scale: scale }
+}
+
+@derive(Copy, Show)
+pub struct SierraSweepOptions {
+    pub up: core.Vec3f
+    pub steps_per_span: i32
+    pub closed_profile: bool
+    pub cap_ends: bool
+    pub material: u32
+    pub part: u16
+}
+
+pub fn SierraSweepOptions.default_options() -> SierraSweepOptions {
+    SierraSweepOptions {
+        up: core.vec3f(0.0, 0.0, 1.0),
+        steps_per_span: 4i32,
+        closed_profile: true,
+        cap_ends: false,
+        material: 0u32,
+        part: 0u16,
+    }
+}
+
+@derive(Copy, Show)
+pub struct SierraRockOptions {
+    pub subdivisions: i32
+    pub fracture_planes: i32
+    pub fracture_strength: f32
+    pub ridge_strength: f32
+    pub micro_roughness: f32
+    pub flatten_bottom: f32
+    pub material: u32
+    pub part: u16
+}
+
+pub fn SierraRockOptions.default_options() -> SierraRockOptions {
+    SierraRockOptions {
+        subdivisions: 3i32,
+        fracture_planes: 10i32,
+        fracture_strength: 0.28,
+        ridge_strength: 0.14,
+        micro_roughness: 0.04,
+        flatten_bottom: 0.25,
+        material: core.SIERRA_BUILTIN_SIERRA_GRANITE,
+        part: 0u16,
+    }
+}
+
+@derive(Copy, Show)
+pub struct SierraBrickOpening {
+    pub x_min: f32
+    pub x_max: f32
+    pub z_min: f32
+    pub z_max: f32
+    pub soldier_lintel: bool
+}
+
+pub struct SierraBrickWallOptions {
+    pub length: f32
+    pub height: f32
+    pub thickness: f32
+    pub brick_length: f32
+    pub brick_height: f32
+    pub mortar_joint: f32
+    pub mortar_recess: f32
+    pub brick_bevel: f32
+    pub position_jitter: f32
+    pub tilt_jitter_rad: f32
+    pub brick_material: u32
+    pub mortar_material: u32
+    pub brick_part: u16
+    pub mortar_part: u16
+    pub openings: Vec<SierraBrickOpening>
+}
+
+pub fn SierraBrickWallOptions.default_options() -> SierraBrickWallOptions {
+    SierraBrickWallOptions {
+        length: 4.0,
+        height: 2.6,
+        thickness: 0.22,
+        brick_length: 0.215,
+        brick_height: 0.065,
+        mortar_joint: 0.010,
+        mortar_recess: 0.005,
+        brick_bevel: 0.004,
+        position_jitter: 0.0025,
+        tilt_jitter_rad: 0.012,
+        brick_material: core.SIERRA_BUILTIN_WEATHERED_RED_BRICK,
+        mortar_material: core.SIERRA_BUILTIN_LIME_MORTAR,
+        brick_part: 0u16,
+        mortar_part: 0u16,
+        openings: [],
+    }
+}
+
+@derive(Copy, Show)
+pub struct SierraAttrBakeOptions {
+    pub compute_curvature: bool
+    pub compute_ao: bool
+    pub compute_height: bool
+    pub compute_sky_exposure: bool
+    pub ground_z: f32
+    pub ao_samples: i32
+    pub ao_radius: f32
+}
+
+pub fn SierraAttrBakeOptions.default_options() -> SierraAttrBakeOptions {
+    SierraAttrBakeOptions {
+        compute_curvature: true,
+        compute_ao: true,
+        compute_height: true,
+        compute_sky_exposure: true,
+        ground_z: 0.0,
+        ao_samples: 12i32,
+        ao_radius: 1.5,
+    }
+}
+
+@derive(Copy, Show)
+pub struct SierraQuad {
+    pub a: u32
+    pub b: u32
+    pub c: u32
+    pub d: u32
+}
+
+// ============================================================================
+// Normals, Tangents, Attributes, & Merging (1:1 Port of geom_ops.cpp)
+// ============================================================================
+
+priv fn push_quad_indices(mut m: SierraMesh, a: u32, b: u32, c: u32, d: u32) {
+    m.indices.push(a)
+    m.indices.push(b)
+    m.indices.push(c)
+    m.indices.push(a)
+    m.indices.push(c)
+    m.indices.push(d)
+}
+
+priv fn finish_sierra_mesh(mut m: SierraMesh) {
+    if m.normals.len() != m.positions.len() {
+        compute_normals(mut m)
+    }
+    compute_tangents(mut m)
+    ensure_attrs(mut m)
+}
+
+/// Exact 1:1 port of `sierra::geom_ops::compute_normals`.
+pub fn compute_normals(mut m: SierraMesh) {
+    let np = m.positions.len()
+    m.normals.clear()
+    m.normals.reserve(np)
+    let i: u64 = 0u64
+    while i < np {
+        m.normals.push(core.vec3f_zero())
+        i += 1u64
+    }
+    let idx_len = m.indices.len()
+    let t: u64 = 0u64
+    while t + 2u64 < idx_len {
+        let a = m.indices[t].to_u64()
+        let b = m.indices[t + 1u64].to_u64()
+        let c = m.indices[t + 2u64].to_u64()
+        let n = core.v3f_cross(
+            core.v3f_sub(m.positions[b], m.positions[a]),
+            core.v3f_sub(m.positions[c], m.positions[a]),
+        )
+        m.normals[a] = core.v3f_add(m.normals[a], n)
+        m.normals[b] = core.v3f_add(m.normals[b], n)
+        m.normals[c] = core.v3f_add(m.normals[c], n)
+        t += 3u64
+    }
+    let k: u64 = 0u64
+    while k < np {
+        m.normals[k] = core.v3f_norm(m.normals[k])
+        k += 1u64
+    }
+}
+
+/// Exact 1:1 port of `sierra::geom_ops::compute_tangents`.
+pub fn compute_tangents(mut m: SierraMesh) {
+    let np = m.positions.len()
+    if m.normals.len() != np {
+        compute_normals(mut m)
+    }
+    m.tangents.clear()
+    m.tangents.reserve(np)
+    let i: u64 = 0u64
+    while i < np {
+        m.tangents.push(core.vec3f_zero())
+        i += 1u64
+    }
+    if m.uvs.len() == np {
+        let idx_len = m.indices.len()
+        let t: u64 = 0u64
+        while t + 2u64 < idx_len {
+            let a = m.indices[t].to_u64()
+            let b = m.indices[t + 1u64].to_u64()
+            let c = m.indices[t + 2u64].to_u64()
+            let u = core.v2f_sub(m.uvs[b], m.uvs[a])
+            let v = core.v2f_sub(m.uvs[c], m.uvs[a])
+            let det = u.x * v.y - u.y * v.x
+            if std.f32.abs(det) >= 1e-15 {
+                let pba = core.v3f_sub(m.positions[b], m.positions[a])
+                let pca = core.v3f_sub(m.positions[c], m.positions[a])
+                let tang = core.v3f_scale(
+                    core.v3f_sub(core.v3f_scale(pba, v.y), core.v3f_scale(pca, u.y)),
+                    1.0 / det,
+                )
+                m.tangents[a] = core.v3f_add(m.tangents[a], tang)
+                m.tangents[b] = core.v3f_add(m.tangents[b], tang)
+                m.tangents[c] = core.v3f_add(m.tangents[c], tang)
+            }
+            t += 3u64
+        }
+    }
+    let k: u64 = 0u64
+    while k < np {
+        m.tangents[k] = sierra_orthogonal(m.normals[k], m.tangents[k])
+        k += 1u64
+    }
+}
+
+/// Exact 1:1 port of `sierra::geom_ops::ensure_attrs`.
+pub fn ensure_attrs(mut m: SierraMesh) {
+    let np = m.positions.len()
+    while m.attrs.len() < np {
+        m.attrs.push(core.sierra_surface_attrs_default())
+    }
+    while m.attrs.len() > np {
+        let _ = m.attrs.pop() catch { NotFound { .. } => break }
+    }
+}
+
+/// Exact 1:1 port of `sierra::geom_ops::append_mesh`.
+pub fn append_mesh(
+    mut dst: SierraMesh,
+    src: SierraMesh,
+    xf: core.Mat4f,
+    jitter: f32,
+) {
+    if src.is_empty() {
+        return
+    }
+    let base = dst.positions.len().to_u32()
+    if base == 0u32 {
+        if src.terrain_raster is .Some(r) {
+            dst.terrain_raster = .Some(clone_terrain_raster(r))
+        }
+        dst.albedo_blend = src.albedo_blend
+    }
+    let va_i: u64 = 0u64
+    while va_i < src.vertex_albedo.len() {
+        dst.vertex_albedo.push(src.vertex_albedo[va_i])
+        va_i += 1u64
+    }
+    let inv = core.mat4f_inverse_affine(xf)
+    let ax0 = core.mat4f_transform_dir(xf, sierra_v3f_axis(0i32, 1.0))
+    let ax1 = core.mat4f_transform_dir(xf, sierra_v3f_axis(1i32, 1.0))
+    let ax2 = core.mat4f_transform_dir(xf, sierra_v3f_axis(2i32, 1.0))
+    let mirror = core.v3f_dot(ax0, core.v3f_cross(ax1, ax2)) < 0.0
+    if dst.normals.len() != base.to_u64() {
+        compute_normals(mut dst)
+    }
+    if dst.tangents.len() != base.to_u64() {
+        compute_tangents(mut dst)
+    }
+    while dst.uvs.len() < base.to_u64() {
+        dst.uvs.push(core.vec2f(0.0, 0.0))
+    }
+    ensure_attrs(mut dst)
+
+    let inv_x = core.mat4f_transform_dir(inv, sierra_v3f_axis(0i32, 1.0))
+    let inv_y = core.mat4f_transform_dir(inv, sierra_v3f_axis(1i32, 1.0))
+    let inv_z = core.mat4f_transform_dir(inv, sierra_v3f_axis(2i32, 1.0))
+
+    let src_need_frames = src.normals.len() != src.positions.len() || src.tangents.len() != src.positions.len()
+    let generated = if src_need_frames {
+        let g = clone_sierra_mesh(src)
+        compute_tangents(mut g)
+        g
+    } else {
+        SierraMesh.new()
+    }
+
+    let nsrc = src.positions.len()
+    let i: u64 = 0u64
+    while i < nsrc {
+        let n_in = if src_need_frames { generated.normals[i] } else { src.normals[i] }
+        let t_in = if src_need_frames { generated.tangents[i] } else { src.tangents[i] }
+        let n = core.v3f_norm(core.vec3f(
+            core.v3f_dot(n_in, inv_x),
+            core.v3f_dot(n_in, inv_y),
+            core.v3f_dot(n_in, inv_z),
+        ))
+        dst.positions.push(core.mat4f_transform_point(xf, src.positions[i]))
+        dst.normals.push(n)
+        dst.tangents.push(sierra_orthogonal(n, core.mat4f_transform_dir(xf, t_in)))
+        if i < src.uvs.len() {
+            dst.uvs.push(src.uvs[i])
+        } else {
+            dst.uvs.push(core.vec2f(0.0, 0.0))
+        }
+        let a = if i < src.attrs.len() { src.attrs[i] } else { core.sierra_surface_attrs_default() }
+        a.color_jitter = core.clamp_f32(a.color_jitter + jitter, -1.0, 1.0)
+        dst.attrs.push(a)
+        i += 1u64
+    }
+
+    let dst_tris = dst.triangle_count()
+    if dst.face_materials.len() < dst_tris {
+        dst.face_materials.reserve(dst_tris - dst.face_materials.len())
+        while dst.face_materials.len() < dst_tris {
+            dst.face_materials.push(dst.default_material)
+        }
+    }
+    if dst.face_parts.len() < dst_tris {
+        dst.face_parts.reserve(dst_tris - dst.face_parts.len())
+        while dst.face_parts.len() < dst_tris {
+            dst.face_parts.push(dst.default_part)
+        }
+    }
+    let src_tris = src.triangle_count()
+    let ti: u64 = 0u64
+    while ti < src_tris {
+        let i0 = base + src.indices[3u64 * ti]
+        let i1 = base + src.indices[3u64 * ti + (if mirror { 2u64 } else { 1u64 })]
+        let i2 = base + src.indices[3u64 * ti + (if mirror { 1u64 } else { 2u64 })]
+        dst.indices.push(i0)
+        dst.indices.push(i1)
+        dst.indices.push(i2)
+        if ti < src.face_materials.len() {
+            dst.face_materials.push(src.face_materials[ti])
+        } else {
+            dst.face_materials.push(src.default_material)
+        }
+        if ti < src.face_parts.len() {
+            dst.face_parts.push(src.face_parts[ti])
+        } else {
+            dst.face_parts.push(src.default_part)
+        }
+        ti += 1u64
+    }
+    if src.double_sided {
+        dst.double_sided = true
+    }
+}
+
+/// Alias for `append_mesh` matching deliverable API `merge_mesh`.
+pub fn merge_mesh(
+    mut dst: SierraMesh,
+    src: SierraMesh,
+    xf: core.Mat4f,
+    jitter: f32,
+) {
+    append_mesh(mut dst, src, xf, jitter)
+}
+
+// ============================================================================
+// Bridge to `world.Blas` (`convert_sierra_mesh_to_tri_prims` & `sierra_mesh_to_blas`)
+// ============================================================================
+
+/// Convert a `SierraMesh` into flat 104-byte `TriPrim` records for `world.Blas`.
+pub fn convert_sierra_mesh_to_tri_prims(m: SierraMesh) -> Vec<TriPrim> {
+    let nt = m.triangle_count()
+    let out: Vec<TriPrim> = Vec.with_capacity(nt)
+    let has_nrm = m.normals.len() == m.positions.len()
+    let has_uv = m.uvs.len() == m.positions.len()
+    let ti: u64 = 0u64
+    while ti < nt {
+        let ia = m.indices[3u64 * ti].to_u64()
+        let ib = m.indices[3u64 * ti + 1u64].to_u64()
+        let ic = m.indices[3u64 * ti + 2u64].to_u64()
+        let v0 = m.positions[ia]
+        let v1 = m.positions[ib]
+        let v2 = m.positions[ic]
+        let gn = core.v3f_norm(core.v3f_cross(core.v3f_sub(v1, v0), core.v3f_sub(v2, v0)))
+        let n0 = if has_nrm { m.normals[ia] } else { gn }
+        let n1 = if has_nrm { m.normals[ib] } else { gn }
+        let n2 = if has_nrm { m.normals[ic] } else { gn }
+        let uv0 = if has_uv { m.uvs[ia] } else { core.vec2f(0.0, 0.0) }
+        let uv1 = if has_uv { m.uvs[ib] } else { core.vec2f(0.0, 0.0) }
+        let uv2 = if has_uv { m.uvs[ic] } else { core.vec2f(0.0, 0.0) }
+        let mat_id = if ti < m.face_materials.len() { m.face_materials[ti] } else { m.default_material }
+        let sem_id = if ti < m.face_parts.len() { m.face_parts[ti].to_u32() } else { m.default_part.to_u32() }
+        out.push(TriPrim {
+            v0: v0,
+            v1: v1,
+            v2: v2,
+            n0: n0,
+            n1: n1,
+            n2: n2,
+            uv0: uv0,
+            uv1: uv1,
+            uv2: uv2,
+            mat_id: mat_id,
+            sem_id: sem_id,
+        })
+        ti += 1u64
+    }
+    out
+}
+
+/// Build an 8-bin SAH `world.Blas` directly from a `SierraMesh`.
+pub fn sierra_mesh_to_blas(m: SierraMesh) -> Blas {
+    let tris = convert_sierra_mesh_to_tri_prims(m)
+    Blas.build(move tris)
+}
+
+// ============================================================================
+// Procedural Primitives (1:1 Port of geom_ops.cpp)
+// ============================================================================
+
+priv fn push_hard_face(mut m: SierraMesh, outward: core.Vec3f, pts: [core.Vec3f]) {
+    let npts = pts.len()
+    if npts < 3u64 {
+        return
+    }
+    let base = m.positions.len().to_u32()
+    let n = core.v3f_norm(outward)
+    let origin = pts[0]
+    let u = core.v3f_norm(core.v3f_sub(pts[1], origin))
+    let v = core.v3f_cross(n, u)
+    let i: u64 = 0u64
+    while i < npts {
+        let p = pts[i]
+        let dp = core.v3f_sub(p, origin)
+        m.positions.push(p)
+        m.normals.push(n)
+        m.uvs.push(core.vec2f(core.v3f_dot(u, dp), core.v3f_dot(v, dp)))
+        i += 1u64
+    }
+    let flip = core.v3f_dot(v, core.v3f_sub(pts[2], origin)) < 0.0
+    let k: u32 = 1u32
+    while (k + 1u32).to_u64() < npts {
+        m.indices.push(base)
+        if flip {
+            m.indices.push(base + k + 1u32)
+            m.indices.push(base + k)
+        } else {
+            m.indices.push(base + k)
+            m.indices.push(base + k + 1u32)
+        }
+        k += 1u32
+    }
+}
+
+priv fn push_grid(
+    mut m: SierraMesh,
+    nx: i32,
+    ny: i32,
+    reverse: bool,
+    eval: (f32, f32) -> core.Vec3f,
+) {
+    let start = m.positions.len().to_u32()
+    let j: i32 = 0i32
+    while j <= ny {
+        let v = j.to_f32() / ny.to_f32()
+        let i: i32 = 0i32
+        while i <= nx {
+            let u = i.to_f32() / nx.to_f32()
+            m.positions.push(eval(u, v))
+            m.uvs.push(core.vec2f(u, v))
+            if i < nx && j < ny {
+                let a = start + (j * (nx + 1i32) + i).to_u32()
+                let b = a + 1u32
+                let d = a + (nx + 1i32).to_u32()
+                let c = d + 1u32
+                if reverse {
+                    push_quad_indices(mut m, a, d, c, b)
+                } else {
+                    push_quad_indices(mut m, a, b, c, d)
+                }
+            }
+            i += 1i32
+        }
+        j += 1i32
+    }
+}
+
+/// Exact 1:1 port of `sierra::geom_ops::make_box`.
+pub fn make_box(h: core.Vec3f, mat: u32, part: u16, subdiv: i32) -> SierraMesh {
+    let m = SierraMesh.with_mat(mat, part)
+    let count = if subdiv < 1i32 { 1i32 } else { subdiv }
+    let i: i32 = 0i32
+    while i < 3i32 {
+        let j = (i + 1i32) % 3i32
+        let k = (i + 2i32) % 3i32
+        let signs: [f32; 2] = [-1.0, 1.0]
+        let si: u64 = 0u64
+        while si < 2u64 {
+            let sign = signs[si]
+            push_grid(mut m, count, count, false, { u, v =>
+                let p0 = sierra_v3f_axis(i, sign * sierra_v3f_comp(h, i))
+                let p1 = sierra_v3f_axis(j, (2.0 * u - 1.0) * sierra_v3f_comp(h, j))
+                let p2 = sierra_v3f_axis(k, (2.0 * v - 1.0) * sierra_v3f_comp(h, k) * sign)
+                core.v3f_add(core.v3f_add(p0, p1), p2)
+            })
+            si += 1u64
+        }
+        i += 1i32
+    }
+    finish_sierra_mesh(mut m)
+    m
+}
+
+/// Exact 1:1 port of `sierra::geom_ops::make_beveled_box`.
+pub fn make_beveled_box(h: core.Vec3f, bevel: f32, mat: u32, part: u16) -> SierraMesh {
+    if bevel <= 0.0 {
+        return make_box(h, mat, part, 1i32)
+    }
+    let m = SierraMesh.with_mat(mat, part)
+    let min_h = std.f32.min(h.x, std.f32.min(h.y, h.z))
+    let b = std.f32.min(bevel, 0.95 * min_h)
+    let inner = core.vec3f(h.x - b, h.y - b, h.z - b)
+    let signs: [f32; 2] = [-1.0, 1.0]
+
+    let i: i32 = 0i32
+    while i < 3i32 {
+        let j = (i + 1i32) % 3i32
+        let k = (i + 2i32) % 3i32
+        let si: u64 = 0u64
+        while si < 2u64 {
+            let s = signs[si]
+            let p = sierra_v3f_axis(i, s * sierra_v3f_comp(h, i))
+            let u = sierra_v3f_axis(j, sierra_v3f_comp(inner, j))
+            let v = sierra_v3f_axis(k, sierra_v3f_comp(inner, k))
+            let q0 = core.v3f_sub(core.v3f_sub(p, u), v)
+            let q1 = core.v3f_sub(core.v3f_add(p, u), v)
+            let q2 = core.v3f_add(core.v3f_add(p, u), v)
+            let q3 = core.v3f_add(core.v3f_sub(p, u), v)
+            let quad_pts: [core.Vec3f; 4] = [q0, q1, q2, q3]
+            push_hard_face(mut m, sierra_v3f_axis(i, s), quad_pts)
+
+            let ti: u64 = 0u64
+            while ti < 2u64 {
+                let t = signs[ti]
+                let pa = core.v3f_add(p, core.v3f_scale(u, t))
+                let pb = core.v3f_add(
+                    sierra_v3f_axis(i, s * sierra_v3f_comp(inner, i)),
+                    sierra_v3f_axis(j, t * sierra_v3f_comp(h, j)),
+                )
+                let epts: [core.Vec3f; 4] = [
+                    core.v3f_sub(pa, v),
+                    core.v3f_sub(pb, v),
+                    core.v3f_add(pb, v),
+                    core.v3f_add(pa, v),
+                ]
+                push_hard_face(mut m, core.v3f_add(sierra_v3f_axis(i, s), sierra_v3f_axis(j, t)), epts)
+                ti += 1u64
+            }
+            si += 1u64
+        }
+        i += 1i32
+    }
+
+    let xi: u64 = 0u64
+    while xi < 2u64 {
+        let sx = signs[xi]
+        let yi: u64 = 0u64
+        while yi < 2u64 {
+            let sy = signs[yi]
+            let zi: u64 = 0u64
+            while zi < 2u64 {
+                let sz = signs[zi]
+                let p = core.vec3f(inner.x * sx, inner.y * sy, inner.z * sz)
+                let cpts: [core.Vec3f; 3] = [
+                    core.vec3f(sx * h.x, p.y, p.z),
+                    core.vec3f(p.x, sy * h.y, p.z),
+                    core.vec3f(p.x, p.y, sz * h.z),
+                ]
+                push_hard_face(mut m, core.vec3f(sx, sy, sz), cpts)
+                zi += 1u64
+            }
+            yi += 1u64
+        }
+        xi += 1u64
+    }
+    finish_sierra_mesh(mut m)
+    m
+}
+
+priv fn push_cylinder_barrel(
+    mut m: SierraMesh,
+    r0: f32,
+    r1: f32,
+    h: f32,
+    nx: i32,
+    ny: i32,
+    inside: bool,
+) {
+    let base = m.positions.len().to_u32()
+    let j: i32 = 0i32
+    while j <= ny {
+        let v = j.to_f32() / ny.to_f32()
+        let r = core.lerp_f32(r0, r1, v)
+        let i: i32 = 0i32
+        while i <= nx {
+            let u = i.to_f32() / nx.to_f32()
+            let dir = sierra_radial(u)
+            m.positions.push(core.v3f_add(core.v3f_scale(dir, r), sierra_v3f_axis(2i32, v * h)))
+            let n_raw = core.v3f_norm(core.v3f_add(core.v3f_scale(dir, h), sierra_v3f_axis(2i32, r0 - r1)))
+            m.normals.push(if inside { core.v3f_neg(n_raw) } else { n_raw })
+            m.uvs.push(core.vec2f(u, v))
+            if i < nx && j < ny {
+                let a = base + (j * (nx + 1i32) + i).to_u32()
+                let b = a + 1u32
+                let d = a + (nx + 1i32).to_u32()
+                let c = d + 1u32
+                if inside {
+                    push_quad_indices(mut m, a, d, c, b)
+                } else {
+                    if r > 0.0 {
+                        m.indices.push(a)
+                        m.indices.push(b)
+                        m.indices.push(c)
+                    }
+                    if j + 1i32 < ny || r1 > 0.0 {
+                        m.indices.push(a)
+                        m.indices.push(c)
+                        m.indices.push(d)
+                    }
+                }
+            }
+            i += 1i32
+        }
+        j += 1i32
+    }
+}
+
+priv fn push_cylinder_cap(
+    mut m: SierraMesh,
+    inner: f32,
+    outer: f32,
+    z: f32,
+    count: i32,
+    top: bool,
+) {
+    if outer <= 0.0 {
+        return
+    }
+    let center = sierra_v3f_axis(2i32, z)
+    let n = sierra_v3f_axis(2i32, if top { 1.0 } else { -1.0 })
+    let base = m.positions.len().to_u32()
+    if inner == 0.0 {
+        m.positions.push(center)
+        m.normals.push(n)
+        m.uvs.push(core.vec2f(0.5, 0.5))
+    }
+    let i: i32 = 0i32
+    while i <= count {
+        let r = sierra_radial(i.to_f32() / count.to_f32())
+        if !top {
+            r.y = -r.y
+        }
+        let d_out = core.v3f_scale(r, outer)
+        m.positions.push(core.v3f_add(center, d_out))
+        m.normals.push(n)
+        m.uvs.push(core.vec2f(0.5 + 0.5 * d_out.x / outer, 0.5 + 0.5 * d_out.y / outer))
+        if inner > 0.0 {
+            let d_in = core.v3f_scale(r, inner)
+            m.positions.push(core.v3f_add(center, d_in))
+            m.normals.push(n)
+            m.uvs.push(core.vec2f(0.5 + 0.5 * d_in.x / outer, 0.5 + 0.5 * d_in.y / outer))
+        }
+        if i > 0i32 {
+            let last = (m.positions.len() - 1u64).to_u32()
+            if inner > 0.0 {
+                push_quad_indices(mut m, last - 3u32, last - 1u32, last, last - 2u32)
+            } else {
+                m.indices.push(base)
+                m.indices.push(last - 1u32)
+                m.indices.push(last)
+            }
+        }
+        i += 1i32
+    }
+}
+
+/// Exact 1:1 port of `sierra::geom_ops::make_cylinder`.
+pub fn make_cylinder(
+    r0: f32,
+    r1: f32,
+    height: f32,
+    radial_segs: i32,
+    height_segs: i32,
+    mat: u32,
+    part: u16,
+    capped: bool,
+) -> SierraMesh {
+    let m = SierraMesh.with_mat(mat, part)
+    let nx = if radial_segs < 3i32 { 3i32 } else { radial_segs }
+    let ny = if height_segs < 1i32 { 1i32 } else { height_segs }
+    push_cylinder_barrel(mut m, r0, r1, height, nx, ny, false)
+    if capped {
+        push_cylinder_cap(mut m, 0.0, r0, 0.0, nx, false)
+        push_cylinder_cap(mut m, 0.0, r1, height, nx, true)
+    }
+    finish_sierra_mesh(mut m)
+    m
+}
+
+/// Exact 1:1 port of `sierra::geom_ops::make_hollow_cylinder`.
+pub fn make_hollow_cylinder(
+    inner: f32,
+    outer: f32,
+    length: f32,
+    radial_segs: i32,
+    length_segs: i32,
+    mat: u32,
+    part: u16,
+) -> SierraMesh {
+    if inner <= 0.0 {
+        return make_cylinder(outer, outer, length, radial_segs, length_segs, mat, part, true)
+    }
+    let m = SierraMesh.with_mat(mat, part)
+    let nx = if radial_segs < 3i32 { 3i32 } else { radial_segs }
+    let ny = if length_segs < 1i32 { 1i32 } else { length_segs }
+    push_cylinder_barrel(mut m, outer, outer, length, nx, ny, false)
+    push_cylinder_barrel(mut m, inner, inner, length, nx, ny, true)
+    push_cylinder_cap(mut m, inner, outer, 0.0, nx, false)
+    push_cylinder_cap(mut m, inner, outer, length, nx, true)
+    finish_sierra_mesh(mut m)
+    m
+}
+
+/// Cone primitive (`radius_top = 0`) using exact cylinder barrel & base cap geometry.
+pub fn make_cone(
+    radius_bottom: f32,
+    height: f32,
+    radial_segs: i32,
+    height_segs: i32,
+    mat: u32,
+    part: u16,
+    capped: bool,
+) -> SierraMesh {
+    make_cylinder(radius_bottom, 0.0, height, radial_segs, height_segs, mat, part, capped)
+}
+
+@overflow(wrap)
+priv fn edge_pair_key(a: u32, b: u32) -> u64 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    (lo.to_u64() << 32u64) | hi.to_u64()
+}
+
+priv fn build_icosphere_unit(mut m: SierraMesh, subdivisions: i32) {
+    let g: f32 = 1.618033989
+    let base_pts: [core.Vec3f; 12] = [
+        core.vec3f(-1.0,  g,   0.0),
+        core.vec3f( 1.0,  g,   0.0),
+        core.vec3f(-1.0, -g,   0.0),
+        core.vec3f( 1.0, -g,   0.0),
+        core.vec3f( 0.0, -1.0,  g ),
+        core.vec3f( 0.0,  1.0,  g ),
+        core.vec3f( 0.0, -1.0, -g ),
+        core.vec3f( 0.0,  1.0, -g ),
+        core.vec3f( g,    0.0, -1.0),
+        core.vec3f( g,    0.0,  1.0),
+        core.vec3f(-g,    0.0, -1.0),
+        core.vec3f(-g,    0.0,  1.0),
+    ]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        m.positions.push(core.v3f_norm(base_pts[i]))
+        i += 1u64
+    }
+    let base_idx: [u32; 60] = [
+        0u32, 11u32, 5u32,  0u32, 5u32,  1u32,  0u32, 1u32,  7u32,  0u32, 7u32,  10u32, 0u32, 10u32, 11u32,
+        1u32, 5u32,  9u32,  5u32, 11u32, 4u32,  11u32, 10u32, 2u32, 10u32, 7u32,  6u32,  7u32, 1u32,  8u32,
+        3u32, 9u32,  4u32,  3u32, 4u32,  2u32,  3u32, 2u32,  6u32,  3u32, 6u32,  8u32,  3u32, 8u32,  9u32,
+        4u32, 9u32,  5u32,  2u32, 4u32,  11u32, 6u32, 2u32,  10u32, 8u32, 6u32,  7u32,  9u32, 8u32,  1u32,
+    ]
+    let k: u64 = 0u64
+    while k < 60u64 {
+        m.indices.push(base_idx[k])
+        k += 1u64
+    }
+
+    let level: i32 = 0i32
+    while level < subdivisions {
+        let midpoints: Map<u64, u32> = Map.new()
+        let old_len = m.indices.len()
+        let next_idx: Vec<u32> = Vec.with_capacity(old_len * 4u64)
+        let t: u64 = 0u64
+        while t + 2u64 < old_len {
+            let a = m.indices[t]
+            let b = m.indices[t + 1u64]
+            let c = m.indices[t + 2u64]
+
+            let kab = edge_pair_key(a, b)
+            let d = if midpoints.lookup(kab) is .Some(v) {
+                v
+            } else {
+                let id = m.positions.len().to_u32()
+                m.positions.push(core.v3f_norm(core.v3f_add(m.positions[a.to_u64()], m.positions[b.to_u64()])))
+                midpoints.insert(kab, id)
+                id
+            }
+
+            let kbc = edge_pair_key(b, c)
+            let e = if midpoints.lookup(kbc) is .Some(v) {
+                v
+            } else {
+                let id = m.positions.len().to_u32()
+                m.positions.push(core.v3f_norm(core.v3f_add(m.positions[b.to_u64()], m.positions[c.to_u64()])))
+                midpoints.insert(kbc, id)
+                id
+            }
+
+            let kca = edge_pair_key(c, a)
+            let f = if midpoints.lookup(kca) is .Some(v) {
+                v
+            } else {
+                let id = m.positions.len().to_u32()
+                m.positions.push(core.v3f_norm(core.v3f_add(m.positions[c.to_u64()], m.positions[a.to_u64()])))
+                midpoints.insert(kca, id)
+                id
+            }
+
+            next_idx.push(a)
+            next_idx.push(d)
+            next_idx.push(f)
+            next_idx.push(d)
+            next_idx.push(b)
+            next_idx.push(e)
+            next_idx.push(f)
+            next_idx.push(e)
+            next_idx.push(c)
+            next_idx.push(d)
+            next_idx.push(e)
+            next_idx.push(f)
+            t += 3u64
+        }
+        m.indices = move next_idx
+        level += 1i32
+    }
+}
+
+/// Geodesic icosphere primitive with unit radial normals, spherical UVs, tangents, and attrs.
+pub fn make_sphere(radius: f32, subdivisions: i32, mat: u32, part: u16) -> SierraMesh {
+    let m = SierraMesh.with_mat(mat, part)
+    let sub = if subdivisions < 0i32 { 0i32 } else { subdivisions }
+    build_icosphere_unit(mut m, sub)
+    let n = m.positions.len()
+    m.normals.reserve(n)
+    m.uvs.reserve(n)
+    let i: u64 = 0u64
+    while i < n {
+        let dir = m.positions[i]
+        m.normals.push(dir)
+        m.positions[i] = core.v3f_scale(dir, radius)
+        let u = 0.5 + std.f32.atan2(dir.y, dir.x) * (0.5 * core.SIERRA_INV_PI)
+        let v = 0.5 + std.f32.asin(core.clamp_f32(dir.z, -1.0, 1.0)) * core.SIERRA_INV_PI
+        m.uvs.push(core.vec2f(u, v))
+        i += 1u64
+    }
+    finish_sierra_mesh(mut m)
+    m
+}
+
+/// Exact 1:1 port of `sierra::geom_ops::make_corrugated_sheet`.
+pub fn make_corrugated_sheet(
+    width: f32,
+    length: f32,
+    amplitude: f32,
+    wavelength: f32,
+    thickness: f32,
+    samples_x: i32,
+    samples_y: i32,
+    mat: u32,
+    part: u16,
+) -> SierraMesh {
+    let m = SierraMesh.with_mat(mat, part)
+    let nx = if samples_x < 1i32 { 1i32 } else { samples_x }
+    let ny = if samples_y < 1i32 { 1i32 } else { samples_y }
+    let wl = std.f32.max(wavelength, 1e-6)
+    push_grid(mut m, nx, ny, false, { u, v =>
+        let x = (u - 0.5) * width
+        core.vec3f(x, (v - 0.5) * length, amplitude * std.f32.sin(core.SIERRA_TWO_PI * x / wl) + thickness * 0.5)
+    })
+    if thickness > 0.0 {
+        push_grid(mut m, nx, ny, true, { u, v =>
+            let x = (u - 0.5) * width
+            core.vec3f(x, (v - 0.5) * length, amplitude * std.f32.sin(core.SIERRA_TWO_PI * x / wl) - thickness * 0.5)
+        })
+        let s: i32 = 0i32
+        while s <= 1i32 {
+            let sf = s.to_f32()
+            push_grid(mut m, nx, 1i32, s == 1i32, { u, t =>
+                let x = (u - 0.5) * width
+                core.vec3f(x, (sf - 0.5) * length, amplitude * std.f32.sin(core.SIERRA_TWO_PI * x / wl) + thickness * (t - 0.5))
+            })
+            push_grid(mut m, ny, 1i32, s == 0i32, { v, t =>
+                let x = (sf - 0.5) * width
+                core.vec3f(x, (v - 0.5) * length, amplitude * std.f32.sin(core.SIERRA_TWO_PI * x / wl) + thickness * (t - 0.5))
+            })
+            s += 1i32
+        }
+    } else {
+        m.double_sided = true
+    }
+    finish_sierra_mesh(mut m)
+    m
+}
+
+/// Exact 1:1 port of `sierra::geom_ops::make_displaced_rock`.
+pub fn make_displaced_rock(seed: core.Seed, radii: core.Vec3f, options: SierraRockOptions) -> SierraMesh {
+    let m = SierraMesh.with_mat(options.material, options.part)
+    let sub = if options.subdivisions < 0i32 { 0i32 } else { options.subdivisions }
+    build_icosphere_unit(mut m, sub)
+
+    let planes: Vec<core.Vec4f> = Vec.with_capacity(if options.fracture_planes > 0i32 { options.fracture_planes.to_u64() } else { 0u64 })
+    let pi: i32 = 0i32
+    while pi < options.fracture_planes {
+        let rng = core.Rng.from_seed(seed.child("cleavage", pi.to_u64()))
+        let n = rng.uniform_sphere_f32()
+        let d = 1.0 - core.saturate_f32(options.fracture_strength) * rng.range_f32(0.48, 0.97)
+        planes.push(core.vec4f(n.x, n.y, n.z, d))
+        pi += 1i32
+    }
+
+    let grain_rng = core.Rng.from_seed(seed.child("grain", 0u64))
+    let shift = core.v3f_scale(grain_rng.uniform_sphere_f32(), 17.0)
+    let np = m.positions.len()
+    m.uvs.reserve(np)
+    let flat_bot = core.saturate_f32(options.flatten_bottom)
+    let i: u64 = 0u64
+    while i < np {
+        let p = m.positions[i]
+        let q = core.v3f_add(core.v3f_scale(p, 2.0), shift)
+        let cell = core.worley_noise(q)
+        let fracture = 1.0 - core.smoothstep_f32(0.01, 0.16, cell.y - cell.x)
+        let r = 1.0 + options.ridge_strength * (core.fbm(q, 3i32) - 0.39 * fracture)
+        let k: u64 = 0u64
+        while k < planes.len() {
+            let pl = planes[k]
+            let cosine = core.v3f_dot(sierra_v4f_xyz(pl), p)
+            if cosine * r > pl.w {
+                r = pl.w / cosine
+            }
+            k += 1u64
+        }
+        let texture = core.gradient_noise(core.v3f_scale(q, 5.0))
+        r += options.micro_roughness * texture
+        let rp = core.v3f_scale(p, std.f32.max(0.05, r))
+        rp.z = std.f32.max(rp.z, -1.0 + flat_bot + 0.2 * options.micro_roughness * texture)
+        let scaled = core.v3f_mul(rp, radii)
+        m.positions[i] = scaled
+        m.uvs.push(core.vec2f(scaled.x, scaled.y))
+        i += 1u64
+    }
+    finish_sierra_mesh(mut m)
+    m
+}
+
+@derive(Copy)
+priv struct WallRect {
+    pub left: f32
+    pub right: f32
+    pub bottom: f32
+    pub top: f32
+}
+
+priv fn subtract_wall_rect(pieces: Vec<WallRect>, cut: WallRect) -> Vec<WallRect> {
+    let out: Vec<WallRect> = []
+    let i: u64 = 0u64
+    while i < pieces.len() {
+        let r = pieces[i]
+        let x0 = std.f32.max(cut.left, r.left)
+        let x1 = std.f32.min(cut.right, r.right)
+        let z0 = std.f32.max(cut.bottom, r.bottom)
+        let z1 = std.f32.min(cut.top, r.top)
+        if x1 <= x0 || z1 <= z0 {
+            out.push(r)
+        } else {
+            if x0 > r.left {
+                out.push(WallRect { left: r.left, right: x0, bottom: r.bottom, top: r.top })
+            }
+            if x1 < r.right {
+                out.push(WallRect { left: x1, right: r.right, bottom: r.bottom, top: r.top })
+            }
+            if z0 > r.bottom {
+                out.push(WallRect { left: x0, right: x1, bottom: r.bottom, top: z0 })
+            }
+            if z1 < r.top {
+                out.push(WallRect { left: x0, right: x1, bottom: z1, top: r.top })
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn add_single_brick(
+    mut wall: SierraMesh,
+    r: WallRect,
+    o: SierraBrickWallOptions,
+    key: core.Seed,
+) {
+    let rng = core.Rng.from_seed(key)
+    let w = r.right - r.left
+    let h = r.top - r.bottom
+    if std.f32.min(w, h) <= o.mortar_joint + 0.001 {
+        return
+    }
+    let angle = rng.range_f32(-o.tilt_jitter_rad, o.tilt_jitter_rad)
+    let jitter = std.f32.min(o.position_jitter, 0.24 * o.mortar_joint)
+    let jx = rng.range_f32(-jitter, jitter)
+    let jy = rng.range_f32(-jitter, jitter)
+    let jz = rng.range_f32(-jitter, jitter)
+    let p = core.vec3f((r.left + r.right) * 0.5 + jx, jy, (r.bottom + r.top) * 0.5 + jz)
+    let clearance = o.mortar_joint - 2.0 * jitter
+    let max_dim = std.f32.max(w, h)
+    angle = core.clamp_f32(angle, -clearance / max_dim, clearance / max_dim)
+    let half = core.vec3f((w - o.mortar_joint) * 0.5, o.thickness * 0.5, (h - o.mortar_joint) * 0.5)
+    let block = make_beveled_box(half, o.brick_bevel, o.brick_material, o.brick_part)
+    let color_j = rng.range_f32(-1.0, 1.0)
+    let xf = core.mat4f_mul(sierra_mat4f_translation(p), sierra_mat4f_rotation_y(angle))
+    append_mesh(mut wall, block, xf, color_j)
+}
+
+/// Exact 1:1 port of `sierra::geom_ops::make_brick_wall`.
+pub fn make_brick_wall(seed: core.Seed, o: SierraBrickWallOptions) -> SierraMesh {
+    let wall = SierraMesh.with_mat(o.brick_material, o.brick_part)
+    let dx = o.brick_length + o.mortar_joint
+    let dz = o.brick_height + o.mortar_joint
+    if dx <= 0.0 || dz <= 0.0 || o.thickness <= 0.0 {
+        return wall
+    }
+    let bounds = WallRect { left: -0.5 * o.length, right: 0.5 * o.length, bottom: 0.0, top: o.height }
+    let openings: Vec<WallRect> = []
+    let lintels: Vec<WallRect> = []
+    let mortar: Vec<WallRect> = [bounds]
+    let oi: u64 = 0u64
+    while oi < o.openings.len() {
+        let w = o.openings[oi]
+        let hole = WallRect {
+            left: std.f32.max(bounds.left, w.x_min),
+            right: std.f32.min(bounds.right, w.x_max),
+            bottom: std.f32.max(0.0, w.z_min),
+            top: std.f32.min(o.height, w.z_max),
+        }
+        if hole.left < hole.right && hole.bottom < hole.top {
+            openings.push(hole)
+            mortar = subtract_wall_rect(mortar, hole)
+            if w.soldier_lintel && hole.top + dz <= o.height {
+                lintels.push(WallRect {
+                    left: hole.left,
+                    right: hole.right,
+                    bottom: hole.top,
+                    top: std.f32.min(o.height, hole.top + dx),
+                })
+            }
+        }
+        oi += 1u64
+    }
+
+    let mi: u64 = 0u64
+    while mi < mortar.len() {
+        let r = mortar[mi]
+        let half = core.vec3f(
+            (r.right - r.left) * 0.5,
+            std.f32.max(0.001, o.thickness * 0.5 - o.mortar_recess),
+            (r.top - r.bottom) * 0.5,
+        )
+        let center = core.vec3f((r.left + r.right) * 0.5, 0.0, (r.bottom + r.top) * 0.5)
+        append_mesh(mut wall, make_box(half, o.mortar_material, o.mortar_part, 1i32), sierra_mat4f_translation(center), 0.0)
+        mi += 1u64
+    }
+
+    let courses: Vec<WallRect> = Vec.with_capacity(openings.len() + lintels.len())
+    let ci: u64 = 0u64
+    while ci < openings.len() {
+        courses.push(openings[ci])
+        ci += 1u64
+    }
+    ci = 0u64
+    while ci < lintels.len() {
+        courses.push(lintels[ci])
+        ci += 1u64
+    }
+
+    let j: i32 = 0i32
+    while j.to_f32() * dz < o.height {
+        let start = bounds.left - (j % 2i32).to_f32() * dx * 0.5
+        let i: i32 = 0i32
+        while start + i.to_f32() * dx < bounds.right {
+            let pieces: Vec<WallRect> = [WallRect {
+                left: std.f32.max(start + i.to_f32() * dx, bounds.left),
+                right: std.f32.min(start + (i + 1i32).to_f32() * dx, bounds.right),
+                bottom: j.to_f32() * dz,
+                top: std.f32.min((j + 1i32).to_f32() * dz, o.height),
+            }]
+            let cut_i: u64 = 0u64
+            while cut_i < courses.len() {
+                pieces = subtract_wall_rect(pieces, courses[cut_i])
+                cut_i += 1u64
+            }
+            let pk: u64 = 0u64
+            while pk < pieces.len() {
+                let bseed = seed.child("course", j.to_u64()).child_u64(i.to_u64()).child_u64(pk)
+                add_single_brick(mut wall, pieces[pk], o, bseed)
+                pk += 1u64
+            }
+            i += 1i32
+        }
+        j += 1i32
+    }
+
+    let li: u64 = 0u64
+    while li < lintels.len() {
+        let r = lintels[li]
+        let cnt_raw = std.f32.round((r.right - r.left) / dz).to_i32()
+        let count = if cnt_raw < 1i32 { 1i32 } else { cnt_raw }
+        let step = (r.right - r.left) / count.to_f32()
+        let sj: i32 = 0i32
+        while sj < count {
+            let pieces: Vec<WallRect> = [WallRect {
+                left: r.left + sj.to_f32() * step,
+                right: r.left + (sj + 1i32).to_f32() * step,
+                bottom: r.bottom,
+                top: r.top,
+            }]
+            let hi: u64 = 0u64
+            while hi < openings.len() {
+                pieces = subtract_wall_rect(pieces, openings[hi])
+                hi += 1u64
+            }
+            let pk: u64 = 0u64
+            while pk < pieces.len() {
+                let sseed = seed.child("soldier", li).child_u64(sj.to_u64()).child_u64(pk)
+                add_single_brick(mut wall, pieces[pk], o, sseed)
+                pk += 1u64
+            }
+            sj += 1i32
+        }
+        li += 1u64
+    }
+    wall
+}
+
+@derive(Copy)
+priv struct CcVertexSum {
+    pub midpoints: core.Vec3f
+    pub centers: core.Vec3f
+    pub boundary: core.Vec3f
+    pub degree: i32
+    pub ends: i32
+}
+
+@derive(Copy)
+priv struct CcEdge {
+    pub a: u32
+    pub b: u32
+    pub index: u32
+    pub shared: bool
+}
+
+priv fn quad_corner(q: SierraQuad, idx: i32) -> u32 {
+    if idx == 0i32 { q.a } else if idx == 1i32 { q.b } else if idx == 2i32 { q.c } else { q.d }
+}
+
+/// Exact 1:1 port of `sierra::geom_ops::catmull_clark`.
+pub fn catmull_clark(
+    vertices: [core.Vec3f],
+    faces: [SierraQuad],
+    levels: i32,
+    mat: u32,
+    part: u16,
+) -> SierraMesh {
+    let mesh = SierraMesh.with_mat(mat, part)
+    if levels < 0i32 {
+        return mesh
+    }
+    let points: Vec<core.Vec3f> = Vec.with_capacity(vertices.len())
+    let vi: u64 = 0u64
+    while vi < vertices.len() {
+        points.push(vertices[vi])
+        vi += 1u64
+    }
+    let cage: Vec<SierraQuad> = Vec.with_capacity(faces.len())
+    let fi: u64 = 0u64
+    while fi < faces.len() {
+        cage.push(faces[fi])
+        fi += 1u64
+    }
+
+    let level: i32 = 0i32
+    while level < levels && !cage.is_empty() {
+        let np = points.len()
+        let sums: Vec<CcVertexSum> = Vec.with_capacity(np)
+        let next: Vec<core.Vec3f> = Vec.with_capacity(np + 5u64 * cage.len())
+        let si: u64 = 0u64
+        while si < np {
+            sums.push(CcVertexSum {
+                midpoints: core.vec3f_zero(),
+                centers: core.vec3f_zero(),
+                boundary: core.vec3f_zero(),
+                degree: 0i32,
+                ends: 0i32,
+            })
+            next.push(core.vec3f_zero())
+            si += 1u64
+        }
+
+        let edge_map: Map<u64, u64> = Map.new()
+        let edges: Vec<CcEdge> = Vec.with_capacity(cage.len() * 4u64)
+        let refined: Vec<SierraQuad> = Vec.with_capacity(cage.len() * 4u64)
+
+        let ci: u64 = 0u64
+        while ci < cage.len() {
+            let face = cage[ci]
+            let center = core.v3f_scale(
+                core.v3f_add(
+                    core.v3f_add(points[face.a.to_u64()], points[face.b.to_u64()]),
+                    core.v3f_add(points[face.c.to_u64()], points[face.d.to_u64()]),
+                ),
+                0.25,
+            )
+            let f_idx = next.len().to_u32()
+            next.push(center)
+            let ring: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+            let k: i32 = 0i32
+            while k < 4i32 {
+                let a = quad_corner(face, k)
+                let b = quad_corner(face, (k + 1i32) % 4i32)
+                let key = edge_pair_key(a, b)
+                let e_idx: u32 = if edge_map.lookup(key) is .Some(slot) {
+                    let e = edges[slot]
+                    next[e.index.to_u64()] = core.v3f_scale(core.v3f_add(next[e.index.to_u64()], center), 0.25)
+                    edges[slot].shared = true
+                    e.index
+                } else {
+                    let n_id = next.len().to_u32()
+                    next.push(core.v3f_add(core.v3f_add(points[a.to_u64()], points[b.to_u64()]), center))
+                    let slot = edges.len()
+                    edges.push(CcEdge { a: a, b: b, index: n_id, shared: false })
+                    edge_map.insert(key, slot)
+                    n_id
+                }
+                ring[k.to_u64()] = e_idx
+                let au = a.to_u64()
+                let bu = b.to_u64()
+                sums[au].centers = core.v3f_add(sums[au].centers, center)
+                sums[au].midpoints = core.v3f_add(sums[au].midpoints, core.v3f_scale(core.v3f_add(points[au], points[bu]), 0.5))
+                sums[au].degree += 1i32
+                k += 1i32
+            }
+            let rk: i32 = 0i32
+            while rk < 4i32 {
+                refined.push(SierraQuad {
+                    a: quad_corner(face, rk),
+                    b: ring[rk.to_u64()],
+                    c: f_idx,
+                    d: ring[((rk + 3i32) % 4i32).to_u64()],
+                })
+                rk += 1i32
+            }
+            ci += 1u64
+        }
+
+        let ei: u64 = 0u64
+        while ei < edges.len() {
+            let e = edges[ei]
+            if !e.shared {
+                let au = e.a.to_u64()
+                let bu = e.b.to_u64()
+                next[e.index.to_u64()] = core.v3f_scale(core.v3f_add(points[au], points[bu]), 0.5)
+                sums[au].boundary = core.v3f_add(sums[au].boundary, points[bu])
+                sums[bu].boundary = core.v3f_add(sums[bu].boundary, points[au])
+                sums[au].ends += 1i32
+                sums[bu].ends += 1i32
+            }
+            ei += 1u64
+        }
+
+        let pi: u64 = 0u64
+        while pi < np {
+            let s = sums[pi]
+            if s.ends == 2i32 {
+                next[pi] = core.v3f_add(core.v3f_scale(points[pi], 0.75), core.v3f_scale(s.boundary, 0.125))
+            } else if s.degree == 0i32 || s.ends != 0i32 {
+                next[pi] = points[pi]
+            } else {
+                let nf = s.degree.to_f32()
+                let num = core.v3f_add(
+                    core.v3f_scale(core.v3f_add(s.centers, core.v3f_scale(s.midpoints, 2.0)), 1.0 / nf),
+                    core.v3f_scale(points[pi], nf - 3.0),
+                )
+                next[pi] = core.v3f_scale(num, 1.0 / nf)
+            }
+            pi += 1u64
+        }
+        points = move next
+        cage = move refined
+        level += 1i32
+    }
+
+    mesh.positions = move points
+    mesh.indices.reserve(cage.len() * 6u64)
+    let qi: u64 = 0u64
+    while qi < cage.len() {
+        let q = cage[qi]
+        push_quad_indices(mut mesh, q.a, q.b, q.c, q.d)
+        qi += 1u64
+    }
+    finish_sierra_mesh(mut mesh)
+    mesh
+}
+
+/// Exact 1:1 port of `sierra::geom_ops::sweep_profile` (parallel-transport Hermite loft).
+pub fn sweep_profile(
+    profile: [core.Vec2f],
+    path: [SierraSweepKnot],
+    o: SierraSweepOptions,
+) -> SierraMesh {
+    let m = SierraMesh.with_mat(o.material, o.part)
+    let min_prof: u64 = if o.closed_profile { 3u64 } else { 2u64 }
+    if path.len() < 2u64 || profile.len() < min_prof || o.steps_per_span < 1i32 {
+        return m
+    }
+    let prof_n = profile.len()
+    let count = prof_n + (if o.closed_profile { 1u64 } else { 0u64 })
+    let rings = 1u64 + (path.len() - 1u64) * o.steps_per_span.to_u64()
+
+    let arc: Vec<f32> = Vec.with_capacity(count)
+    arc.push(0.0)
+    let aj: u64 = 1u64
+    while aj < count {
+        let d = core.v2f_len(core.v2f_sub(profile[aj % prof_n], profile[aj - 1u64]))
+        arc.push(arc[aj - 1u64] + d)
+        aj += 1u64
+    }
+
+    let slopes: Vec<core.Vec3f> = Vec.with_capacity(path.len())
+    let si: u64 = 0u64
+    while si < path.len() {
+        slopes.push(core.vec3f_zero())
+        si += 1u64
+    }
+    let last = core.vec3f(1.0, 0.0, 0.0)
+    let pi: u64 = 1u64
+    while pi < path.len() {
+        let delta = core.v3f_sub(path[pi].position, path[pi - 1u64].position)
+        let v = core.v3f_norm(delta)
+        slopes[pi - 1u64] = if pi == 1u64 { v } else { core.v3f_norm(core.v3f_add(last, v)) }
+        last = v
+        pi += 1u64
+    }
+    slopes[path.len() - 1u64] = last
+
+    let prev = core.vec3f_zero()
+    let axis = core.vec3f(1.0, 0.0, 0.0)
+    let y = core.vec3f(0.0, 0.0, 1.0)
+    let length_along: f32 = 0.0
+
+    let seg: u64 = 1u64
+    while seg < path.len() {
+        let a = path[seg - 1u64]
+        let b = path[seg]
+        let delta = core.v3f_sub(b.position, a.position)
+        let span = core.v3f_len(delta)
+        let k_start: i32 = if seg == 1u64 { 0i32 } else { 1i32 }
+        let k = k_start
+        while k <= o.steps_per_span {
+            let t = k.to_f32() / o.steps_per_span.to_f32()
+            let u = 1.0 - t
+            let h0 = core.v3f_add(a.position, core.v3f_scale(delta, t * t * (3.0 - 2.0 * t)))
+            let h1 = core.v3f_scale(
+                core.v3f_sub(core.v3f_scale(slopes[seg - 1u64], u), core.v3f_scale(slopes[seg], t)),
+                t * u * span,
+            )
+            let center = core.v3f_add(h0, h1)
+            let d0 = core.v3f_scale(delta, 6.0 * t * u)
+            let d1 = core.v3f_scale(
+                core.v3f_add(
+                    core.v3f_scale(slopes[seg - 1u64], u * (1.0 - 3.0 * t)),
+                    core.v3f_scale(slopes[seg], t * (3.0 * t - 2.0)),
+                ),
+                span,
+            )
+            let dir = core.v3f_norm(core.v3f_add(d0, d1))
+            if m.positions.is_empty() {
+                y = sierra_orthogonal(dir, o.up)
+            } else {
+                length_along += core.v3f_len(core.v3f_sub(center, prev))
+                let bisector = core.v3f_add(axis, dir)
+                let b_len2 = std.f32.max(1e-8, core.v3f_len_sq(bisector))
+                let reflected = core.v3f_sub(y, core.v3f_scale(bisector, 2.0 * core.v3f_dot(y, bisector) / b_len2))
+                y = sierra_orthogonal(dir, reflected)
+            }
+            axis = dir
+            prev = center
+            let x = core.v3f_cross(y, dir)
+            let sc_x = a.scale.x * u + b.scale.x * t
+            let sc_y = a.scale.y * u + b.scale.y * t
+            let j: u64 = 0u64
+            while j < count {
+                let pr = profile[j % prof_n]
+                let px = pr.x * sc_x
+                let py = pr.y * sc_y
+                let v_idx = m.positions.len().to_u32()
+                let pos = core.v3f_add(center, core.v3f_add(core.v3f_scale(x, px), core.v3f_scale(y, py)))
+                m.positions.push(pos)
+                m.uvs.push(core.vec2f(arc[j], length_along))
+                if v_idx.to_u64() >= count && j > 0u64 {
+                    let c32 = count.to_u32()
+                    push_quad_indices(mut m, v_idx - c32 - 1u32, v_idx - c32, v_idx, v_idx - 1u32)
+                }
+                j += 1u64
+            }
+            k += 1i32
+        }
+        seg += 1u64
+    }
+
+    if o.cap_ends && o.closed_profile {
+        let end_i: i32 = 0i32
+        while end_i < 2i32 {
+            let is_end = end_i == 1i32
+            let base = m.positions.len().to_u32()
+            let ring_off = if is_end { (rings - 1u64) * count } else { 0u64 }
+            let j: u64 = 0u64
+            while j < prof_n {
+                m.positions.push(m.positions[ring_off + j])
+                m.uvs.push(profile[j])
+                if j >= 2u64 {
+                    let ju = j.to_u32()
+                    m.indices.push(base)
+                    if is_end {
+                        m.indices.push(base + ju - 1u32)
+                        m.indices.push(base + ju)
+                    } else {
+                        m.indices.push(base + ju)
+                        m.indices.push(base + ju - 1u32)
+                    }
+                }
+                j += 1u64
+            }
+            end_i += 1i32
+        }
+    }
+
+    compute_normals(mut m)
+    if o.closed_profile {
+        let ri: u64 = 0u64
+        while ri < rings {
+            let ia = ri * count
+            let ib = (ri + 1u64) * count - 1u64
+            let welded = core.v3f_norm(core.v3f_add(m.normals[ia], m.normals[ib]))
+            m.normals[ia] = welded
+            m.normals[ib] = welded
+            ri += 1u64
+        }
+    }
+    finish_sierra_mesh(mut m)
+    m
+}
+
+/// Alias for `sweep_profile` matching deliverable API `make_loft`.
+pub fn make_loft(
+    profile: [core.Vec2f],
+    path: [SierraSweepKnot],
+    options: SierraSweepOptions,
+) -> SierraMesh {
+    sweep_profile(profile, path, options)
+}
+
+/// Exact 1:1 port of `sierra::geom_ops::poisson_disk` (Bridson sampling in `[lo, hi)`).
+pub fn poisson_disk(
+    seed: core.Seed,
+    lo: core.Vec2f,
+    hi: core.Vec2f,
+    separation: f32,
+) -> Vec<core.Vec2f> {
+    let result: Vec<core.Vec2f> = []
+    if !(separation > 0.0 && hi.x > lo.x && hi.y > lo.y && std.f32.is_finite(separation)) {
+        return result
+    }
+    let inv = std.f32.sqrt(2.0) / separation
+    let sx = (hi.x - lo.x) * inv
+    let sy = (hi.y - lo.y) * inv
+    let cols = std.f32.ceil(sx).to_i32()
+    let rows = std.f32.ceil(sy).to_i32()
+    if cols < 1i32 || rows < 1i32 {
+        return result
+    }
+    let total = cols.to_u64() * rows.to_u64()
+    let grid: Vec<i32> = Vec.with_capacity(total)
+    let gi: u64 = 0u64
+    while gi < total {
+        grid.push(-1i32)
+        gi += 1u64
+    }
+    let active: Vec<i32> = []
+    let rng = core.Rng.from_seed(seed)
+
+    let first_x = rng.range_f32(lo.x, hi.x)
+    let first_y = rng.range_f32(lo.y, hi.y)
+    let p0 = if first_x >= lo.x && first_y >= lo.y && first_x < hi.x && first_y < hi.y {
+        core.vec2f(first_x, first_y)
+    } else {
+        lo
+    }
+    let cx0 = ((p0.x - lo.x) * inv).to_i32()
+    let cy0 = ((p0.y - lo.y) * inv).to_i32()
+    let gx0 = if cx0 >= cols { cols - 1i32 } else if cx0 < 0i32 { 0i32 } else { cx0 }
+    let gy0 = if cy0 >= rows { rows - 1i32 } else if cy0 < 0i32 { 0i32 } else { cy0 }
+    grid[(gy0 * cols + gx0).to_u64()] = 0i32
+    active.push(0i32)
+    result.push(p0)
+
+    while !active.is_empty() {
+        let pick_i = sierra_rng_range_int(mut rng, 0i32, active.len().to_i32() - 1i32)
+        let center = result[active[pick_i.to_u64()].to_u64()]
+        let accepted = false
+        let k: i32 = 0i32
+        while k < 30i32 && !accepted {
+            let angle = core.SIERRA_TWO_PI * rng.next_f32()
+            let rad = separation * std.f32.sqrt(1.0 + 3.0 * rng.next_f32())
+            let cand = core.vec2f(center.x + std.f32.cos(angle) * rad, center.y + std.f32.sin(angle) * rad)
+            if cand.x >= lo.x && cand.y >= lo.y && cand.x < hi.x && cand.y < hi.y {
+                let raw_x = ((cand.x - lo.x) * inv).to_i32()
+                let raw_y = ((cand.y - lo.y) * inv).to_i32()
+                let gx = if raw_x >= cols { cols - 1i32 } else { raw_x }
+                let gy = if raw_y >= rows { rows - 1i32 } else { raw_y }
+                if grid[(gy * cols + gx).to_u64()] < 0i32 {
+                    let ok = true
+                    let y0 = if gy - 2i32 > 0i32 { gy - 2i32 } else { 0i32 }
+                    let y1 = if gy + 2i32 < rows - 1i32 { gy + 2i32 } else { rows - 1i32 }
+                    let x0 = if gx - 2i32 > 0i32 { gx - 2i32 } else { 0i32 }
+                    let x1 = if gx + 2i32 < cols - 1i32 { gx + 2i32 } else { cols - 1i32 }
+                    let jj = y0
+                    while jj <= y1 && ok {
+                        let ii = x0
+                        while ii <= x1 && ok {
+                            let idx = grid[(jj * cols + ii).to_u64()]
+                            if idx >= 0i32 {
+                                if core.v2f_len(core.v2f_sub(result[idx.to_u64()], cand)) < separation {
+                                    ok = false
+                                }
+                            }
+                            ii += 1i32
+                        }
+                        jj += 1i32
+                    }
+                    if ok {
+                        let new_id = result.len().to_i32()
+                        grid[(gy * cols + gx).to_u64()] = new_id
+                        active.push(new_id)
+                        result.push(cand)
+                        accepted = true
+                    }
+                }
+            }
+            k += 1i32
+        }
+        if !accepted {
+            let last_a = active[active.len() - 1u64]
+            active[pick_i.to_u64()] = last_a
+            let _ = active.pop() catch { NotFound { .. } => 0i32 }
+        }
+    }
+    result
+}
+
+// ============================================================================
+// Hierarchical TubeGraph Meshing (Root-Flare Lobes & Smooth Branch Collars)
+// Exact 1:1 port of src/core/geom_ops.cpp::mesh_tube_graph
+// ============================================================================
+
+@derive(Copy)
+priv struct TubeRing {
+    pub start: u32
+    pub sides: i32
+}
+
+priv fn tube_cap_ring(mut m: SierraMesh, ring: TubeRing, center: core.Vec3f, is_end: bool) {
+    let base = m.positions.len().to_u32()
+    m.positions.push(center)
+    m.uvs.push(core.vec2f(0.5, 0.5))
+    let i: i32 = 0i32
+    while i <= ring.sides {
+        let p = m.positions[(ring.start + i.to_u32()).to_u64()]
+        m.positions.push(p)
+        let d = sierra_radial(i.to_f32() / ring.sides.to_f32())
+        m.uvs.push(core.vec2f(0.5 + 0.5 * d.x, 0.5 + 0.5 * d.y))
+        if i > 0i32 {
+            let iu = i.to_u32()
+            m.indices.push(base)
+            if is_end {
+                m.indices.push(base + iu)
+                m.indices.push(base + iu + 1u32)
+            } else {
+                m.indices.push(base + iu + 1u32)
+                m.indices.push(base + iu)
+            }
+        }
+        i += 1i32
+    }
+}
+
+priv fn tube_stitch_rings(mut m: SierraMesh, a: TubeRing, b: TubeRing) {
+    let i: i32 = 0i32
+    let j: i32 = 0i32
+    while i < a.sides || j < b.sides {
+        if (i + 1i32) * b.sides <= (j + 1i32) * a.sides {
+            m.indices.push(a.start + i.to_u32())
+            m.indices.push(a.start + i.to_u32() + 1u32)
+            m.indices.push(b.start + j.to_u32())
+            i += 1i32
+        } else {
+            m.indices.push(a.start + i.to_u32())
+            m.indices.push(b.start + j.to_u32() + 1u32)
+            m.indices.push(b.start + j.to_u32())
+            j += 1i32
+        }
+    }
+}
+
+/// Exact 1:1 port of `sierra::geom_ops::mesh_tube_graph`.
+/// Supports smooth Hermite splines, parallel-transport frames, multi-lobe root flare,
+/// bark ridge fissures, swollen lateral branch collars, and adaptive ring stitching.
+pub fn mesh_tube_graph(
+    graph: SierraTubeGraph,
+    options: SierraTubeMeshOptions,
+    seed: core.Seed,
+) -> SierraMesh {
+    let m = SierraMesh.new()
+    let nn = graph.nodes.len()
+    if nn == 0u64 {
+        return m
+    }
+    let continuation: Vec<i32> = Vec.with_capacity(nn)
+    let i: u64 = 0u64
+    while i < nn {
+        continuation.push(-1i32)
+        i += 1u64
+    }
+
+    let largest: f32 = 1e-6
+    i = 0u64
+    while i < nn {
+        let node = graph.nodes[i]
+        largest = std.f32.max(largest, node.radius)
+        if node.parent >= 0i32 && node.parent.to_u64() < nn {
+            let pu = node.parent.to_u64()
+            let cur = continuation[pu]
+            if cur < 0i32 || node.order < graph.nodes[cur.to_u64()].order ||
+               (node.order == graph.nodes[cur.to_u64()].order && node.radius > graph.nodes[cur.to_u64()].radius) {
+                continuation[pu] = i.to_i32()
+            }
+        }
+        i += 1u64
+    }
+
+    let seams: Vec<TubeRing> = []
+    let steps = if options.subdivisions_per_segment < 1i32 { 1i32 } else { options.subdivisions_per_segment }
+    let min_sides = if options.radial_segments_min < 3i32 { 3i32 } else { options.radial_segments_min }
+    let max_sides = if options.radial_segments_base < min_sides { min_sides } else { options.radial_segments_base }
+
+    let first: i32 = 0i32
+    while first.to_u64() < nn {
+        let root = graph.nodes[first.to_u64()].parent
+        if root >= 0i32 && root.to_u64() < nn {
+            let lateral = continuation[root.to_u64()] != first
+            if lateral || graph.nodes[root.to_u64()].parent < 0i32 {
+                let flute_rng = core.Rng.from_seed(seed.child("flutes", first.to_u64()))
+                let offset = core.v3f_scale(flute_rng.uniform_sphere_f32(), 19.0)
+                let tangent = core.vec3f(1.0, 0.0, 0.0)
+                let previous = core.vec3f_zero()
+                let last = TubeRing { start: 0u32, sides: 0i32 }
+                let distance: f32 = 0.0
+                let prev: i32 = -1i32
+                let visited: u64 = 0u64
+                let id = first
+                while id >= 0i32 && visited <= nn {
+                    visited += 1u64
+                    let b = graph.nodes[id.to_u64()]
+                    let a = graph.nodes[b.parent.to_u64()]
+                    let next = continuation[id.to_u64()]
+                    let delta = core.v3f_sub(b.pos, a.pos)
+                    let span = core.v3f_len(delta)
+                    if span >= 1e-7 {
+                        let dir = core.v3f_scale(delta, 1.0 / span)
+                        let da = if prev < 0i32 {
+                            dir
+                        } else {
+                            core.v3f_norm(core.v3f_add(core.v3f_norm(core.v3f_sub(a.pos, graph.nodes[prev.to_u64()].pos)), dir))
+                        }
+                        let db = if next < 0i32 {
+                            dir
+                        } else {
+                            core.v3f_norm(core.v3f_add(core.v3f_norm(core.v3f_sub(graph.nodes[next.to_u64()].pos, b.pos)), dir))
+                        }
+                        let r0 = if lateral && id == first { std.f32.min(a.radius, b.radius * 1.14) } else { a.radius }
+                        let collar = lateral && id == first && options.branch_collar > 0.0 && b.order == 1u8
+                        let samples = if collar && steps < 4i32 { 4i32 } else { steps }
+                        let j_start: i32 = if last.sides > 0i32 { 1i32 } else { 0i32 }
+                        let j = j_start
+                        while j <= samples {
+                            let t = j.to_f32() / samples.to_f32()
+                            let u = 1.0 - t
+                            let center = core.v3f_add(
+                                core.v3f_lerp(a.pos, b.pos, t * t * (3.0 - 2.0 * t)),
+                                core.v3f_scale(
+                                    core.v3f_sub(core.v3f_scale(da, u), core.v3f_scale(db, t)),
+                                    span * t * u,
+                                ),
+                            )
+                            let normal = core.v3f_norm(core.v3f_add(
+                                core.v3f_scale(delta, 6.0 * t * u),
+                                core.v3f_scale(
+                                    core.v3f_add(
+                                        core.v3f_scale(da, u * (1.0 - 3.0 * t)),
+                                        core.v3f_scale(db, t * (3.0 * t - 2.0)),
+                                    ),
+                                    span,
+                                ),
+                            ))
+                            if last.sides > 0i32 {
+                                distance += core.v3f_len(core.v3f_sub(center, previous))
+                            }
+                            tangent = if last.sides > 0i32 {
+                                sierra_orthogonal(normal, tangent)
+                            } else {
+                                core.SierraBasis.from_normal(normal).tangent
+                            }
+                            let binormal = core.v3f_cross(normal, tangent)
+                            let radius = std.f32.max(0.00001, core.lerp_f32(r0, b.radius, t))
+                            if collar {
+                                let opening = a.radius / std.f32.max(span, a.radius)
+                                radius *= 1.0 + options.branch_collar * (1.0 - core.smoothstep_f32(0.55 * opening, 1.65 * opening, t))
+                            }
+                            let raw_sides = std.f32.round(max_sides.to_f32() * std.f32.sqrt(radius / largest)).to_i32()
+                            let sides = if raw_sides < min_sides {
+                                min_sides
+                            } else if raw_sides > max_sides {
+                                max_sides
+                            } else {
+                                raw_sides
+                            }
+                            let ring = TubeRing { start: m.positions.len().to_u32(), sides: sides }
+                            let flare = core.lerp_f32(a.flare, b.flare, t)
+                            if b.order != 0u8 || lateral {
+                                flare = 0.0
+                            } else {
+                                flare *= 1.0 - core.smoothstep_f32(0.0, std.f32.max(0.001, options.root_flare_height), center.z)
+                            }
+                            let ri: i32 = 0i32
+                            while ri <= sides {
+                                let f = ri.to_f32() / sides.to_f32()
+                                let v = sierra_radial(f)
+                                let angle: f32 = if ri == sides { 0.0 } else { core.SIERRA_TWO_PI * f }
+                                let scale: f32 = 1.0
+                                if flare > 0.0 {
+                                    let phase = angle * options.root_flare_lobes + offset.x + 0.61 * std.f32.sin(3.0 * angle + offset.y)
+                                    let lobe = 0.5 + 0.5 * std.f32.cos(phase + 0.34 * center.z)
+                                    scale += flare * (0.14 + lobe * lobe * (0.86 + 0.22 * std.f32.cos(2.0 * angle + offset.z)))
+                                }
+                                if options.bark_ridge_depth > 0.0 {
+                                    let q = core.v3f_add(
+                                        core.v3f_add(offset, core.v3f_scale(v, options.bark_ridge_freq / core.SIERRA_TWO_PI)),
+                                        sierra_v3f_axis(2i32, distance / std.f32.max(0.001, options.bark_vertical_scale)),
+                                    )
+                                    let ridge = std.f32.sin(angle * std.f32.round(options.bark_ridge_freq) + 2.0 * core.gradient_noise(q) + offset.y)
+                                    scale += options.bark_ridge_depth * (
+                                        0.31 * ridge - 0.78 * core.smoothstep_f32(0.38, 1.0, -ridge) +
+                                        0.35 * core.gradient_noise(core.v3f_scale(q, 2.0))
+                                    )
+                                }
+                                let radial_dir = core.v3f_add(core.v3f_scale(tangent, v.x), core.v3f_scale(binormal, v.y))
+                                m.positions.push(core.v3f_add(center, core.v3f_scale(radial_dir, radius * std.f32.max(0.1, scale))))
+                                m.uvs.push(core.vec2f(f, distance))
+                                ri += 1i32
+                            }
+                            seams.push(ring)
+                            if last.sides > 0i32 {
+                                tube_stitch_rings(mut m, last, ring)
+                            } else if options.cap_tips && !lateral {
+                                tube_cap_ring(mut m, ring, center, false)
+                            }
+                            previous = center
+                            last = ring
+                            j += 1i32
+                        }
+                        if next < 0i32 && options.cap_tips {
+                            tube_cap_ring(mut m, last, b.pos, true)
+                        }
+                        let nt = m.triangle_count()
+                        if m.face_materials.len() < nt {
+                            m.face_materials.reserve(nt - m.face_materials.len())
+                            while m.face_materials.len() < nt {
+                                m.face_materials.push(b.material)
+                            }
+                        }
+                        if m.face_parts.len() < nt {
+                            m.face_parts.reserve(nt - m.face_parts.len())
+                            while m.face_parts.len() < nt {
+                                m.face_parts.push(b.part)
+                            }
+                        }
+                        prev = b.parent
+                    }
+                    id = next
+                }
+            }
+        }
+        first += 1i32
+    }
+
+    compute_normals(mut m)
+    let si: u64 = 0u64
+    while si < seams.len() {
+        let s = seams[si]
+        let ia = s.start.to_u64()
+        let ib = (s.start + s.sides.to_u32()).to_u64()
+        let welded = core.v3f_norm(core.v3f_add(m.normals[ia], m.normals[ib]))
+        m.normals[ia] = welded
+        m.normals[ib] = welded
+        si += 1u64
+    }
+    finish_sierra_mesh(mut m)
+    si = 0u64
+    while si < seams.len() {
+        let s = seams[si]
+        let ia = s.start.to_u64()
+        let ib = (s.start + s.sides.to_u32()).to_u64()
+        let welded = core.v3f_norm(core.v3f_add(m.tangents[ia], m.tangents[ib]))
+        m.tangents[ia] = welded
+        m.tangents[ib] = welded
+        si += 1u64
+    }
+    m
+}
+
+// ============================================================================
+// Bounds, Statistics, & Surface Attribute Baking (Curvature, AO, Sky, Drip)
+// Exact 1:1 port of src/core/geom_ops.cpp
+// ============================================================================
+
+pub fn compute_mesh_bounds(m: SierraMesh) -> core.Aabbf {
+    let b = core.aabbf_empty()
+    let i: u64 = 0u64
+    while i < m.positions.len() {
+        b = core.aabbf_expand_point(b, m.positions[i])
+        i += 1u64
+    }
+    b
+}
+
+@derive(Copy)
+priv struct ProtoSummary {
+    pub bounds: core.Aabbf
+    pub triangles: u64
+    pub curves: u64
+    pub instances: u64
+}
+
+priv fn summarize_proto_rec(
+    asset: SierraAssetGeometry,
+    proto_id: u32,
+    mut cache: Vec<ProtoSummary>,
+    mut state: Vec<u8>,
+    with_bounds: bool,
+) -> ProtoSummary {
+    let id = proto_id.to_u64()
+    if id >= asset.prototypes.len() {
+        return ProtoSummary { bounds: core.aabbf_empty(), triangles: 0u64, curves: 0u64, instances: 0u64 }
+    }
+    if state[id] == 2u8 {
+        return cache[id]
+    }
+    if state[id] == 1u8 {
+        return ProtoSummary { bounds: core.aabbf_empty(), triangles: 0u64, curves: 0u64, instances: 0u64 }
+    }
+    state[id] = 1u8
+    let res = summarize_level(
+        asset,
+        asset.prototypes[id].meshes.view_of(),
+        asset.prototypes[id].curves.view_of(),
+        asset.prototypes[id].sub_instances.view_of(),
+        mut cache,
+        mut state,
+        with_bounds,
+    )
+    cache[id] = res
+    state[id] = 2u8
+    res
+}
+
+priv fn summarize_level(
+    asset: SierraAssetGeometry,
+    meshes: [SierraMesh],
+    curves: [SierraCurveSet],
+    groups: [SierraInstanceGroup],
+    mut cache: Vec<ProtoSummary>,
+    mut state: Vec<u8>,
+    with_bounds: bool,
+) -> ProtoSummary {
+    let result = ProtoSummary { bounds: core.aabbf_empty(), triangles: 0u64, curves: 0u64, instances: 0u64 }
+    let mi: u64 = 0u64
+    while mi < meshes.len() {
+        result.triangles += meshes[mi].triangle_count()
+        if with_bounds {
+            let mb = compute_mesh_bounds(meshes[mi])
+            if sierra_aabb_valid(mb) {
+                result.bounds = core.aabbf_expand_box(result.bounds, mb)
+            }
+        }
+        mi += 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < curves.len() {
+        result.curves += curves[ci].segment_count()
+        if with_bounds {
+            let vi: u64 = 0u64
+            while vi < curves[ci].vertices.len() {
+                let p = curves[ci].vertices[vi]
+                let c = core.vec3f(p.x, p.y, p.z)
+                let r = core.vec3f_splat(p.w)
+                result.bounds = core.aabbf_expand_point(result.bounds, core.v3f_sub(c, r))
+                result.bounds = core.aabbf_expand_point(result.bounds, core.v3f_add(c, r))
+                vi += 1u64
+            }
+        }
+        ci += 1u64
+    }
+    let gi: u64 = 0u64
+    while gi < groups.len() {
+        let g = groups[gi]
+        let proto = summarize_proto_rec(asset, g.prototype_index, mut cache, mut state, with_bounds)
+        let cnt = g.count()
+        result.triangles += proto.triangles * cnt
+        result.curves += proto.curves * cnt
+        result.instances += (1u64 + proto.instances) * cnt
+        if with_bounds && sierra_aabb_valid(proto.bounds) {
+            let xi: u64 = 0u64
+            while xi < cnt {
+                result.bounds = core.aabbf_expand_box(result.bounds, core.aabbf_transform(proto.bounds, g.transforms[xi]))
+                xi += 1u64
+            }
+        }
+        gi += 1u64
+    }
+    result
+}
+
+pub fn compute_asset_bounds(asset: SierraAssetGeometry) -> core.Aabbf {
+    let np = asset.prototypes.len()
+    let cache: Vec<ProtoSummary> = Vec.with_capacity(np)
+    let state: Vec<u8> = Vec.with_capacity(np)
+    let i: u64 = 0u64
+    while i < np {
+        cache.push(ProtoSummary { bounds: core.aabbf_empty(), triangles: 0u64, curves: 0u64, instances: 0u64 })
+        state.push(0u8)
+        i += 1u64
+    }
+    summarize_level(
+        asset,
+        asset.meshes.view_of(),
+        asset.curves.view_of(),
+        asset.instances.view_of(),
+        mut cache,
+        mut state,
+        true,
+    ).bounds
+}
+
+priv fn accumulate_unique_stats(
+    meshes: [SierraMesh],
+    curves: [SierraCurveSet],
+    groups: [SierraInstanceGroup],
+    mut stats: SierraAssetStats,
+) {
+    let mi: u64 = 0u64
+    while mi < meshes.len() {
+        let m = meshes[mi]
+        stats.unique_vertices += m.positions.len()
+        stats.unique_triangles += m.triangle_count()
+        stats.memory_bytes += m.positions.len() * 12u64
+            + m.normals.len() * 12u64
+            + m.tangents.len() * 12u64
+            + m.uvs.len() * 8u64
+            + m.attrs.len() * 32u64
+            + m.indices.len() * 4u64
+            + m.face_materials.len() * 4u64
+            + m.face_parts.len() * 2u64
+            + m.vertex_albedo.len() * 16u64
+        mi += 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < curves.len() {
+        let c = curves[ci]
+        stats.unique_vertices += c.vertices.len()
+        stats.unique_curve_segments += c.segment_count()
+        stats.memory_bytes += c.vertices.len() * 16u64
+            + c.indices.len() * 4u64
+            + c.vertex_tints.len() * 4u64
+            + c.vertex_v.len() * 4u64
+        ci += 1u64
+    }
+    let gi: u64 = 0u64
+    while gi < groups.len() {
+        stats.memory_bytes += groups[gi].transforms.len() * 64u64 + groups[gi].states.len() * 48u64
+        gi += 1u64
+    }
+}
+
+pub fn compute_asset_stats(asset: SierraAssetGeometry) -> SierraAssetStats {
+    let np = asset.prototypes.len()
+    let cache: Vec<ProtoSummary> = Vec.with_capacity(np)
+    let state: Vec<u8> = Vec.with_capacity(np)
+    let i: u64 = 0u64
+    while i < np {
+        cache.push(ProtoSummary { bounds: core.aabbf_empty(), triangles: 0u64, curves: 0u64, instances: 0u64 })
+        state.push(0u8)
+        i += 1u64
+    }
+    let totals = summarize_level(
+        asset,
+        asset.meshes.view_of(),
+        asset.curves.view_of(),
+        asset.instances.view_of(),
+        mut cache,
+        mut state,
+        false,
+    )
+    let stats = SierraAssetStats {
+        unique_vertices: 0u64,
+        unique_triangles: 0u64,
+        unique_curve_segments: 0u64,
+        virtual_triangles: totals.triangles,
+        virtual_curve_segments: totals.curves,
+        total_instances: totals.instances,
+        skeleton_nodes: 0u64,
+        memory_bytes: 0u64,
+    }
+    accumulate_unique_stats(asset.meshes.view_of(), asset.curves.view_of(), asset.instances.view_of(), mut stats)
+    let pi: u64 = 0u64
+    while pi < asset.prototypes.len() {
+        accumulate_unique_stats(
+            asset.prototypes[pi].meshes.view_of(),
+            asset.prototypes[pi].curves.view_of(),
+            asset.prototypes[pi].sub_instances.view_of(),
+            mut stats,
+        )
+        pi += 1u64
+    }
+    let si: u64 = 0u64
+    while si < asset.skeletons.len() {
+        stats.skeleton_nodes += asset.skeletons[si].nodes.len()
+        stats.memory_bytes += asset.skeletons[si].nodes.len() * 36u64
+        si += 1u64
+    }
+    stats
+}
+
+@derive(Copy)
+priv struct CurvRing {
+    pub pos: core.Vec3f
+    pub deviation: core.Vec3f
+    pub normal: core.Vec3f
+    pub distance: f32
+}
+
+@overflow(wrap)
+@inline
+priv fn pos_hash_key(p: core.Vec3f) -> u64 {
+    let bx = std.f32.to_bits(if p.x == 0.0 { 0.0 } else { p.x }).to_u64()
+    let by = std.f32.to_bits(if p.y == 0.0 { 0.0 } else { p.y }).to_u64()
+    let bz = std.f32.to_bits(if p.z == 0.0 { 0.0 } else { p.z }).to_u64()
+    core.splitmix64(bx * 0x9e3779b185ebca87u64 ^ by * 0xc2b2ae3d27d4eb4fu64 ^ bz * 0x165667b19e3779f9u64)
+}
+
+/// Exact 1:1 port of `sierra::geom_ops::curvature` (welds UV seams and hard edges).
+pub fn compute_mesh_curvature(mut m: SierraMesh) {
+    ensure_attrs(mut m)
+    let np = m.positions.len()
+    if np == 0u64 {
+        return
+    }
+    // Open-addressed position welding table matching C++ Position unordered_map
+    let cap: u64 = 16u64
+    while cap < np * 2u64 {
+        cap = cap * 2u64
+    }
+    let mask = cap - 1u64
+    let buckets: Vec<u32> = Vec.with_capacity(cap)
+    let bi: u64 = 0u64
+    while bi < cap {
+        buckets.push(0xffffffffu32)
+        bi += 1u64
+    }
+
+    let index: Vec<u32> = Vec.with_capacity(np)
+    let rings: Vec<CurvRing> = Vec.with_capacity(np)
+    let i: u64 = 0u64
+    while i < np {
+        let p = m.positions[i]
+        let slot = pos_hash_key(p) & mask
+        let found_id: u32 = 0xffffffffu32
+        while true {
+            let cur = buckets[slot]
+            if cur == 0xffffffffu32 {
+                let nid = rings.len().to_u32()
+                rings.push(CurvRing {
+                    pos: p,
+                    deviation: core.vec3f_zero(),
+                    normal: core.vec3f_zero(),
+                    distance: 0.0,
+                })
+                buckets[slot] = nid
+                found_id = nid
+                break
+            }
+            let rp = rings[cur.to_u64()].pos
+            if rp.x == p.x && rp.y == p.y && rp.z == p.z {
+                found_id = cur
+                break
+            }
+            slot = (slot + 1u64) & mask
+        }
+        index.push(found_id)
+        i += 1u64
+    }
+
+    let idx_len = m.indices.len()
+    let ti: u64 = 0u64
+    while ti + 2u64 < idx_len {
+        let tri: [u32; 3] = [m.indices[ti], m.indices[ti + 1u64], m.indices[ti + 2u64]]
+        let k: u64 = 0u64
+        while k < 3u64 {
+            let a = tri[k].to_u64()
+            let b = tri[(k + 1u64) % 3u64].to_u64()
+            let c = tri[(k + 2u64) % 3u64].to_u64()
+            let rid = index[a].to_u64()
+            let u = core.v3f_sub(m.positions[a], m.positions[b])
+            let v = core.v3f_sub(m.positions[a], m.positions[c])
+            rings[rid].deviation = core.v3f_add(rings[rid].deviation, core.v3f_add(u, v))
+            rings[rid].distance += core.v3f_len(u) + core.v3f_len(v)
+            rings[rid].normal = core.v3f_add(rings[rid].normal, core.v3f_norm(core.v3f_cross(u, v)))
+            k += 1u64
+        }
+        ti += 3u64
+    }
+
+    let pi: u64 = 0u64
+    while pi < np {
+        let ring = rings[index[pi].to_u64()]
+        let h = core.v3f_dot(core.v3f_norm(ring.normal), ring.deviation) / std.f32.max(1e-9, ring.distance)
+        m.attrs[pi].curvature = core.clamp_f32(2.0 * h, -1.0, 1.0)
+        pi += 1u64
+    }
+}
+
+priv fn append_curve_occlusion_tris(curves: [SierraCurveSet], mut out: Vec<TriPrim>) {
+    let ci: u64 = 0u64
+    while ci < curves.len() {
+        let cs = curves[ci]
+        let si: u64 = 0u64
+        while si < cs.indices.len() {
+            let i0 = cs.indices[si].to_u64()
+            if i0 + 1u64 < cs.vertices.len() {
+                let va = cs.vertices[i0]
+                let vb = cs.vertices[i0 + 1u64]
+                let pa = core.vec3f(va.x, va.y, va.z)
+                let pb = core.vec3f(vb.x, vb.y, vb.z)
+                let d = core.v3f_sub(pb, pa)
+                if core.v3f_len_sq(d) > 1e-12 {
+                    let b = core.SierraBasis.from_normal(core.v3f_norm(d))
+                    let ra = std.f32.max(va.w, 1e-4)
+                    let rb = std.f32.max(vb.w, 1e-4)
+                    let a0 = core.v3f_sub(pa, core.v3f_scale(b.tangent, ra))
+                    let a1 = core.v3f_add(pa, core.v3f_scale(b.tangent, ra))
+                    let b0 = core.v3f_sub(pb, core.v3f_scale(b.tangent, rb))
+                    let b1 = core.v3f_add(pb, core.v3f_scale(b.tangent, rb))
+                    let n = b.bitangent
+                    let uv0 = core.vec2f(0.0, 0.0)
+                    out.push(TriPrim {
+                        v0: a0, v1: a1, v2: b1, n0: n, n1: n, n2: n,
+                        uv0: uv0, uv1: uv0, uv2: uv0, mat_id: cs.material, sem_id: cs.part.to_u32(),
+                    })
+                    out.push(TriPrim {
+                        v0: a0, v1: b1, v2: b0, n0: n, n1: n, n2: n,
+                        uv0: uv0, uv1: uv0, uv2: uv0, mat_id: cs.material, sem_id: cs.part.to_u32(),
+                    })
+                }
+            }
+            si += 1u64
+        }
+        ci += 1u64
+    }
+}
+
+priv fn build_bake_blas(meshes: [SierraMesh], curves: [SierraCurveSet]) -> Blas {
+    let tris: Vec<TriPrim> = []
+    let mi: u64 = 0u64
+    while mi < meshes.len() {
+        let mt = convert_sierra_mesh_to_tri_prims(meshes[mi])
+        let k: u64 = 0u64
+        while k < mt.len() {
+            tris.push(mt[k])
+            k += 1u64
+        }
+        mi += 1u64
+    }
+    append_curve_occlusion_tris(curves, mut tris)
+    Blas.build(move tris)
+}
+
+priv fn bake_rays_for_mesh(mut m: SierraMesh, occ_scene: WorldScene, opts: SierraAttrBakeOptions) {
+    let np = m.positions.len()
+    if np == 0u64 {
+        return
+    }
+    let samples = if opts.ao_samples < 1i32 { 1i32 } else { opts.ao_samples }
+    let inv_samples = 1.0 / samples.to_f32()
+    let i: u64 = 0u64
+    while i < np {
+        let n = m.normals[i]
+        let origin = core.v3f_add(m.positions[i], core.v3f_scale(n, 0.00018))
+        let basis = core.SierraBasis.from_normal(n)
+        let rotation = core.hash_float(i.to_u32()) * core.SIERRA_TWO_PI
+        let open: i32 = 0i32
+        let sky: i32 = 0i32
+        let k: i32 = 0i32
+        while k < samples {
+            let angle = rotation + k.to_f32() * 2.39996323
+            let r2 = (k.to_f32() + 0.5) * inv_samples
+            let rad = std.f32.sqrt(r2)
+            let dir = core.vec3f(rad * std.f32.cos(angle), rad * std.f32.sin(angle), std.f32.sqrt(std.f32.max(0.0, 1.0 - r2)))
+            if opts.compute_ao {
+                let wdir = basis.to_world(dir)
+                let ray = core.rayf_new(origin, wdir, 1e-5, opts.ao_radius, 0.0)
+                if !occ_scene.trace_occluded(ray) {
+                    open += 1i32
+                }
+            }
+            if opts.compute_sky_exposure && core.v3f_dot(n, dir) > 0.0 {
+                let sray = core.rayf_new(origin, dir, 1e-5, 1e6, 0.0)
+                if !occ_scene.trace_occluded(sray) {
+                    sky += 1i32
+                }
+            }
+            k += 1i32
+        }
+        if opts.compute_ao {
+            m.attrs[i].ao = open.to_f32() * inv_samples
+        }
+        if opts.compute_sky_exposure {
+            let sky_exp = sky.to_f32() * inv_samples
+            m.attrs[i].sky_exposure = sky_exp
+            let rain_blocked = occ_scene.trace_occluded(core.rayf_new(origin, core.vec3f(0.0, 0.0, 1.0), 1e-5, 1e6, 0.0))
+            let rain: f32 = if rain_blocked { 0.0 } else { 1.0 }
+            let ledge_blocked = occ_scene.trace_occluded(core.rayf_new(origin, core.vec3f(0.0, 0.0, -1.0), 1e-5, 0.35, 0.0))
+            let ledge: f32 = if ledge_blocked { 1.0 } else { 0.0 }
+            let wall = 1.0 - std.f32.abs(n.z)
+            m.attrs[i].drip_factor = core.saturate_f32(
+                wall * (0.45 * rain + 0.45 * sky_exp + 0.1 * ledge) + 0.22 * (1.0 - m.attrs[i].ao) * ledge,
+            )
+        }
+        i += 1u64
+    }
+}
+
+priv fn mat4f_to_mat4d(m: core.Mat4f) -> core.Mat4d {
+    core.Mat4d {
+        m00: m.m00.to_f64(), m01: m.m01.to_f64(), m02: m.m02.to_f64(), m03: m.m03.to_f64(),
+        m10: m.m10.to_f64(), m11: m.m11.to_f64(), m12: m.m12.to_f64(), m13: m.m13.to_f64(),
+        m20: m.m20.to_f64(), m21: m.m21.to_f64(), m22: m.m22.to_f64(), m23: m.m23.to_f64(),
+        m30: 0.0,            m31: 0.0,            m32: 0.0,            m33: 1.0,
+    }
+}
+
+/// Exact 1:1 vertex weathering attribute baker for a single `SierraMesh`
+/// (`curvature`, `ao`, `height_above_ground`, `sky_exposure`, `drip_factor`).
+pub fn compute_surface_attrs(mut m: SierraMesh, options: SierraAttrBakeOptions) {
+    ensure_attrs(mut m)
+    if m.normals.len() != m.positions.len() {
+        compute_normals(mut m)
+    }
+    if options.compute_curvature {
+        compute_mesh_curvature(mut m)
+    }
+    if options.compute_height {
+        let i: u64 = 0u64
+        while i < m.positions.len() {
+            m.attrs[i].height_above_ground = m.positions[i].z - options.ground_z
+            i += 1u64
+        }
+    }
+    if (!options.compute_ao && !options.compute_sky_exposure) || m.is_empty() {
+        return
+    }
+    let origin = core.tangent_frame_at(core.Geodetic { lat_deg: 0.0, lon_deg: 0.0, alt_m: 0.0 })
+    let occ_scene = WorldScene.new(origin)
+    let bid = occ_scene.add_blas(sierra_mesh_to_blas(m))
+    let _ = occ_scene.add_instance(
+        bid,
+        core.vec3d_zero(),
+        core.quatd_identity(),
+        core.vec3f(1.0, 1.0, 1.0),
+        OVERRIDE_NONE,
+        OVERRIDE_NONE,
+    )
+    occ_scene.build_tlas()
+    bake_rays_for_mesh(mut m, occ_scene, options)
+}
+
+priv fn add_nested_occluders(
+    mut occ_scene: WorldScene,
+    asset: SierraAssetGeometry,
+    proto_blas_ids: [u32],
+    groups: [SierraInstanceGroup],
+    parent: core.Mat4f,
+    depth: u64,
+) {
+    if depth > asset.prototypes.len() {
+        return
+    }
+    let gi: u64 = 0u64
+    while gi < groups.len() {
+        let g = groups[gi]
+        let pid = g.prototype_index.to_u64()
+        if pid < asset.prototypes.len() {
+            let p_blas = proto_blas_ids[pid]
+            let ti: u64 = 0u64
+            while ti < g.transforms.len() {
+                let world_xf = core.mat4f_mul(parent, g.transforms[ti])
+                if p_blas != 0xffffffffu32 {
+                    let slot = occ_scene.add_instance(
+                        p_blas,
+                        core.vec3d_zero(),
+                        core.quatd_identity(),
+                        core.vec3f(1.0, 1.0, 1.0),
+                        OVERRIDE_NONE,
+                        OVERRIDE_NONE,
+                    )
+                    occ_scene.set_instance_mat4d(slot, mat4f_to_mat4d(world_xf))
+                }
+                add_nested_occluders(
+                    mut occ_scene,
+                    asset,
+                    proto_blas_ids,
+                    asset.prototypes[pid].sub_instances.view_of(),
+                    world_xf,
+                    depth + 1u64,
+                )
+                ti += 1u64
+            }
+        }
+        gi += 1u64
+    }
+}
+
+/// Exact 1:1 port of `sierra::geom_ops::populate_surface_attrs` across an entire
+/// `SierraAssetGeometry` (including two-level prototype occlusion!).
+pub fn populate_surface_attrs(mut asset: SierraAssetGeometry, options: SierraAttrBakeOptions) {
+    let mi: u64 = 0u64
+    while mi < asset.meshes.len() {
+        ensure_attrs(mut asset.meshes[mi])
+        if asset.meshes[mi].normals.len() != asset.meshes[mi].positions.len() {
+            compute_normals(mut asset.meshes[mi])
+        }
+        if options.compute_curvature {
+            compute_mesh_curvature(mut asset.meshes[mi])
+        }
+        if options.compute_height {
+            let vi: u64 = 0u64
+            while vi < asset.meshes[mi].positions.len() {
+                asset.meshes[mi].attrs[vi].height_above_ground = asset.meshes[mi].positions[vi].z - options.ground_z
+                vi += 1u64
+            }
+        }
+        mi += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < asset.prototypes.len() {
+        let pmi: u64 = 0u64
+        while pmi < asset.prototypes[pi].meshes.len() {
+            ensure_attrs(mut asset.prototypes[pi].meshes[pmi])
+            if asset.prototypes[pi].meshes[pmi].normals.len() != asset.prototypes[pi].meshes[pmi].positions.len() {
+                compute_normals(mut asset.prototypes[pi].meshes[pmi])
+            }
+            if options.compute_curvature {
+                compute_mesh_curvature(mut asset.prototypes[pi].meshes[pmi])
+            }
+            if options.compute_height {
+                let vi: u64 = 0u64
+                while vi < asset.prototypes[pi].meshes[pmi].positions.len() {
+                    asset.prototypes[pi].meshes[pmi].attrs[vi].height_above_ground =
+                        asset.prototypes[pi].meshes[pmi].positions[vi].z - options.ground_z
+                    vi += 1u64
+                }
+            }
+            pmi += 1u64
+        }
+        pi += 1u64
+    }
+    if !options.compute_ao && !options.compute_sky_exposure {
+        return
+    }
+
+    let origin = core.tangent_frame_at(core.Geodetic { lat_deg: 0.0, lon_deg: 0.0, alt_m: 0.0 })
+    // Bake each prototype in its own local frame
+    let p_idx: u64 = 0u64
+    while p_idx < asset.prototypes.len() {
+        if !asset.prototypes[p_idx].meshes.is_empty() {
+            let occ = WorldScene.new(origin)
+            let p_blas = build_bake_blas(
+                asset.prototypes[p_idx].meshes.view_of(),
+                asset.prototypes[p_idx].curves.view_of(),
+            )
+            if p_blas.tris.len() > 0u64 {
+                let bid = occ.add_blas(move p_blas)
+                let _ = occ.add_instance(bid, core.vec3d_zero(), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), OVERRIDE_NONE, OVERRIDE_NONE)
+            }
+            if !asset.prototypes[p_idx].sub_instances.is_empty() {
+                let sub_ids: Vec<u32> = Vec.with_capacity(asset.prototypes.len())
+                let qi: u64 = 0u64
+                while qi < asset.prototypes.len() {
+                    let sb = build_bake_blas(asset.prototypes[qi].meshes.view_of(), asset.prototypes[qi].curves.view_of())
+                    if sb.tris.len() > 0u64 {
+                        sub_ids.push(occ.add_blas(move sb))
+                    } else {
+                        sub_ids.push(0xffffffffu32)
+                    }
+                    qi += 1u64
+                }
+                add_nested_occluders(
+                    mut occ,
+                    asset,
+                    sub_ids.view_of(),
+                    asset.prototypes[p_idx].sub_instances.view_of(),
+                    core.mat4f_identity(),
+                    0u64,
+                )
+            }
+            occ.build_tlas()
+            let pmi: u64 = 0u64
+            while pmi < asset.prototypes[p_idx].meshes.len() {
+                bake_rays_for_mesh(mut asset.prototypes[p_idx].meshes[pmi], occ, options)
+                pmi += 1u64
+            }
+        }
+        p_idx += 1u64
+    }
+
+    // Bake top-level asset meshes against top-level meshes, curves, and all instances
+    if !asset.meshes.is_empty() {
+        let occ = WorldScene.new(origin)
+        let top_blas = build_bake_blas(asset.meshes.view_of(), asset.curves.view_of())
+        if top_blas.tris.len() > 0u64 {
+            let bid = occ.add_blas(move top_blas)
+            let _ = occ.add_instance(bid, core.vec3d_zero(), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), OVERRIDE_NONE, OVERRIDE_NONE)
+        }
+        let proto_ids: Vec<u32> = Vec.with_capacity(asset.prototypes.len())
+        let qi: u64 = 0u64
+        while qi < asset.prototypes.len() {
+            let pb = build_bake_blas(asset.prototypes[qi].meshes.view_of(), asset.prototypes[qi].curves.view_of())
+            if pb.tris.len() > 0u64 {
+                proto_ids.push(occ.add_blas(move pb))
+            } else {
+                proto_ids.push(0xffffffffu32)
+            }
+            qi += 1u64
+        }
+        add_nested_occluders(
+            mut occ,
+            asset,
+            proto_ids.view_of(),
+            asset.instances.view_of(),
+            core.mat4f_identity(),
+            0u64,
+        )
+        occ.build_tlas()
+        let tmi: u64 = 0u64
+        while tmi < asset.meshes.len() {
+            bake_rays_for_mesh(mut asset.meshes[tmi], occ, options)
+            tmi += 1u64
+        }
+    }
+}
+
+// ============================================================================
+// Cutouts (`FlattenPad`, `ChannelTrough`, `TunnelHole`, `EmbankmentBerm`)
+// & Noise Displacement (`displace_noise`)
+// Exact 1:1 port of src/core/geom_ops.cpp cutout math
+// ============================================================================
+
+/// Exact signed plan-view distance to a `SierraCutoutVolume` footprint.
+pub fn cutout_footprint_distance(p: core.Vec3f, c: SierraCutoutVolume) -> f32 {
+    let q = core.v3f_sub(p, c.center)
+    let hy = if c.kind == SierraCutoutKind.TunnelHole && c.radius > 0.0 { c.radius } else { c.half_extents.y }
+    let dx = std.f32.abs(core.v3f_dot(q, c.axis_x)) - c.half_extents.x
+    let dy = std.f32.abs(core.v3f_dot(q, c.axis_y)) - hy
+    let out_len = core.v2f_len(core.vec2f(std.f32.max(0.0, dx), std.f32.max(0.0, dy)))
+    out_len + std.f32.min(0.0, std.f32.max(dx, dy))
+}
+
+/// Smooth blend weight `[0, 1]` inside and around a `SierraCutoutVolume`.
+pub fn cutout_field_weight(p: core.Vec3f, c: SierraCutoutVolume) -> f32 {
+    let d = cutout_footprint_distance(p, c)
+    if c.blend_width > 0.0 {
+        1.0 - core.smoothstep_f32(0.0, c.blend_width, d)
+    } else if d <= 0.0 {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// Exact 32-gon / OBB Sutherland-Hodgman triangle-vs-tunnel intersection test
+/// matching `sierra::geom_ops::Tunnel::intersects`.
+pub fn cutout_tunnel_intersects(
+    cut: SierraCutoutVolume,
+    a: core.Vec3f,
+    b: core.Vec3f,
+    c: core.Vec3f,
+) -> bool {
+    let center = core.v3f_scale(core.v3f_add(core.v3f_add(a, b), c), 1.0 / 3.0)
+    let reach = std.f32.max(
+        core.v3f_len(core.v3f_sub(a, center)),
+        std.f32.max(core.v3f_len(core.v3f_sub(b, center)), core.v3f_len(core.v3f_sub(c, center))),
+    )
+    let up = core.v3f_norm(core.v3f_cross(cut.axis_x, cut.axis_y))
+    let z_lim = if cut.radius > 0.0 { cut.radius } else { cut.half_extents.z }
+    if cutout_footprint_distance(center, cut) > reach ||
+       std.f32.abs(core.v3f_dot(core.v3f_sub(center, cut.center), up)) > z_lim + reach {
+        return false
+    }
+
+    let planes: Vec<core.Vec4f> = Vec.with_capacity(34u64)
+    planes.push(core.vec4f(-cut.axis_x.x, -cut.axis_x.y, -cut.axis_x.z, cut.half_extents.x))
+    planes.push(core.vec4f( cut.axis_x.x,  cut.axis_x.y,  cut.axis_x.z, cut.half_extents.x))
+    if cut.radius <= 0.0 {
+        planes.push(core.vec4f(-cut.axis_y.x, -cut.axis_y.y, -cut.axis_y.z, cut.half_extents.y))
+        planes.push(core.vec4f( cut.axis_y.x,  cut.axis_y.y,  cut.axis_y.z, cut.half_extents.y))
+        planes.push(core.vec4f(0.0, 0.0, -1.0, cut.half_extents.z))
+        planes.push(core.vec4f(0.0, 0.0,  1.0, cut.half_extents.z))
+    } else {
+        let i: i32 = 0i32
+        while i < 32i32 {
+            let v = sierra_radial(i.to_f32() / 32.0)
+            let pn = core.v3f_add(core.v3f_scale(cut.axis_y, v.x), core.v3f_scale(up, v.y))
+            planes.push(core.vec4f(pn.x, pn.y, pn.z, cut.radius))
+            i += 1i32
+        }
+    }
+
+    let poly: Vec<core.Vec3f> = [
+        core.v3f_sub(a, cut.center),
+        core.v3f_sub(b, cut.center),
+        core.v3f_sub(c, cut.center),
+    ]
+    let pi: u64 = 0u64
+    while pi < planes.len() {
+        let pl = planes[pi]
+        let pn = sierra_v4f_xyz(pl)
+        let next: Vec<core.Vec3f> = Vec.with_capacity(poly.len() + 2u64)
+        let n = poly.len()
+        if n == 0u64 {
+            return false
+        }
+        let prev = poly[n - 1u64]
+        let d0 = core.v3f_dot(prev, pn) - pl.w
+        let k: u64 = 0u64
+        while k < n {
+            let p = poly[k]
+            let d1 = core.v3f_dot(p, pn) - pl.w
+            if (d0 < 0.0) != (d1 < 0.0) {
+                next.push(core.v3f_lerp(prev, p, d0 / (d0 - d1)))
+            }
+            if d1 < 0.0 {
+                next.push(p)
+            }
+            prev = p
+            d0 = d1
+            k += 1u64
+        }
+        if next.is_empty() {
+            return false
+        }
+        poly = move next
+        pi += 1u64
+    }
+    true
+}
+
+/// Apply all `SierraCutoutVolume` grading and excavation operations in-place on a mesh:
+/// 1. `EmbankmentBerm` raises terrain smoothly up to crest `target_z`
+/// 2. `FlattenPad` grades terrain smoothly to `target_z`
+/// 3. `ChannelTrough` carves an open trough down to `target_z` and wets `attrs.moisture`
+/// 4. `TunnelHole` removes terrain triangles intersecting the tunnel barrel
+/// 5. Optional `surface_material` overrides face materials inside each footprint
+pub fn apply_cutouts(mut mesh: SierraMesh, cutouts: [SierraCutoutVolume]) {
+    if cutouts.is_empty() || mesh.positions.is_empty() {
+        return
+    }
+    ensure_attrs(mut mesh)
+    let order: [SierraCutoutKind; 3] = [
+        SierraCutoutKind.EmbankmentBerm,
+        SierraCutoutKind.FlattenPad,
+        SierraCutoutKind.ChannelTrough,
+    ]
+    let np = mesh.positions.len()
+    let vi: u64 = 0u64
+    while vi < np {
+        let p = mesh.positions[vi]
+        let p_xy = core.vec3f(p.x, p.y, 0.0)
+        let z = p.z
+        let ok: u64 = 0u64
+        while ok < 3u64 {
+            let kind = order[ok]
+            let ci: u64 = 0u64
+            while ci < cutouts.len() {
+                let c = cutouts[ci]
+                if c.kind == kind {
+                    let target = c.target_z
+                    if kind == SierraCutoutKind.EmbankmentBerm {
+                        target = std.f32.max(z, target)
+                    } else if kind == SierraCutoutKind.ChannelTrough {
+                        target = std.f32.min(z, target)
+                    }
+                    let w = cutout_field_weight(p_xy, c)
+                    z = core.lerp_f32(z, target, w)
+                    if kind == SierraCutoutKind.ChannelTrough {
+                        mesh.attrs[vi].moisture = std.f32.max(mesh.attrs[vi].moisture, 0.78 * w)
+                    }
+                }
+                ci += 1u64
+            }
+            ok += 1u64
+        }
+        mesh.positions[vi].z = z
+        vi += 1u64
+    }
+
+    // Filter TunnelHole triangles and apply per-face material overrides
+    let nt = mesh.triangle_count()
+    let has_fmat = mesh.face_materials.len() == nt
+    let has_fpart = mesh.face_parts.len() == nt
+    let new_idx: Vec<u32> = Vec.with_capacity(mesh.indices.len())
+    let new_fmat: Vec<u32> = Vec.with_capacity(nt)
+    let new_fpart: Vec<u16> = Vec.with_capacity(nt)
+
+    let ti: u64 = 0u64
+    while ti < nt {
+        let ia = mesh.indices[3u64 * ti]
+        let ib = mesh.indices[3u64 * ti + 1u64]
+        let ic = mesh.indices[3u64 * ti + 2u64]
+        let pa = mesh.positions[ia.to_u64()]
+        let pb = mesh.positions[ib.to_u64()]
+        let pc = mesh.positions[ic.to_u64()]
+        let cut_out = false
+        let ci: u64 = 0u64
+        while ci < cutouts.len() && !cut_out {
+            if cutouts[ci].kind == SierraCutoutKind.TunnelHole {
+                if cutout_tunnel_intersects(cutouts[ci], pa, pb, pc) {
+                    cut_out = true
+                }
+            }
+            ci += 1u64
+        }
+        if !cut_out {
+            let tri_c = core.v3f_scale(core.v3f_add(core.v3f_add(pa, pb), pc), 1.0 / 3.0)
+            let mat = if has_fmat { mesh.face_materials[ti] } else { mesh.default_material }
+            let part = if has_fpart { mesh.face_parts[ti] } else { mesh.default_part }
+            let mi: u64 = 0u64
+            while mi < cutouts.len() {
+                let c = cutouts[mi]
+                if c.kind != SierraCutoutKind.TunnelHole && c.surface_material != 0u32 {
+                    if cutout_footprint_distance(tri_c, c) <= 0.0 {
+                        mat = c.surface_material
+                    }
+                }
+                mi += 1u64
+            }
+            new_idx.push(ia)
+            new_idx.push(ib)
+            new_idx.push(ic)
+            new_fmat.push(mat)
+            new_fpart.push(part)
+        }
+        ti += 1u64
+    }
+    mesh.indices = move new_idx
+    mesh.face_materials = move new_fmat
+    mesh.face_parts = move new_fpart
+    finish_sierra_mesh(mut mesh)
+}
+
+/// Displace mesh vertices deterministically along their normals using 3D `core.fbm`,
+/// then recompute normals and tangents.
+pub fn displace_noise(
+    mut mesh: SierraMesh,
+    amplitude: f32,
+    frequency: f32,
+    octaves: i32,
+    seed: core.Seed,
+) {
+    if mesh.positions.is_empty() || amplitude == 0.0 {
+        return
+    }
+    if mesh.normals.len() != mesh.positions.len() {
+        compute_normals(mut mesh)
+    }
+    let rng = core.Rng.from_seed(seed.child("displace", 0u64))
+    let shift = core.v3f_scale(rng.uniform_sphere_f32(), 37.0)
+    let oct = if octaves < 1i32 { 1i32 } else { octaves }
+    let i: u64 = 0u64
+    while i < mesh.positions.len() {
+        let p = mesh.positions[i]
+        let q = core.v3f_add(core.v3f_scale(p, frequency), shift)
+        let d = amplitude * core.fbm(q, oct)
+        mesh.positions[i] = core.v3f_add(p, core.v3f_scale(mesh.normals[i], d))
+        i += 1u64
+    }
+    finish_sierra_mesh(mut mesh)
+}
+
+// ============================================================================
+// Terrain Patch Relief & Horizon Skirt (1:1 Port of geom_ops.cpp)
+// ============================================================================
+
+@derive(Copy)
+priv struct SierraTerrainField {
+    pub hint: SierraTerrainHint
+    pub offset: core.Vec3f
+    pub anchor: f32
+    pub slope: f32
+}
+
+priv fn terrain_field_relief(hint: SierraTerrainHint, offset: core.Vec3f, p: core.Vec3f) -> f32 {
+    hint.relief_amplitude * (
+        core.fbm(core.v3f_add(offset, core.v3f_scale(p, 0.142)), 5i32) +
+        0.19 * core.fbm(core.v3f_add(offset, core.v3f_scale(p, 1.36)), 4i32) +
+        0.042 * core.gradient_noise(core.v3f_add(offset, core.v3f_scale(p, 12.0)))
+    )
+}
+
+priv fn make_terrain_field(hint: SierraTerrainHint, seed: core.Seed) -> SierraTerrainField {
+    let rng = core.Rng.from_seed(seed.child("relief", 0u64))
+    let offset = core.v3f_scale(rng.uniform_sphere_f32(), 31.0)
+    let anchor = terrain_field_relief(hint, offset, core.vec3f_zero())
+    let slope = std.f32.sin(core.sierra_deg_to_rad(hint.slope_deg)) / std.f32.max(1e-6, std.f32.cos(core.sierra_deg_to_rad(hint.slope_deg)))
+    SierraTerrainField { hint: hint, offset: offset, anchor: anchor, slope: slope }
+}
+
+priv fn terrain_field_height(
+    field: SierraTerrainField,
+    cutouts: [SierraCutoutVolume],
+    x: f32,
+    y: f32,
+) -> f32 {
+    let p = core.vec3f(x, y, 0.0)
+    let z = field.slope * (0.8 * x + 0.6 * y) + terrain_field_relief(field.hint, field.offset, p) - field.anchor
+    let order: [SierraCutoutKind; 3] = [
+        SierraCutoutKind.EmbankmentBerm,
+        SierraCutoutKind.FlattenPad,
+        SierraCutoutKind.ChannelTrough,
+    ]
+    let ok: u64 = 0u64
+    while ok < 3u64 {
+        let kind = order[ok]
+        let ci: u64 = 0u64
+        while ci < cutouts.len() {
+            let c = cutouts[ci]
+            if c.kind == kind {
+                let target = c.target_z
+                if kind == SierraCutoutKind.EmbankmentBerm {
+                    target = std.f32.max(z, target)
+                } else if kind == SierraCutoutKind.ChannelTrough {
+                    target = std.f32.min(z, target)
+                }
+                z = core.lerp_f32(z, target, cutout_field_weight(p, c))
+            }
+            ci += 1u64
+        }
+        ok += 1u64
+    }
+    let d_edge = std.f32.max(std.f32.abs(x), std.f32.abs(y)) - field.hint.patch_radius
+    if d_edge > 0.0 {
+        let slope_fade = 1.0 - core.smoothstep_f32(field.hint.patch_radius * 0.5, field.hint.patch_radius * 6.0, d_edge)
+        let local_slope = field.slope * (0.8 * x + 0.6 * y)
+        z -= local_slope * (1.0 - slope_fade)
+        let off_s = core.v3f_scale(field.offset, 0.05)
+        let near_roll = core.smoothstep_f32(0.0, 90.0, d_edge) * 3.5 *
+            core.fbm(core.v3f_add(core.vec3f(x * 0.012, y * 0.012, 0.5), off_s), 3i32)
+        let far_hills = core.smoothstep_f32(85.0, 420.0, d_edge) *
+            (28.0 * core.ridged_fbm(core.v3f_add(core.vec3f(x * 0.0028, y * 0.0028, 0.3), off_s), 4i32) - 4.0)
+        z += near_roll + far_hills
+    }
+    z
+}
+
+/// Exact 1:1 port of `sierra::geom_ops::sample_terrain_height`.
+pub fn sample_terrain_height(
+    x: f32,
+    y: f32,
+    hint: SierraTerrainHint,
+    cutouts: [SierraCutoutVolume],
+    seed: core.Seed,
+) -> f32 {
+    let field = make_terrain_field(hint, seed)
+    terrain_field_height(field, cutouts, x, y)
+}
+
+priv fn patch_accent_field(field: SierraTerrainField, center: core.Vec3f, p: core.Vec3f) -> f32 {
+    let dist = core.v2f_len(core.vec2f(p.x - center.x, p.y - center.y))
+    dist / field.hint.accent_radius + 0.84 * core.fbm(core.v3f_add(core.v3f_scale(p, 2.1), field.offset), 3i32)
+}
+
+/// Exact 1:1 port of `sierra::geom_ops::build_terrain_patch` (standalone patch + seamless
+/// distant Sierra horizon skirt + local grass curve tufts & angular pebble scatter).
+pub fn build_terrain_patch_simple(
+    hint: SierraTerrainHint,
+    cutouts: [SierraCutoutVolume],
+    asset_bounds: core.Aabbf,
+    seed: core.Seed,
+) -> SierraTerrainBuildResult {
+    let res = SierraTerrainBuildResult {
+        terrain_mesh: SierraMesh.with_mat(hint.ground_material, 1u16),
+        ground_curves: [],
+        scatter_prototypes: [],
+        scatter_instances: [],
+    }
+    if !hint.enabled || hint.patch_radius <= 0.0 {
+        return res
+    }
+    let field = make_terrain_field(hint, seed)
+    let center = if sierra_aabb_valid(asset_bounds) { core.aabbf_center(asset_bounds) } else { core.vec3f_zero() }
+    center.z = 0.0
+
+    let raw_half = std.f32.ceil(hint.patch_radius * 8.0).to_i32()
+    let half = if raw_half < 40i32 { 40i32 } else if raw_half > 256i32 { 256i32 } else { raw_half }
+    let nside = 2i32 * half
+    let stride = nside + 1i32
+
+    let coords: Vec<f32> = Vec.with_capacity(stride.to_u64())
+    let ci: i32 = -half
+    while ci <= half {
+        let t = ci.to_f32() / half.to_f32()
+        coords.push(hint.patch_radius * t * (0.33 + 0.67 * t * t))
+        ci += 1i32
+    }
+
+    let j: i32 = 0i32
+    while j < stride {
+        let y = coords[j.to_u64()]
+        let i: i32 = 0i32
+        while i < stride {
+            let x = coords[i.to_u64()]
+            let p = core.vec3f(x, y, terrain_field_height(field, cutouts, x, y))
+            res.terrain_mesh.positions.push(p)
+            res.terrain_mesh.uvs.push(core.vec2f(x, y))
+            let a = core.sierra_surface_attrs_default()
+            a.height_above_ground = 0.0
+            a.color_jitter = core.gradient_noise(core.v3f_add(core.v3f_scale(p, 2.37), field.offset))
+            let ki: u64 = 0u64
+            while ki < cutouts.len() {
+                if cutouts[ki].kind == SierraCutoutKind.ChannelTrough {
+                    a.moisture = std.f32.max(a.moisture, 0.78 * cutout_field_weight(p, cutouts[ki]))
+                }
+                ki += 1u64
+            }
+            res.terrain_mesh.attrs.push(a)
+            i += 1i32
+        }
+        j += 1i32
+    }
+
+    let tj: i32 = 0i32
+    while tj < nside {
+        let ti: i32 = 0i32
+        while ti < nside {
+            let a = (tj * stride + ti).to_u32()
+            let b = a + 1u32
+            let d = a + stride.to_u32()
+            let c = d + 1u32
+            let tris: [u32; 6] = if ((ti + tj) & 1i32) != 0i32 {
+                [a, b, c, a, c, d]
+            } else {
+                [a, b, d, b, c, d]
+            }
+            let tk: u64 = 0u64
+            while tk < 6u64 {
+                let i0 = tris[tk]
+                let i1 = tris[tk + 1u64]
+                let i2 = tris[tk + 2u64]
+                let pa = res.terrain_mesh.positions[i0.to_u64()]
+                let pb = res.terrain_mesh.positions[i1.to_u64()]
+                let pc = res.terrain_mesh.positions[i2.to_u64()]
+                let cut_out = false
+                let ki: u64 = 0u64
+                while ki < cutouts.len() && !cut_out {
+                    if cutouts[ki].kind == SierraCutoutKind.TunnelHole {
+                        if cutout_tunnel_intersects(cutouts[ki], pa, pb, pc) {
+                            cut_out = true
+                        }
+                    }
+                    ki += 1u64
+                }
+                if !cut_out {
+                    let p = core.v3f_scale(core.v3f_add(core.v3f_add(pa, pb), pc), 1.0 / 3.0)
+                    let mat = hint.ground_material
+                    if hint.accent_radius > 0.0 &&
+                       core.v2f_len(core.vec2f(p.x - center.x, p.y - center.y)) < hint.accent_radius * 1.42 &&
+                       patch_accent_field(field, center, p) < 0.91 {
+                        mat = hint.accent_material
+                    }
+                    let cmi: u64 = 0u64
+                    while cmi < cutouts.len() {
+                        let cut = cutouts[cmi]
+                        if cut.kind != SierraCutoutKind.TunnelHole && cutout_footprint_distance(p, cut) <= 0.0 {
+                            mat = if cut.surface_material != 0u32 { cut.surface_material } else { hint.ground_material }
+                        }
+                        cmi += 1u64
+                    }
+                    res.terrain_mesh.indices.push(i0)
+                    res.terrain_mesh.indices.push(i1)
+                    res.terrain_mesh.indices.push(i2)
+                    res.terrain_mesh.face_materials.push(mat)
+                    res.terrain_mesh.face_parts.push(1u16)
+                }
+                tk += 3u64
+            }
+            ti += 1i32
+        }
+        tj += 1i32
+    }
+
+    // Seamless distant Sierra horizon skirt (14 cubic rings out to >= 700 m)
+    let ring: Vec<u32> = Vec.with_capacity(4u64 * nside.to_u64())
+    let ri: i32 = 0i32
+    while ri < nside {
+        ring.push(ri.to_u32())
+        ri += 1i32
+    }
+    ri = 0i32
+    while ri < nside {
+        ring.push((ri * stride + nside).to_u32())
+        ri += 1i32
+    }
+    ri = nside
+    while ri > 0i32 {
+        ring.push((nside * stride + ri).to_u32())
+        ri -= 1i32
+    }
+    ri = nside
+    while ri > 0i32 {
+        ring.push((ri * stride).to_u32())
+        ri -= 1i32
+    }
+
+    let ring_count: i32 = 14i32
+    let max_dist = std.f32.max(700.0, hint.patch_radius * 26.0)
+    let prev_ring: Vec<u32> = Vec.with_capacity(ring.len())
+    let pk: u64 = 0u64
+    while pk < ring.len() {
+        prev_ring.push(ring[pk])
+        pk += 1u64
+    }
+    let r_idx: i32 = 1i32
+    while r_idx <= ring_count {
+        let t = r_idx.to_f32() / ring_count.to_f32()
+        let scale = 1.0 + (max_dist / hint.patch_radius - 1.0) * (t * t * t)
+        let cur_ring: Vec<u32> = Vec.with_capacity(ring.len())
+        let k: u64 = 0u64
+        while k < ring.len() {
+            let bp = res.terrain_mesh.positions[ring[k].to_u64()]
+            let x = bp.x * scale
+            let y = bp.y * scale
+            let z = terrain_field_height(field, cutouts, x, y)
+            let vid = res.terrain_mesh.positions.len().to_u32()
+            res.terrain_mesh.positions.push(core.vec3f(x, y, z))
+            res.terrain_mesh.uvs.push(core.vec2f(x, y))
+            let a = core.sierra_surface_attrs_default()
+            a.height_above_ground = 0.0
+            a.color_jitter = core.gradient_noise(core.v3f_add(core.vec3f(x * 0.04, y * 0.04, 0.0), field.offset))
+            res.terrain_mesh.attrs.push(a)
+            cur_ring.push(vid)
+            k += 1u64
+        }
+        k = 0u64
+        while k < ring.len() {
+            let kn = (k + 1u64) % ring.len()
+            let va = prev_ring[k]
+            let vb = prev_ring[kn]
+            let vc = cur_ring[kn]
+            let vd = cur_ring[k]
+            res.terrain_mesh.indices.push(va)
+            res.terrain_mesh.indices.push(vd)
+            res.terrain_mesh.indices.push(vc)
+            res.terrain_mesh.indices.push(va)
+            res.terrain_mesh.indices.push(vc)
+            res.terrain_mesh.indices.push(vb)
+            res.terrain_mesh.face_materials.push(hint.ground_material)
+            res.terrain_mesh.face_materials.push(hint.ground_material)
+            res.terrain_mesh.face_parts.push(1u16)
+            res.terrain_mesh.face_parts.push(1u16)
+            k += 1u64
+        }
+        prev_ring = move cur_ring
+        r_idx += 1i32
+    }
+    finish_sierra_mesh(mut res.terrain_mesh)
+
+    // Simple grass tuft + pebble scatter matching geom_ops.cpp::scatter
+    let radius = std.f32.min(hint.patch_radius * 0.94, std.f32.max(5.0, hint.accent_radius * 1.7))
+    let area = core.SIERRA_PI * radius * radius
+    if hint.scatter_grass && hint.grass_density > 0.0 {
+        let green = SierraCurveSet.new(SierraCurveType.FlatLinear, core.SIERRA_BUILTIN_LIVE_GRASS, 3u16)
+        let dry = SierraCurveSet.new(SierraCurveType.FlatLinear, core.SIERRA_BUILTIN_DRY_GRASS, 3u16)
+        let tufts = (area * 8.0 * hint.grass_density).to_i32()
+        let ti: i32 = 0i32
+        while ti < tufts {
+            let clump = seed.child("tuft", ti.to_u64())
+            let rng = core.Rng.from_seed(clump)
+            let d = core.v2f_scale(rng.unit_disk_f32(), radius)
+            let p = core.vec3f(center.x + d.x, center.y + d.y, 0.0)
+            p.z = terrain_field_height(field, cutouts, p.x, p.y)
+            let patch = core.gradient_noise(core.v3f_add(field.offset, core.v3f_scale(p, 1.15)))
+            let ok = std.f32.max(std.f32.abs(p.x), std.f32.abs(p.y)) + 0.21 < hint.patch_radius
+            let ki: u64 = 0u64
+            while ki < cutouts.len() && ok {
+                if cutout_footprint_distance(p, cutouts[ki]) < 0.21 {
+                    ok = false
+                }
+                ki += 1u64
+            }
+            let keep = sierra_rng_chance(mut rng, core.saturate_f32(0.57 + 1.48 * patch))
+            if ok && keep {
+                let live = sierra_rng_chance(mut rng, 0.38 + 0.56 * patch)
+                let size = rng.range_f32(0.042, 0.189)
+                let count = sierra_rng_range_int(mut rng, 5i32, 15i32)
+                let bi: i32 = 0i32
+                while bi < count {
+                    let brng = core.Rng.from_seed(clump.child("blade", bi.to_u64()))
+                    let disk = brng.unit_disk_f32()
+                    let dir = core.vec3f(disk.x, disk.y, 0.0)
+                    let base = core.v3f_add(p, core.v3f_scale(dir, 0.035))
+                    base.z = terrain_field_height(field, cutouts, base.x, base.y) - 0.012
+                    let height = size * brng.range_f32(0.53, 1.22)
+                    let lean = core.v3f_scale(core.v3f_add(core.v3f_scale(dir, 0.72), core.vec3f(0.18, 0.06, 0.0)), height)
+                    let width = brng.range_f32(0.0007, 0.0021)
+                    let use_green = sierra_rng_chance(mut brng, 0.82) == live
+                    let tint = brng.range_f32(-0.85, 0.85)
+                    let pts: [core.Vec3f; 3] = [
+                        base,
+                        core.v3f_add(base, core.v3f_add(core.v3f_scale(lean, 0.26), core.vec3f(0.0, 0.0, height * 0.61))),
+                        core.v3f_add(base, core.v3f_add(lean, core.vec3f(0.0, 0.0, height * (1.0 - 0.27 * core.v2f_len(disk))))),
+                    ]
+                    let rads: [f32; 3] = [width, width * 0.79, 0.00008]
+                    if use_green {
+                        green.add_strand(pts, rads, tint)
+                    } else {
+                        dry.add_strand(pts, rads, tint)
+                    }
+                    bi += 1i32
+                }
+            }
+            ti += 1i32
+        }
+        if !green.is_empty() {
+            res.ground_curves.push(move green)
+        }
+        if !dry.is_empty() {
+            res.ground_curves.push(move dry)
+        }
+    }
+
+    let groups: Vec<SierraInstanceGroup> = Vec.with_capacity(6u64)
+    let gi: u32 = 0u32
+    while gi < 6u32 {
+        groups.push(SierraInstanceGroup.new(gi))
+        gi += 1u32
+    }
+    let pebbles = (area * 3.4).to_i32()
+    let pi: i32 = 0i32
+    while pi < pebbles {
+        let rng = core.Rng.from_seed(seed.child("pebble", pi.to_u64()))
+        let d = core.v2f_scale(rng.unit_disk_f32(), radius)
+        let p = core.vec3f(center.x + d.x, center.y + d.y, 0.0)
+        p.z = terrain_field_height(field, cutouts, p.x, p.y)
+        let u = rng.next_f32()
+        let size = 0.008 + 0.073 * u * u * u
+        let ok = std.f32.max(std.f32.abs(p.x), std.f32.abs(p.y)) + size * 1.4 < hint.patch_radius
+        let ki: u64 = 0u64
+        while ki < cutouts.len() && ok {
+            if cutout_footprint_distance(p, cutouts[ki]) < size * 1.4 {
+                ok = false
+            }
+            ki += 1u64
+        }
+        let keep = sierra_rng_chance(mut rng, 0.64 + core.gradient_noise(core.v3f_add(field.offset, core.v3f_scale(p, 2.0))))
+        if ok && keep {
+            p.z += size * 0.08
+            let var_id = sierra_rng_range_int(mut rng, 0i32, 5i32).to_u64()
+            let st = core.sierra_instance_state_default(0u32)
+            st.tint_scale = core.vec3f_splat(rng.range_f32(0.39, 1.18))
+            let yaw = rng.next_f32() * core.SIERRA_TWO_PI
+            let sy = size * rng.range_f32(0.47, 0.97)
+            let sz = size * rng.range_f32(0.32, 0.67)
+            let xf = core.mat4f_mul(
+                core.mat4f_mul(sierra_mat4f_translation(p), sierra_mat4f_rotation_z(yaw)),
+                sierra_mat4f_scale(core.vec3f(size, sy, sz)),
+            )
+            groups[var_id].add(xf, st)
+        }
+        pi += 1i32
+    }
+    let vi: u64 = 0u64
+    while vi < 6u64 {
+        if groups[vi].count() > 0u64 {
+            let proto = SierraPrototype.new("patch_stone")
+            let ro = SierraRockOptions.default_options()
+            ro.subdivisions = 1i32
+            ro.material = if (vi % 3u64) != 0u64 { core.SIERRA_BUILTIN_SIERRA_GRANITE } else { core.SIERRA_BUILTIN_GRAVEL_ROAD }
+            proto.meshes.push(make_displaced_rock(seed.child("stone", vi), core.vec3f_splat(1.0), ro))
+            let pid = res.scatter_prototypes.len().to_u32()
+            res.scatter_prototypes.push(move proto)
+            let grp = clone_instance_group(groups[vi])
+            grp.prototype_index = pid
+            res.scatter_instances.push(move grp)
+        }
+        vi += 1u64
+    }
+    res
+}

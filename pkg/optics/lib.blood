@@ -1,0 +1,47 @@
+namespace optics
+
+// ============================================================================
+// BigSky Simulation Kernel — Layer D (`pkg/optics`)
+//
+// Modules in `namespace optics`:
+//   - `camera.blood`    : Optics v2 camera models (5 lenses, DoF, vignette,
+//                         3 temporal shutter modes), forward projection, &
+//                         1:1 CUDA ABI structs (`CudaCameraParams`,
+//                         `CudaAtmoParams`, `CudaSensorPostParams`)
+//   - `tracer.blood`    : Pure-Blood multi-threaded 16-band multispectral path
+//                         tracer (`render_frame` + `render_frame_serial`),
+//                         all 12 `MICRO_*` perturbations, all 7 `MAT_CLASS_*`
+//                         BSDFs, curved-Earth `atmo.AtmosphereModel`, 3D clouds,
+//                         and Kirchhoff MWIR/LWIR thermal radiometry
+//   - `sensor.blood`    : Optics & Detector Sim v2 (`apply_detector`) with
+//                         adjacency scatter, chromatic aberration, Nyquist MTF,
+//                         guided 4:1 pansharpening, glare, Bayer CFA, Philox
+//                         Poisson/dark/read/PRNU noise, ADC quantization,
+//                         AgX/Maxar/MaxarPan/Natural, CIR, NDVI, SWIR, & LWIR
+//   - `noncamera.blood` : First-class non-camera sensors: multi-beam LiDAR,
+//                         neuromorphic DVS event camera, slant-range SAR proxy,
+//                         analytical 3D scene flow & 2D optical flow, 6-DoF
+//                         pose bounding boxes, & synchronized IMU/GNSS/Airdata
+//   - `encode.blood`    : Pure-Blood spec-compliant PNG (`deflate_zlib` +
+//                         `crc32`), binary PPM, & raw IEEE-754 f32 writers
+// ============================================================================
+
+pub const OPTICS_LAYER_VERSION: str = "bigsky-optics-0.1.0"
+
+/// Returns `true` when Layer D (`pkg/optics`) is compiled and linked.
+pub fn optics_pkg_ready() -> bool {
+    true
+}
+
+/// Convenience end-to-end parallel render + Detector Sim v2 pipeline.
+pub fn render_and_detect(
+    scene: world.WorldScene,
+    atmo_model: atmo.AtmosphereModel,
+    cam: CameraSpec,
+    options: RenderOptions,
+    detector: DetectorSpec,
+) -> (RenderFrame, SensorOutput) needs { std.tasks.Tasks } {
+    let frame = render_frame(scene, atmo_model, cam, options)
+    let sensor_out = apply_detector(frame, detector)
+    (frame, sensor_out)
+}

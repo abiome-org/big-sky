@@ -1,0 +1,454 @@
+namespace physics
+
+// ============================================================================
+// Multibody Vehicle Suspension & Pacejka Magic Formula Tire Dynamics
+//
+// Wheel indexing: 0 = Front-Left (FL), 1 = Front-Right (FR),
+//                 2 = Rear-Left  (RL), 3 = Rear-Right  (RR).
+//
+// Features:
+//  - Longitudinal & lateral dynamic weight transfer + aerodynamic downforce
+//  - Banked track gravity projection & normal load coupling via `core.CorridorSample`
+//  - 4-wheel Pacejka Magic Formula (B, C, D, E) combined-slip tire model
+//  - Track grip, wetness, and tire-temperature grip modulation
+//  - Wheel spin integration, 6-speed gearbox + RPM, brake bias, kerb rumble impulse
+//  - Frictional slip + brake thermal heating of tires (visible in LWIR!)
+// ============================================================================
+
+@repr(C)
+@derive(Copy, Show, core.DynamicsKernel, core.SimSpace, abi.C)
+pub struct RacingState {
+    pub pos_enu: core.Vec3d
+    pub vel_enu: core.Vec3d
+    pub yaw: f64
+    pub pitch: f64
+    pub roll: f64
+    pub yaw_rate: f64
+    pub wheel_omega: [f32; 4]
+    pub susp_comp: [f32; 4]
+    pub tire_temp_k: [f32; 4]
+    pub gear: u32
+    pub rpm: f32
+    pub lap_s_m: f64
+}
+
+impl Default for RacingState {
+    fn default() -> RacingState {
+        RacingState {
+            pos_enu: core.vec3d_zero(),
+            vel_enu: core.vec3d_zero(),
+            yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+            yaw_rate: 0.0,
+            wheel_omega: [0.0, 0.0, 0.0, 0.0],
+            susp_comp: [0.0, 0.0, 0.0, 0.0],
+            tire_temp_k: [295.0, 295.0, 295.0, 295.0],
+            gear: 1u32,
+            rpm: 1600.0,
+            lap_s_m: 0.0,
+        }
+    }
+}
+
+@repr(C)
+@derive(Copy, Show, Default, core.SimSpace, abi.C)
+pub struct RacingControl {
+    pub steer: f32
+    pub throttle: f32
+    pub brake: f32
+}
+
+@repr(C)
+@derive(Copy, Show, core.AssetSchema, abi.C)
+pub struct CarConfig {
+    pub mass_kg: f64
+    pub izz_kg_m2: f64
+    pub wheelbase_m: f64
+    pub front_axle_m: f64
+    pub track_width_m: f64
+    pub cog_height_m: f64
+    pub wheel_radius_m: f64
+    pub wheel_inertia_kg_m2: f64
+    pub downforce_cl_a: f64
+    pub drag_cd_a: f64
+    pub spring_rate_n_m: f64
+    pub damper_rate_ns_m: f64
+    pub max_steer_rad: f64
+    pub pacejka_b: f64
+    pub pacejka_c: f64
+    pub pacejka_d: f64
+    pub pacejka_e: f64
+    pub peak_torque_nm: f64
+    pub max_brake_torque_nm: f64
+    pub brake_bias_front: f64
+    pub redline_rpm: f64
+    pub idle_rpm: f64
+    pub final_drive: f64
+    pub gear_ratios: [f32; 6]
+}
+
+impl Default for CarConfig {
+    fn default() -> CarConfig {
+        CarConfig.gt3_racecar()
+    }
+}
+
+/// Calibrated GT3 race car configuration with slick Pacejka coefficients and aero downforce.
+pub fn CarConfig.gt3_racecar() -> CarConfig {
+    CarConfig {
+        mass_kg: 1280.0,
+        izz_kg_m2: 1950.0,
+        wheelbase_m: 2.72,
+        front_axle_m: 1.32,
+        track_width_m: 1.72,
+        cog_height_m: 0.44,
+        wheel_radius_m: 0.34,
+        wheel_inertia_kg_m2: 1.35,
+        downforce_cl_a: 2.15,
+        drag_cd_a: 0.82,
+        spring_rate_n_m: 115000.0,
+        damper_rate_ns_m: 9800.0,
+        max_steer_rad: 0.42,
+        pacejka_b: 11.5,
+        pacejka_c: 1.65,
+        pacejka_d: 1.28,
+        pacejka_e: 0.35,
+        peak_torque_nm: 620.0,
+        max_brake_torque_nm: 6400.0,
+        brake_bias_front: 0.58,
+        redline_rpm: 8400.0,
+        idle_rpm: 1600.0,
+        final_drive: 3.45,
+        gear_ratios: [3.15, 2.25, 1.72, 1.38, 1.14, 0.96],
+    }
+}
+
+/// Initialize a `RacingState` rolling cleanly at `speed_mps` along heading `yaw` (radians).
+pub fn racing_state_init(
+    pos: core.Vec3d,
+    yaw: f64,
+    speed_mps: f64,
+    config: CarConfig,
+) -> RacingState {
+    let w_omega = (speed_mps / std.f64.max(0.1, config.wheel_radius_m)).to_f32()
+    let static_comp = ((config.mass_kg * core.GRAVITY_STD * 0.25) / std.f64.max(1.0, config.spring_rate_n_m)).to_f32()
+    let init_t: f32 = 345.0
+    RacingState {
+        pos_enu: pos,
+        vel_enu: core.Vec3d {
+            x: speed_mps * std.f64.cos(yaw),
+            y: speed_mps * std.f64.sin(yaw),
+            z: 0.0,
+        },
+        yaw: yaw,
+        pitch: 0.0,
+        roll: 0.0,
+        yaw_rate: 0.0,
+        wheel_omega: [w_omega, w_omega, w_omega, w_omega],
+        susp_comp: [static_comp, static_comp, static_comp, static_comp],
+        tire_temp_k: [init_t, init_t, init_t, init_t],
+        gear: 2u32,
+        rpm: 4200.0,
+        lap_s_m: 0.0,
+    }
+}
+
+/// Pacejka Magic Formula normalized force `D * sin(C * atan(B * x - E * (B * x - atan(B * x))))`.
+@inline
+pub fn pacejka_magic(slip: f64, b: f64, c: f64, d: f64, e: f64) -> f64 {
+    let bx = b * slip
+    let inner = bx - e * (bx - std.f64.atan(bx))
+    d * std.f64.sin(c * std.f64.atan(inner))
+}
+
+priv fn tire_temp_grip_factor(temp_k: f64) -> f64 {
+    // Optimal slick window ~ 355..375 K; gentle falloff when cold or overheated
+    let opt = 365.0
+    let diff = (temp_k - opt) / 95.0
+    core.clamp_f64(1.0 - 0.16 * diff * diff, 0.72, 1.04)
+}
+
+priv fn engine_torque_nm(rpm: f64, cfg: CarConfig) -> f64 {
+    let norm = core.clamp_f64((rpm - cfg.idle_rpm) / std.f64.max(100.0, cfg.redline_rpm - cfg.idle_rpm), 0.0, 1.1)
+    let curve = 0.62 + 0.38 * std.f64.sin(norm * 2.35)
+    if norm > 1.0 {
+        cfg.peak_torque_nm * 0.25
+    } else {
+        cfg.peak_torque_nm * core.clamp_f64(curve, 0.35, 1.0)
+    }
+}
+
+priv fn track_surface_normal(track: core.CorridorSample, yaw: f64) -> core.Vec3d {
+    let n_in = core.Vec3d {
+        x: track.normal.x.to_f64(),
+        y: track.normal.y.to_f64(),
+        z: track.normal.z.to_f64(),
+    }
+    let has_custom_tilt = core.v3d_len_sq(n_in) > 0.25
+        && (std.f64.abs(n_in.x) > 1e-5 || std.f64.abs(n_in.y) > 1e-5)
+    if has_custom_tilt {
+        return core.v3d_norm(n_in)
+    }
+    let bank = track.banking_rad.to_f64()
+    if std.f64.abs(bank) < 1e-7 {
+        return core.vec3d(0.0, 0.0, 1.0)
+    }
+    // Synthesize banked normal from track tangent (positive banking tilts track normal toward +left of tangent)
+    let t_raw = core.Vec3d {
+        x: track.tangent.x.to_f64(),
+        y: track.tangent.y.to_f64(),
+        z: track.tangent.z.to_f64(),
+    }
+    let t_hat = if core.v3d_len_sq(t_raw) > 0.25 {
+        core.v3d_norm(t_raw)
+    } else {
+        core.Vec3d { x: std.f64.cos(yaw), y: std.f64.sin(yaw), z: 0.0 }
+    }
+    let left_hat = core.v3d_norm(core.v3d_cross(core.vec3d(0.0, 0.0, 1.0), t_hat))
+    let up_perp = core.v3d_norm(core.v3d_cross(t_hat, left_hat))
+    let sb = std.f64.sin(bank)
+    let cb = std.f64.cos(bank)
+    core.v3d_norm(core.Vec3d {
+        x: up_perp.x * cb + left_hat.x * sb,
+        y: up_perp.y * cb + left_hat.y * sb,
+        z: up_perp.z * cb + left_hat.z * sb,
+    })
+}
+
+priv fn racing_substep(
+    mut st: RacingState,
+    ctrl: RacingControl,
+    cfg: CarConfig,
+    track: core.CorridorSample,
+    dt: f64,
+) {
+    let mass = std.f64.max(100.0, cfg.mass_kg)
+    let izz = std.f64.max(100.0, cfg.izz_kg_m2)
+    let rw = std.f64.max(0.1, cfg.wheel_radius_m)
+    let iw = std.f64.max(0.1, cfg.wheel_inertia_kg_m2)
+
+    let steer_cmd = core.clamp_f64(ctrl.steer.to_f64(), -1.0, 1.0)
+    let throttle = core.clamp_f64(ctrl.throttle.to_f64(), 0.0, 1.0)
+    let brake = core.clamp_f64(ctrl.brake.to_f64(), 0.0, 1.0)
+    let steer_rad = steer_cmd * cfg.max_steer_rad
+
+    let cy = std.f64.cos(st.yaw)
+    let sy = std.f64.sin(st.yaw)
+    // Car body axes in ENU horizontal plane: fwd = (cy, sy), left = (-sy, cy)
+    let vx = st.vel_enu.x * cy + st.vel_enu.y * sy
+    let vy = -st.vel_enu.x * sy + st.vel_enu.y * cy
+    let speed = core.safe_sqrt_f64(vx * vx + vy * vy)
+
+    // Banked track normal & gravity projection
+    let tn = track_surface_normal(track, st.yaw)
+    let g_vec = core.vec3d(0.0, 0.0, -core.GRAVITY_STD)
+    let g_dot_n = core.v3d_dot(g_vec, tn)
+    let g_plane = core.v3d_sub(g_vec, core.v3d_scale(tn, g_dot_n))
+    let gx_body = g_plane.x * cy + g_plane.y * sy
+    let gy_body = -g_plane.x * sy + g_plane.y * cy
+
+    // Aerodynamic downforce & drag
+    let rho = 1.225
+    let q_aero = 0.5 * rho * vx * vx
+    let downforce = q_aero * cfg.downforce_cl_a
+    let f_drag = -0.5 * rho * cfg.drag_cd_a * speed * vx
+
+    // Effective track grip & wetness
+    let base_grip = if track.grip > 0.05 { track.grip.to_f64() } else { 1.0 }
+    let wetness = core.clamp_f64(track.wetness.to_f64(), 0.0, 1.0)
+    let off_pen = if track.off_track != 0u32 { 0.55 } else { 1.0 }
+    let mu_track = core.clamp_f64(base_grip * (1.0 - 0.48 * wetness) * off_pen, 0.15, 1.6)
+
+    // Normal load with gravity banking projection, centripetal banking support, & weight transfer
+    let ay_est = vx * st.yaw_rate
+    let bank_norm_boost = std.f64.max(0.0, -g_dot_n)
+    let fz_total = std.f64.max(0.2 * mass * core.GRAVITY_STD, mass * bank_norm_boost + downforce)
+
+    let lf = cfg.front_axle_m
+    let lr = std.f64.max(0.2, cfg.wheelbase_m - lf)
+    let half_w = 0.5 * cfg.track_width_m
+    let front_frac = lr / cfg.wheelbase_m
+    let rear_frac = lf / cfg.wheelbase_m
+
+    // Estimate longitudinal acceleration from throttle/brake for weight transfer
+    let ax_est = (throttle * 7.5 - brake * 14.0) * mu_track
+    let dfz_long = mass * ax_est * cfg.cog_height_m / cfg.wheelbase_m
+    let dfz_lat = mass * ay_est * cfg.cog_height_m / cfg.track_width_m
+
+    let fz_fl = std.f64.max(80.0, 0.5 * (fz_total * front_frac - dfz_long) - 0.5 * dfz_lat)
+    let fz_fr = std.f64.max(80.0, 0.5 * (fz_total * front_frac - dfz_long) + 0.5 * dfz_lat)
+    let fz_rl = std.f64.max(80.0, 0.5 * (fz_total * rear_frac + dfz_long) - 0.5 * dfz_lat)
+    let fz_rr = std.f64.max(80.0, 0.5 * (fz_total * rear_frac + dfz_long) + 0.5 * dfz_lat)
+
+    let fz_arr: [f64; 4] = [fz_fl, fz_fr, fz_rl, fz_rr]
+    let wx_pos: [f64; 4] = [lf, lf, -lr, -lr]
+    let wy_pos: [f64; 4] = [half_w, -half_w, half_w, -half_w]
+    let steer_arr: [f64; 4] = [steer_rad, steer_rad, 0.0, 0.0]
+
+    // Drivetrain: gear ratio & rear-wheel drive torque
+    let gear_idx = if st.gear >= 1u32 && st.gear <= 6u32 { (st.gear - 1u32).to_u64() } else { 0u64 }
+    let g_ratio = cfg.gear_ratios[gear_idx].to_f64() * cfg.final_drive
+    let avg_rear_w = 0.5 * (st.wheel_omega[2].to_f64() + st.wheel_omega[3].to_f64())
+    let rpm_raw = std.f64.abs(avg_rear_w) * g_ratio * (60.0 / core.TAU)
+    let rpm = core.clamp_f64(std.f64.max(cfg.idle_rpm, rpm_raw), cfg.idle_rpm, cfg.redline_rpm * 1.05)
+    let eng_tq = engine_torque_nm(rpm, cfg) * throttle
+    let drive_tq_per_rear = 0.5 * eng_tq * g_ratio
+
+    let total_fx: f64 = f_drag + mass * gx_body
+    let total_fy: f64 = mass * gy_body
+    let total_mz: f64 = 0.0
+
+    let rumble: f64 = if track.on_kerb != 0u32 {
+        0.022 * std.f64.sin(st.lap_s_m * 6.5)
+    } else {
+        0.0
+    }
+
+    let i: u64 = 0
+    while i < 4 {
+        let fz = fz_arr[i]
+        let rx = wx_pos[i]
+        let ry = wy_pos[i]
+        let delta = steer_arr[i]
+
+        // Update suspension compression toward damped equilibrium + direct kerb bump excitation
+        let eq_comp = fz / std.f64.max(1.0, cfg.spring_rate_n_m) + rumble
+        let cur_comp = st.susp_comp[i].to_f64()
+        let damp_rate = core.clamp_f64(cfg.spring_rate_n_m * dt / std.f64.max(1.0, cfg.damper_rate_ns_m), 0.0, 0.65)
+        let next_comp = cur_comp + (eq_comp - cur_comp) * damp_rate + 0.35 * rumble * core.clamp_f64(dt * 40.0, 0.0, 1.0)
+        st.susp_comp[i] = core.clamp_f64(next_comp, 0.0, 0.25).to_f32()
+
+        // Hub velocity in body frame -> wheel frame
+        let v_hub_x = vx - st.yaw_rate * ry
+        let v_hub_y = vy + st.yaw_rate * rx
+        let cd = std.f64.cos(delta)
+        let sd = std.f64.sin(delta)
+        let v_long = v_hub_x * cd + v_hub_y * sd
+        let v_lat = -v_hub_x * sd + v_hub_y * cd
+
+        let w_om = st.wheel_omega[i].to_f64()
+        let v_wheel = w_om * rw
+        let v_denom = std.f64.max(std.f64.abs(v_long), 1.5)
+        let kappa = core.clamp_f64((v_wheel - v_long) / v_denom, -1.5, 1.5)
+        let alpha = -std.f64.atan2(v_lat, std.f64.max(std.f64.abs(v_long), 1.0))
+
+        let t_k = st.tire_temp_k[i].to_f64()
+        let mu_eff = mu_track * tire_temp_grip_factor(t_k)
+
+        let fx0 = fz * mu_eff * pacejka_magic(kappa, cfg.pacejka_b, cfg.pacejka_c, cfg.pacejka_d, cfg.pacejka_e)
+        let fy0 = fz * mu_eff * pacejka_magic(alpha, cfg.pacejka_b, cfg.pacejka_c, cfg.pacejka_d, cfg.pacejka_e)
+
+        // Combined-slip friction ellipse enforcement
+        let f_max = fz * mu_eff * cfg.pacejka_d
+        let f_comb = core.safe_sqrt_f64(fx0 * fx0 + fy0 * fy0)
+        let fx_w = if f_comb > f_max && f_comb > 1e-6 { fx0 * (f_max / f_comb) } else { fx0 }
+        let fy_w = if f_comb > f_max && f_comb > 1e-6 { fy0 * (f_max / f_comb) } else { fy0 }
+
+        // Rotate tire force back into car body frame
+        let fx_b = fx_w * cd - fy_w * sd
+        let fy_b = fx_w * sd + fy_w * cd
+
+        total_fx += fx_b
+        total_fy += fy_b
+        total_mz += rx * fy_b - ry * fx_b
+
+        // Wheel spin integration (rear-wheel drive + front/rear brake bias)
+        let tq_drive = if i >= 2u64 { drive_tq_per_rear } else { 0.0 }
+        let b_share = if i < 2u64 { 0.5 * cfg.brake_bias_front } else { 0.5 * (1.0 - cfg.brake_bias_front) }
+        let brake_mag = cfg.max_brake_torque_nm * brake * b_share
+        let brake_sign = core.clamp_f64(w_om / 1.0, -1.0, 1.0)
+        let tq_brake = brake_mag * brake_sign
+        let tq_net = tq_drive - tq_brake - fx_w * rw
+        let w_new = w_om + (tq_net / iw) * dt
+        // Prevent brake from reversing wheel rotation through zero
+        if brake > 0.05 && w_om * w_new < 0.0 {
+            w_new = 0.0
+        }
+        st.wheel_omega[i] = core.clamp_f64(w_new, -120.0, 400.0).to_f32()
+
+        // Tire thermal model: slip friction power + brake radiant heating - convective/wet cooling
+        let slip_power_w = std.f64.abs(fx_w * (v_wheel - v_long)) + std.f64.abs(fy_w * v_lat)
+        let brake_power_w = std.f64.abs(tq_brake * w_om) * 0.12
+        let c_tire = 9500.0
+        let h_cool = (18.0 + 1.6 * speed) * (1.0 + 1.4 * wetness)
+        let dtemp = ((slip_power_w * 0.35 + brake_power_w) - h_cool * (t_k - 295.0)) / c_tire
+        st.tire_temp_k[i] = core.clamp_f64(t_k + dtemp * dt, 290.0, 445.0).to_f32()
+
+        i += 1
+    }
+
+    // Integrate body velocities & yaw dynamics
+    let ax_b = total_fx / mass
+    let ay_b = total_fy / mass
+    let vx_new = vx + (ax_b + vy * st.yaw_rate) * dt
+    let vy_new = vy + (ay_b - vx * st.yaw_rate) * dt
+    let yaw_rate_new = st.yaw_rate + (total_mz / izz) * dt
+    let yaw_new = wrap_angle_rad(st.yaw + yaw_rate_new * dt)
+
+    let cy_n = std.f64.cos(yaw_new)
+    let sy_n = std.f64.sin(yaw_new)
+    st.vel_enu = core.Vec3d {
+        x: vx_new * cy_n - vy_new * sy_n,
+        y: vx_new * sy_n + vy_new * cy_n,
+        z: 0.0,
+    }
+    st.pos_enu = core.Vec3d {
+        x: st.pos_enu.x + st.vel_enu.x * dt,
+        y: st.pos_enu.y + st.vel_enu.y * dt,
+        z: track.center_z,
+    }
+    st.yaw = yaw_new
+    st.yaw_rate = yaw_rate_new
+
+    // Body pitch and roll from 4-corner suspension compressions
+    let f_comp = 0.5 * (st.susp_comp[0].to_f64() + st.susp_comp[1].to_f64())
+    let r_comp = 0.5 * (st.susp_comp[2].to_f64() + st.susp_comp[3].to_f64())
+    let l_comp = 0.5 * (st.susp_comp[0].to_f64() + st.susp_comp[2].to_f64())
+    let ri_comp = 0.5 * (st.susp_comp[1].to_f64() + st.susp_comp[3].to_f64())
+    st.pitch = std.f64.atan2(f_comp - r_comp, cfg.wheelbase_m)
+    st.roll = std.f64.atan2(ri_comp - l_comp, cfg.track_width_m)
+
+    // Automatic transmission shifting
+    let cur_gear = if st.gear < 1u32 { 1u32 } else if st.gear > 6u32 { 6u32 } else { st.gear }
+    if rpm > cfg.redline_rpm * 0.93 && cur_gear < 6u32 {
+        cur_gear += 1u32
+    } else if rpm < cfg.redline_rpm * 0.42 && cur_gear > 1u32 {
+        cur_gear -= 1u32
+    }
+    st.gear = cur_gear
+    st.rpm = rpm.to_f32()
+
+    // Track arc-length progression
+    let t_hat = core.Vec3d {
+        x: track.tangent.x.to_f64(),
+        y: track.tangent.y.to_f64(),
+        z: 0.0,
+    }
+    let ds = if core.v3d_len_sq(t_hat) > 0.25 {
+        core.v3d_dot(st.vel_enu, core.v3d_norm(t_hat)) * dt
+    } else {
+        vx_new * dt
+    }
+    st.lap_s_m += ds
+}
+
+/// Step 4-wheel multibody racing vehicle dynamics by `dt` seconds with internal sub-stepping (zero heap alloc).
+pub fn racing_step(
+    mut st: RacingState,
+    ctrl: RacingControl,
+    config: CarConfig,
+    track: core.CorridorSample,
+    dt: f64,
+) {
+    if dt <= 0.0 {
+        return
+    }
+    let substeps: u64 = 4
+    let sub_dt = dt / 4.0
+    let k: u64 = 0
+    while k < substeps {
+        racing_substep(mut st, ctrl, config, track, sub_dt)
+        k += 1
+    }
+}

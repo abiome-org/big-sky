@@ -1,0 +1,1030 @@
+namespace physics
+
+// ============================================================================
+// Comprehensive 1:1 Verification Suite for BigSky Sierra Coupled Multi-Physics
+//
+// Mirrors `tests/test_physics.cpp` plus `@budget(max_heap_allocs: 0)` proofs
+// and parallel `PoolTasks` bit-for-bit parity checks across:
+//  1. `SierraGrid3` & `SierraEulerianFluid3D`
+//  2. `SierraHydroErosionSolver` & `SierraTerrainEventField`
+//  3. `SierraThermalFireSolver` & `SierraSmokeFire`
+//  4. `SierraBeam`, `SierraCable`, `SierraStructuralSolver`, `SierraRigidBodySolver`
+//  5. `SierraStormConfig` & `SierraLightningBolt`
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Private `@budget(max_heap_allocs: 0)` Zero-Allocation Proof Wrappers
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_sierra_fluid3d_step(mut air: SierraEulerianFluid3D) -> f32 {
+    air.step(0.1)
+    air.velocity(core.vec3f(8.0, 8.0, 4.0)).z
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_sierra_hydro_step(mut hydro: SierraHydroErosionSolver, air: SierraEulerianFluid3D) -> f64 {
+    hydro.step(0.1, air)
+    hydro.water_volume()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_sierra_hydro_no_air_step(mut hydro: SierraHydroErosionSolver) -> f64 {
+    hydro.step_no_air(0.1)
+    hydro.sediment_volume()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_sierra_fire_step(
+    mut fire: SierraThermalFireSolver,
+    mut hydro: SierraHydroErosionSolver,
+    mut air: SierraEulerianFluid3D,
+) -> f32 {
+    fire.step(0.1, mut hydro, mut air, true)
+    fire.fuels[0u64].temperature_k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_sierra_rigid_step(mut rigid: SierraRigidBodySolver) -> f32 {
+    rigid.step(0.05)
+    rigid.bodies[0u64].position.z
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_sierra_structural_step(
+    mut st: SierraStructuralSolver,
+    mut rigid: SierraRigidBodySolver,
+) -> f32 {
+    st.step_beams_no_air(0.05, mut rigid)
+    st.beams[0u64].deformed.nodes[st.beams[0u64].deformed.nodes.len() - 1u64].pos.x
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_sierra_cable_step(mut cable: SierraCable) -> f32 {
+    cable.step(0.05, core.vec3f(0.0, 10.0, 0.0))
+    cable.points[12u64].z
+}
+
+priv fn make_test_column() -> SierraBeam {
+    let g = SierraTubeGraph.new("column")
+    let i: i32 = 0i32
+    while i <= 10i32 {
+        g.add_node(SierraTubeNode.new(core.vec3f(0.0, 0.0, 0.5 * i.to_f32()), 0.1, i - 1i32))
+        i += 1i32
+    }
+    let mat = SierraBeamMaterial {
+        young_pa: 10e9,
+        rupture_pa: 40e6,
+        density: 550.0,
+        drag: 0.42,
+    }
+    let b = SierraBeam.new(move g, mat)
+    let last = b.loads.len() - 1u64
+    b.loads[last] = core.vec3f(500.0, 0.0, 0.0)
+    b
+}
+
+// ----------------------------------------------------------------------------
+// 1. 3D Eulerian Fluid & Stretched Grid Verification
+// ----------------------------------------------------------------------------
+
+test "sierra_fluid3d_stretched_grid_and_locate" {
+    let box_aabb = core.Aabbf {
+        min: core.vec3f(-10.0, -20.0, 100.0),
+        max: core.vec3f(30.0, 20.0, 220.0),
+    }
+    let g = SierraGrid3.stretched(box_aabb, 4.0, 24.0)
+    assert g.nx == 10i32
+    assert g.ny == 10i32
+    assert g.nz > 8i32
+    assert g.edge(0i32) == 100.0
+    assert g.edge(g.nz) >= 220.0
+    // Fine region below 24 m above base has uniform spacing 4.0 m
+    assert std.f32.abs(g.dz(0i32) - 4.0) < 1e-5
+    assert std.f32.abs(g.dz(5i32) - 4.0) < 1e-5
+    // Stretched layers above fine depth grow monotonically up to 4 * dx
+    assert g.dz(g.nz - 1i32) > 4.0
+    assert g.dz(g.nz - 1i32) <= 16.0001
+    // Round-trip center -> locate -> index
+    let idx = g.index(3i32, 4i32, 6i32)
+    let c = g.center(idx)
+    assert g.locate(c) == idx
+    // Outside domain returns -1
+    assert g.locate(core.vec3f(-11.0, 0.0, 110.0)) == -1i32
+    assert g.locate(core.vec3f(0.0, 0.0, 99.0)) == -1i32
+
+    // Stretched 3D fluid combustion plume rises cleanly across non-uniform vertical layers
+    let stretched_air = SierraEulerianFluid3D.new(move g, core.vec3f(2.0, 0.0, 0.0))
+    let hot_cell = stretched_air.grid.index(5i32, 5i32, 2i32)
+    stretched_air.add_combustion(hot_cell, 8000.0)
+    assert stretched_air.cells[hot_cell.to_u64()].temperature_k > 350.0
+    let st: i32 = 0i32
+    while st < 6i32 {
+        stretched_air.step(0.15)
+        st += 1i32
+    }
+    assert stretched_air.velocity(core.vec3f(10.0, 0.0, 114.0)).z > 0.0
+}
+
+test "sierra_fluid3d_projection_buoyancy_combustion_and_canopy" {
+    // 1:1 mirror of `air_test()` from `tests/test_physics.cpp`
+    let g = SierraGrid3.uniform(core.vec3f_zero(), 28i32, 22i32, 18i32, 1.0)
+    let air = SierraEulerianFluid3D.new(move g, core.vec3f(4.0, 0.0, 0.0))
+    let x: i32 = 12i32
+    while x < 16i32 {
+        let y: i32 = 7i32
+        while y < 15i32 {
+            let z: i32 = 0i32
+            while z < 10i32 {
+                air.solid[air.grid.index(x, y, z).to_u64()] = 1u8
+                z += 1i32
+            }
+            y += 1i32
+        }
+        x += 1i32
+    }
+    let before = air.divergence_rms()
+    air.project(80i32)
+    let after = air.divergence_rms()
+    assert before > 0.05
+    assert after < before * 0.5
+
+    // Buoyant plume rise (centroid starts at z = 4.0 m -> rises > 4.4 m)
+    let g2 = SierraGrid3.uniform(core.vec3f_zero(), 28i32, 22i32, 18i32, 1.0)
+    let warm = SierraEulerianFluid3D.new(move g2, core.vec3f_zero())
+    let bz: i32 = 2i32
+    while bz <= 5i32 {
+        let by: i32 = 8i32
+        while by <= 12i32 {
+            let bx: i32 = 8i32
+            while bx <= 12i32 {
+                warm.cells[warm.grid.index(bx, by, bz).to_u64()].temperature_k = 900.0
+                bx += 1i32
+            }
+            by += 1i32
+        }
+        bz += 1i32
+    }
+    let step_i: i32 = 0i32
+    while step_i < 18i32 {
+        warm.step(0.1)
+        step_i += 1i32
+    }
+    let excess: f64 = 0.0
+    let moment: f64 = 0.0
+    let ci: u64 = 0u64
+    while ci < warm.cells.len() {
+        let heat = (warm.cells[ci].temperature_k - 293.0).to_f64()
+        excess += heat
+        moment += warm.grid.center(ci.to_i32()).z.to_f64() * heat
+        ci += 1u64
+    }
+    assert excess > 0.0
+    assert moment / excess > 4.4
+
+    // Combustion heat injection & canopy drag sheltering
+    let g3 = SierraGrid3.uniform(core.vec3f_zero(), 12i32, 12i32, 10i32, 2.0)
+    let sheltered = SierraEulerianFluid3D.new(move g3, core.vec3f(10.0, 0.0, 0.0))
+    let mid_idx = sheltered.grid.index(6i32, 6i32, 3i32)
+    sheltered.add_combustion(mid_idx, 500.0)
+    assert sheltered.cells[mid_idx.to_u64()].temperature_k > 340.0
+    let cy: i32 = 3i32
+    while cy < 9i32 {
+        let cx: i32 = 3i32
+        while cx < 9i32 {
+            let cz: i32 = 1i32
+            while cz < 5i32 {
+                sheltered.canopy_drag[sheltered.grid.index(cx, cy, cz).to_u64()] = 0.45
+                cz += 1i32
+            }
+            cx += 1i32
+        }
+        cy += 1i32
+    }
+    sheltered.step(0.2)
+    let v_crown = core.v3f_len(sheltered.velocity(core.vec3f(12.0, 12.0, 6.0)))
+    assert v_crown < 10.0
+}
+
+test "sierra_fluid3d_serial_vs_parallel_parity" {
+    // 1:1 mirror of `threading_test()` from `tests/test_physics.cpp`
+    let gs = SierraGrid3.uniform(core.vec3f(-10.0, -10.0, 0.0), 40i32, 32i32, 24i32, 1.0)
+    let gp = SierraGrid3.uniform(core.vec3f(-10.0, -10.0, 0.0), 40i32, 32i32, 24i32, 1.0)
+    let serial = SierraEulerianFluid3D.new(move gs, core.vec3f(2.0, 1.0, 0.0))
+    let parallel = SierraEulerianFluid3D.new(move gp, core.vec3f(2.0, 1.0, 0.0))
+
+    let j: i32 = 0i32
+    while j < 16i32 {
+        let s_idx = serial.grid.index(20i32, 12i32, j).to_u64()
+        serial.solid[s_idx] = 1u8
+        parallel.solid[s_idx] = 1u8
+        let h_idx = serial.grid.index(16i32, j, 6i32).to_u64()
+        serial.cells[h_idx].temperature_k = 1100.0
+        parallel.cells[h_idx].temperature_k = 1100.0
+        let c_idx = serial.grid.index(18i32, j, 4i32)
+        serial.add_combustion(c_idx, 10.0)
+        parallel.add_combustion(c_idx, 10.0)
+        j += 1i32
+    }
+    let st: i32 = 0i32
+    while st < 4i32 {
+        serial.step(0.1)
+        st += 1i32
+    }
+    provide { std.tasks.PoolTasks } {
+        let pt: i32 = 0i32
+        while pt < 4i32 {
+            parallel.step_par(0.1)
+            pt += 1i32
+        }
+    }
+    let diff: f64 = 0.0
+    let i: u64 = 0u64
+    while i < serial.cells.len() {
+        let a = serial.cells[i]
+        let b = parallel.cells[i]
+        diff += core.v3f_len(core.v3f_sub(a.velocity, b.velocity)).to_f64()
+            + std.f32.abs(a.temperature_k - b.temperature_k).to_f64()
+        i += 1u64
+    }
+    assert diff < 1e-5
+}
+
+// ----------------------------------------------------------------------------
+// 2. 2D Shallow-Water Hydro-Erosion, Debris-Flow, & Snow Drift Verification
+// ----------------------------------------------------------------------------
+
+test "sierra_hydro_lake_rest_yield_exner_and_snow_drift" {
+    // 1:1 mirror of `hydro_test()` from `tests/test_physics.cpp`
+    let s = SierraHydroErosionSolver.new(core.vec2f(0.0, 0.0), core.vec2f(24.0, 8.0), 48i32, 16i32)
+    let mud = SierraHydroErosionSolver.new(core.vec2f(0.0, 0.0), core.vec2f(24.0, 8.0), 48i32, 16i32)
+    let i: i32 = 0i32
+    while i < s.cells.len().to_i32() {
+        let b = 1.0 - 0.03 * s.point(i).x
+        s.bed[i.to_u64()] = b
+        s.cells[i.to_u64()].depth = 1.4 - b
+        mud.bed[i.to_u64()] = b
+        i += 1i32
+    }
+    // Well-balanced lake at rest
+    s.step_no_air(1.0)
+    let residual: f32 = 0.0
+    let ci: u64 = 0u64
+    while ci < s.cells.len() {
+        let v = s.cells[ci].velocity()
+        residual = std.f32.max(residual, core.safe_sqrt_f32(v.x * v.x + v.y * v.y))
+        ci += 1u64
+    }
+    assert residual <= 0.00001
+
+    // Clear water vs Herschel-Bulkley yield-stress debris flow
+    let di: u64 = 0u64
+    while di < s.cells.len() {
+        s.cells[di].depth = 0.25
+        s.cells[di].momentum = core.vec2f(0.0, 0.0)
+        mud.cells[di].depth = 0.25
+        mud.cells[di].momentum = core.vec2f(0.0, 0.0)
+        di += 1u64
+    }
+    mud.rheology.yield_pa = 125.0
+    s.step_no_air(0.8)
+    mud.step_no_air(0.8)
+    let k = s.locate(core.vec2f(10.0, 4.0))
+    assert s.cells[k.to_u64()].velocity().x > 0.16
+    assert mud.cells[k.to_u64()].velocity().x < 0.04
+
+    // Dam-break closed volume conservation & Exner erosion + deposition conservation
+    let ei: i32 = 0i32
+    while ei < s.cells.len().to_i32() {
+        let eu = ei.to_u64()
+        let d: f32 = if s.point(ei).x < 8.0 { 1.0 } else { 0.0 }
+        s.cells[eu].depth = d
+        s.cells[eu].momentum = core.vec2f(0.0, 0.0)
+        s.cells[eu].suspended = 0.018 * d
+        s.cells[eu].bed_change = 0.0
+        ei += 1i32
+    }
+    let init_water = s.water_volume()
+    let init_sed = s.sediment_volume()
+    s.rheology.erodibility = 0.0005
+    s.step_no_air(2.0)
+    assert std.f64.abs(s.water_volume() - init_water) <= init_water * 1e-5
+    assert std.f64.abs(s.sediment_volume() - init_sed) <= 0.00003
+
+    let erosion: f32 = 0.0
+    let deposition: f32 = 0.0
+    let qi: u64 = 0u64
+    while qi < s.cells.len() {
+        let c = s.cells[qi]
+        erosion = std.f32.min(erosion, c.bed_change)
+        deposition = std.f32.max(deposition, c.bed_change)
+        assert c.depth >= 0.0
+        qi += 1u64
+    }
+    assert erosion < -0.00001
+    assert deposition > 0.00001
+
+    // Wind-driven snow drift conservation & downwind transport
+    let wind_g = SierraGrid3.uniform(core.vec3f_zero(), 24i32, 8i32, 6i32, 1.0)
+    let wind = SierraEulerianFluid3D.new(move wind_g, core.vec3f(14.0, 0.0, 0.0))
+    mud.cells[k.to_u64()].snow = 0.1
+    mud.step(0.5, wind)
+    let snow_sum: f64 = 0.0
+    let si: u64 = 0u64
+    while si < mud.cells.len() {
+        snow_sum += mud.cells[si].snow.to_f64()
+        si += 1u64
+    }
+    assert std.f64.abs(snow_sum - 0.1) <= 1e-6
+    assert mud.cells[(k + 1i32).to_u64()].snow > 0.0
+}
+
+test "sierra_hydro_inflows_open_boundaries_and_parallel_parity" {
+    let g_air = SierraGrid3.uniform(core.vec3f_zero(), 16i32, 16i32, 6i32, 2.0)
+    let air = SierraEulerianFluid3D.new(move g_air, core.vec3f(10.0, 0.0, 0.0))
+    let h_ser = SierraHydroErosionSolver.new(core.vec2f(0.0, 0.0), core.vec2f(32.0, 32.0), 32i32, 32i32)
+    let h_par = SierraHydroErosionSolver.new(core.vec2f(0.0, 0.0), core.vec2f(32.0, 32.0), 32i32, 32i32)
+
+    h_ser.open_boundaries = true
+    h_par.open_boundaries = true
+    h_ser.rain_mm_hr = 45.0
+    h_par.rain_mm_hr = 45.0
+    let inflow = SierraHydroInflow.new(core.vec2f(4.0, 16.0), 3.0, 1.0, core.vec2f(1.8, 0.0), 0.08)
+    h_ser.inflows.push(inflow)
+    h_par.inflows.push(inflow)
+
+    let i: i32 = 0i32
+    while i < h_ser.cells.len().to_i32() {
+        let p = h_ser.point(i)
+        let z = 3.0 - 0.05 * p.x + 0.25 * std.f32.abs(p.y - 16.0)
+        h_ser.bed[i.to_u64()] = z
+        h_par.bed[i.to_u64()] = z
+        i += 1i32
+    }
+    // Upstream valley mouth should be along the west edge (lowest boundary sloping inward, rejecting east outlet)
+    let entry = h_ser.upstream_entry()
+    assert entry.x < 2.0 && std.f32.abs(entry.y - 16.0) < 2.0
+
+    h_ser.step(1.0, air)
+    provide { std.tasks.PoolTasks } {
+        h_par.step_par(1.0, air)
+    }
+    assert h_ser.water_volume() > 5.0
+    assert std.f64.abs(h_ser.water_volume() - h_par.water_volume()) < 1e-9
+    let ci: u64 = 0u64
+    while ci < h_ser.cells.len() {
+        assert std.f32.abs(h_ser.cells[ci].depth - h_par.cells[ci].depth) < 1e-6
+        assert std.f32.abs(h_ser.cells[ci].bed_change - h_par.cells[ci].bed_change) < 1e-6
+        ci += 1u64
+    }
+    h_ser.export_field()
+    assert h_ser.field.water_depth_m.len() == h_ser.cells.len()
+    assert h_ser.field.sample(h_ser.field.water_depth_m.view_of(), core.vec2f(4.0, 16.0), 0.0) > 0.6
+
+    // Burn-severity-coupled Exner erosion & orographic precipitation enhancement
+    let h_unburned = SierraHydroErosionSolver.new(core.vec2f(0.0, 0.0), core.vec2f(16.0, 8.0), 16i32, 8i32)
+    let h_burned = SierraHydroErosionSolver.new(core.vec2f(0.0, 0.0), core.vec2f(16.0, 8.0), 16i32, 8i32)
+    h_unburned.rheology.erodibility = 0.0004
+    h_burned.rheology.erodibility = 0.0004
+    h_unburned.rheology.critical_shear_pa = 8.0
+    h_burned.rheology.critical_shear_pa = 8.0
+    h_burned.field.burn_severity = Vec.with_capacity(h_burned.cells.len())
+    let bi: u64 = 0u64
+    while bi < h_burned.cells.len() {
+        h_burned.field.burn_severity.push(1.0)
+        h_unburned.cells[bi].depth = 0.4
+        h_unburned.cells[bi].momentum = core.vec2f(0.4 * 1.4, 0.0)
+        h_burned.cells[bi].depth = 0.4
+        h_burned.cells[bi].momentum = core.vec2f(0.4 * 1.4, 0.0)
+        bi += 1u64
+    }
+    h_unburned.step_no_air(0.4)
+    h_burned.step_no_air(0.4)
+    let c_mid = h_burned.locate(core.vec2f(8.0, 4.0)).to_u64()
+    // Burned slope lowers critical shear by 80% -> strictly deeper incision
+    assert h_burned.cells[c_mid].bed_change < h_unburned.cells[c_mid].bed_change
+
+    // Orographic uplift (vz > 0) vs lee subsidence (vz < 0)
+    let g_oro = SierraGrid3.uniform(core.vec3f_zero(), 8i32, 4i32, 8i32, 4.0)
+    let air_oro = SierraEulerianFluid3D.new(move g_oro, core.vec3f(6.0, 0.0, 0.0))
+    let ox: i32 = 0i32
+    while ox < 8i32 {
+        let oy: i32 = 0i32
+        while oy < 4i32 {
+            let oz: i32 = 0i32
+            while oz < 8i32 {
+                let id = air_oro.grid.index(ox, oy, oz).to_u64()
+                air_oro.cells[id].velocity.z = if ox < 4i32 { 3.0 } else { -3.0 }
+                oz += 1i32
+            }
+            oy += 1i32
+        }
+        ox += 1i32
+    }
+    let h_oro = SierraHydroErosionSolver.new(core.vec2f(0.0, 0.0), core.vec2f(32.0, 16.0), 8i32, 4i32)
+    h_oro.rain_mm_hr = 100.0
+    h_oro.step(1.0, air_oro)
+    let windward_d = h_oro.cells[h_oro.locate(core.vec2f(6.0, 8.0)).to_u64()].depth
+    let leeward_d = h_oro.cells[h_oro.locate(core.vec2f(26.0, 8.0)).to_u64()].depth
+    assert windward_d > leeward_d
+}
+
+// ----------------------------------------------------------------------------
+// 3. Wildfire Rothermel Spread, Spotting, Radiative Ignition, & Smoke
+// ----------------------------------------------------------------------------
+
+test "sierra_fire_flux_brightness_spotting_radiative_and_smoke" {
+    // 1:1 mirror of `fire_test()` from `tests/test_physics.cpp`
+    let q = SierraThermalFireSolver.flux(1100.0, 300.0, 0.9, 4.0, 5.0)
+    let q_expected = 5.670374419e-8 * 0.9 * (std.f64.pow(1100.0, 4.0) - std.f64.pow(300.0, 4.0)) * 4.0
+        / (core.PI * 25.0)
+    assert std.f64.abs(q.to_f64() - q_expected) <= 0.005
+    let q_far = SierraThermalFireSolver.flux(1100.0, 300.0, 0.9, 4.0, 10.0)
+    assert std.f32.abs(q / q_far - 4.0) <= 0.0001
+
+    let bright = SierraThermalFireSolver.brightness(800.0, 0.8, 293.0)
+    assert bright > 293.0 && bright < 800.0
+
+    // Ballistic ember lofting and downwind spot ignition
+    let grid = SierraGrid3.uniform(core.vec3f_zero(), 50i32, 8i32, 20i32, 1.0)
+    let air = SierraEulerianFluid3D.new(move grid, core.vec3f(4.0, 0.0, 0.0))
+    let ai: u64 = 0u64
+    while ai < air.cells.len() {
+        air.cells[ai].velocity.z = 7.0
+        ai += 1u64
+    }
+    let s = SierraHydroErosionSolver.new(core.vec2f(0.0, 0.0), core.vec2f(50.0, 8.0), 50i32, 8i32)
+    let f = SierraThermalFireSolver.new(s.cells.len(), 42u64, false)
+    f.brands_per_m2_s = 0.0
+    f.brands.push(SierraFirebrand.new(core.vec3f(2.0, 4.0, 1.0), core.vec3f_zero(), 25.0, 3.0, 1250.0, 0.0))
+    let li: i32 = 0i32
+    while li < 10i32 {
+        f.step(0.1, mut s, mut air, true)
+        li += 1i32
+    }
+    assert f.brands.len() == 1u64
+    assert f.brands[0u64].position.z > 4.0
+
+    let aj: u64 = 0u64
+    while aj < air.cells.len() {
+        air.cells[aj].velocity.z = 0.0
+        aj += 1u64
+    }
+    let si: i32 = 0i32
+    while si < 60i32 && f.landings == 0i32 {
+        f.step(0.1, mut s, mut air, true)
+        si += 1i32
+    }
+    assert f.landings == 1i32
+    assert f.spot_ignitions == 1i32
+    let fi: i32 = 0i32
+    while fi < f.fuels.len().to_i32() {
+        if f.fuels[fi.to_u64()].arrival >= 0.0 {
+            assert s.point(fi).x > 8.0
+        }
+        fi += 1i32
+    }
+
+    // Building-to-building radiative ignition (unoccluded)
+    let st0 = SierraStructure.new()
+    st0.instance_id = 10u32
+    st0.bounds = core.Aabbf { min: core.vec3f(0.0, 0.0, 0.0), max: core.vec3f(5.0, 5.0, 6.0) }
+    st0.fuel.arrival = 0.0
+    let st1 = SierraStructure.new()
+    st1.instance_id = 11u32
+    st1.bounds = core.Aabbf { min: core.vec3f(7.0, 0.0, 0.0), max: core.vec3f(12.0, 5.0, 6.0) }
+    f.structures.push(move st0)
+    f.structures.push(move st1)
+    let ri: i32 = 0i32
+    while ri < 150i32 {
+        f.step(0.1, mut s, mut air, true)
+        ri += 1i32
+    }
+    assert f.radiant_ignitions == 1i32
+
+    // Occluding firewall between the two structures blocks radiative ignition
+    let f_occ = SierraThermalFireSolver.new(s.cells.len(), 42u64, false)
+    f_occ.brands_per_m2_s = 0.0
+    let o0 = SierraStructure.new()
+    o0.instance_id = 10u32
+    o0.bounds = core.Aabbf { min: core.vec3f(0.0, 0.0, 0.0), max: core.vec3f(5.0, 5.0, 6.0) }
+    o0.fuel.arrival = 0.0
+    let o1 = SierraStructure.new()
+    o1.instance_id = 11u32
+    o1.bounds = core.Aabbf { min: core.vec3f(7.0, 0.0, 0.0), max: core.vec3f(12.0, 5.0, 6.0) }
+    f_occ.structures.push(move o0)
+    f_occ.structures.push(move o1)
+    let obs = SierraRigidBodySolver.new()
+    obs.add_static_box(core.vec3f(5.5, -1.0, 0.0), core.vec3f(6.5, 6.0, 8.0), 99u32, 2u32)
+    let oi: i32 = 0i32
+    while oi < 150i32 {
+        f_occ.step_with_obstacles(0.1, mut s, mut air, obs, true)
+        oi += 1i32
+    }
+    assert f_occ.radiant_ignitions == 0i32
+
+    // Smoke emissions: grass vs structure (houses produce >2x soot-to-organic ratio)
+    let still_g = SierraGrid3.uniform(core.vec3f_zero(), 50i32, 8i32, 24i32, 1.0)
+    let still = SierraEulerianFluid3D.new(move still_g, core.vec3f_zero())
+    let burn = SierraThermalFireSolver.new(s.cells.len(), 42u64, false)
+    burn.brands_per_m2_s = 0.0
+    burn.record_smoke = true
+    let grass = s.locate(core.vec2f(10.0, 4.0))
+    let house = s.locate(core.vec2f(40.0, 4.0))
+    let home = SierraStructure.new()
+    home.bounds = core.Aabbf { min: core.vec3f(39.0, 3.0, 0.0), max: core.vec3f(41.0, 5.0, 5.0) }
+    home.fuel.kg_m2 = SIERRA_STRUCTURE_LOAD_KG_M2
+    burn.structures.push(move home)
+    burn.fuels[house.to_u64()].structure = 0i32
+    burn.fuels[house.to_u64()].roof_z = 5.0
+    assert burn.ignite(grass)
+    assert burn.ignite(house)
+    burn.step(0.25, mut s, mut still, true)
+
+    let veg = SierraSmokeRelease.default()
+    let built = SierraSmokeRelease.default()
+    assert !burn.smoke.empty()
+    let r_idx: u64 = 0u64
+    while r_idx < burn.smoke.records[0u64].len() {
+        let rec = burn.smoke.records[0u64][r_idx]
+        let cx = burn.smoke.min_xy.x + ((rec.cell.to_i32() % burn.smoke.cols).to_f32() + 0.5) * burn.smoke.spacing.x
+        if cx < 25.0 {
+            veg.add(rec)
+        } else {
+            built.add(rec)
+        }
+        r_idx += 1u64
+    }
+    assert veg.heat_kw_m2 > 0.0
+    assert veg.organic_g_m2_s > 5.0 * veg.black_g_m2_s
+    assert built.heat_kw_m2 > 0.0
+    assert built.black_g_m2_s * veg.organic_g_m2_s > 2.0 * veg.black_g_m2_s * built.organic_g_m2_s
+}
+
+priv fn run_surface_crossing(dt: f32, scale: f32) -> f32 {
+    let s = SierraHydroErosionSolver.new(core.vec2f(0.0, 0.0), core.vec2f(64.0, 4.0), 32i32, 2i32)
+    let g = SierraGrid3.uniform(core.vec3f_zero(), 2i32, 2i32, 2i32, 1.0)
+    let air = SierraEulerianFluid3D.new(move g, core.vec3f(10.0, 0.0, 0.0))
+    let fire = SierraThermalFireSolver.new(s.cells.len(), 42u64, true)
+    fire.brands_per_m2_s = 0.0
+    fire.spread_scale = scale
+    assert fire.ignite(0i32)
+    let steps = (240.0 / dt).to_i32()
+    let k: i32 = 0i32
+    while k < steps {
+        fire.step(dt, mut s, mut air, false)
+        k += 1i32
+    }
+    let arrival = fire.fuels[31u64].arrival
+    assert arrival > 0.0 && fire.fuels[1u64].arrival > 0.0
+    arrival
+}
+
+test "sierra_fire_rothermel_multicell_crossing_slope_and_par_parity" {
+    // 1:1 mirror of `measured_fuels_test()` multi-cell crossing invariant
+    let t1 = run_surface_crossing(1.0, 4.0)
+    let t5 = run_surface_crossing(5.0, 4.0)
+    let t2 = run_surface_crossing(5.0, 2.0)
+    assert std.f32.abs(t5 - t1) <= 0.001
+    assert std.f32.abs(t2 - 2.0 * t1) <= 0.001
+
+    // Wind + upslope asymmetry vs upwind/flat & serial vs parallel parity
+    let s_ser = SierraHydroErosionSolver.new(core.vec2f(0.0, 0.0), core.vec2f(40.0, 20.0), 20i32, 10i32)
+    let s_par = SierraHydroErosionSolver.new(core.vec2f(0.0, 0.0), core.vec2f(40.0, 20.0), 20i32, 10i32)
+    let bi: i32 = 0i32
+    while bi < s_ser.cells.len().to_i32() {
+        let z = 0.25 * s_ser.point(bi).x
+        s_ser.bed[bi.to_u64()] = z
+        s_par.bed[bi.to_u64()] = z
+        bi += 1i32
+    }
+    let ga1 = SierraGrid3.uniform(core.vec3f_zero(), 10i32, 5i32, 6i32, 4.0)
+    let ga2 = SierraGrid3.uniform(core.vec3f_zero(), 10i32, 5i32, 6i32, 4.0)
+    let air_ser = SierraEulerianFluid3D.new(move ga1, core.vec3f(8.0, 0.0, 0.0))
+    let air_par = SierraEulerianFluid3D.new(move ga2, core.vec3f(8.0, 0.0, 0.0))
+    let f_ser = SierraThermalFireSolver.new(s_ser.cells.len(), 77u64, false)
+    let f_par = SierraThermalFireSolver.new(s_par.cells.len(), 77u64, false)
+
+    let mid = s_ser.locate(core.vec2f(20.0, 10.0))
+    assert f_ser.ignite(mid)
+    assert f_par.ignite(mid)
+    let k: i32 = 0i32
+    while k < 15i32 {
+        f_ser.step(0.5, mut s_ser, mut air_ser, true)
+        k += 1i32
+    }
+    provide { std.tasks.PoolTasks } {
+        let pk: i32 = 0i32
+        while pk < 15i32 {
+            f_par.step_par(0.5, mut s_par, mut air_par, true)
+            pk += 1i32
+        }
+    }
+    // Downwind + upslope (+X) ignites strictly faster than upwind + downslope (-X)
+    let east_cell = s_ser.locate(core.vec2f(26.0, 10.0)).to_u64()
+    let west_cell = s_ser.locate(core.vec2f(14.0, 10.0)).to_u64()
+    assert f_ser.fuels[east_cell].arrival > 0.0
+    assert f_ser.fuels[west_cell].arrival < 0.0 || f_ser.fuels[east_cell].arrival < f_ser.fuels[west_cell].arrival
+
+    // Serial vs parallel parity
+    let fi: u64 = 0u64
+    while fi < f_ser.fuels.len() {
+        assert std.f32.abs(f_ser.fuels[fi].temperature_k - f_par.fuels[fi].temperature_k) < 1e-4
+        assert std.f32.abs(f_ser.fuels[fi].consumed - f_par.fuels[fi].consumed) < 1e-5
+        fi += 1u64
+    }
+
+    // Export field active vs post-fire
+    f_ser.export_field(mut s_ser.field, true)
+    assert s_ser.field.char_temp_k[mid.to_u64()] == f_ser.ambient_k
+    assert s_ser.field.burn_severity[mid.to_u64()] > 0.0
+    f_ser.export_field(mut s_ser.field, false)
+    assert s_ser.field.char_temp_k[mid.to_u64()] > 500.0
+
+    // Crown fire combustion plume heating 3D air + automatic ember launch
+    let g_cr = SierraGrid3.uniform(core.vec3f_zero(), 12i32, 8i32, 12i32, 2.0)
+    let air_cr = SierraEulerianFluid3D.new(move g_cr, core.vec3f(12.0, 0.0, 0.0))
+    let s_cr = SierraHydroErosionSolver.new(core.vec2f(0.0, 0.0), core.vec2f(24.0, 16.0), 12i32, 8i32)
+    let f_cr = SierraThermalFireSolver.new(s_cr.cells.len(), 314u64, false)
+    f_cr.brands_per_m2_s = 0.8
+    let ci: u64 = 0u64
+    while ci < f_cr.fuels.len() {
+        f_cr.fuels[ci].fuel_type = .Timber
+        f_cr.fuels[ci].kg_m2 = 2.0
+        f_cr.fuels[ci].moisture = 0.04
+        f_cr.fuels[ci].canopy_base = 1.5
+        f_cr.fuels[ci].canopy_height = 12.0
+        f_cr.fuels[ci].canopy_kg_m2 = 1.2
+        ci += 1u64
+    }
+    let ig = s_cr.locate(core.vec2f(6.0, 8.0))
+    assert f_cr.ignite(ig)
+    let launched = false
+    let cs: i32 = 0i32
+    while cs < 12i32 {
+        f_cr.step(0.25, mut s_cr, mut air_cr, true)
+        if !f_cr.brands.is_empty() || f_cr.landings > 0i32 {
+            launched = true
+        }
+        cs += 1i32
+    }
+    let max_air_t: f32 = 0.0
+    let ti: u64 = 0u64
+    while ti < air_cr.cells.len() {
+        max_air_t = std.f32.max(max_air_t, air_cr.cells[ti].temperature_k)
+        ti += 1u64
+    }
+    assert max_air_t > 320.0
+    assert launched
+}
+
+// ----------------------------------------------------------------------------
+// 4. Structural Cantilever Beams, Catenary Cables, & Rigid Body Dynamics
+// ----------------------------------------------------------------------------
+
+test "sierra_structural_cantilever_mor_fracture_char_and_catenary" {
+    // 1:1 mirror of `structure_test()` from `tests/test_physics.cpp`
+    let b = make_test_column()
+    b.solve_static()
+    let expected_tip = 500.0 * 125.0 / (3.0 * 10e9 * core.PI * 0.0001 / 4.0)
+    let last_idx = b.deformed.nodes.len() - 1u64
+    assert std.f64.abs(b.deformed.nodes[last_idx].pos.x.to_f64() - expected_tip) <= 0.00001
+    let expected_stress = 500.0 * 5.0 * 0.1 / (core.PI * 0.0001 / 4.0)
+    assert std.f64.abs(b.stress_pa[1u64].to_f64() - expected_stress) <= 5.0
+    assert core.v3f_len(b.deformed.nodes[0u64].pos) == 0.0
+
+    // MOR rupture fracture detaches a rigid body
+    let st = SierraStructuralSolver.new()
+    let rigid = SierraRigidBodySolver.new()
+    b.loads[last_idx] = core.vec3f(8000.0, 0.0, 0.0)
+    st.beams.push(move b)
+    st.step(0.1, mut rigid)
+    assert st.fractures == 1u64
+    assert rigid.bodies.len() == 1u64
+    assert st.beams[0u64].detached[1u64] == 0i32
+
+    // Coupled fire char cross-section weakening triggers MOR fracture under sub-critical load
+    let st_char = SierraStructuralSolver.new()
+    let rigid_char = SierraRigidBodySolver.new()
+    let b_char = make_test_column()
+    b_char.loads[last_idx] = core.vec3f(4500.0, 0.0, 0.0)
+    st_char.beams.push(move b_char)
+    st_char.step(0.1, mut rigid_char)
+    assert st_char.fractures == 0u64
+    st_char.beams[0u64].apply_fire_char(0.0, 4000.0, 0.04)
+    st_char.step(0.1, mut rigid_char)
+    assert st_char.fractures == 1u64
+
+    // Catenary cable sag, ice + crosswind load, and tensile rupture
+    let cable = SierraCable.new(core.vec3f(0.0, 0.0, 20.0), core.vec3f(50.0, 0.0, 20.0))
+    cable.step(0.01, core.vec3f_zero())
+    let sag = 20.0 - cable.points[12u64].z
+    let a = cable.tension_n / (cable.kg_per_m * SIERRA_GRAVITY)
+    let expected_sag = a * (std.f32.cosh(25.0 / a) - 1.0)
+    assert std.f32.abs(sag - expected_sag) <= 0.0001
+
+    cable.ice_m = 0.01
+    let ci: i32 = 0i32
+    while ci < 100i32 {
+        cable.step(0.05, core.vec3f(0.0, 14.0, 0.0))
+        ci += 1i32
+    }
+    assert cable.points[12u64].z < 20.0 - sag
+    assert cable.points[12u64].y > 0.1
+    assert cable.support_tension_n > cable.tension_n
+
+    cable.break_n = 100.0
+    cable.step(0.05, core.vec3f(0.0, 14.0, 0.0))
+    assert cable.split > 0i32
+    assert core.v3f_len(core.v3f_sub(cable.points[0u64], cable.a)) == 0.0
+
+    // Coupled structural wind+snow serial vs parallel parity across 8 beams
+    let g_st = SierraGrid3.uniform(core.vec3f(-5.0, -5.0, 0.0), 10i32, 10i32, 8i32, 2.0)
+    let air_st = SierraEulerianFluid3D.new(move g_st, core.vec3f(18.0, 0.0, 0.0))
+    let gr_st = SierraHydroErosionSolver.new(core.vec2f(-5.0, -5.0), core.vec2f(15.0, 15.0), 10i32, 10i32)
+    let st_ser = SierraStructuralSolver.new()
+    let st_par = SierraStructuralSolver.new()
+    let rg_ser = SierraRigidBodySolver.new()
+    let rg_par = SierraRigidBodySolver.new()
+    st_ser.snow_kg_m2 = 25.0
+    st_par.snow_kg_m2 = 25.0
+    let bk: i32 = 0i32
+    while bk < 8i32 {
+        let bs = make_test_column()
+        let bp = make_test_column()
+        bs.area[bs.area.len() - 1u64] = 2.0
+        bp.area[bp.area.len() - 1u64] = 2.0
+        st_ser.beams.push(move bs)
+        st_par.beams.push(move bp)
+        bk += 1i32
+    }
+    st_ser.step_coupled(0.1, mut rg_ser, air_st, gr_st)
+    provide { std.tasks.PoolTasks } {
+        st_par.step_par_coupled(0.1, mut rg_par, air_st, gr_st)
+    }
+    assert st_ser.fractures == st_par.fractures
+    let bm: u64 = 0u64
+    while bm < 8u64 {
+        let tip_s = st_ser.beams[bm].deformed.nodes[last_idx].pos
+        let tip_p = st_par.beams[bm].deformed.nodes[last_idx].pos
+        assert core.v3f_len(core.v3f_sub(tip_s, tip_p)) < 1e-6
+        bm += 1u64
+    }
+}
+
+test "sierra_rigid_freefall_rest_stack_archimedes_and_obstacle_impact" {
+    // 1:1 mirror of `rigid_test()` from `tests/test_physics.cpp`
+    let r = SierraRigidBodySolver.new()
+    let b0 = SierraRigidBody.new_default()
+    b0.position = core.vec3f(0.0, 0.0, 10.0)
+    r.add(b0)
+    r.step(1.0)
+    assert std.f64.abs(r.bodies[0u64].position.z.to_f64() - (10.0 - 0.5 * SIERRA_GRAVITY.to_f64())) <= 0.0001
+
+    // Static terrain slab with top face at z = 0
+    r.add_static_box(core.vec3f(-10.0, -10.0, -0.2), core.vec3f(10.0, 10.0, 0.0), 0u32, 1u32)
+    r.step(2.0)
+    assert std.f64.abs(r.bodies[0u64].position.z.to_f64() - 0.5) <= 0.002
+    assert core.v3f_len(r.bodies[0u64].velocity) <= 0.001
+
+    // Box-on-box stacking via 15-axis SAT + sequential impulses
+    let b1 = SierraRigidBody.new_default()
+    b1.position = core.vec3f(0.0, 0.0, 1.7)
+    r.add(b1)
+    r.step(3.0)
+    assert std.f64.abs(r.bodies[1u64].position.z.to_f64() - 1.5) <= 0.004
+
+    // Archimedes water buoyancy equilibrium (500 kg in 1 m^3 box -> half submerged at z = 2.0 m)
+    r.bodies.clear()
+    let bw = SierraRigidBody.new_default()
+    bw.position = core.vec3f(0.0, 0.0, 2.35)
+    r.add(bw)
+    let water = SierraHydroErosionSolver.new(core.vec2f(-4.0, -4.0), core.vec2f(4.0, 4.0), 8i32, 8i32)
+    let wi: u64 = 0u64
+    while wi < water.cells.len() {
+        water.cells[wi].depth = 2.0
+        wi += 1u64
+    }
+    r.step_with_water(12.0, mut water)
+    assert std.f64.abs(r.bodies[0u64].position.z.to_f64() - 2.0) <= 0.002
+
+    // Static building wall impact
+    r.clear_static()
+    r.add_static_box(core.vec3f(-10.0, -10.0, -0.2), core.vec3f(10.0, 10.0, 0.0), 0u32, 1u32)
+    r.add_static_box(core.vec3f(1.75, -5.0, 0.0), core.vec3f(2.25, 5.0, 4.0), 2u32, 2u32)
+    r.bodies[0u64].velocity = core.vec3f(5.0, 0.0, 0.0)
+    r.step(0.55)
+    assert r.bodies[0u64].position.x < 1.32
+
+    // High-restitution contact bounce check
+    let rb = SierraRigidBodySolver.new()
+    let ball = SierraRigidBody.new_default()
+    ball.position = core.vec3f(0.0, 0.0, 3.0)
+    ball.restitution = 0.85
+    rb.add(ball)
+    rb.step(0.8)
+    // After hitting floor_z=0 and rebounding, velocity.z becomes positive
+    assert rb.bodies[0u64].velocity.z > 1.0
+}
+
+// ----------------------------------------------------------------------------
+// 5. Storm Gust Modulation & Branched Lightning Discharge Generation
+// ----------------------------------------------------------------------------
+
+test "sierra_storm_gusts_and_branched_lightning_generation" {
+    let st = SierraStormConfig.default_thunderstorm()
+    st.active = true
+    st.gust_factor = 1.6
+    st.lightning_intensity = 0.9
+
+    let base_w = core.vec3f(15.0, 0.0, 0.0)
+    let w0 = sierra_storm_gust_wind(st, base_w, 0.0)
+    let w_peak = sierra_storm_gust_wind(st, base_w, 2.5)
+    assert std.f32.abs(w0.x - 15.0) < 1e-4
+    assert std.f32.abs(w_peak.x - 24.0) < 1e-4
+
+    // Terrain with prominent central ridge attracts strikes
+    let water = SierraHydroErosionSolver.new(core.vec2f(0.0, 0.0), core.vec2f(200.0, 200.0), 20i32, 20i32)
+    let i: i32 = 0i32
+    while i < water.cells.len().to_i32() {
+        let p = water.point(i)
+        let dx = p.x - 100.0
+        let dy = p.y - 100.0
+        water.bed[i.to_u64()] = 50.0 * std.f32.exp(-(dx * dx + dy * dy) / 800.0)
+        i += 1i32
+    }
+    let fire = SierraThermalFireSolver.new(water.cells.len(), 1337u64, false)
+    let box_b = core.Aabbf { min: core.vec3f(0.0, 0.0, 0.0), max: core.vec3f(200.0, 200.0, 500.0) }
+    let bolts_a = sierra_generate_lightning(st, water, fire, box_b, 1337u64, 1.5)
+    let bolts_b = sierra_generate_lightning(st, water, fire, box_b, 1337u64, 1.5)
+    assert bolts_a.len() == 2u64
+    assert bolts_a.len() == bolts_b.len()
+    assert bolts_a[0u64].segments.len() >= 16u64
+    assert bolts_a[0u64].segments.len() == bolts_b[0u64].segments.len()
+    assert bolts_a[0u64].point_light_power > 150000.0
+    assert bolts_a[0u64].segments[0u64].a.z > 400.0
+    assert bolts_a[0u64].segments[0u64].a.x == bolts_b[0u64].segments[0u64].a.x
+
+    // Structure timber charring collapse check
+    let cabin = SierraStructure.new()
+    assert !cabin.check_collapse()
+    cabin.fuel.char_m = 0.01
+    assert cabin.check_collapse()
+    assert cabin.collapsed
+}
+
+// ----------------------------------------------------------------------------
+// 6. `@budget(max_heap_allocs: 0)` Zero-Allocation Proofs & Step Timings
+// ----------------------------------------------------------------------------
+
+test "sierra_hot_loops_zero_alloc_budgets" {
+    // 1. 3D Eulerian fluid zero-alloc step
+    let g = SierraGrid3.uniform(core.vec3f_zero(), 16i32, 16i32, 12i32, 1.0)
+    let air = SierraEulerianFluid3D.new(move g, core.vec3f(3.0, 0.0, 0.0))
+    air.add_combustion(air.grid.index(8i32, 8i32, 2i32), 200.0)
+    let vz = zero_alloc_sierra_fluid3d_step(mut air)
+    assert std.f32.is_finite(vz)
+
+    // 2. 2D shallow-water hydro-erosion zero-alloc step (with and without air)
+    let hydro = SierraHydroErosionSolver.new(core.vec2f(0.0, 0.0), core.vec2f(16.0, 16.0), 16i32, 16i32)
+    hydro.cells[hydro.locate(core.vec2f(8.0, 8.0)).to_u64()].depth = 0.5
+    let vol1 = zero_alloc_sierra_hydro_step(mut hydro, air)
+    let sed1 = zero_alloc_sierra_hydro_no_air_step(mut hydro)
+    assert vol1 > 0.0 && std.f64.is_finite(sed1)
+
+    // 3. Wildfire solver steady-state zero-alloc step
+    let fire = SierraThermalFireSolver.new(hydro.cells.len(), 42u64, false)
+    fire.brands_per_m2_s = 0.0
+    assert fire.ignite(hydro.locate(core.vec2f(4.0, 8.0)))
+    let tk = zero_alloc_sierra_fire_step(mut fire, mut hydro, mut air)
+    assert tk >= 200.0
+
+    // 4. Rigid-body solver zero-alloc step
+    let rigid = SierraRigidBodySolver.new()
+    let b = SierraRigidBody.new_default()
+    b.position = core.vec3f(0.0, 0.0, 2.0)
+    rigid.add(b)
+    // Warm up scratch buffers once before zero-alloc proof
+    rigid.step(0.01)
+    let rz = zero_alloc_sierra_rigid_step(mut rigid)
+    assert std.f32.is_finite(rz)
+
+    // 5. Structural beam & catenary cable zero-alloc step
+    let st = SierraStructuralSolver.new()
+    st.beams.push(make_test_column())
+    let tip_x = zero_alloc_sierra_structural_step(mut st, mut rigid)
+    assert tip_x > 0.0
+
+    let cable = SierraCable.new(core.vec3f(0.0, 0.0, 20.0), core.vec3f(50.0, 0.0, 20.0))
+    // Initialize points vector once, then verify steady-state step is zero-alloc
+    cable.step(0.01, core.vec3f_zero())
+    let cz = zero_alloc_sierra_cable_step(mut cable)
+    assert cz < 20.0
+}
+
+test "sierra_coupled_step_timing_smoke" {
+    let g = SierraGrid3.uniform(core.vec3f_zero(), 32i32, 32i32, 16i32, 2.0)
+    let air = SierraEulerianFluid3D.new(move g, core.vec3f(5.0, 1.0, 0.0))
+    let hydro = SierraHydroErosionSolver.new(core.vec2f(0.0, 0.0), core.vec2f(64.0, 64.0), 32i32, 32i32)
+    let fire = SierraThermalFireSolver.new(hydro.cells.len(), 99u64, false)
+    let rigid = SierraRigidBodySolver.new()
+    let st = SierraStructuralSolver.new()
+    st.beams.push(make_test_column())
+    let b = SierraRigidBody.new_default()
+    b.position = core.vec3f(10.0, 10.0, 5.0)
+    rigid.add(b)
+    hydro.cells[hydro.locate(core.vec2f(32.0, 32.0)).to_u64()].depth = 1.0
+    assert fire.ignite(hydro.locate(core.vec2f(16.0, 32.0)))
+
+    provide { std.tasks.PoolTasks } {
+        let t0 = std.perf.now_ns()
+        air.step_par(0.1)
+        let t1 = std.perf.now_ns()
+        hydro.step_par(0.1, air)
+        let t2 = std.perf.now_ns()
+        fire.step_par(0.1, mut hydro, mut air, true)
+        let t3 = std.perf.now_ns()
+        st.step_par_coupled(0.1, mut rigid, air, hydro)
+        rigid.step_coupled(0.1, air, mut hydro)
+        let t4 = std.perf.now_ns()
+        assert t1 >= t0
+        assert t2 >= t1
+        assert t3 >= t2
+        assert t4 >= t3
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 7. Release Benchmarks (`blood bench -k bench_sierra`)
+// ----------------------------------------------------------------------------
+
+/// Benchmark `SierraEulerianFluid3D.step` on 32x32x16 grid (16,384 voxels, 16 RBGS iters).
+pub fn bench_sierra_fluid3d_32x32x16(mut b: std.perf.Bencher) -> u64 {
+    let g = SierraGrid3.uniform(core.vec3f_zero(), 32i32, 32i32, 16i32, 2.0)
+    let air = SierraEulerianFluid3D.new(move g, core.vec3f(5.0, 1.0, 0.0))
+    air.add_combustion(air.grid.index(16i32, 16i32, 3i32), 500.0)
+    let acc: u64 = 0u64
+    while b.step() {
+        air.step(0.1)
+        acc = acc.wrapping_add(air.cells[2048u64].velocity.z.to_bits().to_u64())
+    }
+    acc
+}
+
+/// Benchmark `SierraHydroErosionSolver.step_no_air` on 64x64 grid (4,096 cells, dt=0.1s).
+pub fn bench_sierra_hydro_64x64(mut b: std.perf.Bencher) -> u64 {
+    let hydro = SierraHydroErosionSolver.new(core.vec2f(0.0, 0.0), core.vec2f(128.0, 128.0), 64i32, 64i32)
+    let i: u64 = 0u64
+    while i < hydro.cells.len() {
+        hydro.bed[i] = 2.0 - 0.01 * (i % 64u64).to_f32()
+        hydro.cells[i].depth = if (i % 64u64) < 16u64 { 0.8 } else { 0.0 }
+        i += 1u64
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        hydro.step_no_air(0.1)
+        acc = acc.wrapping_add(hydro.cells[1024u64].depth.to_bits().to_u64())
+    }
+    acc
+}
+
+/// Benchmark `SierraThermalFireSolver.step` on 64x64 grid (4,096 cells, coupled air).
+pub fn bench_sierra_fire_64x64(mut b: std.perf.Bencher) -> u64 {
+    let g = SierraGrid3.uniform(core.vec3f_zero(), 16i32, 16i32, 8i32, 8.0)
+    let air = SierraEulerianFluid3D.new(move g, core.vec3f(8.0, 0.0, 0.0))
+    let hydro = SierraHydroErosionSolver.new(core.vec2f(0.0, 0.0), core.vec2f(128.0, 128.0), 64i32, 64i32)
+    let fire = SierraThermalFireSolver.new(hydro.cells.len(), 42u64, false)
+    fire.brands_per_m2_s = 0.0
+    let _ = fire.ignite(hydro.locate(core.vec2f(32.0, 64.0)))
+    let acc: u64 = 0u64
+    while b.step() {
+        fire.step(0.1, mut hydro, mut air, true)
+        acc = acc.wrapping_add(fire.fuels[1024u64].temperature_k.to_bits().to_u64())
+    }
+    acc
+}
+
+/// Benchmark `SierraStructuralSolver.step_beams_no_air` (8 cantilever beams) + `SierraRigidBodySolver.step` (16 bodies).
+pub fn bench_sierra_structural_rigid(mut b: std.perf.Bencher) -> u64 {
+    let st = SierraStructuralSolver.new()
+    let rigid = SierraRigidBodySolver.new()
+    let k: i32 = 0i32
+    while k < 8i32 {
+        st.beams.push(make_test_column())
+        k += 1i32
+    }
+    let j: i32 = 0i32
+    while j < 16i32 {
+        let body = SierraRigidBody.new_default()
+        body.position = core.vec3f((j % 4i32).to_f32() * 2.0, (j / 4i32).to_f32() * 2.0, 0.52)
+        rigid.add(body)
+        j += 1i32
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        st.step_beams_no_air(0.05, mut rigid)
+        rigid.step(0.05)
+        acc = acc.wrapping_add(rigid.bodies[0u64].position.z.to_bits().to_u64())
+    }
+    acc
+}

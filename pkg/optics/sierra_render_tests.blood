@@ -1,0 +1,386 @@
+namespace optics
+
+// ============================================================================
+// Comprehensive Unit & Integration Tests for Exact 1:1 Sierra C++20 Path Tracer
+// ============================================================================
+
+priv fn approx_eq_f32(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+test "bs_embree_hit_layout_288_bytes" {
+    assert std.mem.size_of<BsEmbreeHit>() == 288u64
+}
+
+test "directional_albedo_table_bounds_and_monotonicity" {
+    let lut = DirectionalAlbedo.build()
+    // At very low roughness, single-scatter albedo approaches 1.0 across viewing angles
+    let smooth_n = lut.get(0.01f32, 0.9f32)
+    assert smooth_n > 0.95f32 && smooth_n <= 1.001f32
+    // At high roughness, single-scatter albedo is strictly less than 1.0 (Kulla-Conty energy loss)
+    let rough_n = lut.get(0.95f32, 0.5f32)
+    assert rough_n > 0.3f32 && rough_n < 0.95f32
+    // Average albedo decreases monotonically from smooth to rough
+    let avg_smooth = lut.average(0.02f32)
+    let avg_mid = lut.average(0.5f32)
+    let avg_rough = lut.average(0.98f32)
+    assert avg_smooth > avg_mid && avg_mid > avg_rough
+    assert avg_rough > 0.35f32 && avg_rough < 0.45f32 && avg_smooth <= 1.02f32
+}
+
+test "sierra_bsdf_evaluate_and_sample_energy_conservation" {
+    let lut = DirectionalAlbedo.build()
+    let s = core.SierraEvaluatedSurface {
+        albedo: core.Vec3f { x: 0.45f32, y: 0.32f32, z: 0.21f32 },
+        transmittance: core.vec3f_zero(),
+        nir_reflectance: 0.55f32,
+        nir_transmittance: 0.0f32,
+        roughness: 0.42f32,
+        metallic: 0.0f32,
+        ior: 1.5f32,
+        coat_weight: 0.25f32,
+        coat_roughness: 0.18f32,
+        bump_normal: core.Vec3f { x: 0.0f32, y: 0.0f32, z: 1.0f32 },
+        emission: core.vec3f_zero(),
+        nir_emission: 0.0f32,
+        thermal_k: 295.0f32,
+        mat_class: core.SIERRA_MAT_CLASS_OPAQUE_DIELECTRIC,
+        tangent: core.Vec3f { x: 1.0f32, y: 0.0f32, z: 0.0f32 },
+        anisotropy: 0.35f32,
+        subsurface: 0.15f32,
+    }
+    let ng = core.Vec3f { x: 0.0f32, y: 0.0f32, z: 1.0f32 }
+    let view = core.v3f_norm(core.Vec3f { x: 0.3f32, y: 0.2f32, z: 0.9f32 })
+    let bsdf = SierraBsdf.new(s, ng, view, lut)
+
+    // Evaluate a valid upper-hemisphere direction
+    let light_dir = core.v3f_norm(core.Vec3f { x: -0.4f32, y: 0.1f32, z: 0.85f32 })
+    let ev = bsdf.evaluate(light_dir, lut)
+    assert ev.pdf > 0.0f32
+    assert ev.weight.rgb.x > 0.0f32 && ev.weight.rgb.y > 0.0f32 && ev.weight.rgb.z > 0.0f32
+    assert ev.weight.nir > 0.0f32
+
+    // Monte Carlo directional-hemispherical reflectance must be <= 1.0 (energy conserving)
+    let rng = atmo.sierra_rng_from_u64(42u64)
+    let acc = atmo.sierra_light_zero()
+    let n: u64 = 256u64
+    let i: u64 = 0u64
+    while i < n {
+        let sc = bsdf.sample(mut rng, lut)
+        assert sc.weight.rgb.x >= 0.0f32 && sc.weight.nir >= 0.0f32
+        acc = atmo.sierra_light_add(acc, sc.weight)
+        i += 1u64
+    }
+    let avg_r = acc.rgb.x / n.to_f32()
+    let avg_nir = acc.nir / n.to_f32()
+    assert avg_r > 0.15f32 && avg_r <= 1.05f32
+    assert avg_nir > 0.20f32 && avg_nir <= 1.05f32
+}
+
+test "sierra_thin_foliage_backlit_btdf" {
+    let lut = DirectionalAlbedo.build()
+    let s = core.SierraEvaluatedSurface {
+        albedo: core.Vec3f { x: 0.06f32, y: 0.14f32, z: 0.04f32 },
+        transmittance: core.Vec3f { x: 0.04f32, y: 0.12f32, z: 0.02f32 },
+        nir_reflectance: 0.45f32,
+        nir_transmittance: 0.38f32,
+        roughness: 0.45f32,
+        metallic: 0.0f32,
+        ior: 1.3f32,
+        coat_weight: 0.1f32,
+        coat_roughness: 0.42f32,
+        bump_normal: core.Vec3f { x: 0.0f32, y: 0.0f32, z: 1.0f32 },
+        emission: core.vec3f_zero(),
+        nir_emission: 0.0f32,
+        thermal_k: 292.0f32,
+        mat_class: core.SIERRA_MAT_CLASS_THIN_FOLIAGE,
+        tangent: core.Vec3f { x: 1.0f32, y: 0.0f32, z: 0.0f32 },
+        anisotropy: 0.0f32,
+        subsurface: 0.35f32,
+    }
+    let ng = core.Vec3f { x: 0.0f32, y: 0.0f32, z: 1.0f32 }
+    let view = core.Vec3f { x: 0.0f32, y: 0.0f32, z: 1.0f32 }
+    let bsdf = SierraBsdf.new(s, ng, view, lut)
+    assert bsdf.p_trans > 0.0f32
+    let back_dir = core.v3f_norm(core.Vec3f { x: 0.2f32, y: 0.1f32, z: -0.9f32 })
+    let ev = bsdf.evaluate(back_dir, lut)
+    assert ev.pdf > 0.0f32
+    assert ev.weight.rgb.y > ev.weight.rgb.x
+    assert ev.weight.nir > ev.weight.rgb.y
+}
+
+test "sierra_dielectric_and_thin_glass_interface" {
+    let n = core.Vec3f { x: 0.0f32, y: 0.0f32, z: 1.0f32 }
+    let view = core.Vec3f { x: 0.0f32, y: 0.0f32, z: 1.0f32 }
+    let d = sierra_dielectric(n, view, 1.0f32 / 1.5f32)
+    // Normal incidence Fresnel for IOR=1.5 is ((1.5-1)/(1.5+1))^2 = 0.04
+    assert approx_eq_f32(d.reflection, 0.04f32, 1e-4f32)
+    assert approx_eq_f32(d.transmitted.z, -1.0f32, 1e-4f32)
+
+    // ThinGlass parallel pane with 0.92 transmittance
+    let glass = core.SierraEvaluatedSurface {
+        albedo: core.vec3f_splat(0.05f32),
+        transmittance: core.vec3f_splat(0.92f32),
+        nir_reflectance: 0.05f32,
+        nir_transmittance: 0.90f32,
+        roughness: 0.02f32,
+        metallic: 0.0f32,
+        ior: 1.5f32,
+        coat_weight: 0.0f32,
+        coat_roughness: 0.05f32,
+        bump_normal: n,
+        emission: core.vec3f_zero(),
+        nir_emission: 0.0f32,
+        thermal_k: 290.0f32,
+        mat_class: core.SIERRA_MAT_CLASS_THIN_GLASS,
+        tangent: core.Vec3f { x: 1.0f32, y: 0.0f32, z: 0.0f32 },
+        anisotropy: 0.0f32,
+        subsurface: 0.0f32,
+    }
+    let iface = sierra_interface(glass, n, false, view)
+    // Two-surface lossless reflection 2*f/(1+f) = 0.08/1.04
+    assert approx_eq_f32(iface.reflection, 2.0f32 * 0.04f32 / 1.04f32, 1e-4f32)
+    assert approx_eq_f32(iface.transmitted.z, -1.0f32, 1e-4f32)
+    assert iface.filter.rgb.x > 0.85f32 && iface.filter.rgb.x < 0.95f32
+}
+
+test "sierra_foam_and_deposits" {
+    let water = core.SierraEvaluatedSurface {
+        albedo: core.Vec3f { x: 0.02f32, y: 0.05f32, z: 0.08f32 },
+        transmittance: core.Vec3f { x: 0.7f32, y: 0.85f32, z: 0.9f32 },
+        nir_reflectance: 0.01f32,
+        nir_transmittance: 0.1f32,
+        roughness: 0.04f32,
+        metallic: 0.0f32,
+        ior: 1.333f32,
+        coat_weight: 0.6f32,
+        coat_roughness: 0.8f32,
+        bump_normal: core.Vec3f { x: 0.0f32, y: 0.0f32, z: 1.0f32 },
+        emission: core.vec3f_zero(),
+        nir_emission: 0.0f32,
+        thermal_k: 288.0f32,
+        mat_class: core.SIERRA_MAT_CLASS_WATER,
+        tangent: core.Vec3f { x: 1.0f32, y: 0.0f32, z: 0.0f32 },
+        anisotropy: 0.0f32,
+        subsurface: 0.0f32,
+    }
+    sierra_show_foam(mut water)
+    assert water.mat_class == core.SIERRA_MAT_CLASS_OPAQUE_DIELECTRIC
+    assert approx_eq_f32(water.roughness, 0.42f32, 1e-5f32)
+    assert water.albedo.x > 0.75f32
+
+    // Deposits on soil with wildfire burn & ash
+    let soil = water
+    soil.albedo = core.Vec3f { x: 0.25f32, y: 0.20f32, z: 0.15f32 }
+    sierra_deposits(mut soil, core.Vec3f { x: 1.5f32, y: 2.3f32, z: 0.1f32 }, core.Vec2f { x: 0.5f32, y: 0.6f32 }, false, 0.0f32, 0.8f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert soil.albedo.x < 0.05f32
+    assert approx_eq_f32(soil.roughness, 0.95f32, 1e-4f32)
+}
+
+test "agx_srgb_and_exposure_metering" {
+    // AgX monotonicity and shoulder behavior
+    let a0 = sierra_agx_curve(0.01f32)
+    let a1 = sierra_agx_curve(0.18f32)
+    let a2 = sierra_agx_curve(1.0f32)
+    let a3 = sierra_agx_curve(16.0f32)
+    assert a0 < a1 && a1 < a2 && a2 < a3 && a3 <= 1.0f32
+
+    let srgb_mid = sierra_srgb(core.vec3f_splat(0.18f32))
+    assert approx_eq_f32(srgb_mid.x, 0.461356f32, 1e-3f32)
+
+    // Metering on uniform 0.18 gray (incident=0): reflected=0.0, bring(0.99, 1.0)=log2(1/0.18)=2.4739
+    let gray: Vec<core.Vec3f> = Vec.filled(100u64, core.vec3f_splat(0.18f32))
+    let ev0 = sierra_meter_exposure(gray.view_of(), 0.0f32)
+    assert ev0 > 2.4f32 && ev0 < 2.55f32
+    // With known open incident card = 1.0, exposure stays anchored near 0 stops
+    let ev_inc = sierra_meter_exposure(gray.view_of(), 1.0f32)
+    assert ev_inc > -0.5f32 && ev_inc < 1.2f32
+}
+
+test "projection_undistort_and_orthographic" {
+    let coeffs: [f32; 5] = [-0.12f32, 0.03f32, 0.001f32, -0.001f32, 0.0f32]
+    let p = core.Vec2f { x: 0.25f32, y: -0.18f32 }
+    let u = sierra_undistort(p, coeffs)
+    // Re-distorting `u` should reproduce `p` to < 1e-6
+    let r2 = u.x * u.x + u.y * u.y
+    let f = 1.0f32 + r2 * (coeffs[0] + r2 * (coeffs[1] + r2 * coeffs[4]))
+    let rx = u.x * f + 2.0f32 * coeffs[2] * u.x * u.y + coeffs[3] * (r2 + 2.0f32 * u.x * u.x)
+    let ry = u.y * f + 2.0f32 * coeffs[3] * u.x * u.y + coeffs[2] * (r2 + 2.0f32 * u.y * u.y)
+    assert approx_eq_f32(rx, p.x, 1e-5f32)
+    assert approx_eq_f32(ry, p.y, 1e-5f32)
+
+    // Orthographic camera projection
+    let cam = SierraCamera.default_spec()
+    cam.width = 64u32
+    cam.height = 64u32
+    cam.orthographic = true
+    cam.gsd_meters = 0.5f32
+    cam.position = core.vec3d(0.0, 0.0, 100.0)
+    cam.look_at = core.vec3d(0.0, 0.0, 0.0)
+    cam.up = core.Vec3f { x: 0.0f32, y: 1.0f32, z: 0.0f32 }
+    let proj = SierraProjection.new(cam)
+    let bounds = core.Aabbf { min: core.vec3f(-10.0f32, -10.0f32, -2.0f32), max: core.vec3f(10.0f32, 10.0f32, 5.0f32) }
+    proj.set_plane(cam, bounds, true)
+    let r0 = proj.aim(cam, 32u32, 32u32, 0.0f32, 0.0f32, core.Vec2f { x: 0.0f32, y: 0.0f32 })
+    let r1 = proj.aim(cam, 33u32, 32u32, 0.0f32, 0.0f32, core.Vec2f { x: 0.0f32, y: 0.0f32 })
+    assert approx_eq_f32(r0.dir.z, -1.0f32, 1e-5f32)
+    assert approx_eq_f32(r1.origin.x - r0.origin.x, 0.5f32, 1e-5f32)
+}
+
+// ============================================================================
+// Pure-Blood Mock `SierraRayBridge` Layer for End-to-End Path Tracer Testing
+// ============================================================================
+
+/// Analytic z = 0 ground plane ray intersection layer (0 FFI, WASM-pure!).
+priv layer SierraRayBridge.MockGround: SierraRayBridge {
+    fn intersect1(
+        _scene_handle: u64,
+        orig: core.Vec3f,
+        dir: core.Vec3f,
+        tnear: f32,
+        tfar: f32,
+    ) -> BsEmbreeHit {
+        let out = BsEmbreeHit.default()
+        if std.f32.abs(dir.z) < 1e-6f32 {
+            return out
+        }
+        // Intersect plane z = -2.0 in anchor-relative coords (ground at z=0 when camera at z=2)
+        let t = (-2.0f32 - orig.z) / dir.z
+        if t <= tnear || t >= tfar {
+            return out
+        }
+        let px = orig.x + dir.x * t
+        let py = orig.y + dir.y * t
+        let pz = orig.z + dir.z * t
+        out.hit = 1u32
+        out.inside = if dir.z > 0.0f32 { 1u32 } else { 0u32 }
+        out.distance = t
+        out.offset = 1e-4f32
+        out.pos = [px, py, pz]
+        out.geom_normal = [0.0f32, 0.0f32, if dir.z > 0.0f32 { -1.0f32 } else { 1.0f32 }]
+        out.local_pos = [px, py, 0.0f32]
+        out.shade_normal = out.geom_normal
+        out.tangent = [1.0f32, 0.0f32, 0.0f32]
+        out.uv = [px * 0.1f32, py * 0.1f32]
+        out.attrs = [0.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        out.mat_idx = core.SIERRA_BUILTIN_SIERRA_SOIL
+        out.part_id = 1u32
+        out.instance_id = 1u32
+        out.tint_scale = [1.0f32, 1.0f32, 1.0f32]
+        out.nir_scale = 1.0f32
+        out
+    }
+
+    fn occluded1(
+        _scene_handle: u64,
+        orig: core.Vec3f,
+        dir: core.Vec3f,
+        tnear: f32,
+        tfar: f32,
+    ) -> bool {
+        if std.f32.abs(dir.z) < 1e-6f32 {
+            return false
+        }
+        let t = (-2.0f32 - orig.z) / dir.z
+        t > tnear && t < tfar
+    }
+
+    fn denoise_oidn(
+        width: u32,
+        height: u32,
+        _use_cuda: bool,
+        color_rgb: [f32],
+        _albedo_rgb: [f32],
+        _normal_xyz: [f32],
+        nir_opt: [f32],
+        _cloud_opacity_opt: [f32],
+        mut out_rgb: [f32],
+        mut out_nir_opt: [f32],
+    ) -> i32 {
+        let n3 = width.to_u64() * height.to_u64() * 3u64
+        let i: u64 = 0u64
+        while i < n3 && i < color_rgb.len() && i < out_rgb.len() {
+            out_rgb[i] = color_rgb[i]
+            i += 1u64
+        }
+        let n1 = width.to_u64() * height.to_u64()
+        let j: u64 = 0u64
+        while j < n1 && j < nir_opt.len() && j < out_nir_opt.len() {
+            out_nir_opt[j] = nir_opt[j]
+            j += 1u64
+        }
+        0i32
+    }
+}
+
+test "sierra_render_scene_and_satellite_sensor_end_to_end" {
+    provide { std.tasks.PoolTasks, SierraRayBridge.MockGround } {
+        let lib = core.SierraMaterialLibrary.default_library()
+        let sky_spec = atmo.SierraSunSkySpec.default_spec()
+        sky_spec.atmosphere = atmo.sierra_make_atmosphere_preset(.AlpineClear)
+        sky_spec.sun_elevation_deg = 28.0f32
+        sky_spec.sun_azimuth_deg = 135.0f32
+
+        let cam = SierraCamera.default_spec()
+        cam.width = 24u32
+        cam.height = 16u32
+        cam.position = core.vec3d(0.0, -10.0, 2.0)
+        cam.look_at = core.vec3d(0.0, 0.0, 1.5)
+        cam.vfov_deg = 45.0f32
+
+        let options = SierraRenderOptions.default_options()
+        options.spp = 4u32
+        options.max_bounces = 3u32
+        options.denoise = true
+        options.render_nir = true
+        options.render_thermal = true
+
+        let bounds = core.Aabbf {
+            min: core.vec3f(-20.0f32, -20.0f32, -3.0f32),
+            max: core.vec3f(20.0f32, 20.0f32, 5.0f32),
+        }
+        let res = sierra_render_scene(
+            1u64,
+            bounds,
+            core.aabbf_empty(),
+            1u64,
+            0u64,
+            lib.materials.view_of(),
+            sky_spec,
+            cam,
+            options,
+        )
+
+        assert res.width == 24u32 && res.height == 16u32
+        assert res.beauty_hdr.len() == 384u64
+        assert res.denoised_hdr.len() == 384u64
+        assert res.nir_850.len() == 384u64
+        assert res.thermal_k.len() == 384u64
+        assert res.total_rays > 384u64
+
+        // Top row looks at sky (depth == 0, blue > red)
+        let sky_px = res.denoised_hdr[12]
+        assert res.depth[12] == 0.0f32
+        assert sky_px.z > sky_px.x && sky_px.z > 0.01f32
+
+        // Bottom row hits z=-2 ground plane (depth > 0, positive sunlit soil radiance)
+        let gnd_idx = 15u64 * 24u64 + 12u64
+        let gnd_px = res.denoised_hdr[gnd_idx]
+        assert res.depth[gnd_idx] > 0.0f32
+        assert gnd_px.x > 0.01f32 && gnd_px.y > 0.01f32
+
+        // Beauty PNG encoding & satellite sensor pipeline (Natural, Maxar, MaxarPan, CIR, NDVI)
+        let ev = sierra_meter_exposure(res.denoised_hdr.view_of(), 0.0f32)
+        let png = sierra_encode_beauty_png(res.denoised_hdr.view_of(), res.width, res.height, ev)
+        assert png.len() > 64u64 && png[0] == 137u8 && png[1] == 80u8
+
+        let sat_spec = SierraSatSensorSpec.default_spec()
+        sat_spec.color_profile = .Maxar
+        let sat_img = sierra_apply_satellite_sensor(res, sat_spec)
+        assert sat_img.rgb.len() == 384u64 && sat_img.nir_850.len() == 384u64
+        let sat_rgb_png = sierra_encode_satellite_rgb_png(sat_img)
+        let sat_cir_png = sierra_encode_satellite_cir_png(sat_img)
+        let sat_ndvi_png = sierra_encode_satellite_ndvi_png(sat_img)
+        assert sat_rgb_png.len() > 64u64 && sat_cir_png.len() > 64u64 && sat_ndvi_png.len() > 64u64
+    }
+}

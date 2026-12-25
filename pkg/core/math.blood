@@ -1,0 +1,892 @@
+namespace core
+
+// ============================================================================
+// Physical & Geodetic Constants
+// ============================================================================
+
+pub const PI: f64 = 3.14159265358979323846
+pub const TAU: f64 = 6.28318530717958647692
+pub const PI_F32: f32 = 3.141592653589793
+pub const TAU_F32: f32 = 6.283185307179586
+pub const DEG_TO_RAD: f64 = 0.017453292519943295769
+pub const RAD_TO_DEG: f64 = 57.295779513082320877
+pub const DEG_TO_RAD_F32: f32 = 0.017453292519943295
+pub const RAD_TO_DEG_F32: f32 = 57.29577951308232
+
+// WGS84 ellipsoid and Earth gravity/rotation constants
+pub const WGS84_A: f64 = 6378137.0
+pub const WGS84_F: f64 = 1.0 / 298.257223563
+pub const WGS84_B: f64 = 6356752.3142451794975
+pub const WGS84_E2: f64 = 0.0066943799901413169961
+pub const EARTH_RADIUS_MEAN_M: f64 = 6371008.7714
+pub const EARTH_MU: f64 = 3.986004418e14
+pub const EARTH_J2: f64 = 1.08262668e-3
+pub const EARTH_J3: f64 = -2.53265648e-6
+pub const EARTH_J4: f64 = -1.61962159e-6
+pub const EARTH_OMEGA: f64 = 7.2921150e-5
+pub const GRAVITY_STD: f64 = 9.80665
+
+// Radiometry constants
+pub const SPEED_OF_LIGHT: f64 = 299792458.0
+pub const PLANCK_H: f64 = 6.62607015e-34
+pub const BOLTZMANN_K: f64 = 1.380649e-23
+pub const STEFAN_BOLTZMANN: f64 = 5.670374419e-8
+
+// ============================================================================
+// Scalar Math Helpers
+// ============================================================================
+
+@inline
+pub fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    std.f32.min(hi, std.f32.max(lo, x))
+}
+
+@inline
+pub fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    std.f64.min(hi, std.f64.max(lo, x))
+}
+
+@inline
+pub fn saturate_f32(x: f32) -> f32 {
+    clamp_f32(x, 0.0, 1.0)
+}
+
+@inline
+pub fn saturate_f64(x: f64) -> f64 {
+    clamp_f64(x, 0.0, 1.0)
+}
+
+@inline
+pub fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+@inline
+pub fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+@inline
+pub fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let denom = edge1 - edge0
+    if std.f32.abs(denom) < 1e-12 {
+        return if x >= edge1 { 1.0 } else { 0.0 }
+    }
+    let t = saturate_f32((x - edge0) / denom)
+    t * t * (3.0 - 2.0 * t)
+}
+
+@inline
+pub fn safe_sqrt_f32(x: f32) -> f32 {
+    std.f32.sqrt(std.f32.max(0.0, x))
+}
+
+@inline
+pub fn safe_sqrt_f64(x: f64) -> f64 {
+    std.f64.sqrt(std.f64.max(0.0, x))
+}
+
+// ============================================================================
+// Core Vector, Quaternion, Matrix, AABB, and Ray Types (C-ABI + SoA)
+// ============================================================================
+
+@repr(C)
+@derive(Copy, Eq, Show, Default, std.SoA, abi.C)
+pub struct Vec2f {
+    pub x: f32
+    pub y: f32
+}
+
+@repr(C)
+@derive(Copy, Eq, Show, Default, std.SoA, abi.C)
+pub struct Vec3f {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+@repr(C)
+@derive(Copy, Eq, Show, Default, std.SoA, abi.C)
+pub struct Vec4f {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub w: f32
+}
+
+@repr(C)
+@derive(Copy, Eq, Show, Default, std.SoA, abi.C)
+pub struct Vec2d {
+    pub x: f64
+    pub y: f64
+}
+
+@repr(C)
+@derive(Copy, Eq, Show, Default, std.SoA, abi.C)
+pub struct Vec3d {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+@repr(C)
+@derive(Copy, Eq, Show, Default, std.SoA, abi.C)
+pub struct Vec4d {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub w: f64
+}
+
+@repr(C)
+@derive(Copy, Show, Default, std.SoA, abi.C)
+pub struct Quatf {
+    pub w: f32
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+@repr(C)
+@derive(Copy, Show, Default, std.SoA, abi.C)
+pub struct Quatd {
+    pub w: f64
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct Mat3f {
+    pub m00: f32
+    pub m01: f32
+    pub m02: f32
+    pub m10: f32
+    pub m11: f32
+    pub m12: f32
+    pub m20: f32
+    pub m21: f32
+    pub m22: f32
+}
+
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct Mat3d {
+    pub m00: f64
+    pub m01: f64
+    pub m02: f64
+    pub m10: f64
+    pub m11: f64
+    pub m12: f64
+    pub m20: f64
+    pub m21: f64
+    pub m22: f64
+}
+
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct Mat4f {
+    pub m00: f32
+    pub m01: f32
+    pub m02: f32
+    pub m03: f32
+    pub m10: f32
+    pub m11: f32
+    pub m12: f32
+    pub m13: f32
+    pub m20: f32
+    pub m21: f32
+    pub m22: f32
+    pub m23: f32
+    pub m30: f32
+    pub m31: f32
+    pub m32: f32
+    pub m33: f32
+}
+
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct Mat4d {
+    pub m00: f64
+    pub m01: f64
+    pub m02: f64
+    pub m03: f64
+    pub m10: f64
+    pub m11: f64
+    pub m12: f64
+    pub m13: f64
+    pub m20: f64
+    pub m21: f64
+    pub m22: f64
+    pub m23: f64
+    pub m30: f64
+    pub m31: f64
+    pub m32: f64
+    pub m33: f64
+}
+
+@repr(C)
+@derive(Copy, Show, Default, std.SoA, abi.C)
+pub struct Aabbf {
+    pub min: Vec3f
+    pub max: Vec3f
+}
+
+@repr(C)
+@derive(Copy, Show, Default, std.SoA, abi.C)
+pub struct Aabbd {
+    pub min: Vec3d
+    pub max: Vec3d
+}
+
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct Rayf {
+    pub origin: Vec3f
+    pub dir: Vec3f
+    pub inv_dir: Vec3f
+    pub tmin: f32
+    pub tmax: f32
+    pub time_s: f32
+}
+
+// ============================================================================
+// Vec2f / Vec3f / Vec4f Operations
+// ============================================================================
+
+@inline
+pub fn vec2f(x: f32, y: f32) -> Vec2f {
+    Vec2f { x: x, y: y }
+}
+
+@inline
+pub fn vec3f(x: f32, y: f32, z: f32) -> Vec3f {
+    Vec3f { x: x, y: y, z: z }
+}
+
+@inline
+pub fn vec3f_zero() -> Vec3f {
+    Vec3f { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+@inline
+pub fn vec3f_splat(v: f32) -> Vec3f {
+    Vec3f { x: v, y: v, z: v }
+}
+
+@inline
+pub fn vec4f(x: f32, y: f32, z: f32, w: f32) -> Vec4f {
+    Vec4f { x: x, y: y, z: z, w: w }
+}
+
+@inline
+pub fn v3f_add(a: Vec3f, b: Vec3f) -> Vec3f {
+    Vec3f { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+@inline
+pub fn v3f_sub(a: Vec3f, b: Vec3f) -> Vec3f {
+    Vec3f { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+@inline
+pub fn v3f_mul(a: Vec3f, b: Vec3f) -> Vec3f {
+    Vec3f { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z }
+}
+
+@inline
+pub fn v3f_scale(a: Vec3f, s: f32) -> Vec3f {
+    Vec3f { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+@inline
+pub fn v3f_neg(a: Vec3f) -> Vec3f {
+    Vec3f { x: -a.x, y: -a.y, z: -a.z }
+}
+
+@inline
+pub fn v3f_dot(a: Vec3f, b: Vec3f) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+@inline
+pub fn v3f_cross(a: Vec3f, b: Vec3f) -> Vec3f {
+    Vec3f {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+@inline
+pub fn v3f_len_sq(a: Vec3f) -> f32 {
+    v3f_dot(a, a)
+}
+
+@inline
+pub fn v3f_len(a: Vec3f) -> f32 {
+    safe_sqrt_f32(v3f_len_sq(a))
+}
+
+@inline
+pub fn v3f_norm(a: Vec3f) -> Vec3f {
+    let l = v3f_len(a)
+    if l > 1e-12 {
+        let inv = 1.0 / l
+        Vec3f { x: a.x * inv, y: a.y * inv, z: a.z * inv }
+    } else {
+        Vec3f { x: 0.0, y: 0.0, z: 1.0 }
+    }
+}
+
+@inline
+pub fn v3f_lerp(a: Vec3f, b: Vec3f, t: f32) -> Vec3f {
+    Vec3f {
+        x: a.x + (b.x - a.x) * t,
+        y: a.y + (b.y - a.y) * t,
+        z: a.z + (b.z - a.z) * t,
+    }
+}
+
+@inline
+pub fn v3f_min(a: Vec3f, b: Vec3f) -> Vec3f {
+    Vec3f {
+        x: std.f32.min(a.x, b.x),
+        y: std.f32.min(a.y, b.y),
+        z: std.f32.min(a.z, b.z),
+    }
+}
+
+@inline
+pub fn v3f_max(a: Vec3f, b: Vec3f) -> Vec3f {
+    Vec3f {
+        x: std.f32.max(a.x, b.x),
+        y: std.f32.max(a.y, b.y),
+        z: std.f32.max(a.z, b.z),
+    }
+}
+
+@inline
+pub fn v3f_reflect(v: Vec3f, n: Vec3f) -> Vec3f {
+    v3f_sub(v, v3f_scale(n, 2.0 * v3f_dot(v, n)))
+}
+
+@inline
+pub fn v3f_to_d(v: Vec3f) -> Vec3d {
+    Vec3d { x: v.x.to_f64(), y: v.y.to_f64(), z: v.z.to_f64() }
+}
+
+/// Build a right-handed orthonormal basis `(t, b)` around unit normal `n` (Duff et al. 2017).
+pub fn orthonormal_basis_f32(n: Vec3f) -> (Vec3f, Vec3f) {
+    let sign: f32 = if n.z >= 0.0 { 1.0 } else { -1.0 }
+    let a = -1.0 / (sign + n.z)
+    let b = n.x * n.y * a
+    let t = Vec3f { x: 1.0 + sign * n.x * n.x * a, y: sign * b, z: -sign * n.x }
+    let bi = Vec3f { x: b, y: sign + n.y * n.y * a, z: -n.y }
+    (t, bi)
+}
+
+// ============================================================================
+// Vec2d / Vec3d Operations (Planetary Double Precision)
+// ============================================================================
+
+@inline
+pub fn vec2d(x: f64, y: f64) -> Vec2d {
+    Vec2d { x: x, y: y }
+}
+
+@inline
+pub fn vec3d(x: f64, y: f64, z: f64) -> Vec3d {
+    Vec3d { x: x, y: y, z: z }
+}
+
+@inline
+pub fn vec3d_zero() -> Vec3d {
+    Vec3d { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+@inline
+pub fn v3d_add(a: Vec3d, b: Vec3d) -> Vec3d {
+    Vec3d { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+@inline
+pub fn v3d_sub(a: Vec3d, b: Vec3d) -> Vec3d {
+    Vec3d { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+@inline
+pub fn v3d_scale(a: Vec3d, s: f64) -> Vec3d {
+    Vec3d { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+@inline
+pub fn v3d_neg(a: Vec3d) -> Vec3d {
+    Vec3d { x: -a.x, y: -a.y, z: -a.z }
+}
+
+@inline
+pub fn v3d_dot(a: Vec3d, b: Vec3d) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+@inline
+pub fn v3d_cross(a: Vec3d, b: Vec3d) -> Vec3d {
+    Vec3d {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+@inline
+pub fn v3d_len_sq(a: Vec3d) -> f64 {
+    v3d_dot(a, a)
+}
+
+@inline
+pub fn v3d_len(a: Vec3d) -> f64 {
+    safe_sqrt_f64(v3d_len_sq(a))
+}
+
+@inline
+pub fn v3d_norm(a: Vec3d) -> Vec3d {
+    let l = v3d_len(a)
+    if l > 1e-15 {
+        let inv = 1.0 / l
+        Vec3d { x: a.x * inv, y: a.y * inv, z: a.z * inv }
+    } else {
+        Vec3d { x: 0.0, y: 0.0, z: 1.0 }
+    }
+}
+
+@inline
+pub fn v3d_lerp(a: Vec3d, b: Vec3d, t: f64) -> Vec3d {
+    Vec3d {
+        x: a.x + (b.x - a.x) * t,
+        y: a.y + (b.y - a.y) * t,
+        z: a.z + (b.z - a.z) * t,
+    }
+}
+
+@inline
+pub fn v3d_to_f(v: Vec3d) -> Vec3f {
+    Vec3f { x: v.x.to_f32(), y: v.y.to_f32(), z: v.z.to_f32() }
+}
+
+// ============================================================================
+// Quaternion Operations (f64 and f32)
+// ============================================================================
+
+@inline
+pub fn quatd_identity() -> Quatd {
+    Quatd { w: 1.0, x: 0.0, y: 0.0, z: 0.0 }
+}
+
+@inline
+pub fn quatf_identity() -> Quatf {
+    Quatf { w: 1.0, x: 0.0, y: 0.0, z: 0.0 }
+}
+
+pub fn quatd_norm(q: Quatd) -> Quatd {
+    let n = safe_sqrt_f64(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z)
+    if n > 1e-15 {
+        let inv = 1.0 / n
+        Quatd { w: q.w * inv, x: q.x * inv, y: q.y * inv, z: q.z * inv }
+    } else {
+        quatd_identity()
+    }
+}
+
+pub fn quatd_conj(q: Quatd) -> Quatd {
+    Quatd { w: q.w, x: -q.x, y: -q.y, z: -q.z }
+}
+
+pub fn quatd_mul(a: Quatd, b: Quatd) -> Quatd {
+    Quatd {
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+    }
+}
+
+pub fn quatd_rotate(q: Quatd, v: Vec3d) -> Vec3d {
+    let u = Vec3d { x: q.x, y: q.y, z: q.z }
+    let t = v3d_scale(v3d_cross(u, v), 2.0)
+    v3d_add(v, v3d_add(v3d_scale(t, q.w), v3d_cross(u, t)))
+}
+
+pub fn quatd_from_axis_angle(axis: Vec3d, angle_rad: f64) -> Quatd {
+    let u = v3d_norm(axis)
+    let half = 0.5 * angle_rad
+    let s = std.f64.sin(half)
+    let c = std.f64.cos(half)
+    Quatd { w: c, x: u.x * s, y: u.y * s, z: u.z * s }
+}
+
+pub fn quatd_from_euler_zyx(yaw_z: f64, pitch_y: f64, roll_x: f64) -> Quatd {
+    let cz = std.f64.cos(0.5 * yaw_z)
+    let sz = std.f64.sin(0.5 * yaw_z)
+    let cy = std.f64.cos(0.5 * pitch_y)
+    let sy = std.f64.sin(0.5 * pitch_y)
+    let cx = std.f64.cos(0.5 * roll_x)
+    let sx = std.f64.sin(0.5 * roll_x)
+    quatd_norm(Quatd {
+        w: cz * cy * cx + sz * sy * sx,
+        x: cz * cy * sx - sz * sy * cx,
+        y: cz * sy * cx + sz * cy * sx,
+        z: sz * cy * cx - cz * sy * sx,
+    })
+}
+
+pub fn quatd_slerp(a: Quatd, b_in: Quatd, t: f64) -> Quatd {
+    let dot = a.w * b_in.w + a.x * b_in.x + a.y * b_in.y + a.z * b_in.z
+    let b = if dot < 0.0 {
+        Quatd { w: -b_in.w, x: -b_in.x, y: -b_in.y, z: -b_in.z }
+    } else {
+        b_in
+    }
+    let d = clamp_f64(std.f64.abs(dot), 0.0, 1.0)
+    if d > 0.9995 {
+        return quatd_norm(Quatd {
+            w: lerp_f64(a.w, b.w, t),
+            x: lerp_f64(a.x, b.x, t),
+            y: lerp_f64(a.y, b.y, t),
+            z: lerp_f64(a.z, b.z, t),
+        })
+    }
+    let theta = std.f64.acos(d)
+    let sin_t = std.f64.sin(theta)
+    let w0 = std.f64.sin((1.0 - t) * theta) / sin_t
+    let w1 = std.f64.sin(t * theta) / sin_t
+    Quatd {
+        w: a.w * w0 + b.w * w1,
+        x: a.x * w0 + b.x * w1,
+        y: a.y * w0 + b.y * w1,
+        z: a.z * w0 + b.z * w1,
+    }
+}
+
+pub fn quatd_to_mat3d(q: Quatd) -> Mat3d {
+    let xx = q.x * q.x
+    let yy = q.y * q.y
+    let zz = q.z * q.z
+    let xy = q.x * q.y
+    let xz = q.x * q.z
+    let yz = q.y * q.z
+    let wx = q.w * q.x
+    let wy = q.w * q.y
+    let wz = q.w * q.z
+    Mat3d {
+        m00: 1.0 - 2.0 * (yy + zz), m01: 2.0 * (xy - wz),       m02: 2.0 * (xz + wy),
+        m10: 2.0 * (xy + wz),       m11: 1.0 - 2.0 * (xx + zz), m12: 2.0 * (yz - wx),
+        m20: 2.0 * (xz - wy),       m21: 2.0 * (yz + wx),       m22: 1.0 - 2.0 * (xx + yy),
+    }
+}
+
+pub fn quatd_to_f(q: Quatd) -> Quatf {
+    Quatf { w: q.w.to_f32(), x: q.x.to_f32(), y: q.y.to_f32(), z: q.z.to_f32() }
+}
+
+pub fn quatf_rotate(q: Quatf, v: Vec3f) -> Vec3f {
+    let u = Vec3f { x: q.x, y: q.y, z: q.z }
+    let t = v3f_scale(v3f_cross(u, v), 2.0)
+    v3f_add(v, v3f_add(v3f_scale(t, q.w), v3f_cross(u, t)))
+}
+
+// ============================================================================
+// Matrix Operations (Mat4f, Mat4d)
+// ============================================================================
+
+pub fn mat4f_identity() -> Mat4f {
+    Mat4f {
+        m00: 1.0, m01: 0.0, m02: 0.0, m03: 0.0,
+        m10: 0.0, m11: 1.0, m12: 0.0, m13: 0.0,
+        m20: 0.0, m21: 0.0, m22: 1.0, m23: 0.0,
+        m30: 0.0, m31: 0.0, m32: 0.0, m33: 1.0,
+    }
+}
+
+pub fn mat4d_identity() -> Mat4d {
+    Mat4d {
+        m00: 1.0, m01: 0.0, m02: 0.0, m03: 0.0,
+        m10: 0.0, m11: 1.0, m12: 0.0, m13: 0.0,
+        m20: 0.0, m21: 0.0, m22: 1.0, m23: 0.0,
+        m30: 0.0, m31: 0.0, m32: 0.0, m33: 1.0,
+    }
+}
+
+pub fn mat4d_trs(pos: Vec3d, rot: Quatd, scale: Vec3d) -> Mat4d {
+    let r = quatd_to_mat3d(rot)
+    Mat4d {
+        m00: r.m00 * scale.x, m01: r.m01 * scale.y, m02: r.m02 * scale.z, m03: pos.x,
+        m10: r.m10 * scale.x, m11: r.m11 * scale.y, m12: r.m12 * scale.z, m13: pos.y,
+        m20: r.m20 * scale.x, m21: r.m21 * scale.y, m22: r.m22 * scale.z, m23: pos.z,
+        m30: 0.0,             m31: 0.0,             m32: 0.0,             m33: 1.0,
+    }
+}
+
+pub fn mat4d_mul(a: Mat4d, b: Mat4d) -> Mat4d {
+    Mat4d {
+        m00: a.m00 * b.m00 + a.m01 * b.m10 + a.m02 * b.m20 + a.m03 * b.m30,
+        m01: a.m00 * b.m01 + a.m01 * b.m11 + a.m02 * b.m21 + a.m03 * b.m31,
+        m02: a.m00 * b.m02 + a.m01 * b.m12 + a.m02 * b.m22 + a.m03 * b.m32,
+        m03: a.m00 * b.m03 + a.m01 * b.m13 + a.m02 * b.m23 + a.m03 * b.m33,
+        m10: a.m10 * b.m00 + a.m11 * b.m10 + a.m12 * b.m20 + a.m13 * b.m30,
+        m11: a.m10 * b.m01 + a.m11 * b.m11 + a.m12 * b.m21 + a.m13 * b.m31,
+        m12: a.m10 * b.m02 + a.m11 * b.m12 + a.m12 * b.m22 + a.m13 * b.m32,
+        m13: a.m10 * b.m03 + a.m11 * b.m13 + a.m12 * b.m23 + a.m13 * b.m33,
+        m20: a.m20 * b.m00 + a.m21 * b.m10 + a.m22 * b.m20 + a.m23 * b.m30,
+        m21: a.m20 * b.m01 + a.m21 * b.m11 + a.m22 * b.m21 + a.m23 * b.m31,
+        m22: a.m20 * b.m02 + a.m21 * b.m12 + a.m22 * b.m22 + a.m23 * b.m32,
+        m23: a.m20 * b.m03 + a.m21 * b.m13 + a.m22 * b.m23 + a.m23 * b.m33,
+        m30: a.m30 * b.m00 + a.m31 * b.m10 + a.m32 * b.m20 + a.m33 * b.m30,
+        m31: a.m30 * b.m01 + a.m31 * b.m11 + a.m32 * b.m21 + a.m33 * b.m31,
+        m32: a.m30 * b.m02 + a.m31 * b.m12 + a.m32 * b.m22 + a.m33 * b.m32,
+        m33: a.m30 * b.m03 + a.m31 * b.m13 + a.m32 * b.m23 + a.m33 * b.m33,
+    }
+}
+
+pub fn mat4f_mul(a: Mat4f, b: Mat4f) -> Mat4f {
+    Mat4f {
+        m00: a.m00 * b.m00 + a.m01 * b.m10 + a.m02 * b.m20 + a.m03 * b.m30,
+        m01: a.m00 * b.m01 + a.m01 * b.m11 + a.m02 * b.m21 + a.m03 * b.m31,
+        m02: a.m00 * b.m02 + a.m01 * b.m12 + a.m02 * b.m22 + a.m03 * b.m32,
+        m03: a.m00 * b.m03 + a.m01 * b.m13 + a.m02 * b.m23 + a.m03 * b.m33,
+        m10: a.m10 * b.m00 + a.m11 * b.m10 + a.m12 * b.m20 + a.m13 * b.m30,
+        m11: a.m10 * b.m01 + a.m11 * b.m11 + a.m12 * b.m21 + a.m13 * b.m31,
+        m12: a.m10 * b.m02 + a.m11 * b.m12 + a.m12 * b.m22 + a.m13 * b.m32,
+        m13: a.m10 * b.m03 + a.m11 * b.m13 + a.m12 * b.m23 + a.m13 * b.m33,
+        m20: a.m20 * b.m00 + a.m21 * b.m10 + a.m22 * b.m20 + a.m23 * b.m30,
+        m21: a.m20 * b.m01 + a.m21 * b.m11 + a.m22 * b.m21 + a.m23 * b.m31,
+        m22: a.m20 * b.m02 + a.m21 * b.m12 + a.m22 * b.m22 + a.m23 * b.m32,
+        m23: a.m20 * b.m03 + a.m21 * b.m13 + a.m22 * b.m23 + a.m23 * b.m33,
+        m30: a.m30 * b.m00 + a.m31 * b.m10 + a.m32 * b.m20 + a.m33 * b.m30,
+        m31: a.m30 * b.m01 + a.m31 * b.m11 + a.m32 * b.m21 + a.m33 * b.m31,
+        m32: a.m30 * b.m02 + a.m31 * b.m12 + a.m32 * b.m22 + a.m33 * b.m32,
+        m33: a.m30 * b.m03 + a.m31 * b.m13 + a.m32 * b.m23 + a.m33 * b.m33,
+    }
+}
+
+@inline
+pub fn mat4f_transform_point(m: Mat4f, p: Vec3f) -> Vec3f {
+    Vec3f {
+        x: m.m00 * p.x + m.m01 * p.y + m.m02 * p.z + m.m03,
+        y: m.m10 * p.x + m.m11 * p.y + m.m12 * p.z + m.m13,
+        z: m.m20 * p.x + m.m21 * p.y + m.m22 * p.z + m.m23,
+    }
+}
+
+@inline
+pub fn mat4f_transform_dir(m: Mat4f, d: Vec3f) -> Vec3f {
+    Vec3f {
+        x: m.m00 * d.x + m.m01 * d.y + m.m02 * d.z,
+        y: m.m10 * d.x + m.m11 * d.y + m.m12 * d.z,
+        z: m.m20 * d.x + m.m21 * d.y + m.m22 * d.z,
+    }
+}
+
+@inline
+pub fn mat4d_transform_point(m: Mat4d, p: Vec3d) -> Vec3d {
+    Vec3d {
+        x: m.m00 * p.x + m.m01 * p.y + m.m02 * p.z + m.m03,
+        y: m.m10 * p.x + m.m11 * p.y + m.m12 * p.z + m.m13,
+        z: m.m20 * p.x + m.m21 * p.y + m.m22 * p.z + m.m23,
+    }
+}
+
+/// Invert a general affine 3x4 transform (stored in Mat4f with bottom row `[0,0,0,1]`).
+pub fn mat4f_inverse_affine(m: Mat4f) -> Mat4f {
+    let c00 = m.m11 * m.m22 - m.m12 * m.m21
+    let c01 = m.m12 * m.m20 - m.m10 * m.m22
+    let c02 = m.m10 * m.m21 - m.m11 * m.m20
+    let det = m.m00 * c00 + m.m01 * c01 + m.m02 * c02
+    if std.f32.abs(det) < 1e-18 {
+        return mat4f_identity()
+    }
+    let inv = 1.0 / det
+    let i00 = c00 * inv
+    let i01 = (m.m02 * m.m21 - m.m01 * m.m22) * inv
+    let i02 = (m.m01 * m.m12 - m.m02 * m.m11) * inv
+    let i10 = c01 * inv
+    let i11 = (m.m00 * m.m22 - m.m02 * m.m20) * inv
+    let i12 = (m.m02 * m.m10 - m.m00 * m.m12) * inv
+    let i20 = c02 * inv
+    let i21 = (m.m01 * m.m20 - m.m00 * m.m21) * inv
+    let i22 = (m.m00 * m.m11 - m.m01 * m.m10) * inv
+    let tx = -(i00 * m.m03 + i01 * m.m13 + i02 * m.m23)
+    let ty = -(i10 * m.m03 + i11 * m.m13 + i12 * m.m23)
+    let tz = -(i20 * m.m03 + i21 * m.m13 + i22 * m.m23)
+    Mat4f {
+        m00: i00, m01: i01, m02: i02, m03: tx,
+        m10: i10, m11: i11, m12: i12, m13: ty,
+        m20: i20, m21: i21, m22: i22, m23: tz,
+        m30: 0.0, m31: 0.0, m32: 0.0, m33: 1.0,
+    }
+}
+
+/// Rebase a double-precision world Mat4d relative to camera origin `cam_origin` into float Mat4f.
+pub fn mat4d_rebase_to_f32(m: Mat4d, cam_origin: Vec3d) -> Mat4f {
+    Mat4f {
+        m00: m.m00.to_f32(), m01: m.m01.to_f32(), m02: m.m02.to_f32(), m03: (m.m03 - cam_origin.x).to_f32(),
+        m10: m.m10.to_f32(), m11: m.m11.to_f32(), m12: m.m12.to_f32(), m13: (m.m13 - cam_origin.y).to_f32(),
+        m20: m.m20.to_f32(), m21: m.m21.to_f32(), m22: m.m22.to_f32(), m23: (m.m23 - cam_origin.z).to_f32(),
+        m30: 0.0,            m31: 0.0,            m32: 0.0,            m33: 1.0,
+    }
+}
+
+// ============================================================================
+// AABB & Ray Operations
+// ============================================================================
+
+pub fn aabbf_empty() -> Aabbf {
+    Aabbf {
+        min: Vec3f { x: 1e30, y: 1e30, z: 1e30 },
+        max: Vec3f { x: -1e30, y: -1e30, z: -1e30 },
+    }
+}
+
+@inline
+pub fn aabbf_expand_point(b: Aabbf, p: Vec3f) -> Aabbf {
+    Aabbf { min: v3f_min(b.min, p), max: v3f_max(b.max, p) }
+}
+
+@inline
+pub fn aabbf_expand_box(a: Aabbf, b: Aabbf) -> Aabbf {
+    Aabbf { min: v3f_min(a.min, b.min), max: v3f_max(a.max, b.max) }
+}
+
+@inline
+pub fn aabbf_center(b: Aabbf) -> Vec3f {
+    v3f_scale(v3f_add(b.min, b.max), 0.5)
+}
+
+@inline
+pub fn aabbf_extents(b: Aabbf) -> Vec3f {
+    v3f_sub(b.max, b.min)
+}
+
+@inline
+pub fn aabbf_surface_area(b: Aabbf) -> f32 {
+    let e = aabbf_extents(b)
+    if e.x < 0.0 || e.y < 0.0 || e.z < 0.0 {
+        return 0.0
+    }
+    2.0 * (e.x * e.y + e.y * e.z + e.z * e.x)
+}
+
+pub fn aabbf_transform(b: Aabbf, m: Mat4f) -> Aabbf {
+    let out = aabbf_empty()
+    let xs: [f32; 2] = [b.min.x, b.max.x]
+    let ys: [f32; 2] = [b.min.y, b.max.y]
+    let zs: [f32; 2] = [b.min.z, b.max.z]
+    for ix in 0..2 {
+        for iy in 0..2 {
+            for iz in 0..2 {
+                let p = mat4f_transform_point(m, Vec3f { x: xs[ix], y: ys[iy], z: zs[iz] })
+                out = aabbf_expand_point(out, p)
+            }
+        }
+    }
+    out
+}
+
+@inline
+pub fn rayf_new(origin: Vec3f, dir: Vec3f, tmin: f32, tmax: f32, time_s: f32) -> Rayf {
+    let inv_x: f32 = if std.f32.abs(dir.x) > 1e-18 { 1.0 / dir.x } else { 1e18 }
+    let inv_y: f32 = if std.f32.abs(dir.y) > 1e-18 { 1.0 / dir.y } else { 1e18 }
+    let inv_z: f32 = if std.f32.abs(dir.z) > 1e-18 { 1.0 / dir.z } else { 1e18 }
+    Rayf {
+        origin: origin,
+        dir: dir,
+        inv_dir: Vec3f { x: inv_x, y: inv_y, z: inv_z },
+        tmin: tmin,
+        tmax: tmax,
+        time_s: time_s,
+    }
+}
+
+/// Fast branchless slab ray-AABB test returning entry distance if hit, else negative sentinel `-1.0`.
+@inline
+pub fn rayf_hit_aabb(ray: Rayf, b: Aabbf, best_t: f32) -> f32 {
+    let tx1 = (b.min.x - ray.origin.x) * ray.inv_dir.x
+    let tx2 = (b.max.x - ray.origin.x) * ray.inv_dir.x
+    let tmin_x = std.f32.min(tx1, tx2)
+    let tmax_x = std.f32.max(tx1, tx2)
+
+    let ty1 = (b.min.y - ray.origin.y) * ray.inv_dir.y
+    let ty2 = (b.max.y - ray.origin.y) * ray.inv_dir.y
+    let tmin_y = std.f32.min(ty1, ty2)
+    let tmax_y = std.f32.max(ty1, ty2)
+
+    let tz1 = (b.min.z - ray.origin.z) * ray.inv_dir.z
+    let tz2 = (b.max.z - ray.origin.z) * ray.inv_dir.z
+    let tmin_z = std.f32.min(tz1, tz2)
+    let tmax_z = std.f32.max(tz1, tz2)
+
+    let t_enter = std.f32.max(ray.tmin, std.f32.max(tmin_x, std.f32.max(tmin_y, tmin_z)))
+    let t_exit = std.f32.min(best_t, std.f32.min(tmax_x, std.f32.min(tmax_y, tmax_z)))
+    if t_exit >= t_enter { t_enter } else { -1.0 }
+}
+
+// ============================================================================
+// Vectorized std.simd Helpers (f32x8 / f64x4)
+// ============================================================================
+
+/// Vectorized `f32x8` dot product.
+pub fn simd_dot_f32(a: [f32], b: [f32]) -> f32 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let acc_v = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let va = std.simd.f32x8.load_slice(a, i)
+        let vb = std.simd.f32x8.load_slice(b, i)
+        acc_v = std.simd.f32x8.fma(va, vb, acc_v)
+        i += 8
+    }
+    let acc = std.simd.f32x8.reduce_add(acc_v)
+    while i < n {
+        acc += a[i] * b[i]
+        i += 1
+    }
+    acc
+}
+
+/// Vectorized `f64x4` dot product.
+pub fn simd_dot_f64(a: [f64], b: [f64]) -> f64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let acc_v = std.simd.f64x4.splat(0.0)
+    let i: u64 = 0
+    while i + 4 <= n {
+        let va = std.simd.f64x4.load_slice(a, i)
+        let vb = std.simd.f64x4.load_slice(b, i)
+        acc_v = std.simd.f64x4.fma(va, vb, acc_v)
+        i += 4
+    }
+    let acc = std.simd.f64x4.reduce_add(acc_v)
+    while i < n {
+        acc += a[i] * b[i]
+        i += 1
+    }
+    acc
+}
+
+/// Vectorized `f32x8` SAXPY: `out[i] = a * x[i] + y[i]`.
+pub fn simd_saxpy_f32(a: f32, x: [f32], y: [f32], mut out: [f32]) {
+    let n = x.len()
+    let va = std.simd.f32x8.splat(a)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let vx = std.simd.f32x8.load_slice(x, i)
+        let vy = std.simd.f32x8.load_slice(y, i)
+        let vr = std.simd.f32x8.fma(va, vx, vy)
+        std.simd.f32x8.store_slice(vr, mut out, i)
+        i += 8
+    }
+    while i < n {
+        out[i] = a * x[i] + y[i]
+        i += 1
+    }
+}

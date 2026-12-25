@@ -1,0 +1,775 @@
+namespace world
+
+// ============================================================================
+// Comprehensive Verification Suite for `pkg/world` (Layer B)
+//
+// Verifies:
+//   - Byte-exact CUDA C-ABI struct sizes (`BvhNode` 40 B, `TriPrim` 104 B, `InstanceDesc` 176 B)
+//   - 8-bin SAH BVH closest-hit & shadow-occlusion exact parity vs brute-force linear oracle
+//   - Strictly zero-allocation (`@budget(max_heap_allocs: 0)`) ray trace, occlusion, refit,
+//     corridor query, and terrain heightfield query
+//   - Bottom-up TLAS refit after moving and articulating entities without BLAS rebuilds
+//   - Floating-origin f64 -> f32 camera rebasing preserving sub-mm precision from 500 km LEO
+//   - Flat contiguous buffer export (`flatten_blas_tris`, `flatten_blas_nodes`, `blas_offsets`)
+//   - `@derive(core.AssetSchema, abi.C)` compile-time JSON schemas & GPU compatibility
+//   - `ArticulationTree` O(joints) FK + `MountPort` queries (aircraft, race car, spacecraft)
+//   - `SplineCorridor` closed-loop continuity, banking, apex kerbs, wetness, & triangulated meshes
+//   - All 3 flagship worlds (`orbital_basin` at detail 1 & 2, `flight_corridor`, `racing_circuit`)
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_trace_batch(s: WorldScene, origin: core.Vec3f, dirs: [core.Vec3f]) -> u32 {
+    let hits: u32 = 0u32
+    let i: u64 = 0u64
+    while i < dirs.len() {
+        let ray = core.rayf_new(origin, dirs[i], 0.001, 1e6, 0.0)
+        let h = s.trace_ray(ray)
+        if h.hit != 0u32 {
+            hits += 1u32
+        }
+        if s.trace_occluded(ray) {
+            hits += 1u32
+        }
+        i += 1u64
+    }
+    hits
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_refit(mut s: WorldScene) {
+    s.refit_tlas()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_corridor_query(c: SplineCorridor, x: f64, y: f64) -> core.CorridorSample {
+    c.query(x, y)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_terrain_query(hf: TerrainHeightfield, x: f32, y: f32) -> core.SurfaceQuery {
+    hf.query(x, y)
+}
+
+priv fn check_blas_mesh_quality(b: Blas) -> bool {
+    if b.tris.len() == 0u64 || b.nodes.len() == 0u64 {
+        return false
+    }
+    let ext = core.aabbf_extents(b.bounds)
+    if ext.x <= 0.0 || ext.y <= 0.0 || ext.z <= 0.0 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < b.tris.len() {
+        let t = b.tris[i]
+        let l0 = core.v3f_len(t.n0)
+        let l1 = core.v3f_len(t.n1)
+        let l2 = core.v3f_len(t.n2)
+        if std.f32.abs(l0 - 1.0) > 1e-2 || std.f32.abs(l1 - 1.0) > 1e-2 || std.f32.abs(l2 - 1.0) > 1e-2 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ============================================================================
+// 1. Exact CUDA C-ABI Struct Sizes
+// ============================================================================
+
+test "cuda_c_abi_struct_sizes_exact" {
+    assert world_pkg_ready()
+    assert std.mem.size_of<BvhNode>() == 40u64
+    assert std.mem.size_of<TriPrim>() == 104u64
+    assert std.mem.size_of<InstanceDesc>() == 176u64
+    assert std.mem.size_of<core.PhysicalMaterial>() == 196u64
+}
+
+// ============================================================================
+// 2. SAH BVH vs Brute-Force Differential Exactness + Shadow Occlusion
+// ============================================================================
+
+test "bvh_sah_matches_bruteforce_across_random_rays" {
+    let seed = core.Seed.from_u64(1337u64)
+    let origin = core.tangent_frame_at(core.Geodetic { lat_deg: 39.0, lon_deg: -120.0, alt_m: 1500.0 })
+    let scene = WorldScene.new(origin)
+
+    let tree_id = scene.add_blas(build_conifer_blas(ConiferParams.default_sierra(), seed.child("t", 0u64)))
+    let bldg_id = scene.add_blas(build_building_blas(BuildingParams.default_cabin(), seed.child("b", 0u64)))
+    let car_id = scene.add_blas(build_vehicle_blas(VehicleParams.default_sedan(), seed.child("c", 0u64)))
+    let rock_id = scene.add_blas(build_rock_blas(seed.child("r", 0u64)))
+
+    // Scatter 24 diverse instances with non-uniform scales, arbitrary 3D rotations, and overrides
+    let rng = core.Rng.from_seed(seed.child("inst", 0u64))
+    let i: u32 = 0u32
+    while i < 24u32 {
+        let px = rng.range_f64(-35.0, 35.0)
+        let py = rng.range_f64(-35.0, 35.0)
+        let pz = rng.range_f64(-4.0, 8.0)
+        let yaw = rng.range_f64(0.0, core.TAU)
+        let pitch = rng.range_f64(-0.25, 0.25)
+        let roll = rng.range_f64(-0.25, 0.25)
+        let sx = rng.range_f32(0.75, 1.45)
+        let sy = rng.range_f32(0.75, 1.45)
+        let sz = rng.range_f32(0.80, 1.35)
+        let proto = i % 4u32
+        let bid = if proto == 0u32 {
+            tree_id
+        } else if proto == 1u32 {
+            bldg_id
+        } else if proto == 2u32 {
+            car_id
+        } else {
+            rock_id
+        }
+        let mat_ov = if i == 5u32 { core.MAT_ACTIVE_FIRE_EMBER } else { OVERRIDE_NONE }
+        let sem_ov = if i == 5u32 { core.SEM_FIRE_SMOKE } else { OVERRIDE_NONE }
+        let slot = scene.add_instance(
+            bid,
+            core.vec3d(px, py, pz),
+            core.quatd_from_euler_zyx(yaw, pitch, roll),
+            core.vec3f(sx, sy, sz),
+            mat_ov,
+            sem_ov,
+        )
+        if i == 5u32 {
+            scene.set_instance_state(slot, core.vec3f(0.8, 0.4, 0.2), 0.9, 1020.0, 0.05, INST_FLAG_CAST_SHADOW)
+        }
+        i += 1u32
+    }
+    scene.build_tlas()
+
+    let hit_count: u32 = 0u32
+    let miss_count: u32 = 0u32
+    let r_idx: u32 = 0u32
+    while r_idx < 300u32 {
+        let ox = rng.range_f32(-55.0, 55.0)
+        let oy = rng.range_f32(-55.0, 55.0)
+        let oz = rng.range_f32(2.0, 48.0)
+        let tx = rng.range_f32(-28.0, 28.0)
+        let ty = rng.range_f32(-28.0, 28.0)
+        let tz = rng.range_f32(-2.0, 14.0)
+        let dir = core.v3f_norm(core.vec3f(tx - ox, ty - oy, tz - oz))
+        let ray = core.rayf_new(core.vec3f(ox, oy, oz), dir, 0.001, 500.0, 0.0)
+
+        let bvh_hit = scene.trace_ray(ray)
+        let ref_hit = scene.trace_ray_bruteforce(ray)
+        assert bvh_hit.hit == ref_hit.hit
+
+        let occ = scene.trace_occluded(ray)
+        assert occ == (ref_hit.hit != 0u32)
+
+        if ref_hit.hit != 0u32 {
+            hit_count += 1u32
+            assert std.f32.abs(bvh_hit.t - ref_hit.t) < 1e-3
+            assert bvh_hit.instance_id == ref_hit.instance_id
+            assert bvh_hit.material_id == ref_hit.material_id
+            assert bvh_hit.semantic_id == ref_hit.semantic_id
+            assert core.v3f_dot(bvh_hit.geom_normal, ref_hit.geom_normal) > 0.995
+            assert core.v3f_dot(bvh_hit.shade_normal, ref_hit.shade_normal) > 0.995
+            assert std.f32.abs(bvh_hit.temperature_k - ref_hit.temperature_k) < 1e-2
+
+            // Shortened shadow ray strictly before hit distance must NOT report occluded
+            if ref_hit.t > 0.15 {
+                let short_ray = core.rayf_new(ray.origin, ray.dir, 0.001, ref_hit.t - 0.05, 0.0)
+                assert !scene.trace_occluded(short_ray)
+            }
+        } else {
+            miss_count += 1u32
+        }
+        r_idx += 1u32
+    }
+
+    assert hit_count > 40u32
+    assert miss_count > 10u32
+}
+
+// ============================================================================
+// 3. Zero-Allocation `@budget(max_heap_allocs: 0)` Ray Traversal & TLAS Refit
+// ============================================================================
+
+test "bvh_zero_alloc_ray_traversal_and_refit" {
+    let seed = core.Seed.from_u64(77u64)
+    let origin = core.tangent_frame_at(core.Geodetic { lat_deg: 39.0, lon_deg: -120.0, alt_m: 1500.0 })
+    let scene = WorldScene.new(origin)
+    let bldg_id = scene.add_blas(build_building_blas(BuildingParams.default_cabin(), seed))
+    let tree_id = scene.add_blas(build_conifer_blas(ConiferParams.default_sierra(), seed))
+    let _ = scene.add_instance(bldg_id, core.vec3d(0.0, 0.0, 0.0), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), OVERRIDE_NONE, OVERRIDE_NONE)
+    let _ = scene.add_instance(tree_id, core.vec3d(12.0, 4.0, 0.0), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), OVERRIDE_NONE, OVERRIDE_NONE)
+    scene.build_tlas()
+
+    let dirs: Vec<core.Vec3f> = Vec.with_capacity(64u64)
+    let i: u32 = 0u32
+    while i < 64u32 {
+        let a = core.TAU_F32 * i.to_f32() / 64.0
+        dirs.push(core.v3f_norm(core.vec3f(std.f32.cos(a) * 0.4, std.f32.sin(a) * 0.4, -1.0)))
+        i += 1u32
+    }
+
+    let hits = zero_alloc_trace_batch(scene, core.vec3f(0.0, 0.0, 40.0), dirs.view_of())
+    assert hits > 0u32
+
+    // Refit must also perform strictly 0 heap allocations
+    zero_alloc_refit(mut scene)
+    let hits2 = zero_alloc_trace_batch(scene, core.vec3f(0.0, 0.0, 40.0), dirs.view_of())
+    assert hits2 == hits
+}
+
+// ============================================================================
+// 4. TLAS Refit After Moving Instances & Floating-Origin Rebasing from 500 km LEO
+// ============================================================================
+
+test "tlas_refit_and_leo_camera_rebasing_sub_mm" {
+    let seed = core.Seed.from_u64(2026u64)
+    let origin = core.tangent_frame_at(core.Geodetic { lat_deg: 39.0968, lon_deg: -120.0324, alt_m: 1897.0 })
+    let scene = WorldScene.new(origin)
+    let car_id = scene.add_blas(build_vehicle_blas(VehicleParams.default_sedan(), seed))
+
+    let slot_a = scene.add_instance(car_id, core.vec3d(0.0, 0.0, 0.0), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), OVERRIDE_NONE, OVERRIDE_NONE)
+    let slot_b = scene.add_instance(car_id, core.vec3d(20.0, 0.0, 0.0), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), OVERRIDE_NONE, OVERRIDE_NONE)
+    scene.build_tlas()
+
+    let ray_old = core.rayf_new(core.vec3f(0.0, 0.0, 20.0), core.vec3f(0.0, 0.0, -1.0), 0.01, 100.0, 0.0)
+    assert scene.trace_ray(ray_old).hit == 1u32
+
+    // Move car A 250 m away and refit TLAS (without rebuilding BLAS or TLAS topology)
+    scene.set_instance_transform(
+        slot_a,
+        core.vec3d(250.0, -120.0, 15.0),
+        core.quatd_from_axis_angle(core.vec3d(0.0, 0.0, 1.0), 0.8),
+        core.vec3f(1.0, 1.0, 1.0),
+    )
+    scene.refit_tlas()
+
+    assert scene.trace_ray(ray_old).hit == 0u32
+    let ray_new = core.rayf_new(core.vec3f(250.0, -120.0, 45.0), core.vec3f(0.0, 0.0, -1.0), 0.01, 100.0, 0.0)
+    let h_new = scene.trace_ray(ray_new)
+    let h_ref = scene.trace_ray_bruteforce(ray_new)
+    assert h_new.hit == 1u32
+    assert h_new.instance_id == slot_a
+    assert std.f32.abs(h_new.t - h_ref.t) < 1e-4
+
+    // Sub-mm precision check from 500 km LEO floating-origin rebase:
+    // place car B 5 mm east of car A and rebase for a 500 km orbital sensor directly overhead
+    scene.set_instance_transform(
+        slot_b,
+        core.vec3d(250.005, -120.0, 15.0),
+        core.quatd_identity(),
+        core.vec3f(1.0, 1.0, 1.0),
+    )
+    let leo_cam = core.vec3d(250.0, -120.0, 500000.0)
+    scene.rebase_for_camera(leo_cam)
+
+    let dx_rebased = scene.instances[slot_b.to_u64()].local_to_world.m03 - scene.instances[slot_a.to_u64()].local_to_world.m03
+    assert std.f32.abs(dx_rebased - 0.005) < 1e-4
+
+    // Nadir ray from camera-local origin (0, 0, 0) straight down hits the car at ~499,983 m!
+    let leo_ray = core.rayf_new(core.vec3f(0.0, 0.0, 0.0), core.vec3f(0.0, 0.0, -1.0), 1.0, 600000.0, 0.0)
+    let leo_hit = scene.trace_ray(leo_ray)
+    assert leo_hit.hit == 1u32
+    assert leo_hit.t > 499980.0 && leo_hit.t < 499990.0
+    assert leo_hit.semantic_id == core.SEM_VEHICLE
+}
+
+// ============================================================================
+// 5. Flat Contiguous Buffer Export for Optics & CUDA Upload
+// ============================================================================
+
+test "flat_buffer_export_offsets_consistent" {
+    let seed = core.Seed.from_u64(99u64)
+    let origin = core.tangent_frame_at(core.Geodetic { lat_deg: 39.0, lon_deg: -120.0, alt_m: 1500.0 })
+    let scene = WorldScene.new(origin)
+    let b0 = scene.add_blas(build_conifer_blas(ConiferParams.default_sierra(), seed))
+    let b1 = scene.add_blas(build_building_blas(BuildingParams.default_cabin(), seed))
+    let b2 = scene.add_blas(build_rock_blas(seed))
+    let _ = scene.add_instance(b0, core.vec3d(0.0, 0.0, 0.0), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), OVERRIDE_NONE, OVERRIDE_NONE)
+    let _ = scene.add_instance(b1, core.vec3d(15.0, 0.0, 0.0), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), OVERRIDE_NONE, OVERRIDE_NONE)
+    let _ = scene.add_instance(b2, core.vec3d(30.0, 0.0, 0.0), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), OVERRIDE_NONE, OVERRIDE_NONE)
+    scene.build_tlas()
+
+    let flat_tris = scene.flatten_blas_tris()
+    let flat_nodes = scene.flatten_blas_nodes()
+    let offs = scene.blas_offsets()
+
+    assert offs.node_offsets.len() == 3u64
+    assert offs.tri_offsets.len() == 3u64
+    assert flat_tris.len() == scene.total_prototype_tris()
+    assert flat_tris.len() == scene.total_instanced_tris()
+    assert scene.instances_view().len() == 3u64
+    assert scene.tlas_nodes_view().len() == scene.tlas_nodes.len()
+    assert scene.materials_view().len() >= 26u64
+
+    // Verify exact alignment of every BLAS slice inside the flattened buffers
+    let bi: u64 = 0u64
+    while bi < 3u64 {
+        let t_off = offs.tri_offsets[bi].to_u64()
+        let n_off = offs.node_offsets[bi].to_u64()
+        assert flat_tris[t_off].v0.x == scene.blases[bi].tris[0].v0.x
+        assert flat_tris[t_off].mat_id == scene.blases[bi].tris[0].mat_id
+        assert flat_nodes[n_off].min.x == scene.blases[bi].nodes[0].min.x
+        assert flat_nodes[n_off].max.z == scene.blases[bi].nodes[0].max.z
+        bi += 1u64
+    }
+}
+
+// ============================================================================
+// 6. Compile-Time `@derive(core.AssetSchema, abi.C)` Parameter Contracts
+// ============================================================================
+
+test "asset_schema_deriver_json_and_gpu_abi_all_params" {
+    assert ConiferParams.param_count() == 8u64
+    assert ConiferParams.float_param_count() == 7u64
+    assert ConiferParams.is_gpu_abi_compatible()
+    assert ConiferParams.schema_json().contains("crown_radius_m")
+    assert ConiferParams.schema_json().contains("whorl_count")
+
+    assert BuildingParams.param_count() == 10u64
+    assert BuildingParams.is_gpu_abi_compatible()
+    assert BuildingParams.schema_json().contains("roof_style")
+    assert BuildingParams.schema_json().contains("has_solar")
+
+    assert VehicleParams.param_count() == 7u64
+    assert VehicleParams.is_gpu_abi_compatible()
+    assert VehicleParams.schema_json().contains("wheelbase_m")
+
+    assert AircraftParams.param_count() == 7u64
+    assert AircraftParams.is_gpu_abi_compatible()
+    assert AircraftParams.schema_json().contains("wingspan_m")
+
+    assert SpacecraftParams.param_count() == 7u64
+    assert SpacecraftParams.is_gpu_abi_compatible()
+    assert SpacecraftParams.schema_json().contains("solar_wing_length_m")
+
+    assert TerrainPatchParams.param_count() == 7u64
+    assert TerrainPatchParams.is_gpu_abi_compatible()
+    assert TerrainPatchParams.schema_json().contains("use_curvature")
+
+    assert TrackSegmentParams.param_count() == 7u64
+    assert TrackSegmentParams.is_gpu_abi_compatible()
+    assert TrackSegmentParams.schema_json().contains("banking_rad")
+}
+
+// ============================================================================
+// 7. ArticulationTree FK & MountPort Queries (Spacecraft, Aircraft, Race Car)
+// ============================================================================
+
+test "articulation_tree_fk_spacecraft_solar_and_gimbal" {
+    let origin = core.tangent_frame_at(core.Geodetic { lat_deg: 39.0, lon_deg: -120.0, alt_m: 1800.0 })
+    let scene = WorldScene.new(origin)
+    let sp = SpacecraftParams.default_leo_imager()
+    let root0 = core.mat4d_trs(core.vec3d(100.0, 200.0, 50.0), core.quatd_identity(), core.vec3d(1.0, 1.0, 1.0))
+    let sat = spawn_articulated_spacecraft(mut scene, sp, root0)
+    scene.build_tlas()
+
+    // Check unrotated solar wing (+Y) hit from above
+    let ray_wing = core.rayf_new(core.vec3f(100.0, 203.0, 60.0), core.vec3f(0.0, 0.0, -1.0), 0.1, 30.0, 0.0)
+    let h0 = scene.trace_ray(ray_wing)
+    assert h0.hit == 1u32
+    assert h0.material_id == core.MAT_SOLAR_PANEL
+    assert h0.semantic_id == core.SEM_SPACECRAFT
+
+    // Gimbal pitch camera 30 deg and rotate solar wings 90 deg edge-on (so wide face becomes vertical!)
+    assert sat.set_joint_by_name("solar_wing_pos_y", core.PI_F32 * 0.5, 0.0)
+    assert sat.set_joint_by_name("solar_wing_neg_y", core.PI_F32 * 0.5, 0.0)
+    assert sat.set_joint_by_name("gimbal_pitch", 0.5236, 0.0)
+
+    let root1 = core.mat4d_trs(core.vec3d(100.0, 200.0, 60.0), core.quatd_identity(), core.vec3d(1.0, 1.0, 1.0))
+    sat.solve_fk(root1, mut scene)
+    scene.refit_tlas()
+
+    // Query gimballed nadir EO camera mount pose
+    let .Some(cam_pose) = sat.mount_world_pose_by_name("nadir_eo_camera") else {
+        assert false
+        return
+    }
+    // With +30 deg pitch around +Y, local -Z rotates toward -X (x < 100.0)
+    assert cam_pose.pos.x < 99.7
+    assert std.f64.abs(cam_pose.pos.y - 200.0) < 1e-6
+
+    // Ray shifted +0.4 m in X at y=203 now misses edge-on vertical solar wing!
+    let ray_off = core.rayf_new(core.vec3f(100.4, 203.0, 75.0), core.vec3f(0.0, 0.0, -1.0), 0.1, 30.0, 0.0)
+    assert scene.trace_ray(ray_off).hit == 0u32
+}
+
+// ============================================================================
+// 8. SplineCorridor Closed-Loop Sampling, Banking, Kerbs & Zero-Alloc Query
+// ============================================================================
+
+test "spline_corridor_closed_loop_banking_kerbs_and_mesh" {
+    // 4-point banked circular-ish closed loop (radius 100 m)
+    let pts: Vec<SplinePoint> = [
+        SplinePoint { pos: core.vec3d(100.0, 0.0, 0.0),   half_width_m: 7.0, banking_rad: 0.15, kerb_left: 1u32, kerb_right: 1u32, grip: 1.05, wetness: 0.05, roughness: 0.25 },
+        SplinePoint { pos: core.vec3d(0.0, 100.0, 10.0),  half_width_m: 7.0, banking_rad: 0.15, kerb_left: 1u32, kerb_right: 1u32, grip: 1.05, wetness: 0.05, roughness: 0.25 },
+        SplinePoint { pos: core.vec3d(-100.0, 0.0, 20.0), half_width_m: 7.0, banking_rad: 0.15, kerb_left: 1u32, kerb_right: 1u32, grip: 0.70, wetness: 0.60, roughness: 0.42 },
+        SplinePoint { pos: core.vec3d(0.0, -100.0, 10.0), half_width_m: 7.0, banking_rad: 0.15, kerb_left: 1u32, kerb_right: 1u32, grip: 1.05, wetness: 0.05, roughness: 0.25 },
+    ]
+    let corr = SplineCorridor.build(move pts, true, 16u32, 1.3)
+    assert corr.total_length_m > 580.0 && corr.total_length_m < 720.0
+
+    // Seam continuity: s = 0 and s = total_length_m coincide
+    let s0 = corr.sample_at_s(0.0)
+    let s_end = corr.sample_at_s(corr.total_length_m)
+    assert std.f64.abs(s0.center_x - s_end.center_x) < 1e-4
+    assert std.f64.abs(s0.center_y - s_end.center_y) < 1e-4
+    assert std.f64.abs(s0.center_z - s_end.center_z) < 1e-4
+
+    // Centerline query (zero-alloc budget verified!)
+    let q_center = zero_alloc_corridor_query(corr, 100.0, 0.0)
+    assert std.f32.abs(q_center.lateral_offset_m) < 0.2
+    assert q_center.on_kerb == 0u32
+    assert q_center.off_track == 0u32
+    assert std.f32.abs(q_center.banking_rad - 0.15) < 1e-3
+    assert q_center.normal.z < 0.995 && q_center.normal.z > 0.95
+
+    // On outer kerb (+7.5 m outward from (100, 0) -> (107.5, 0))
+    let q_kerb = zero_alloc_corridor_query(corr, 107.5, 0.0)
+    assert q_kerb.on_kerb == 1u32
+    assert q_kerb.off_track == 0u32
+    // Outer banked edge is elevated relative to centerline
+    assert q_kerb.center_z > q_center.center_z + 0.8
+
+    // Off-track (+15 m outward)
+    let q_off = zero_alloc_corridor_query(corr, 115.0, 0.0)
+    assert q_off.off_track == 1u32
+    assert q_off.grip < q_center.grip * 0.6
+
+    // Triangulated track mesh check
+    let mesh = corr.build_mesh_blas(false)
+    assert check_blas_mesh_quality(mesh)
+}
+
+// ============================================================================
+// 9. Procedural Asset Prototype Quality (All Builders)
+// ============================================================================
+
+test "procedural_assets_clean_normals_and_bounds" {
+    let seed = core.Seed.from_u64(555u64)
+    assert check_blas_mesh_quality(build_conifer_blas(ConiferParams.default_sierra(), seed))
+    assert check_blas_mesh_quality(build_building_blas(BuildingParams.default_cabin(), seed))
+    assert check_blas_mesh_quality(build_building_blas(BuildingParams.default_hangar(), seed))
+    let hip_b = BuildingParams {
+        width_m: 12.0, depth_m: 9.0, wall_height_m: 6.0, roof_height_m: 2.5,
+        roof_style: 2u32, floors: 2u32, wall_mat: core.MAT_BRICK_WALL,
+        roof_mat: core.MAT_ROOF_SHINGLE, has_solar: 1u32, has_hvac: 1u32,
+    }
+    assert check_blas_mesh_quality(build_building_blas(hip_b, seed))
+    let flat_b = BuildingParams {
+        width_m: 14.0, depth_m: 11.0, wall_height_m: 8.0, roof_height_m: 0.5,
+        roof_style: 0u32, floors: 2u32, wall_mat: core.MAT_CONCRETE,
+        roof_mat: core.MAT_STANDING_SEAM_STEEL, has_solar: 1u32, has_hvac: 1u32,
+    }
+    assert check_blas_mesh_quality(build_building_blas(flat_b, seed))
+    assert check_blas_mesh_quality(build_vehicle_blas(VehicleParams.default_sedan(), seed))
+    assert check_blas_mesh_quality(build_vehicle_blas(VehicleParams.default_race_car(), seed))
+    assert check_blas_mesh_quality(build_race_chassis_blas(VehicleParams.default_race_car()))
+    assert check_blas_mesh_quality(build_wheel_blas(0.34, 0.30))
+    assert check_blas_mesh_quality(build_rock_blas(seed))
+    assert check_blas_mesh_quality(build_control_tower_blas())
+    assert check_blas_mesh_quality(build_grandstand_blas(30.0))
+
+    let (af, cs, pr) = build_aircraft_blas(AircraftParams.default_bush_plane())
+    assert check_blas_mesh_quality(af)
+    assert check_blas_mesh_quality(cs)
+    assert check_blas_mesh_quality(pr)
+
+    let (bus, wing) = build_spacecraft_blas(SpacecraftParams.default_leo_imager())
+    assert check_blas_mesh_quality(bus)
+    assert check_blas_mesh_quality(wing)
+}
+
+// ============================================================================
+// 10. Flagship World 1: Orbital Basin (Detail 1 = 2k+ trees, Detail 2 = 10k+ trees)
+// ============================================================================
+
+test "flagship_orbital_basin_world_detail_1_and_curvature" {
+    let seed = core.Seed.from_u64(42u64)
+    let (scene, hf, micros) = build_orbital_basin_world(seed, 1u32)
+
+    let st = scene.stats()
+    assert st.blas_count >= 10u64
+    assert st.instance_count > 2050u64
+    assert st.tlas_node_count > 0u64
+
+    // Count micro-entity categories
+    let n_trees: u32 = 0u32
+    let n_vehicles: u32 = 0u32
+    let n_embers: u32 = 0u32
+    let n_burning_trees: u32 = 0u32
+    let i: u64 = 0u64
+    while i < micros.len() {
+        let m = micros[i]
+        if m.kind == core.MICRO_ENTITY_TREE {
+            n_trees += 1u32
+            if m.temp_k > 700.0 {
+                n_burning_trees += 1u32
+            }
+        } else if m.kind == core.MICRO_ENTITY_VEHICLE {
+            n_vehicles += 1u32
+        } else if m.kind == core.MICRO_ENTITY_EMBER {
+            n_embers += 1u32
+        }
+        i += 1u64
+    }
+    assert n_trees >= 2000u32
+    assert n_vehicles >= 20u32
+    assert n_embers >= 100u32
+    assert n_burning_trees > 5u32
+
+    // Verify zero-alloc terrain query & curved-Earth drop at r = 1800 m
+    let q_lake = zero_alloc_terrain_query(hf, -240.0, -60.0)
+    assert q_lake.semantic_id == core.SEM_WATER_SURFACE
+    let raw_edge = hf.raw_height_at(1800.0, 0.0)
+    let curv_edge = hf.height_at(1800.0, 0.0)
+    let expected_drop = core.earth_curvature_drop_m(1800.0).to_f32()
+    assert std.f32.abs((raw_edge - curv_edge) - expected_drop) < 1e-3
+
+    // Nadir ray over alpine lake hits water surface
+    let lake_ray = core.rayf_new(core.vec3f(-240.0, -60.0, 2000.0), core.vec3f(0.0, 0.0, -1.0), 1.0, 5000.0, 0.0)
+    let lake_hit = scene.trace_ray(lake_ray)
+    assert lake_hit.hit == 1u32
+    assert lake_hit.semantic_id == core.SEM_WATER_SURFACE
+
+    // Nadir ray over SE wildfire ridge hits high-temperature terrain or burning tree
+    let fire_ray = core.rayf_new(core.vec3f(940.0, -680.0, 2000.0), core.vec3f(0.0, 0.0, -1.0), 1.0, 5000.0, 0.0)
+    let fire_hit = scene.trace_ray(fire_ray)
+    assert fire_hit.hit == 1u32
+}
+
+test "flagship_orbital_basin_world_detail_2_ten_thousand_trees" {
+    let seed = core.Seed.from_u64(42u64)
+    let (scene, _, micros) = build_orbital_basin_world(seed, 2u32)
+
+    let n_trees: u32 = 0u32
+    let i: u64 = 0u64
+    while i < micros.len() {
+        if micros[i].kind == core.MICRO_ENTITY_TREE {
+            n_trees += 1u32
+        }
+        i += 1u64
+    }
+    assert n_trees >= 10000u32
+    assert scene.instances.len() >= 10000u64
+
+    // Overhead raytrace still hits cleanly across 10k+ instanced TLAS
+    let ray = core.rayf_new(core.vec3f(400.0, 300.0, 3000.0), core.vec3f(0.0, 0.0, -1.0), 1.0, 6000.0, 0.0)
+    let hit = scene.trace_ray(ray)
+    assert hit.hit == 1u32
+}
+
+// ============================================================================
+// 11. Flagship World 2: 24 km Mountain Flight Corridor + Runway + Aircraft
+// ============================================================================
+
+test "flagship_flight_corridor_world_and_aircraft_fk" {
+    let seed = core.Seed.from_u64(108u64)
+    let (scene, hf, runway, ac_tree) = build_flight_corridor_world(seed)
+
+    // 24 km corridor & 2,400 m runway
+    assert std.f64.abs(runway.total_length_m - 2400.0) < 2.0
+    assert !runway.closed
+    let valley_floor_z = hf.raw_height_at(0.0, 0.0)
+    let north_ridge_z = hf.raw_height_at(0.0, 5000.0)
+    assert north_ridge_z - valley_floor_z > 300.0
+
+    // Nadir ray onto runway hits asphalt or runway paint
+    let rwy_ray = core.rayf_new(core.vec3f(0.0, 0.0, 500.0), core.vec3f(0.0, 0.0, -1.0), 1.0, 1000.0, 0.0)
+    let rwy_hit = scene.trace_ray(rwy_ray)
+    assert rwy_hit.hit == 1u32
+    assert rwy_hit.semantic_id == core.SEM_ROAD_SURFACE
+
+    // Nadir ray onto staged aircraft hits SEM_AIRCRAFT
+    let ac_ray = core.rayf_new(core.vec3f(-950.0, 0.0, 50.0), core.vec3f(0.0, 0.0, -1.0), 0.1, 100.0, 0.0)
+    let ac_hit = scene.trace_ray(ac_ray)
+    assert ac_hit.hit == 1u32
+    assert ac_hit.semantic_id == core.SEM_AIRCRAFT
+
+    // Articulate aircraft: climb to 400 m, pitch nose up, spin propeller, deflect ailerons, retract gear!
+    let .Some(nose_before) = ac_tree.mount_world_pose_by_name("nose_wheel") else {
+        assert false
+        return
+    }
+    assert ac_tree.set_joint_by_name("propeller", 1.25, 0.0)
+    assert ac_tree.set_joint_by_name("aileron_left", 0.25, 0.0)
+    assert ac_tree.set_joint_by_name("aileron_right", -0.25, 0.0)
+    assert ac_tree.set_joint_by_name("elevator", -0.15, 0.0)
+    assert ac_tree.set_joint_by_name("gear_nose", 1.45, 0.0)
+    let climb_tf = core.mat4d_trs(
+        core.vec3d(-450.0, 0.0, 400.0),
+        core.quatd_from_axis_angle(core.vec3d(0.0, 1.0, 0.0), -0.12),
+        core.vec3d(1.0, 1.0, 1.0),
+    )
+    ac_tree.solve_fk(climb_tf, mut scene)
+    scene.refit_tlas()
+
+    let .Some(nose_after) = ac_tree.mount_world_pose_by_name("nose_wheel") else {
+        assert false
+        return
+    }
+    assert nose_after.pos.z > nose_before.pos.z + 390.0
+
+    // Ray at new airborne position hits aircraft!
+    let air_ray = core.rayf_new(core.vec3f(-450.0, 0.0, 430.0), core.vec3f(0.0, 0.0, -1.0), 0.1, 60.0, 0.0)
+    let air_hit = scene.trace_ray(air_ray)
+    assert air_hit.hit == 1u32
+    assert air_hit.semantic_id == core.SEM_AIRCRAFT
+}
+
+// ============================================================================
+// 12. Flagship World 3: 2.4 km Banked Racing Circuit + Wet Sector + Race Car
+// ============================================================================
+
+test "flagship_racing_circuit_world_and_car_fk" {
+    let seed = core.Seed.from_u64(314u64)
+    let (scene, _, circuit, car_tree) = build_racing_circuit_world(seed)
+
+    assert circuit.closed
+    assert circuit.total_length_m >= 2100.0 && circuit.total_length_m <= 2700.0
+
+    // Verify elevation changes, banked turns, and wet patch along circuit
+    let min_z: f64 = 1e9
+    let max_z: f64 = -1e9
+    let max_bank: f32 = 0.0
+    let max_wet: f32 = 0.0
+    let min_grip: f32 = 10.0
+    let k: u32 = 0u32
+    while k < 120u32 {
+        let s = k.to_f64() * (circuit.total_length_m / 120.0)
+        let cs = circuit.sample_at_s(s)
+        if cs.center_z < min_z { min_z = cs.center_z }
+        if cs.center_z > max_z { max_z = cs.center_z }
+        if std.f32.abs(cs.banking_rad) > max_bank { max_bank = std.f32.abs(cs.banking_rad) }
+        if cs.wetness > max_wet { max_wet = cs.wetness }
+        if cs.grip < min_grip { min_grip = cs.grip }
+        k += 1u32
+    }
+    assert (max_z - min_z) > 18.0
+    assert max_bank >= 0.14
+    assert max_wet >= 0.55
+    assert min_grip <= 0.72
+
+    // Ray onto race car on start/finish straight hits SEM_VEHICLE
+    let start_s = circuit.sample_at_s(25.0)
+    let car_ray = core.rayf_new(
+        core.vec3f(start_s.center_x.to_f32(), start_s.center_y.to_f32(), start_s.center_z.to_f32() + 15.0),
+        core.vec3f(0.0, 0.0, -1.0),
+        0.1,
+        40.0,
+        0.0,
+    )
+    let car_hit = scene.trace_ray(car_ray)
+    assert car_hit.hit == 1u32
+    assert car_hit.semantic_id == core.SEM_VEHICLE
+
+    // Ray onto empty asphalt ahead hits SEM_TRACK_SURFACE
+    let ahead = circuit.sample_at_s(90.0)
+    let trk_ray = core.rayf_new(
+        core.vec3f(ahead.center_x.to_f32(), ahead.center_y.to_f32(), ahead.center_z.to_f32() + 20.0),
+        core.vec3f(0.0, 0.0, -1.0),
+        0.1,
+        40.0,
+        0.0,
+    )
+    let trk_hit = scene.trace_ray(trk_ray)
+    assert trk_hit.hit == 1u32
+    assert trk_hit.semantic_id == core.SEM_TRACK_SURFACE
+
+    // Articulate race car: compress front-left suspension +0.09 m, steer front wheels, spin wheels, open DRS wing!
+    assert car_tree.set_joint_by_name("susp_fl", 0.0, 0.09)
+    assert car_tree.set_joint_by_name("steer_fl", 0.32, 0.0)
+    assert car_tree.set_joint_by_name("steer_fr", 0.30, 0.0)
+    assert car_tree.set_joint_by_name("wheel_fl", 4.5, 0.0)
+    assert car_tree.set_joint_by_name("wheel_fr", 4.5, 0.0)
+    assert car_tree.set_joint_by_name("rear_wing", -0.22, 0.0)
+
+    let saved_root = car_tree.root_tf
+    car_tree.solve_fk(saved_root, mut scene)
+    scene.refit_tlas()
+
+    let .Some(tfl) = car_tree.mount_world_pose_by_name("tire_fl") else {
+        assert false
+        return
+    }
+    let .Some(tfr) = car_tree.mount_world_pose_by_name("tire_fr") else {
+        assert false
+        return
+    }
+    // Front-left tire contact compressed upward by exactly +0.09 m relative to front-right
+    assert std.f64.abs((tfl.pos.z - tfr.pos.z) - 0.09) < 1e-5
+
+    // Verify kerb strip hit on banked Turn 1-2 apex (near control point 3: x=490, y=-85)
+    let turn_q = circuit.query(490.0, -85.0)
+    let (rh, _, _) = compute_banked_frame(turn_q.tangent, turn_q.banking_rad)
+    let kerb_lat = turn_q.half_width_m + 0.65
+    let kx = turn_q.center_x + (rh.x * kerb_lat).to_f64()
+    let ky = turn_q.center_y + (rh.y * kerb_lat).to_f64()
+    let kerb_ray = core.rayf_new(
+        core.vec3f(kx.to_f32(), ky.to_f32(), turn_q.center_z.to_f32() + 25.0),
+        core.vec3f(0.0, 0.0, -1.0),
+        0.1,
+        50.0,
+        0.0,
+    )
+    let kerb_hit = scene.trace_ray(kerb_ray)
+    assert kerb_hit.hit == 1u32
+    assert kerb_hit.semantic_id == core.SEM_TRACK_KERB
+}
+
+// ============================================================================
+// 13. Edge Cases: Empty Scene, Hidden Instances, Non-Uniform Scale Normals
+// ============================================================================
+
+test "bvh_empty_hidden_and_non_uniform_scale_normals" {
+    let origin = core.tangent_frame_at(core.Geodetic { lat_deg: 0.0, lon_deg: 0.0, alt_m: 0.0 })
+    let scene = WorldScene.new(origin)
+    let down = core.rayf_new(core.vec3f(0.0, 0.0, 10.0), core.vec3f(0.0, 0.0, -1.0), 0.01, 100.0, 0.0)
+    assert scene.trace_ray(down).hit == 0u32
+    assert !scene.trace_occluded(down)
+
+    // Single sloped 45-deg triangle: v0=(0,-1,0), v1=(2,-1,2), v2=(0,1,0) -> normal = (-1, 0, 1)/sqrt(2)
+    let mb = MeshBuilder.with_capacity(1u64)
+    mb.push_tri(
+        core.vec3f(-1.0, -1.0, -1.0),
+        core.vec3f(1.0, -1.0, 1.0),
+        core.vec3f(-1.0, 1.0, -1.0),
+        core.vec2f(0.0, 0.0), core.vec2f(1.0, 0.0), core.vec2f(0.0, 1.0),
+        core.MAT_CONCRETE, core.SEM_BUILDING_ROOF,
+    )
+    let tri_id = scene.add_blas(Blas.build(move mb.tris))
+    // Non-uniform scale (1, 1, 4): slope becomes 4:1 -> world normal = normalize(-4, 0, 1)
+    let slot = scene.add_instance(tri_id, core.vec3d_zero(), core.quatd_identity(), core.vec3f(1.0, 1.0, 4.0), OVERRIDE_NONE, OVERRIDE_NONE)
+    scene.build_tlas()
+
+    let h = scene.trace_ray(core.rayf_new(core.vec3f(-0.25, -0.25, 10.0), core.vec3f(0.0, 0.0, -1.0), 0.01, 100.0, 0.0))
+    assert h.hit == 1u32
+    let expected_n = core.v3f_norm(core.vec3f(-4.0, 0.0, 1.0))
+    assert core.v3f_dot(h.geom_normal, expected_n) > 0.9999
+    assert core.v3f_dot(h.shade_normal, expected_n) > 0.9999
+
+    // Hide instance -> must miss cleanly on trace_ray and trace_occluded
+    scene.set_instance_state(slot, core.vec3f(1.0, 1.0, 1.0), 0.0, 300.0, 0.0, INST_FLAG_HIDDEN)
+    assert scene.trace_ray(core.rayf_new(core.vec3f(-0.25, -0.25, 10.0), core.vec3f(0.0, 0.0, -1.0), 0.01, 100.0, 0.0)).hit == 0u32
+    assert !scene.trace_occluded(core.rayf_new(core.vec3f(-0.25, -0.25, 10.0), core.vec3f(0.0, 0.0, -1.0), 0.01, 100.0, 0.0))
+}
+
+// ============================================================================
+// 14. Deterministic Hierarchical World Replay Parity
+// ============================================================================
+
+test "orbital_basin_world_deterministic_replay" {
+    let s = core.Seed.from_u64(9001u64)
+    let (w1, hf1, m1) = build_orbital_basin_world(s, 0u32)
+    let (w2, hf2, m2) = build_orbital_basin_world(s, 0u32)
+
+    assert w1.instances.len() == w2.instances.len()
+    assert w1.tlas_nodes.len() == w2.tlas_nodes.len()
+    assert m1.len() == m2.len()
+    assert hf1.height_at(321.5, -456.25) == hf2.height_at(321.5, -456.25)
+
+    let i: u64 = 0u64
+    while i < m1.len() {
+        assert m1[i].x == m2[i].x
+        assert m1[i].y == m2[i].y
+        assert m1[i].z == m2[i].z
+        assert m1[i].temp_k == m2[i].temp_k
+        i += 1u64
+    }
+}

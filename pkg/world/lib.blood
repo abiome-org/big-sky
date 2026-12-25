@@ -1,0 +1,47 @@
+namespace world
+
+// ============================================================================
+// BigSky Simulation Kernel — Layer B (`pkg/world`)
+//
+// Modules in `namespace world`:
+//   - `bvh.blood`     : CUDA-ABI two-level instanced BVH (8-bin SAH BLAS + TLAS,
+//                       fast bottom-up refit, f64 floating-origin rebasing,
+//                       zero-alloc iterative ray & shadow traversal, flat export)
+//   - `entity.blood`  : Typed `@derive(core.AssetSchema, abi.C)` asset params,
+//                       `ArticulationTree` O(joints) FK, `MountPort`, and 3D
+//                       banked Catmull-Rom `SplineCorridor` + mesh generation
+//   - `procgen.blood` : Pure Blood procedural asset BLAS builders, bilinear
+//                       curved-Earth `TerrainHeightfield`, and 3 flagship worlds
+//                       (`build_orbital_basin_world`, `build_flight_corridor_world`,
+//                       `build_racing_circuit_world`)
+// ============================================================================
+
+pub const WORLD_LAYER_VERSION: str = "bigsky-world-0.1.0"
+
+/// Returns `true` when Layer B (`pkg/world`) is compiled and linked.
+pub fn world_pkg_ready() -> bool {
+    true
+}
+
+/// Compact scene summary counts for diagnostics, telemetry, and GPU upload sizing.
+@derive(Copy, Show, Default)
+pub struct SceneStats {
+    pub blas_count: u64
+    pub instance_count: u64
+    pub tlas_node_count: u64
+    pub prototype_tri_count: u64
+    pub instanced_tri_count: u64
+    pub material_count: u64
+}
+
+/// Inspect high-level geometry & instancing statistics for a `WorldScene`.
+pub fn WorldScene.stats(s: WorldScene) -> SceneStats {
+    SceneStats {
+        blas_count: s.blases.len(),
+        instance_count: s.instances.len(),
+        tlas_node_count: s.tlas_nodes.len(),
+        prototype_tri_count: s.total_prototype_tris(),
+        instanced_tri_count: s.total_instanced_tris(),
+        material_count: s.materials.mats.len(),
+    }
+}

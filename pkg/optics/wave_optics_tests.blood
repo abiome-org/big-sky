@@ -1,0 +1,798 @@
+namespace optics
+
+// Physics and parity tests for the wave-optics camera (`wave_optics.blood`).
+
+priv const WT_W: u64 = 97u64
+priv const WT_H: u64 = 61u64
+
+// ============================================================================
+// Helpers
+// ============================================================================
+
+priv fn wt_filled(w: u64, h: u64, v: f32) -> Vec<f32> {
+    Vec.filled(w * h * 3u64, v)
+}
+
+priv fn wt_set(mut rgb: Vec<f32>, w: u64, x: u64, y: u64, v: f32) {
+    for b in 0..3 {
+        rgb[3u64 * (y * w + x) + b] = v
+    }
+}
+
+priv fn wt_run(p: WaveOpticsParams, rgb: [f32]) -> WaveOpticsOutput {
+    let none: Vec<f32> = []
+    apply_wave_optics_blood(p, rgb, none.view_of(), none.view_of())
+}
+
+priv fn wt_sum(rgb: [f32], band: u64) -> f64 {
+    let acc: f64 = 0.0
+    let i = band
+    while i < rgb.len() {
+        acc += rgb[i].to_f64()
+        i += 3u64
+    }
+    acc
+}
+
+priv fn wt_near(a: f64, b: f64, relative: f64) -> bool {
+    std.f64.abs(a - b) <= relative * std.f64.max(std.f64.abs(a), std.f64.abs(b))
+}
+
+/// Horizontal centroid of one band in rows and columns within `r` of `(cx, cy)`.
+priv fn wt_centroid_x(rgb: [f32], w: u64, cx: u64, cy: u64, r: u64, band: u64) -> f64 {
+    let m: f64 = 0.0
+    let mx: f64 = 0.0
+    for y in cy - r..cy + r + 1u64 {
+        for x in cx - r..cx + r + 1u64 {
+            let v = rgb[3u64 * (y * w + x) + band].to_f64()
+            m += v
+            mx += v * x.to_f64()
+        }
+    }
+    mx / m
+}
+
+/// Mean and standard deviation of one band.
+priv fn wt_stats(rgb: [f32], band: u64) -> (f64, f64) {
+    let n = (rgb.len() / 3u64).to_f64()
+    let mean = wt_sum(rgb, band) / n
+    let acc: f64 = 0.0
+    let i = band
+    while i < rgb.len() {
+        let d = rgb[i].to_f64() - mean
+        acc += d * d
+        i += 3u64
+    }
+    (mean, std.f64.sqrt(acc / n))
+}
+
+// ============================================================================
+// Shared parity scene. `cuda/test_wave_optics.c` builds the same frame and checks
+// the GPU against the same table.
+// ============================================================================
+
+@overflow(wrap)
+priv fn wt_hash(x: u32, y: u32) -> f32 {
+    let n = x * 374761393u32 + y * 668265263u32
+    n = (n ^ (n >> 13u32)) * 1274126177u32
+    n = n ^ (n >> 16u32)
+    (n & 1023u32).to_f32() / 1024.0
+}
+
+/// Roofs, shadow, vegetation, and open sky with two sun glints.
+priv fn wt_scene(mut rgb: Vec<f32>, mut nir: Vec<f32>, mut depth: Vec<f32>) {
+    let r: [f32; 4] = [0.75, 0.0125, 0.0625, 3.5]
+    let g: [f32; 4] = [0.6875, 0.015625, 0.125, 4.5]
+    let b: [f32; 4] = [0.625, 0.03125, 0.03125, 7.0]
+    let n: [f32; 4] = [0.75, 0.0125, 0.5, 1.5]
+    for y in 0..WT_H {
+        for x in 0..WT_W {
+            let k = (x / 9u64 + y / 7u64) % 4u64
+            let gain = 0.75 + 0.5 * wt_hash(x.to_u32(), y.to_u32())
+            if (x == 30u64 && y == 20u64) || (x == 70u64 && y == 44u64) {
+                gain = 900.0
+            }
+            rgb.push(r[k] * gain)
+            rgb.push(g[k] * gain)
+            rgb.push(b[k] * gain)
+            nir.push(n[k] * gain)
+            depth.push(if k == 3u64 { 0.0 } else { 40.0 * (y + 1u64).to_f32() })
+        }
+    }
+}
+
+priv const WT_PROBE_X: [u64; 8] = [0, 96, 30, 33, 48, 13, 70, 81]
+priv const WT_PROBE_Y: [u64; 8] = [0, 60, 20, 22, 30, 41, 45, 9]
+
+// Per preset, per probe: detected R, G, B, NIR.
+priv const WT_PROBES: [f32; 128] = [
+    0.44956505, 0.38944176, 0.37222052, 0.4580246,
+    0.03988077, 0.07462539, 0.021753147, 0.297293,
+    3.4128273, 3.0188537, 0.889462, 3.3125207,
+    0.06888497, 0.13776994, 0.0447148, 0.5172415,
+    0.014502098, 0.016919114, 0.035046738, 0.01933613,
+    0.24404307, 0.50953734, 0.8483727, 0.54866266,
+    2.0076342, 1.9867874, 0.8483727, 1.7027881,
+    0.028399942, 0.064050935, 0.029004196, 0.12810187,
+    0.50999045, 0.4664842, 0.42056084, 0.53295213,
+    0.11239126, 0.18731876, 0.17281666, 0.43868846,
+    8.774978, 11.494122, 19.79899, 7.9072695,
+    0.100306176, 0.1619401, 0.1172253, 0.5148245,
+    0.049548835, 0.070093475, 0.14381248, 0.025378672,
+    0.24170163, 0.36496946, 0.6066711, 0.6090881,
+    0.7069773, 0.54745424, 1.324525, 0.88221097,
+    0.064050935, 0.11118275, 0.0592169, 0.37584603,
+    0.65134346, 0.6145634, 0.6184202, 0.63182026,
+    0.12393449, 0.20409793, 0.19189626, 0.48045743,
+    1.724554, 2.226326, 3.871689, 2.1435409,
+    0.17263277, 0.22483154, 0.3336592, 0.1699131,
+    0.09581477, 0.111403055, 0.1469289, 0.10005103,
+    0.79561067, 1.026443, 1.4021838, 0.4730121,
+    1.7809483, 2.236639, 3.9649026, 1.9514797,
+    0.15272826, 0.20217036, 0.23268318, 0.30450583,
+    0.2659205, 0.21757135, 0.17612916, 0.27282754,
+    0.024174592, 0.04403229, 0.013814053, 0.16922213,
+    0.17267564, 1.0356222, 2.5769682, 0.5283875,
+    0.079430796, 0.14159404, 0.051802695, 0.49039885,
+    0.017267564, 0.017267564, 0.037988644, 0.024174592,
+    0.037988644, 0.10015188, 0.52148044, 0.3211767,
+    0.079430796, 0.85992473, 4.406035, 0.13814051,
+    0.0034535131, 0.021584455, 0.020721078, 0.010360539,
+]
+
+test "wave_optics_presets_match_shared_probe_table" {
+    let rgb: Vec<f32> = []
+    let nir: Vec<f32> = []
+    let depth: Vec<f32> = []
+    wt_scene(mut rgb, mut nir, mut depth)
+    let presets: [WaveOpticsPreset; 4] = [.StreetDSLR, .ObliqueAerial, .OrbitalWorldView3, .DroneRollingShutter]
+    for k in 0..4 {
+        let p = WaveOpticsParams.preset(presets[k], WT_W.to_u32(), WT_H.to_u32())
+        p.exposure_ev = -0.5
+        p.path_rgb = [0.01, 0.015, 0.025]
+        p.path_nir = 0.005
+        let out = apply_wave_optics_blood(p, rgb.view_of(), nir.view_of(), depth.view_of())
+        // One ADC step, in the scene units of the output.
+        let step = p.full_scale / ((1u32 << p.bit_depth) - 1u32).to_f32() * std.f32.exp2(0.5)
+        for i in 0..8 {
+            let at = WT_PROBE_Y[i] * WT_W + WT_PROBE_X[i]
+            for b in 0..4 {
+                let got = if b < 3 { out.rgb_linear[3u64 * at + b] } else { out.nir_linear[at] }
+                let want = WT_PROBES[(k * 8 + i) * 4 + b]
+                assert std.f32.abs(got - want) <= 1.01 * step + 1e-4 * want
+            }
+        }
+        for v in out.rgb_display {
+            assert v >= 0.0 && v <= 1.0
+        }
+    }
+}
+
+// ============================================================================
+// Point-spread functions
+// ============================================================================
+
+test "wave_optics_neutral_is_identity_with_exact_agx" {
+    let p = WaveOpticsParams.neutral(5u32, 3u32)
+    p.exposure_ev = 1.0
+    let rgb: Vec<f32> = []
+    for i in 0..45 {
+        rgb.push(0.02 * (i * i).to_f32())
+    }
+    let out = wt_run(p, rgb.view_of())
+    for i in 0..45 {
+        assert out.rgb_linear[i] == rgb[i]
+    }
+    let c = core.vec3f(rgb[30] * 2.0, rgb[31] * 2.0, rgb[32] * 2.0)
+    let want = sierra_srgb(sierra_agx(c))
+    assert std.f32.abs(out.rgb_display[30] - want.x) < 1e-5
+    assert std.f32.abs(out.rgb_display[31] - want.y) < 1e-5
+    assert std.f32.abs(out.rgb_display[32] - want.z) < 1e-5
+}
+
+test "wave_optics_scatter_conserves_flux_at_any_size" {
+    // Odd, prime, and thin frames, with the light on an edge where naive
+    // pyramids lose or invent energy.
+    let sizes: [(u64, u64); 4] = [(97, 61), (128, 72), (33, 2), (50, 47)]
+    for s in 0..4 {
+        let (w, h) = sizes[s]
+        let rgb = wt_filled(w, h, 0.05)
+        wt_set(mut rgb, w, w - 1u64, h - 1u64, 4000.0)
+        wt_set(mut rgb, w, w / 3u64, 0u64, 700.0)
+
+        let glare = WaveOpticsParams.neutral(w.to_u32(), h.to_u32())
+        glare.veil_strength = 0.2
+        glare.veil_halfwidth_um = 60.0
+        glare.halation_radius_um = 25.0
+        glare.halation_rgb = [0.2, 0.1, 0.05]
+        let haze = WaveOpticsParams.neutral(w.to_u32(), h.to_u32())
+        haze.tau_aerosol = 0.4
+        haze.adjacency_radius_m = 12.0
+        let a = wt_run(glare, rgb.view_of())
+        let b = wt_run(haze, rgb.view_of())
+        for band in 0..3 {
+            assert wt_near(wt_sum(a.rgb_linear.view_of(), band), wt_sum(rgb.view_of(), band), 2e-6)
+            assert wt_near(wt_sum(b.rgb_linear.view_of(), band), wt_sum(rgb.view_of(), band), 2e-6)
+        }
+        // The light really moved.
+        assert a.rgb_linear[3u64 * (w * h - 1u64)] < 3400.0
+    }
+}
+
+test "wave_optics_veil_and_halation_follow_their_analytic_profiles" {
+    let w: u64 = 257u64
+    let c: u64 = 128u64
+    let source: f32 = 100000.0
+    let rgb = wt_filled(w, w, 0.0)
+    wt_set(mut rgb, w, c, c, source)
+    let p = WaveOpticsParams.neutral(w.to_u32(), w.to_u32())
+    p.pixel_pitch_um = 1.0
+
+    // 2D Lorentzian: g / (2 pi (r^2 + g^2)^1.5).
+    p.veil_strength = 0.1
+    p.veil_halfwidth_um = 8.0
+    let veil = wt_run(p, rgb.view_of())
+    let radii: [u64; 4] = [6, 12, 24, 40]
+    for r in radii {
+        let r2 = (r * r).to_f64() + 64.0
+        let want = 0.1 * source.to_f64() * 8.0 / (core.TAU * r2 * std.f64.sqrt(r2))
+        let got = 0.5 * (veil.rgb_linear[3u64 * (c * w + c + r)] + veil.rgb_linear[3u64 * ((c - r) * w + c)]).to_f64()
+        assert got > 0.75 * want && got < 1.33 * want
+    }
+
+    // 2D exponential: exp(-r / g) / (2 pi g^2), strongest in red.
+    p.veil_strength = 0.0
+    p.halation_radius_um = 8.0
+    p.halation_rgb = [0.10, 0.04, 0.01]
+    let hal = wt_run(p, rgb.view_of())
+    for r in radii {
+        let want = 0.1 * source.to_f64() * std.f64.exp(-r.to_f64() / 8.0) / (core.TAU * 64.0)
+        let at = 3u64 * (c * w + c + r)
+        let got = hal.rgb_linear[at].to_f64()
+        assert got > 0.70 * want && got < 1.45 * want
+        assert wt_near(hal.rgb_linear[at + 1u64].to_f64(), 0.4 * got, 1e-3)
+        assert wt_near(hal.rgb_linear[at + 2u64].to_f64(), 0.1 * got, 1e-3)
+    }
+}
+
+/// Local maxima of red radiance around a ring centred on the source.
+priv fn wt_ring_peaks(img: [f32], w: u64, c: u64, radius: f32) -> u32 {
+    let ring: Vec<f32> = []
+    let n: u64 = 360u64
+    for i in 0..n {
+        let a = core.TAU_F32 * i.to_f32() / n.to_f32()
+        // Average three radii to suppress pixel stair-steps.
+        let v: f32 = 0.0
+        for k in 0..3 {
+            let r = radius + k.to_f32() - 1.0
+            let x = c.to_f32() + r * std.f32.cos(a)
+            let y = c.to_f32() + r * std.f32.sin(a)
+            let x0 = std.f32.floor(x).to_u64()
+            let y0 = std.f32.floor(y).to_u64()
+            let tx = x - x0.to_f32()
+            let ty = y - y0.to_f32()
+            let i0 = 3u64 * (y0 * w + x0)
+            let i1 = 3u64 * ((y0 + 1u64) * w + x0)
+            v += core.lerp_f32(
+                core.lerp_f32(img[i0], img[i0 + 3u64], tx),
+                core.lerp_f32(img[i1], img[i1 + 3u64], tx),
+                ty,
+            )
+        }
+        ring.push(v)
+    }
+    let peak: f32 = 0.0
+    for v in ring {
+        peak = std.f32.max(peak, v)
+    }
+    let count: u32 = 0u32
+    for i in 0..n {
+        if ring[i] < 0.5 * peak && ring[(i + 1u64) % n] >= 0.5 * peak {
+            count += 1u32
+        }
+    }
+    count
+}
+
+test "wave_optics_starburst_spikes_match_blade_count_and_conserve_flux" {
+    assert wave_spike_count(0u32) == 0u32
+    let w: u64 = 256u64
+    let rgb = wt_filled(w, w, 0.1)
+    for y in 127..129 {
+        for x in 127..129 {
+            wt_set(mut rgb, w, x, y, 5000.0)
+        }
+    }
+    let blades: [u32; 4] = [6, 7, 8, 9]
+    let spikes: [u32; 4] = [6, 14, 8, 18]
+    for k in 0..4 {
+        let p = WaveOpticsParams.neutral(w.to_u32(), w.to_u32())
+        p.f_number = 4.0
+        p.pixel_pitch_um = 24.0
+        p.blade_count = blades[k]
+        p.blade_rotation_deg = 5.0
+        p.starburst_strength = 0.05
+        let base = p
+        base.starburst_strength = 0.0
+        let lit = wt_run(p, rgb.view_of())
+        let dark = wt_run(base, rgb.view_of())
+        let spread: Vec<f32> = []
+        for i in 0..lit.rgb_linear.len() {
+            spread.push(std.f32.max(0.0, lit.rgb_linear[i] - dark.rgb_linear[i]))
+        }
+        assert wave_spike_count(blades[k]) == spikes[k]
+        assert wt_ring_peaks(spread.view_of(), w, 128u64, 44.0) == spikes[k]
+        assert wt_near(wt_sum(lit.rgb_linear.view_of(), 0), wt_sum(dark.rgb_linear.view_of(), 0), 1e-4)
+        // Diffraction carries red further out than blue.
+        let red: f32 = 0.0
+        let blue: f32 = 0.0
+        for y in 0..60 {
+            for x in 0..w {
+                red += spread[3u64 * (y * w + x)]
+                blue += spread[3u64 * (y * w + x) + 2u64]
+            }
+        }
+        assert red > 1.1 * blue
+    }
+
+    // Diffuse white and sky below the threshold stay untouched.
+    let p = WaveOpticsParams.neutral(w.to_u32(), w.to_u32())
+    p.blade_count = 7u32
+    p.f_number = 4.0
+    p.starburst_strength = 0.05
+    let quiet = wt_filled(w, w, 5.9)
+    let out = wt_run(p, quiet.view_of())
+    for v in out.rgb_linear {
+        assert std.f32.abs(v - 5.9) < 1e-5
+    }
+}
+
+test "wave_optics_adjacency_lifts_shadows_by_haze_band_and_range" {
+    let w: u64 = 128u64
+    let rgb = wt_filled(w, w, 0.8)
+    for y in 48..80 {
+        for x in 48..80 {
+            wt_set(mut rgb, w, x, y, 0.01)
+        }
+    }
+    let nir: Vec<f32> = []
+    let far: Vec<f32> = []
+    let near: Vec<f32> = []
+    for i in 0..w * w {
+        nir.push(rgb[3u64 * i])
+        far.push(1500.0)
+        near.push(300.0)
+    }
+    let p = WaveOpticsParams.neutral(w.to_u32(), w.to_u32())
+    p.gsd_m = 1.0
+    p.adjacency_radius_m = 25.0
+    p.tau_aerosol = 0.15
+    p.aerosol_ref_dist_m = 1500.0
+    let at = 64u64 * w + 64u64
+    let none: Vec<f32> = []
+    let a = apply_wave_optics_blood(p, rgb.view_of(), nir.view_of(), far.view_of())
+    let b = apply_wave_optics_blood(p, rgb.view_of(), nir.view_of(), near.view_of())
+    let c = apply_wave_optics_blood(p, rgb.view_of(), nir.view_of(), none.view_of())
+    let lift = a.rgb_linear[3u64 * at + 1u64] - 0.01
+    assert lift > 0.02 && lift < 0.08
+    // Aerosol scattering falls with wavelength.
+    assert a.rgb_linear[3u64 * at + 2u64] > a.rgb_linear[3u64 * at + 1u64]
+    assert a.rgb_linear[3u64 * at + 1u64] > a.rgb_linear[3u64 * at]
+    assert a.rgb_linear[3u64 * at] > a.nir_linear[at]
+    // A fifth of the path scatters about a fifth of the light.
+    let near_lift = b.rgb_linear[3u64 * at + 1u64] - 0.01
+    assert near_lift > 0.18 * lift && near_lift < 0.23 * lift
+    assert c.rgb_linear[3u64 * at + 1u64] == a.rgb_linear[3u64 * at + 1u64]
+}
+
+// ============================================================================
+// Lens geometry, jitter, MTF, and vignetting
+// ============================================================================
+
+test "wave_optics_lateral_colour_grows_from_zero_at_the_centre" {
+    let w: u64 = 201u64
+    let h: u64 = 101u64
+    let rgb = wt_filled(w, h, 0.0)
+    wt_set(mut rgb, w, 100u64, 50u64, 1.0)
+    for y in 48..53 {
+        for x in 190..193 {
+            wt_set(mut rgb, w, x, y, 1.0)
+        }
+    }
+    let p = WaveOpticsParams.neutral(w.to_u32(), h.to_u32())
+    p.ca_red_px = 1.5
+    p.ca_blue_px = -1.0
+    let out = wt_run(p, rgb.view_of())
+    for b in 0..3 {
+        assert std.f32.abs(out.rgb_linear[3u64 * (50u64 * w + 100u64) + b] - 1.0) < 1e-6
+    }
+    // The bar sits 91 px out of a 111.8 px half diagonal.
+    let red = wt_centroid_x(out.rgb_linear.view_of(), w, 191u64, 50u64, 1u64, 1u64)
+    assert std.f64.abs(red - 191.0) < 1e-6
+    let r = wt_centroid_x(out.rgb_linear.view_of(), w, 191u64, 50u64, 5u64, 0u64)
+    let b = wt_centroid_x(out.rgb_linear.view_of(), w, 191u64, 50u64, 5u64, 2u64)
+    assert std.f64.abs(r - (191.0 + 1.5 * 91.0 / 111.8)) < 0.08
+    assert std.f64.abs(b - (191.0 - 1.0 * 91.0 / 111.8)) < 0.08
+}
+
+test "wave_optics_barrel_distortion_fills_the_frame_and_matches_brown_conrady" {
+    let w: u64 = 161u64
+    let h: u64 = 121u64
+    // A horizontal position ramp reads back the source column of every pixel.
+    let rgb: Vec<f32> = []
+    for _y in 0..h {
+        for x in 0..w {
+            for _b in 0..3 {
+                rgb.push((x + 1u64).to_f32())
+            }
+        }
+    }
+    let p = WaveOpticsParams.neutral(w.to_u32(), h.to_u32())
+    p.vfov_deg = 60.0
+    p.k1 = -0.12
+    let out = wt_run(p, rgb.view_of())
+    assert std.f32.abs(out.rgb_linear[0] - 1.0) < 1e-3
+
+    // Pushing each source position back through the renderer's forward model must
+    // land on the pixel it was read from.
+    let focal = 60.5 / std.f32.tan(30.0 * core.DEG_TO_RAD_F32)
+    let corner = 100.0 / focal
+    let (corner_u, _v) = undistort_brown_conrady(corner, 0.0, p.k1, 0.0, 0.0, 0.0, 0.0)
+    let overscan = corner / corner_u
+    for x in 1..w - 1u64 {
+        let source = out.rgb_linear[3u64 * (60u64 * w + x)] - 81.0
+        let (xd, _yd) = distort_brown_conrady(source / (overscan * focal), 0.0, p.k1, 0.0, 0.0, 0.0, 0.0)
+        assert std.f32.abs(xd * focal - (x.to_f32() - 80.0)) < 2e-3
+    }
+}
+
+test "wave_optics_rolling_shutter_skews_rows_during_readout" {
+    let w: u64 = 64u64
+    let h: u64 = 40u64
+    let rgb: Vec<f32> = []
+    for _y in 0..h {
+        for x in 0..w {
+            for _b in 0..3 {
+                rgb.push((x + 1u64).to_f32())
+            }
+        }
+    }
+    let p = WaveOpticsParams.neutral(w.to_u32(), h.to_u32())
+    p.rolling_shear_px = 8.0
+    let out = wt_run(p, rgb.view_of())
+    let top = out.rgb_linear[3u64 * 32u64]
+    let bottom = out.rgb_linear[3u64 * (39u64 * w + 32u64)]
+    assert std.f32.abs(bottom - top - 8.0 * 39.0 / 40.0) < 1e-4
+}
+
+/// Squared amplitude of `t` at `cycles` per table length.
+priv fn wt_power_at(t: [f32], cycles: f64) -> f64 {
+    let re: f64 = 0.0
+    let im: f64 = 0.0
+    let step = core.TAU * cycles / t.len().to_f64()
+    for i in 0..t.len() {
+        let a = step * i.to_f64()
+        re += t[i].to_f64() * std.f64.cos(a)
+        im += t[i].to_f64() * std.f64.sin(a)
+    }
+    re * re + im * im
+}
+
+test "wave_optics_jitter_has_requested_rms_and_inverse_square_spectrum" {
+    let p = WaveOpticsParams.preset(.OrbitalWorldView3, 64u32, 64u32)
+    // Two seconds of lines hold whole periods of the 20 Hz and 4 kHz end modes.
+    let rows: u64 = 45200u64
+    let a = wave_jitter_table(p, rows, 0.22, 0u32)
+    let sq: f64 = 0.0
+    for v in a {
+        sq += v.to_f64() * v.to_f64()
+    }
+    assert wt_near(std.f64.sqrt(sq / rows.to_f64()), 0.22, 0.02)
+
+    p.thermal_fraction = 1.0
+    let thermal = wave_jitter_table(p, rows, 0.22, 0u32)
+    // PSD ~ 1/f^2 puts 1/f of power in each log-spaced mode.
+    let ratio = wt_power_at(thermal.view_of(), 40.0) / wt_power_at(thermal.view_of(), 8000.0)
+    assert wt_near(ratio, 200.0, 0.05)
+
+    let again = wave_jitter_table(p, 16u64, 0.22, 0u32)
+    let other_axis = wave_jitter_table(p, 16u64, 0.22, 1u32)
+    p.frame_index = 1u32
+    let next_frame = wave_jitter_table(p, 16u64, 0.22, 0u32)
+    assert again[5] == thermal[5]
+    assert other_axis[5] != again[5]
+    assert next_frame[5] != again[5]
+}
+
+/// Peak-to-peak contrast of a two-pixel stripe pattern in the middle row.
+priv fn wt_stripe_contrast(p: WaveOpticsParams, w: u64, h: u64) -> f64 {
+    let rgb: Vec<f32> = []
+    for _y in 0..h {
+        for x in 0..w {
+            for _b in 0..3 {
+                rgb.push(if (x & 1u64) == 0u64 { 0.75 } else { 0.25 })
+            }
+        }
+    }
+    let out = wt_run(p, rgb.view_of())
+    let acc: f64 = 0.0
+    for y in 0..h {
+        for x in 4..w - 4u64 {
+            let v = out.rgb_linear[3u64 * (y * w + x) + 1u64].to_f64() - 0.5
+            acc += if (x & 1u64) == 0u64 { v } else { -v }
+        }
+    }
+    4.0 * acc / (h * (w - 8u64)).to_f64()
+}
+
+test "wave_optics_mtf_multiplies_lens_and_diffraction_and_tdi_jitter_degrades_it" {
+    let p = WaveOpticsParams.neutral(64u32, 32u32)
+    p.lens_mtf = [0.5, 0.5, 0.5, 0.5]
+    assert wt_near(wt_stripe_contrast(p, 64u64, 32u64), 0.5, 1e-3)
+    // Closed form for a circular aperture at half its cutoff frequency.
+    assert std.f32.abs(wave_disc_overlap(0.5) - 0.391002) < 1e-5
+    p.pixel_pitch_um = 2.2
+    p.f_number = 4.0
+    assert wt_near(wt_stripe_contrast(p, 64u64, 32u64), 0.5 * 0.391002, 1e-3)
+
+    // Vibration faster than the TDI dwell smears the stripes.
+    let q = WaveOpticsParams.neutral(64u32, 32u32)
+    q.line_rate_hz = 20000.0
+    q.wheel_hz = 1200.0
+    q.jitter_cross_px = 0.2
+    let framing = wt_stripe_contrast(q, 64u64, 32u64)
+    q.tdi_lines = 32u32
+    let tdi = wt_stripe_contrast(q, 64u64, 32u64)
+    assert framing < 1.0
+    assert tdi < 0.97 * framing
+}
+
+test "wave_optics_vignette_follows_cos4_and_the_barrel_spares_the_centre" {
+    let w: u64 = 101u64
+    let rgb = wt_filled(w, w, 1.0)
+    let p = WaveOpticsParams.neutral(w.to_u32(), w.to_u32())
+    p.vfov_deg = 90.0
+    p.natural_vignette = 1.0
+    let natural = wt_run(p, rgb.view_of())
+    // Right edge, centre row: tan(theta) = 50 / 50.5.
+    let t2 = (50.0 / 50.5) * (50.0 / 50.5)
+    let want = 1.0 / ((1.0 + t2) * (1.0 + t2))
+    assert wt_near(natural.rgb_linear[3u64 * (50u64 * w + 100u64)].to_f64(), want, 1e-5)
+    assert std.f32.abs(natural.rgb_linear[3u64 * (50u64 * w + 50u64)] - 1.0) < 1e-6
+
+    p.natural_vignette = 0.0
+    p.mech_vignette = 0.3
+    let barrel = wt_run(p, rgb.view_of())
+    assert barrel.rgb_linear[3u64 * (50u64 * w + 70u64)] == 1.0
+    assert std.f32.abs(barrel.rgb_linear[0] - wave_disc_overlap(0.3)) < 1e-5
+}
+
+// ============================================================================
+// Detector
+// ============================================================================
+
+test "wave_optics_noise_matches_photon_transfer_theory" {
+    let w: u64 = 160u64
+    let p = WaveOpticsParams.neutral(w.to_u32(), w.to_u32())
+    p.full_scale = 10.0
+    p.full_well_e = 20000.0
+    p.read_noise_e = 6.0
+    p.dark_current_e = 4.0
+    // 40, 400, and 4000 electrons.
+    let level: [f32; 3] = [0.02, 0.2, 2.0]
+    for k in 0..3 {
+        let flat = wt_filled(w, w, level[k])
+        let out = wt_run(p, flat.view_of())
+        let (mean, sd) = wt_stats(out.rgb_linear.view_of(), 1u64)
+        let e = level[k].to_f64() * 2000.0
+        let want = std.f64.sqrt(e + 4.0 + 36.0) / 2000.0
+        assert wt_near(mean, level[k].to_f64(), 0.01)
+        assert wt_near(sd, want, 0.03)
+    }
+
+    // PRNU alone: same pattern in every frame, unlike shot noise.
+    let flat = wt_filled(w, w, 1.0)
+    let shot0 = wt_run(p, flat.view_of())
+    p.frame_index = 1u32
+    let shot1 = wt_run(p, flat.view_of())
+    assert shot0.rgb_linear[300] != shot1.rgb_linear[300]
+    p.full_well_e = 1e12
+    p.read_noise_e = 0.0
+    p.prnu_sigma = 0.01
+    let fixed1 = wt_run(p, flat.view_of())
+    p.frame_index = 0u32
+    let fixed0 = wt_run(p, flat.view_of())
+    let (_mean, sd) = wt_stats(fixed0.rgb_linear.view_of(), 0u64)
+    assert wt_near(sd, 0.01, 0.03)
+    for i in 0..300 {
+        assert std.f32.abs(fixed0.rgb_linear[i] - fixed1.rgb_linear[i]) < 1e-4
+    }
+}
+
+test "wave_optics_adc_quantizes_and_clips_at_full_scale" {
+    let p = WaveOpticsParams.neutral(16u32, 16u32)
+    p.bit_depth = 4u32
+    p.full_scale = 3.0
+    let rgb: Vec<f32> = []
+    for i in 0..768 {
+        rgb.push(i.to_f32() * 0.005)
+    }
+    let out = wt_run(p, rgb.view_of())
+    for i in 0..768 {
+        let dn = out.rgb_linear[i] * 5.0
+        assert std.f32.abs(dn - std.f32.round(dn)) < 1e-4
+        assert std.f32.abs(out.rgb_linear[i] - std.f32.min(rgb[i], 3.0)) <= 0.1001
+    }
+}
+
+test "wave_optics_bayer_demosaic_is_exact_on_flats_and_never_overshoots" {
+    let w: u64 = 48u64
+    let h: u64 = 37u64
+    let p = WaveOpticsParams.neutral(w.to_u32(), h.to_u32())
+    p.sensor_mode = WAVE_SENSOR_BAYER
+    let flat: Vec<f32> = []
+    let edge: Vec<f32> = []
+    for y in 0..h {
+        for x in 0..w {
+            flat.push(0.7)
+            flat.push(0.3)
+            flat.push(0.1)
+            let sky = (x / 5u64 + y / 3u64) % 3u64 == 0u64
+            edge.push(if sky { 6.0 } else { 0.02 })
+            edge.push(if sky { 8.0 } else { 0.04 })
+            edge.push(if sky { 11.0 } else { 0.01 })
+        }
+    }
+    let a = wt_run(p, flat.view_of())
+    let b = wt_run(p, edge.view_of())
+    let lo: [f32; 3] = [0.02, 0.04, 0.01]
+    let hi: [f32; 3] = [6.0, 8.0, 11.0]
+    for i in 0..w * h {
+        for c in 0..3 {
+            assert std.f32.abs(a.rgb_linear[3u64 * i + c] - flat[c]) < 1e-5
+            assert b.rgb_linear[3u64 * i + c] >= lo[c] && b.rgb_linear[3u64 * i + c] <= hi[c]
+        }
+    }
+}
+
+priv fn wt_pan(rgb: [f32], nir: [f32], i: u64) -> f32 {
+    0.25 * rgb[3u64 * i] + 0.35 * rgb[3u64 * i + 1u64] + 0.25 * rgb[3u64 * i + 2u64] + 0.15 * nir[i]
+}
+
+test "wave_optics_pansharpening_keeps_pan_detail_and_block_colour" {
+    let w: u64 = 64u64
+    let h: u64 = 50u64
+    let rgb: Vec<f32> = []
+    let nir: Vec<f32> = []
+    for y in 0..h {
+        for x in 0..w {
+            // Red roofs and vegetation in 16 px blocks, with one-pixel texture.
+            let roof = (x / 16u64 + y / 16u64) % 2u64 == 0u64
+            let t = 0.8 + 0.4 * wt_hash(x.to_u32(), y.to_u32())
+            rgb.push(t * (if roof { 0.5 } else { 0.08 }))
+            rgb.push(t * (if roof { 0.2 } else { 0.16 }))
+            rgb.push(t * (if roof { 0.1 } else { 0.06 }))
+            nir.push(t * (if roof { 0.3 } else { 0.6 }))
+        }
+    }
+    let none: Vec<f32> = []
+    let p = WaveOpticsParams.neutral(w.to_u32(), h.to_u32())
+    p.sensor_mode = WAVE_SENSOR_PAN_MS
+    p.ms_mtf = [0.28, 0.30, 0.32, 0.24]
+    let out = apply_wave_optics_blood(p, rgb.view_of(), nir.view_of(), none.view_of())
+    for i in 0..w * h {
+        assert std.f32.abs(wt_pan(out.rgb_linear.view_of(), out.nir_linear.view_of(), i) - wt_pan(rgb.view_of(), nir.view_of(), i)) < 1e-5
+    }
+    // Colour ratios at a block centre survive; one-pixel ones cannot.
+    let roof = 8u64 * w + 8u64
+    assert std.f32.abs(out.rgb_linear[3u64 * roof] / out.rgb_linear[3u64 * roof + 1u64] - 2.5) < 0.1
+    let crop = 8u64 * w + 24u64
+    assert std.f32.abs(out.nir_linear[crop] / out.rgb_linear[3u64 * crop] - 7.5) < 0.6
+
+    // A pushbroom column keeps its gain on every line.
+    p.full_well_e = 1e12
+    p.prnu_sigma = 0.01
+    let flat = wt_filled(w, h, 0.5)
+    let streaked = wt_run(p, flat.view_of())
+    let varied = false
+    for x in 0..w {
+        let first = wt_pan(streaked.rgb_linear.view_of(), streaked.nir_linear.view_of(), x)
+        let last = wt_pan(streaked.rgb_linear.view_of(), streaked.nir_linear.view_of(), (h - 1u64) * w + x)
+        assert std.f32.abs(first - last) < 1e-4
+        varied = varied || std.f32.abs(first - 0.5) > 2e-3
+    }
+    assert varied
+}
+
+// ============================================================================
+// Display
+// ============================================================================
+
+priv fn wt_saturation(c: core.Vec3f) -> f32 {
+    let hi = std.f32.max(c.x, std.f32.max(c.y, c.z))
+    let lo = std.f32.min(c.x, std.f32.min(c.y, c.z))
+    (hi - lo) / std.f32.max(1e-6, hi)
+}
+
+test "wave_optics_agx_highlights_desaturate_through_gold_to_white" {
+    // Saturated cyan, yellow, and magenta glints lose their hue as they brighten.
+    let hues: [core.Vec3f; 3] = [
+        core.vec3f(0.02, 1.0, 1.0),
+        core.vec3f(1.0, 1.0, 0.02),
+        core.vec3f(1.0, 0.02, 1.0),
+    ]
+    for hue in hues {
+        let mid = wt_saturation(wave_agx(core.v3f_scale(hue, 0.3), 0.6))
+        let hot = wt_saturation(wave_agx(core.v3f_scale(hue, 200.0), 0.6))
+        assert mid > 0.4
+        assert hot < 0.05
+    }
+
+    let last = core.vec3f_zero()
+    let gold: f32 = 0.0
+    for i in 0..160 {
+        let v = std.f32.exp2(i.to_f32() * 0.1 - 10.0)
+        let plain = wave_agx(core.vec3f_splat(v), 0.0)
+        let exact = sierra_agx(core.vec3f_splat(v))
+        assert std.f32.abs(plain.x - exact.x) < 1e-6 && std.f32.abs(plain.z - exact.z) < 1e-6
+        let warm = wave_agx(core.vec3f_splat(v), 1.0)
+        assert warm.x > last.x - 1e-6 && warm.y > last.y - 1e-6 && warm.z > last.z - 1e-6
+        // Relative to plain AgX, whose own near-white is 3e-4 blue.
+        assert warm.x - warm.z > plain.x - plain.z - 1e-6
+        gold = std.f32.max(gold, warm.x - warm.z)
+        last = warm
+    }
+    assert gold > 0.05 && gold < 0.20
+    let white = wave_agx(core.vec3f_splat(64.0), 1.0)
+    assert white.x > 0.98 && wt_saturation(white) < 0.01
+}
+
+test "wave_optics_spectral_profiles_separate_vegetation_from_water" {
+    // One vegetation pixel, one water pixel.
+    let rgb: [f32; 6] = [0.04, 0.09, 0.03, 0.02, 0.04, 0.06]
+    let nir: [f32; 2] = [0.45, 0.002]
+    let none: Vec<f32> = []
+    let p = WaveOpticsParams.neutral(2u32, 1u32)
+    p.color_profile = COLOR_CIR
+    let cir = apply_wave_optics_blood(p, rgb, nir, none.view_of())
+    assert cir.rgb_display[0] > 2.0 * cir.rgb_display[1]
+    assert cir.rgb_display[3] < 0.2
+    p.color_profile = COLOR_NDVI
+    let ndvi = apply_wave_optics_blood(p, rgb, nir, none.view_of())
+    assert ndvi.rgb_display[1] > 2.0 * ndvi.rgb_display[0]
+    assert ndvi.rgb_display[5] > ndvi.rgb_display[3]
+    p.color_profile = COLOR_MAXAR_PAN
+    let pan = apply_wave_optics_blood(p, rgb, nir, none.view_of())
+    assert pan.rgb_display[0] == pan.rgb_display[1] && pan.rgb_display[1] == pan.rgb_display[2]
+    assert pan.rgb_display[0] > pan.rgb_display[3]
+    // Haze subtraction darkens the display but leaves the radiometry alone.
+    p.color_profile = COLOR_MAXAR
+    let raw = apply_wave_optics_blood(p, rgb, nir, none.view_of())
+    p.path_rgb = [0.01, 0.02, 0.03]
+    p.atcor_strength = 1.0
+    let clear = apply_wave_optics_blood(p, rgb, nir, none.view_of())
+    assert clear.rgb_display[5] < raw.rgb_display[5]
+    assert clear.rgb_linear[5] == raw.rgb_linear[5]
+}
+
+test "wave_optics_survives_degenerate_frames_and_bad_radiance" {
+    assert std.mem.size_of<WaveOpticsParams>() == 240
+    let presets: [WaveOpticsPreset; 4] = [.StreetDSLR, .ObliqueAerial, .OrbitalWorldView3, .DroneRollingShutter]
+    let sizes: [(u32, u32); 4] = [(1, 1), (1, 9), (7, 2), (3, 3)]
+    for k in 0..4 {
+        for s in 0..4 {
+            let (w, h) = sizes[s]
+            let rgb = wt_filled(w.to_u64(), h.to_u64(), 0.4)
+            rgb[0] = std.f32.NAN
+            rgb[1] = std.f32.INFINITY
+            rgb[2] = -3.0
+            let out = wt_run(WaveOpticsParams.preset(presets[k], w, h), rgb.view_of())
+            for v in out.rgb_linear {
+                assert std.f32.is_finite(v) && v >= 0.0
+            }
+            for v in out.rgb_display {
+                assert v >= 0.0 && v <= 1.0
+            }
+        }
+    }
+}

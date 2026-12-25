@@ -1,0 +1,1055 @@
+namespace world
+
+// ============================================================================
+// Layer B — Polymorphic Asset & Entity Contract, Articulation Trees, Mount
+// Ports, and 3D Banked Catmull-Rom Spline Corridors
+//
+// Typed parameter structs derive `core.AssetSchema` (compile-time JSON schema
+// + GPU ABI verification) and `abi.C`. `ArticulationTree` solves hierarchical
+// forward kinematics in O(joints) without re-meshing. `SplineCorridor` drives
+// both zero-alloc physics contact queries and triangulated track/runway BLASes.
+// ============================================================================
+
+pub const PORT_SENSOR: u32 = 0u32
+pub const PORT_WHEEL_CONTACT: u32 = 1u32
+pub const PORT_AERO_SURFACE: u32 = 2u32
+pub const PORT_THRUSTER_PLUME: u32 = 3u32
+
+pub const JOINT_NO_INSTANCE: u32 = 0xffffffffu32
+
+// ============================================================================
+// Typed Procedural Asset Parameter Contracts (`@derive(core.AssetSchema, abi.C)`)
+// ============================================================================
+
+@repr(C)
+@derive(Copy, Show, Default, core.AssetSchema, abi.C)
+pub struct ConiferParams {
+    pub height_m: f32
+    pub crown_radius_m: f32
+    pub trunk_radius_m: f32
+    pub whorl_count: u32
+    pub crown_start_frac: f32
+    pub droop: f32
+    pub age: f32
+    pub dryness: f32
+}
+
+pub fn ConiferParams.default_sierra() -> ConiferParams {
+    ConiferParams {
+        height_m: 19.0,
+        crown_radius_m: 3.4,
+        trunk_radius_m: 0.38,
+        whorl_count: 5u32,
+        crown_start_frac: 0.22,
+        droop: 0.28,
+        age: 0.75,
+        dryness: 0.0,
+    }
+}
+
+@repr(C)
+@derive(Copy, Show, Default, core.AssetSchema, abi.C)
+pub struct BuildingParams {
+    pub width_m: f32
+    pub depth_m: f32
+    pub wall_height_m: f32
+    pub roof_height_m: f32
+    pub roof_style: u32
+    pub floors: u32
+    pub wall_mat: u32
+    pub roof_mat: u32
+    pub has_solar: u32
+    pub has_hvac: u32
+}
+
+pub fn BuildingParams.default_cabin() -> BuildingParams {
+    BuildingParams {
+        width_m: 11.0,
+        depth_m: 8.5,
+        wall_height_m: 5.4,
+        roof_height_m: 3.2,
+        roof_style: 1u32,
+        floors: 2u32,
+        wall_mat: core.MAT_BRICK_WALL,
+        roof_mat: core.MAT_ROOF_SHINGLE,
+        has_solar: 1u32,
+        has_hvac: 0u32,
+    }
+}
+
+pub fn BuildingParams.default_hangar() -> BuildingParams {
+    BuildingParams {
+        width_m: 26.0,
+        depth_m: 20.0,
+        wall_height_m: 7.5,
+        roof_height_m: 2.8,
+        roof_style: 1u32,
+        floors: 1u32,
+        wall_mat: core.MAT_STANDING_SEAM_STEEL,
+        roof_mat: core.MAT_STANDING_SEAM_STEEL,
+        has_solar: 1u32,
+        has_hvac: 1u32,
+    }
+}
+
+@repr(C)
+@derive(Copy, Show, Default, core.AssetSchema, abi.C)
+pub struct VehicleParams {
+    pub length_m: f32
+    pub width_m: f32
+    pub height_m: f32
+    pub wheel_radius_m: f32
+    pub wheelbase_m: f32
+    pub body_mat: u32
+    pub kind: u32
+}
+
+pub fn VehicleParams.default_sedan() -> VehicleParams {
+    VehicleParams {
+        length_m: 4.6,
+        width_m: 1.88,
+        height_m: 1.46,
+        wheel_radius_m: 0.34,
+        wheelbase_m: 2.75,
+        body_mat: core.MAT_VEHICLE_PAINT_WHITE,
+        kind: 0u32,
+    }
+}
+
+pub fn VehicleParams.default_race_car() -> VehicleParams {
+    VehicleParams {
+        length_m: 4.85,
+        width_m: 2.0,
+        height_m: 1.12,
+        wheel_radius_m: 0.34,
+        wheelbase_m: 3.05,
+        body_mat: core.MAT_VEHICLE_PAINT_RED,
+        kind: 2u32,
+    }
+}
+
+@repr(C)
+@derive(Copy, Show, Default, core.AssetSchema, abi.C)
+pub struct AircraftParams {
+    pub fuselage_length_m: f32
+    pub wingspan_m: f32
+    pub wing_chord_m: f32
+    pub tail_span_m: f32
+    pub prop_radius_m: f32
+    pub blade_count: u32
+    pub body_mat: u32
+}
+
+pub fn AircraftParams.default_bush_plane() -> AircraftParams {
+    AircraftParams {
+        fuselage_length_m: 9.2,
+        wingspan_m: 11.8,
+        wing_chord_m: 1.65,
+        tail_span_m: 3.6,
+        prop_radius_m: 1.05,
+        blade_count: 3u32,
+        body_mat: core.MAT_VEHICLE_PAINT_WHITE,
+    }
+}
+
+@repr(C)
+@derive(Copy, Show, Default, core.AssetSchema, abi.C)
+pub struct SpacecraftParams {
+    pub bus_width_m: f32
+    pub bus_height_m: f32
+    pub baffle_length_m: f32
+    pub baffle_radius_m: f32
+    pub solar_wing_length_m: f32
+    pub solar_wing_width_m: f32
+    pub bus_mat: u32
+}
+
+pub fn SpacecraftParams.default_leo_imager() -> SpacecraftParams {
+    SpacecraftParams {
+        bus_width_m: 1.8,
+        bus_height_m: 2.2,
+        baffle_length_m: 1.4,
+        baffle_radius_m: 0.42,
+        solar_wing_length_m: 4.8,
+        solar_wing_width_m: 1.5,
+        bus_mat: core.MAT_SPACECRAFT_MLI_GOLD,
+    }
+}
+
+@repr(C)
+@derive(Copy, Show, Default, core.AssetSchema, abi.C)
+pub struct TerrainPatchParams {
+    pub size_x_m: f32
+    pub size_y_m: f32
+    pub grid_nx: u32
+    pub grid_ny: u32
+    pub relief_m: f32
+    pub water_level_m: f32
+    pub use_curvature: u32
+}
+
+pub fn TerrainPatchParams.default_basin() -> TerrainPatchParams {
+    TerrainPatchParams {
+        size_x_m: 4000.0,
+        size_y_m: 4000.0,
+        grid_nx: 80u32,
+        grid_ny: 80u32,
+        relief_m: 560.0,
+        water_level_m: 12.0,
+        use_curvature: 1u32,
+    }
+}
+
+@repr(C)
+@derive(Copy, Show, Default, core.AssetSchema, abi.C)
+pub struct TrackSegmentParams {
+    pub half_width_m: f32
+    pub kerb_width_m: f32
+    pub banking_rad: f32
+    pub grip: f32
+    pub wetness: f32
+    pub roughness: f32
+    pub segs_per_span: u32
+}
+
+pub fn TrackSegmentParams.default_circuit() -> TrackSegmentParams {
+    TrackSegmentParams {
+        half_width_m: 7.5,
+        kerb_width_m: 1.3,
+        banking_rad: 0.14,
+        grip: 1.05,
+        wetness: 0.05,
+        roughness: 0.28,
+        segs_per_span: 20u32,
+    }
+}
+
+// ============================================================================
+// Hierarchical Articulation Trees & Typed Mount Ports (O(joints) FK)
+// ============================================================================
+
+/// Single joint in a rigid/articulated kinematic hierarchy (revolute + prismatic).
+pub struct Joint {
+    pub name: str
+    pub parent: i32
+    pub rest_pos: core.Vec3f
+    pub axis: core.Vec3f
+    pub angle_rad: f32
+    pub offset_m: f32
+    pub blas_id: u32
+    pub instance_slot: u32
+    pub mat_override: u32
+    pub sem_override: u32
+    pub world_tf: core.Mat4d
+}
+
+/// Typed attachment hardpoint on an articulated entity (sensor, wheel contact, aero, thruster).
+pub struct MountPort {
+    pub name: str
+    pub joint_idx: i32
+    pub local_pos: core.Vec3f
+    pub local_rot: core.Quatd
+    pub port_kind: u32
+}
+
+/// Solved world-space pose of a `MountPort` or `Joint` in planetary `f64` ENU coordinates.
+@derive(Copy, Show, Default)
+pub struct Pose {
+    pub pos: core.Vec3d
+    pub rot: core.Quatd
+    pub mat: core.Mat4d
+}
+
+/// Articulated entity hierarchy solved in O(joints) without re-meshing BLAS prototypes.
+pub struct ArticulationTree {
+    pub name: str
+    pub joints: Vec<Joint>
+    pub mounts: Vec<MountPort>
+    pub root_tf: core.Mat4d
+}
+
+pub fn ArticulationTree.new(name: str) -> ArticulationTree {
+    ArticulationTree {
+        name: name.clone(),
+        joints: [],
+        mounts: [],
+        root_tf: core.mat4d_identity(),
+    }
+}
+
+/// Append a joint in topological order (`parent < this_index`, or `-1` for root-attached).
+pub fn ArticulationTree.add_joint(
+    mut tree: ArticulationTree,
+    name: str,
+    parent: i32,
+    rest_pos: core.Vec3f,
+    axis: core.Vec3f,
+    blas_id: u32,
+    instance_slot: u32,
+    mat_override: u32,
+    sem_override: u32,
+) -> i32 {
+    let idx = tree.joints.len().to_i32()
+    tree.joints.push(Joint {
+        name: name.clone(),
+        parent: parent,
+        rest_pos: rest_pos,
+        axis: axis,
+        angle_rad: 0.0,
+        offset_m: 0.0,
+        blas_id: blas_id,
+        instance_slot: instance_slot,
+        mat_override: mat_override,
+        sem_override: sem_override,
+        world_tf: core.mat4d_identity(),
+    })
+    idx
+}
+
+/// Append a typed `MountPort` attached to `joint_idx` (`-1` attaches to entity root).
+pub fn ArticulationTree.add_mount(
+    mut tree: ArticulationTree,
+    name: str,
+    joint_idx: i32,
+    local_pos: core.Vec3f,
+    local_rot: core.Quatd,
+    port_kind: u32,
+) -> u32 {
+    let idx = tree.mounts.len().to_u32()
+    tree.mounts.push(MountPort {
+        name: name.clone(),
+        joint_idx: joint_idx,
+        local_pos: local_pos,
+        local_rot: local_rot,
+        port_kind: port_kind,
+    })
+    idx
+}
+
+pub fn ArticulationTree.find_joint(tree: ArticulationTree, name: str) -> i32 {
+    let i: u64 = 0u64
+    while i < tree.joints.len() {
+        if tree.joints[i].name == name {
+            return i.to_i32()
+        }
+        i += 1u64
+    }
+    -1i32
+}
+
+pub fn ArticulationTree.set_joint_angle(mut tree: ArticulationTree, idx: i32, angle_rad: f32) {
+    if idx >= 0i32 && idx.to_u64() < tree.joints.len() {
+        tree.joints[idx.to_u64()].angle_rad = angle_rad
+    }
+}
+
+pub fn ArticulationTree.set_joint_offset(mut tree: ArticulationTree, idx: i32, offset_m: f32) {
+    if idx >= 0i32 && idx.to_u64() < tree.joints.len() {
+        tree.joints[idx.to_u64()].offset_m = offset_m
+    }
+}
+
+pub fn ArticulationTree.set_joint_by_name(
+    mut tree: ArticulationTree,
+    name: str,
+    angle_rad: f32,
+    offset_m: f32,
+) -> bool {
+    let idx = tree.find_joint(name)
+    if idx < 0i32 {
+        return false
+    }
+    let u = idx.to_u64()
+    tree.joints[u].angle_rad = angle_rad
+    tree.joints[u].offset_m = offset_m
+    true
+}
+
+/// Solve forward kinematics for all joints in O(joints) and update linked `WorldScene`
+/// instance transforms in-place without re-meshing or rebuilding BLASes.
+pub fn ArticulationTree.solve_fk(
+    mut tree: ArticulationTree,
+    root_tf: core.Mat4d,
+    mut scene: WorldScene,
+) {
+    tree.root_tf = root_tf
+    let n = tree.joints.len()
+    let i: u64 = 0u64
+    while i < n {
+        let p_idx = tree.joints[i].parent
+        let parent_tf = if p_idx >= 0i32 && p_idx.to_u64() < i {
+            tree.joints[p_idx.to_u64()].world_tf
+        } else {
+            root_tf
+        }
+
+        let rest = core.v3f_to_d(tree.joints[i].rest_pos)
+        let axis_d = core.v3f_to_d(tree.joints[i].axis)
+        let axis_len = core.v3d_len(axis_d)
+        let local_pos = if axis_len > 1e-9 && std.f32.abs(tree.joints[i].offset_m) > 0.0 {
+            let u = core.v3d_scale(axis_d, 1.0 / axis_len)
+            core.v3d_add(rest, core.v3d_scale(u, tree.joints[i].offset_m.to_f64()))
+        } else {
+            rest
+        }
+        let local_rot = if axis_len > 1e-9 && std.f32.abs(tree.joints[i].angle_rad) > 0.0 {
+            core.quatd_from_axis_angle(axis_d, tree.joints[i].angle_rad.to_f64())
+        } else {
+            core.quatd_identity()
+        }
+
+        let local_tf = core.mat4d_trs(local_pos, local_rot, core.vec3d(1.0, 1.0, 1.0))
+        let world_tf = core.mat4d_mul(parent_tf, local_tf)
+        tree.joints[i].world_tf = world_tf
+
+        let slot = tree.joints[i].instance_slot
+        if slot != JOINT_NO_INSTANCE && slot.to_u64() < scene.instances.len() {
+            scene.set_instance_mat4d(slot, world_tf)
+            let mo = tree.joints[i].mat_override
+            let so = tree.joints[i].sem_override
+            if mo != OVERRIDE_NONE || so != OVERRIDE_NONE {
+                scene.set_instance_overrides(slot, mo, so)
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Query the world-space pose of a `MountPort` using the last solved `ArticulationTree` FK state.
+pub fn MountPort.world_pose(port: MountPort, tree: ArticulationTree) -> Pose {
+    let parent_tf = if port.joint_idx >= 0i32 && port.joint_idx.to_u64() < tree.joints.len() {
+        tree.joints[port.joint_idx.to_u64()].world_tf
+    } else {
+        tree.root_tf
+    }
+    let local_tf = core.mat4d_trs(core.v3f_to_d(port.local_pos), port.local_rot, core.vec3d(1.0, 1.0, 1.0))
+    let m = core.mat4d_mul(parent_tf, local_tf)
+    let (pos, rot, _) = mat4d_decompose_trs(m)
+    Pose { pos: pos, rot: rot, mat: m }
+}
+
+pub fn ArticulationTree.mount_world_pose(tree: ArticulationTree, mount_idx: u32) -> Pose {
+    let idx = mount_idx.to_u64()
+    if idx < tree.mounts.len() {
+        tree.mounts[idx].world_pose(tree)
+    } else {
+        let (pos, rot, _) = mat4d_decompose_trs(tree.root_tf)
+        Pose { pos: pos, rot: rot, mat: tree.root_tf }
+    }
+}
+
+pub fn ArticulationTree.mount_world_pose_by_name(tree: ArticulationTree, name: str) -> Option<Pose> {
+    let i: u64 = 0u64
+    while i < tree.mounts.len() {
+        if tree.mounts[i].name == name {
+            return .Some(tree.mounts[i].world_pose(tree))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+// ============================================================================
+// 3D Catmull-Rom Spline Corridor (Racing Circuits, Runways, Highways)
+// ============================================================================
+
+/// Control point defining a 3D spline corridor centerline and surface profile.
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct SplinePoint {
+    pub pos: core.Vec3d
+    pub half_width_m: f32
+    pub banking_rad: f32
+    pub kerb_left: u32
+    pub kerb_right: u32
+    pub grip: f32
+    pub wetness: f32
+    pub roughness: f32
+}
+
+/// Dense pre-baked centerline sample for O(N) zero-alloc queries and mesh sweeping.
+@derive(Copy, Show, Default)
+pub struct SplineSample {
+    pub s_m: f64
+    pub pos: core.Vec3d
+    pub tangent: core.Vec3f
+    pub right_horiz: core.Vec3f
+    pub right_banked: core.Vec3f
+    pub normal: core.Vec3f
+    pub half_width_m: f32
+    pub banking_rad: f32
+    pub kerb_left: u32
+    pub kerb_right: u32
+    pub grip: f32
+    pub wetness: f32
+    pub roughness: f32
+}
+
+/// Closed or open 3D Catmull-Rom corridor supporting exact contact queries and BLAS meshing.
+pub struct SplineCorridor {
+    pub control_points: Vec<SplinePoint>
+    pub samples: Vec<SplineSample>
+    pub closed: bool
+    pub total_length_m: f64
+    pub kerb_width_m: f32
+}
+
+priv fn catmull_rom_v3d(
+    p0: core.Vec3d,
+    p1: core.Vec3d,
+    p2: core.Vec3d,
+    p3: core.Vec3d,
+    t: f64,
+) -> core.Vec3d {
+    let t2 = t * t
+    let t3 = t2 * t
+    let x = 0.5 * (
+        2.0 * p1.x
+        + (-p0.x + p2.x) * t
+        + (2.0 * p0.x - 5.0 * p1.x + 4.0 * p2.x - p3.x) * t2
+        + (-p0.x + 3.0 * p1.x - 3.0 * p2.x + p3.x) * t3
+    )
+    let y = 0.5 * (
+        2.0 * p1.y
+        + (-p0.y + p2.y) * t
+        + (2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y) * t2
+        + (-p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y) * t3
+    )
+    let z = 0.5 * (
+        2.0 * p1.z
+        + (-p0.z + p2.z) * t
+        + (2.0 * p0.z - 5.0 * p1.z + 4.0 * p2.z - p3.z) * t2
+        + (-p0.z + 3.0 * p1.z - 3.0 * p2.z + p3.z) * t3
+    )
+    core.vec3d(x, y, z)
+}
+
+priv fn compute_banked_frame(tangent: core.Vec3f, banking_rad: f32) -> (core.Vec3f, core.Vec3f, core.Vec3f) {
+    let up_world = core.vec3f(0.0, 0.0, 1.0)
+    let rh_raw = core.v3f_cross(tangent, up_world)
+    let right_horiz = if core.v3f_len_sq(rh_raw) > 1e-8 {
+        core.v3f_norm(rh_raw)
+    } else {
+        core.vec3f(0.0, -1.0, 0.0)
+    }
+    let up_unbanked = core.v3f_norm(core.v3f_cross(right_horiz, tangent))
+    let cb = std.f32.cos(banking_rad)
+    let sb = std.f32.sin(banking_rad)
+    let right_banked = core.v3f_norm(core.v3f_add(
+        core.v3f_scale(right_horiz, cb),
+        core.v3f_scale(up_unbanked, sb),
+    ))
+    let normal = core.v3f_norm(core.v3f_sub(
+        core.v3f_scale(up_unbanked, cb),
+        core.v3f_scale(right_horiz, sb),
+    ))
+    (right_horiz, right_banked, normal)
+}
+
+/// Build a dense pre-baked Catmull-Rom `SplineCorridor` from control points.
+pub fn SplineCorridor.build(
+    move control_points: Vec<SplinePoint>,
+    closed: bool,
+    samples_per_span: u32,
+    kerb_width_m: f32,
+) -> SplineCorridor {
+    let n = control_points.len()
+    if n < 2u64 {
+        return SplineCorridor {
+            control_points: move control_points,
+            samples: [],
+            closed: closed,
+            total_length_m: 0.0,
+            kerb_width_m: kerb_width_m,
+        }
+    }
+
+    let sps = if samples_per_span < 2u32 { 2u32 } else { samples_per_span }
+    let n_spans = if closed { n } else { n - 1u64 }
+    let est = n_spans * sps.to_u64() + 1u64
+    let samples: Vec<SplineSample> = Vec.with_capacity(est)
+
+    let span: u64 = 0u64
+    while span < n_spans {
+        let i1 = span
+        let i2 = if closed { (span + 1u64) % n } else { span + 1u64 }
+        let p1 = control_points[i1]
+        let p2 = control_points[i2]
+        let p0_pos = if closed {
+            control_points[(span + n - 1u64) % n].pos
+        } else if span == 0u64 {
+            core.v3d_sub(core.v3d_scale(p1.pos, 2.0), p2.pos)
+        } else {
+            control_points[span - 1u64].pos
+        }
+        let p3_pos = if closed {
+            control_points[(span + 2u64) % n].pos
+        } else if span + 2u64 >= n {
+            core.v3d_sub(core.v3d_scale(p2.pos, 2.0), p1.pos)
+        } else {
+            control_points[span + 2u64].pos
+        }
+
+        let k: u32 = 0u32
+        while k < sps {
+            let t = k.to_f64() / sps.to_f64()
+            let tf = t.to_f32()
+            let pos = catmull_rom_v3d(p0_pos, p1.pos, p2.pos, p3_pos, t)
+            samples.push(SplineSample {
+                s_m: 0.0,
+                pos: pos,
+                tangent: core.vec3f(1.0, 0.0, 0.0),
+                right_horiz: core.vec3f(0.0, -1.0, 0.0),
+                right_banked: core.vec3f(0.0, -1.0, 0.0),
+                normal: core.vec3f(0.0, 0.0, 1.0),
+                half_width_m: core.lerp_f32(p1.half_width_m, p2.half_width_m, tf),
+                banking_rad: core.lerp_f32(p1.banking_rad, p2.banking_rad, tf),
+                kerb_left: if tf < 0.5 { p1.kerb_left } else { p2.kerb_left },
+                kerb_right: if tf < 0.5 { p1.kerb_right } else { p2.kerb_right },
+                grip: core.lerp_f32(p1.grip, p2.grip, tf),
+                wetness: core.lerp_f32(p1.wetness, p2.wetness, tf),
+                roughness: core.lerp_f32(p1.roughness, p2.roughness, tf),
+            })
+            k += 1u32
+        }
+        span += 1u64
+    }
+
+    // Close the end point (for open corridors: final control point; for closed: duplicate start)
+    let end_pt = if closed { control_points[0] } else { control_points[n - 1u64] }
+    samples.push(SplineSample {
+        s_m: 0.0,
+        pos: end_pt.pos,
+        tangent: core.vec3f(1.0, 0.0, 0.0),
+        right_horiz: core.vec3f(0.0, -1.0, 0.0),
+        right_banked: core.vec3f(0.0, -1.0, 0.0),
+        normal: core.vec3f(0.0, 0.0, 1.0),
+        half_width_m: end_pt.half_width_m,
+        banking_rad: end_pt.banking_rad,
+        kerb_left: end_pt.kerb_left,
+        kerb_right: end_pt.kerb_right,
+        grip: end_pt.grip,
+        wetness: end_pt.wetness,
+        roughness: end_pt.roughness,
+    })
+
+    // Compute cumulative arc length and banked Frenet-like frames
+    let ns = samples.len()
+    let s_acc: f64 = 0.0
+    let i: u64 = 1u64
+    while i < ns {
+        s_acc += core.v3d_len(core.v3d_sub(samples[i].pos, samples[i - 1u64].pos))
+        samples[i].s_m = s_acc
+        i += 1u64
+    }
+
+    let j: u64 = 0u64
+    while j < ns {
+        let prev_idx = if j == 0u64 {
+            if closed && ns >= 3u64 { ns - 2u64 } else { 0u64 }
+        } else {
+            j - 1u64
+        }
+        let next_idx = if j + 1u64 >= ns {
+            if closed && ns >= 3u64 { 1u64 } else { ns - 1u64 }
+        } else {
+            j + 1u64
+        }
+        let diff = core.v3d_sub(samples[next_idx].pos, samples[prev_idx].pos)
+        let tang = core.v3f_norm(core.v3d_to_f(diff))
+        let (rh, rb, nrm) = compute_banked_frame(tang, samples[j].banking_rad)
+        samples[j].tangent = tang
+        samples[j].right_horiz = rh
+        samples[j].right_banked = rb
+        samples[j].normal = nrm
+        j += 1u64
+    }
+
+    SplineCorridor {
+        control_points: move control_points,
+        samples: move samples,
+        closed: closed,
+        total_length_m: s_acc,
+        kerb_width_m: kerb_width_m,
+    }
+}
+
+/// Evaluate corridor state at exact arc-length `s_m` (wrapping automatically if closed).
+pub fn SplineCorridor.sample_at_s(corridor: SplineCorridor, s_in: f64) -> core.CorridorSample {
+    let ns = corridor.samples.len()
+    if ns < 2u64 || corridor.total_length_m <= 1e-6 {
+        return core.CorridorSample {
+            s_m: 0.0,
+            lateral_offset_m: 0.0,
+            center_x: 0.0,
+            center_y: 0.0,
+            center_z: 0.0,
+            tangent: core.vec3f(1.0, 0.0, 0.0),
+            normal: core.vec3f(0.0, 0.0, 1.0),
+            banking_rad: 0.0,
+            half_width_m: 6.0,
+            grip: 1.0,
+            wetness: 0.0,
+            roughness: 0.3,
+            on_kerb: 0u32,
+            off_track: 0u32,
+        }
+    }
+    let s = if corridor.closed {
+        let r = s_in - std.f64.floor(s_in / corridor.total_length_m) * corridor.total_length_m
+        core.clamp_f64(r, 0.0, corridor.total_length_m)
+    } else {
+        core.clamp_f64(s_in, 0.0, corridor.total_length_m)
+    }
+
+    // Binary search for segment containing s
+    let lo: u64 = 0u64
+    let hi: u64 = ns - 2u64
+    while lo < hi {
+        let mid = (lo + hi + 1u64) / 2u64
+        if corridor.samples[mid].s_m <= s {
+            lo = mid
+        } else {
+            hi = mid - 1u64
+        }
+    }
+    let a = corridor.samples[lo]
+    let b = corridor.samples[lo + 1u64]
+    let ds = b.s_m - a.s_m
+    let t = if ds > 1e-9 { core.saturate_f64((s - a.s_m) / ds) } else { 0.0 }
+    let tf = t.to_f32()
+    let c = core.v3d_lerp(a.pos, b.pos, t)
+    let tang = core.v3f_norm(core.v3f_lerp(a.tangent, b.tangent, tf))
+    let bank = core.lerp_f32(a.banking_rad, b.banking_rad, tf)
+    let (_, _, nrm) = compute_banked_frame(tang, bank)
+
+    core.CorridorSample {
+        s_m: s,
+        lateral_offset_m: 0.0,
+        center_x: c.x,
+        center_y: c.y,
+        center_z: c.z,
+        tangent: tang,
+        normal: nrm,
+        banking_rad: bank,
+        half_width_m: core.lerp_f32(a.half_width_m, b.half_width_m, tf),
+        grip: core.lerp_f32(a.grip, b.grip, tf),
+        wetness: core.lerp_f32(a.wetness, b.wetness, tf),
+        roughness: core.lerp_f32(a.roughness, b.roughness, tf),
+        on_kerb: 0u32,
+        off_track: 0u32,
+    }
+}
+
+/// Zero-allocation closest-point contact query in ENU `(x, y)` returning `core.CorridorSample`.
+/// Handles banked elevation, kerb zones, grip/wetness profiles, and off-track detection.
+pub fn SplineCorridor.query(corridor: SplineCorridor, x: f64, y: f64) -> core.CorridorSample {
+    let ns = corridor.samples.len()
+    if ns < 2u64 {
+        return corridor.sample_at_s(0.0)
+    }
+
+    let best_d2: f64 = 1e30
+    let best_i: u64 = 0u64
+    let best_t: f64 = 0.0
+
+    let i: u64 = 0u64
+    while i + 1u64 < ns {
+        let ax = corridor.samples[i].pos.x
+        let ay = corridor.samples[i].pos.y
+        let bx = corridor.samples[i + 1u64].pos.x
+        let by = corridor.samples[i + 1u64].pos.y
+        let abx = bx - ax
+        let aby = by - ay
+        let len2 = abx * abx + aby * aby
+        let t = if len2 > 1e-12 {
+            core.saturate_f64(((x - ax) * abx + (y - ay) * aby) / len2)
+        } else {
+            0.0
+        }
+        let px = ax + abx * t
+        let py = ay + aby * t
+        let dx = x - px
+        let dy = y - py
+        let d2 = dx * dx + dy * dy
+        if d2 < best_d2 {
+            best_d2 = d2
+            best_i = i
+            best_t = t
+        }
+        i += 1u64
+    }
+
+    let a = corridor.samples[best_i]
+    let b = corridor.samples[best_i + 1u64]
+    let tf = best_t.to_f32()
+    let c = core.v3d_lerp(a.pos, b.pos, best_t)
+    let s_m = core.lerp_f64(a.s_m, b.s_m, best_t)
+    let tang = core.v3f_norm(core.v3f_lerp(a.tangent, b.tangent, tf))
+    let bank = core.lerp_f32(a.banking_rad, b.banking_rad, tf)
+    let (rh, _, nrm) = compute_banked_frame(tang, bank)
+
+    let dx = x - c.x
+    let dy = y - c.y
+    let lat = (dx * rh.x.to_f64() + dy * rh.y.to_f64()).to_f32()
+    let hw = core.lerp_f32(a.half_width_m, b.half_width_m, tf)
+    let grip = core.lerp_f32(a.grip, b.grip, tf)
+    let wetness = core.lerp_f32(a.wetness, b.wetness, tf)
+    let roughness = core.lerp_f32(a.roughness, b.roughness, tf)
+    let kl = if tf < 0.5 { a.kerb_left } else { b.kerb_left }
+    let kr = if tf < 0.5 { a.kerb_right } else { b.kerb_right }
+    let abs_lat = std.f32.abs(lat)
+    let has_kerb_side = (lat < 0.0 && kl != 0u32) || (lat > 0.0 && kr != 0u32)
+    let kw = corridor.kerb_width_m
+    let on_kerb: u32 = if has_kerb_side && abs_lat >= (hw - 0.15) && abs_lat <= (hw + kw) {
+        1u32
+    } else {
+        0u32
+    }
+    let edge_limit = hw + (if has_kerb_side { kw } else { 0.0 })
+    let off_track: u32 = if abs_lat > edge_limit { 1u32 } else { 0u32 }
+
+    if off_track != 0u32 {
+        grip = grip * 0.45
+        roughness = std.f32.max(roughness, 0.78)
+    } else if on_kerb != 0u32 {
+        grip = grip * 0.88
+        roughness = std.f32.max(roughness, 0.42)
+    }
+
+    // Surface elevation adjusted for track cross-slope banking
+    let banked_z = c.z + lat.to_f64() * std.f64.sin(bank.to_f64())
+
+    core.CorridorSample {
+        s_m: s_m,
+        lateral_offset_m: lat,
+        center_x: c.x,
+        center_y: c.y,
+        center_z: banked_z,
+        tangent: tang,
+        normal: nrm,
+        banking_rad: bank,
+        half_width_m: hw,
+        grip: grip,
+        wetness: wetness,
+        roughness: roughness,
+        on_kerb: on_kerb,
+        off_track: off_track,
+    }
+}
+
+// ============================================================================
+// High-Resolution Triangulated Corridor BLAS Builder (Track / Runway / Road)
+// ============================================================================
+
+priv fn corridor_pt(s: SplineSample, lat_m: f32, z_lift: f32) -> core.Vec3f {
+    let base = core.v3d_to_f(s.pos)
+    let off = core.v3f_scale(s.right_banked, lat_m)
+    let up = core.v3f_scale(s.normal, z_lift)
+    core.v3f_add(base, core.v3f_add(off, up))
+}
+
+priv fn push_strip_quad(
+    mut tris: Vec<TriPrim>,
+    p00: core.Vec3f,
+    p10: core.Vec3f,
+    p11: core.Vec3f,
+    p01: core.Vec3f,
+    n0: core.Vec3f,
+    n1: core.Vec3f,
+    u0: f32,
+    u1: f32,
+    v0: f32,
+    v1: f32,
+    mat_id: u32,
+    sem_id: u32,
+) {
+    tris.push(TriPrim {
+        v0: p00, v1: p10, v2: p11,
+        n0: n0, n1: n0, n2: n1,
+        uv0: core.vec2f(u0, v0), uv1: core.vec2f(u1, v0), uv2: core.vec2f(u1, v1),
+        mat_id: mat_id, sem_id: sem_id,
+    })
+    tris.push(TriPrim {
+        v0: p00, v1: p11, v2: p01,
+        n0: n0, n1: n1, n2: n1,
+        uv0: core.vec2f(u0, v0), uv1: core.vec2f(u1, v1), uv2: core.vec2f(u0, v1),
+        mat_id: mat_id, sem_id: sem_id,
+    })
+}
+
+/// Generate a high-resolution triangulated `Blas` mesh for this spline corridor.
+/// When `is_runway == true`, generates runway asphalt with piano-key threshold markings,
+/// aiming point bars, white edge stripes, and dashed centerline.
+/// When `is_runway == false`, generates a banked race track / road with alternating
+/// red/white apex kerbs, white edge lines, rubbered center racing lane, and terrain skirts.
+pub fn SplineCorridor.build_mesh_blas(corridor: SplineCorridor, is_runway: bool) -> Blas {
+    let ns = corridor.samples.len()
+    if ns < 2u64 {
+        return Blas.build([])
+    }
+
+    let tris: Vec<TriPrim> = Vec.with_capacity(ns * 24u64)
+    let surface_sem = if is_runway { core.SEM_ROAD_SURFACE } else { core.SEM_TRACK_SURFACE }
+    let total_len = corridor.total_length_m.to_f32()
+    let kw = corridor.kerb_width_m
+
+    let i: u64 = 0u64
+    while i + 1u64 < ns {
+        let a = corridor.samples[i]
+        let b = corridor.samples[i + 1u64]
+        let v0 = a.s_m.to_f32()
+        let v1 = b.s_m.to_f32()
+        let s_mid = 0.5 * (v0 + v1)
+
+        let hwa = a.half_width_m
+        let hwb = b.half_width_m
+
+        if is_runway {
+            // Runway cross-section: left skirt, left edge paint, left pavement, centerline dash,
+            // right pavement, right edge paint, right skirt + threshold piano keys!
+            let edge_w: f32 = 0.9
+            let center_w: f32 = 0.45
+
+            // Left & right sloped embankments down into terrain
+            let sk_l0 = corridor_pt(a, -(hwa + 3.5), -0.9)
+            let sk_l1 = corridor_pt(b, -(hwb + 3.5), -0.9)
+            let ed_l0 = corridor_pt(a, -hwa, 0.0)
+            let ed_l1 = corridor_pt(b, -hwb, 0.0)
+            push_strip_quad(mut tris, sk_l0, ed_l0, ed_l1, sk_l1, a.normal, b.normal, -0.2, 0.0, v0, v1, core.MAT_SIERRA_SOIL, core.SEM_TERRAIN_GROUND)
+
+            let ed_r0 = corridor_pt(a, hwa, 0.0)
+            let ed_r1 = corridor_pt(b, hwb, 0.0)
+            let sk_r0 = corridor_pt(a, hwa + 3.5, -0.9)
+            let sk_r1 = corridor_pt(b, hwb + 3.5, -0.9)
+            push_strip_quad(mut tris, ed_r0, sk_r0, sk_r1, ed_r1, a.normal, b.normal, 1.0, 1.2, v0, v1, core.MAT_SIERRA_SOIL, core.SEM_TERRAIN_GROUND)
+
+            // Main runway asphalt bed across full width
+            let in_l0 = corridor_pt(a, -(hwa - edge_w), 0.0)
+            let in_l1 = corridor_pt(b, -(hwb - edge_w), 0.0)
+            let cl_l0 = corridor_pt(a, -center_w, 0.0)
+            let cl_l1 = corridor_pt(b, -center_w, 0.0)
+            let cl_r0 = corridor_pt(a, center_w, 0.0)
+            let cl_r1 = corridor_pt(b, center_w, 0.0)
+            let in_r0 = corridor_pt(a, hwa - edge_w, 0.0)
+            let in_r1 = corridor_pt(b, hwb - edge_w, 0.0)
+
+            // White side edge stripes
+            push_strip_quad(mut tris, ed_l0, in_l0, in_l1, ed_l1, a.normal, b.normal, 0.0, 0.05, v0, v1, core.MAT_RUNWAY_PAINT, core.SEM_ROAD_SURFACE)
+            push_strip_quad(mut tris, in_r0, ed_r0, ed_r1, in_r1, a.normal, b.normal, 0.95, 1.0, v0, v1, core.MAT_RUNWAY_PAINT, core.SEM_ROAD_SURFACE)
+
+            // Threshold piano-key markings at both runway ends (18..58 m from each end)
+            let near_end = (s_mid >= 18.0 && s_mid <= 58.0) || (s_mid >= (total_len - 58.0) && s_mid <= (total_len - 18.0))
+            let aiming_zone = (s_mid >= 280.0 && s_mid <= 330.0) || (s_mid >= (total_len - 330.0) && s_mid <= (total_len - 280.0))
+
+            if near_end {
+                // 6 alternating piano-key bars across runway width
+                let n_bars: u32 = 11u32
+                let span_l = -(hwa - edge_w)
+                let span_r = hwa - edge_w
+                let span_l_b = -(hwb - edge_w)
+                let span_r_b = hwb - edge_w
+                let bi: u32 = 0u32
+                while bi < n_bars {
+                    let f0 = bi.to_f32() / n_bars.to_f32()
+                    let f1 = (bi + 1u32).to_f32() / n_bars.to_f32()
+                    let p00 = corridor_pt(a, core.lerp_f32(span_l, span_r, f0), 0.0)
+                    let p10 = corridor_pt(a, core.lerp_f32(span_l, span_r, f1), 0.0)
+                    let p11 = corridor_pt(b, core.lerp_f32(span_l_b, span_r_b, f1), 0.0)
+                    let p01 = corridor_pt(b, core.lerp_f32(span_l_b, span_r_b, f0), 0.0)
+                    let mat = if (bi % 2u32) == 0u32 { core.MAT_RUNWAY_PAINT } else { core.MAT_ASPHALT }
+                    push_strip_quad(mut tris, p00, p10, p11, p01, a.normal, b.normal, f0, f1, v0, v1, mat, core.SEM_ROAD_SURFACE)
+                    bi += 1u32
+                }
+            } else {
+                // Left & right main asphalt lanes (with optional aiming point bars)
+                let aim_mat = if aiming_zone { core.MAT_RUNWAY_PAINT } else { core.MAT_ASPHALT }
+                let al_o0 = corridor_pt(a, -hwa * 0.55, 0.0)
+                let al_o1 = corridor_pt(b, -hwb * 0.55, 0.0)
+                let al_i0 = corridor_pt(a, -hwa * 0.25, 0.0)
+                let al_i1 = corridor_pt(b, -hwb * 0.25, 0.0)
+                let ar_i0 = corridor_pt(a, hwa * 0.25, 0.0)
+                let ar_i1 = corridor_pt(b, hwb * 0.25, 0.0)
+                let ar_o0 = corridor_pt(a, hwa * 0.55, 0.0)
+                let ar_o1 = corridor_pt(b, hwb * 0.55, 0.0)
+
+                push_strip_quad(mut tris, in_l0, al_o0, al_o1, in_l1, a.normal, b.normal, 0.05, 0.22, v0, v1, core.MAT_ASPHALT, core.SEM_ROAD_SURFACE)
+                push_strip_quad(mut tris, al_o0, al_i0, al_i1, al_o1, a.normal, b.normal, 0.22, 0.38, v0, v1, aim_mat, core.SEM_ROAD_SURFACE)
+                push_strip_quad(mut tris, al_i0, cl_l0, cl_l1, al_i1, a.normal, b.normal, 0.38, 0.48, v0, v1, core.MAT_ASPHALT, core.SEM_ROAD_SURFACE)
+
+                // Dashed centerline (30 m paint, 20 m asphalt gap)
+                let cycle = s_mid - std.f32.floor(s_mid / 50.0) * 50.0
+                let cl_mat = if s_mid > 70.0 && s_mid < (total_len - 70.0) && cycle < 30.0 {
+                    core.MAT_RUNWAY_PAINT
+                } else {
+                    core.MAT_ASPHALT
+                }
+                push_strip_quad(mut tris, cl_l0, cl_r0, cl_r1, cl_l1, a.normal, b.normal, 0.48, 0.52, v0, v1, cl_mat, core.SEM_ROAD_SURFACE)
+
+                push_strip_quad(mut tris, cl_r0, ar_i0, ar_i1, cl_r1, a.normal, b.normal, 0.52, 0.62, v0, v1, core.MAT_ASPHALT, core.SEM_ROAD_SURFACE)
+                push_strip_quad(mut tris, ar_i0, ar_o0, ar_o1, ar_i1, a.normal, b.normal, 0.62, 0.78, v0, v1, aim_mat, core.SEM_ROAD_SURFACE)
+                push_strip_quad(mut tris, ar_o0, in_r0, in_r1, ar_o1, a.normal, b.normal, 0.78, 0.95, v0, v1, core.MAT_ASPHALT, core.SEM_ROAD_SURFACE)
+            }
+        } else {
+            // Racing circuit / highway cross-section:
+            // terrain skirts + optional alternating red/white kerbs + white edge lines + 3-lane asphalt
+            let line_w: f32 = 0.22
+            let kerb_phase = std.f32.floor(s_mid / 2.6).to_i32()
+            let kerb_mat = if (kerb_phase % 2i32) == 0i32 {
+                core.MAT_KERB_RED_WHITE
+            } else {
+                core.MAT_RUNWAY_PAINT
+            }
+
+            let left_outer_a = -(hwa + kw)
+            let left_outer_b = -(hwb + kw)
+            let right_outer_a = hwa + kw
+            let right_outer_b = hwb + kw
+
+            // Grounded skirts below shoulders
+            let sk_l0 = corridor_pt(a, left_outer_a - 3.2, -1.6)
+            let sk_l1 = corridor_pt(b, left_outer_b - 3.2, -1.6)
+            let ko_l0 = corridor_pt(a, left_outer_a, 0.02)
+            let ko_l1 = corridor_pt(b, left_outer_b, 0.02)
+            let ed_l0 = corridor_pt(a, -hwa, 0.0)
+            let ed_l1 = corridor_pt(b, -hwb, 0.0)
+            push_strip_quad(mut tris, sk_l0, ko_l0, ko_l1, sk_l1, a.normal, b.normal, -0.25, -0.05, v0, v1, core.MAT_SIERRA_SOIL, core.SEM_TERRAIN_GROUND)
+
+            let l_kerb_mat = if a.kerb_left != 0u32 { kerb_mat } else { core.MAT_CONCRETE }
+            let l_kerb_sem = if a.kerb_left != 0u32 { core.SEM_TRACK_KERB } else { core.SEM_TERRAIN_GROUND }
+            push_strip_quad(mut tris, ko_l0, ed_l0, ed_l1, ko_l1, a.normal, b.normal, -0.05, 0.0, v0, v1, l_kerb_mat, l_kerb_sem)
+
+            // White left/right edge lines + 3 asphalt racing lanes
+            let ln_l0 = corridor_pt(a, -(hwa - line_w), 0.0)
+            let ln_l1 = corridor_pt(b, -(hwb - line_w), 0.0)
+            let mid_l0 = corridor_pt(a, -hwa * 0.35, 0.0)
+            let mid_l1 = corridor_pt(b, -hwb * 0.35, 0.0)
+            let mid_r0 = corridor_pt(a, hwa * 0.35, 0.0)
+            let mid_r1 = corridor_pt(b, hwb * 0.35, 0.0)
+            let ln_r0 = corridor_pt(a, hwa - line_w, 0.0)
+            let ln_r1 = corridor_pt(b, hwb - line_w, 0.0)
+            let ed_r0 = corridor_pt(a, hwa, 0.0)
+            let ed_r1 = corridor_pt(b, hwb, 0.0)
+
+            push_strip_quad(mut tris, ed_l0, ln_l0, ln_l1, ed_l1, a.normal, b.normal, 0.0, 0.03, v0, v1, core.MAT_RUNWAY_PAINT, surface_sem)
+            push_strip_quad(mut tris, ln_l0, mid_l0, mid_l1, ln_l1, a.normal, b.normal, 0.03, 0.32, v0, v1, core.MAT_ASPHALT, surface_sem)
+            // Start/finish checkered line strip near s = 0..4 m on closed circuits
+            let sf_mat = if corridor.closed && s_mid < 3.5 { core.MAT_RUNWAY_PAINT } else { core.MAT_ASPHALT }
+            push_strip_quad(mut tris, mid_l0, mid_r0, mid_r1, mid_l1, a.normal, b.normal, 0.32, 0.68, v0, v1, sf_mat, surface_sem)
+            push_strip_quad(mut tris, mid_r0, ln_r0, ln_r1, mid_r1, a.normal, b.normal, 0.68, 0.97, v0, v1, core.MAT_ASPHALT, surface_sem)
+            push_strip_quad(mut tris, ln_r0, ed_r0, ed_r1, ln_r1, a.normal, b.normal, 0.97, 1.0, v0, v1, core.MAT_RUNWAY_PAINT, surface_sem)
+
+            let ko_r0 = corridor_pt(a, right_outer_a, 0.02)
+            let ko_r1 = corridor_pt(b, right_outer_b, 0.02)
+            let sk_r0 = corridor_pt(a, right_outer_a + 3.2, -1.6)
+            let sk_r1 = corridor_pt(b, right_outer_b + 3.2, -1.6)
+            let r_kerb_mat = if a.kerb_right != 0u32 { kerb_mat } else { core.MAT_CONCRETE }
+            let r_kerb_sem = if a.kerb_right != 0u32 { core.SEM_TRACK_KERB } else { core.SEM_TERRAIN_GROUND }
+            push_strip_quad(mut tris, ed_r0, ko_r0, ko_r1, ed_r1, a.normal, b.normal, 1.0, 1.05, v0, v1, r_kerb_mat, r_kerb_sem)
+            push_strip_quad(mut tris, ko_r0, sk_r0, sk_r1, ko_r1, a.normal, b.normal, 1.05, 1.25, v0, v1, core.MAT_SIERRA_SOIL, core.SEM_TERRAIN_GROUND)
+        }
+        i += 1u64
+    }
+
+    Blas.build(move tris)
+}

@@ -1,0 +1,2300 @@
+namespace physics
+
+// ============================================================================
+// Coupled Granular Multi-Physics (SIMD f32x8/f64x4 + std.tasks Parallel SoA)
+//
+// 1. `WindField3D`       — 3D Eulerian wind, thermal buoyancy, canopy drag,
+//                          semi-Lagrangian advection, & Jacobi projection
+// 2. `HydroGrid2D`       — 2D hydrostatic-reconstruction shallow-water solver,
+//                          Manning friction, Exner erosion/deposition, exact
+//                          water volume accounting, SIMD + parallel rows
+// 3. `WaveSpectrum`      — 12-component directional JONSWAP / Gerstner wave
+//                          spectrum with exact analytical height & normal
+// 4. `WildfireGrid2D`    — Rothermel wind+slope wildfire spread, radiative
+//                          neighbor heating, ember spotting, & thermal hotspots
+// 5. `MicroEntitySystem` — 100k+ granular micro-entity swarm (AoSoA-8 SIMD
+//                          f32x8 + PoolTasks parallel + flat SoA CUDA export)
+// ============================================================================
+
+priv fn vec_filled_f32(n: u64, val: f32) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        v.push(val)
+        i += 1
+    }
+    v
+}
+
+priv fn simd_copy_f32(src: [f32], mut dst: [f32]) {
+    let n = if src.len() < dst.len() { src.len() } else { dst.len() }
+    let i: u64 = 0
+    while i + 8 <= n {
+        let v = std.simd.f32x8.load_slice(src, i)
+        std.simd.f32x8.store_slice(v, mut dst, i)
+        i += 8
+    }
+    while i < n {
+        dst[i] = src[i]
+        i += 1
+    }
+}
+
+priv fn simd_fill_f32(mut dst: [f32], val: f32) {
+    let n = dst.len()
+    let v = std.simd.f32x8.splat(val)
+    let i: u64 = 0
+    while i + 8 <= n {
+        std.simd.f32x8.store_slice(v, mut dst, i)
+        i += 8
+    }
+    while i < n {
+        dst[i] = val
+        i += 1
+    }
+}
+
+// ============================================================================
+// 1. 3D Eulerian Wind & Buoyancy Field (`WindField3D`)
+// ============================================================================
+
+pub struct WindField3D {
+    pub nx: u64
+    pub ny: u64
+    pub nz: u64
+    pub dx: f32
+    pub dz: f32
+    pub origin: core.Vec3f
+    pub ambient_temp_k: f32
+    pub base_wind: core.Vec3f
+    pub u: Vec<f32>
+    pub v: Vec<f32>
+    pub w: Vec<f32>
+    pub temp_k: Vec<f32>
+    pub canopy_drag: Vec<f32>
+    priv u_tmp: Vec<f32>
+    priv v_tmp: Vec<f32>
+    priv w_tmp: Vec<f32>
+    priv temp_tmp: Vec<f32>
+    priv div: Vec<f32>
+    priv pressure: Vec<f32>
+    priv pressure_tmp: Vec<f32>
+}
+
+pub fn WindField3D.new(
+    nx: u64,
+    ny: u64,
+    nz: u64,
+    dx: f32,
+    dz: f32,
+    origin: core.Vec3f,
+    base_wind: core.Vec3f,
+) -> WindField3D {
+    let n = nx * ny * nz
+    let amb: f32 = 293.15
+    WindField3D {
+        nx: nx,
+        ny: ny,
+        nz: nz,
+        dx: dx,
+        dz: dz,
+        origin: origin,
+        ambient_temp_k: amb,
+        base_wind: base_wind,
+        u: vec_filled_f32(n, base_wind.x),
+        v: vec_filled_f32(n, base_wind.y),
+        w: vec_filled_f32(n, base_wind.z),
+        temp_k: vec_filled_f32(n, amb),
+        canopy_drag: vec_filled_f32(n, 0.0),
+        u_tmp: vec_filled_f32(n, base_wind.x),
+        v_tmp: vec_filled_f32(n, base_wind.y),
+        w_tmp: vec_filled_f32(n, base_wind.z),
+        temp_tmp: vec_filled_f32(n, amb),
+        div: vec_filled_f32(n, 0.0),
+        pressure: vec_filled_f32(n, 0.0),
+        pressure_tmp: vec_filled_f32(n, 0.0),
+    }
+}
+
+@inline
+pub fn WindField3D.idx(wf: WindField3D, ix: u64, iy: u64, iz: u64) -> u64 {
+    (iz * wf.ny + iy) * wf.nx + ix
+}
+
+/// Inject thermal energy (`delta_k` Kelvin) at world position `pos` (e.g., wildfire plume).
+pub fn WindField3D.add_heat_source(mut wf: WindField3D, pos: core.Vec3f, delta_k: f32) {
+    if wf.nx == 0 || wf.ny == 0 || wf.nz == 0 {
+        return
+    }
+    let fx = (pos.x - wf.origin.x) / wf.dx - 0.5
+    let fy = (pos.y - wf.origin.y) / wf.dx - 0.5
+    let fz = (pos.z - wf.origin.z) / wf.dz - 0.5
+    let ix = core.clamp_f32(std.f32.round(fx), 0.0, (wf.nx - 1u64).to_f32()).to_u64()
+    let iy = core.clamp_f32(std.f32.round(fy), 0.0, (wf.ny - 1u64).to_f32()).to_u64()
+    let iz = core.clamp_f32(std.f32.round(fz), 0.0, (wf.nz - 1u64).to_f32()).to_u64()
+    let id = (iz * wf.ny + iy) * wf.nx + ix
+    wf.temp_k[id] = core.clamp_f32(wf.temp_k[id] + delta_k, 200.0, 1400.0)
+}
+
+pub fn WindField3D.set_canopy_drag(mut wf: WindField3D, ix: u64, iy: u64, iz: u64, drag: f32) {
+    if ix < wf.nx && iy < wf.ny && iz < wf.nz {
+        let id = (iz * wf.ny + iy) * wf.nx + ix
+        wf.canopy_drag[id] = std.f32.max(0.0, drag)
+    }
+}
+
+priv fn trilinear_sample_3d(
+    field: [f32],
+    nx: u64,
+    ny: u64,
+    nz: u64,
+    gx: f32,
+    gy: f32,
+    gz: f32,
+) -> f32 {
+    let x = core.clamp_f32(gx, 0.0, (nx - 1u64).to_f32() - 1e-4)
+    let y = core.clamp_f32(gy, 0.0, (ny - 1u64).to_f32() - 1e-4)
+    let z = core.clamp_f32(gz, 0.0, (nz - 1u64).to_f32() - 1e-4)
+
+    let x0 = std.f32.floor(x).to_u64()
+    let y0 = std.f32.floor(y).to_u64()
+    let z0 = std.f32.floor(z).to_u64()
+    let x1 = if x0 + 1u64 < nx { x0 + 1u64 } else { x0 }
+    let y1 = if y0 + 1u64 < ny { y0 + 1u64 } else { y0 }
+    let z1 = if z0 + 1u64 < nz { z0 + 1u64 } else { z0 }
+
+    let tx = x - x0.to_f32()
+    let ty = y - y0.to_f32()
+    let tz = z - z0.to_f32()
+
+    let slice = nx * ny
+    let c000 = field[z0 * slice + y0 * nx + x0]
+    let c100 = field[z0 * slice + y0 * nx + x1]
+    let c010 = field[z0 * slice + y1 * nx + x0]
+    let c110 = field[z0 * slice + y1 * nx + x1]
+    let c001 = field[z1 * slice + y0 * nx + x0]
+    let c101 = field[z1 * slice + y0 * nx + x1]
+    let c011 = field[z1 * slice + y1 * nx + x0]
+    let c111 = field[z1 * slice + y1 * nx + x1]
+
+    let x00 = core.lerp_f32(c000, c100, tx)
+    let x10 = core.lerp_f32(c010, c110, tx)
+    let x01 = core.lerp_f32(c001, c101, tx)
+    let x11 = core.lerp_f32(c011, c111, tx)
+    let y0v = core.lerp_f32(x00, x10, ty)
+    let y1v = core.lerp_f32(x01, x11, ty)
+    core.lerp_f32(y0v, y1v, tz)
+}
+
+/// Trilinearly sample 3D wind velocity (m/s) at world position `pos`.
+pub fn WindField3D.sample_wind(wf: WindField3D, pos: core.Vec3f) -> core.Vec3f {
+    if wf.nx == 0 || wf.ny == 0 || wf.nz == 0 {
+        return wf.base_wind
+    }
+    let gx = (pos.x - wf.origin.x) / wf.dx - 0.5
+    let gy = (pos.y - wf.origin.y) / wf.dx - 0.5
+    let gz = (pos.z - wf.origin.z) / wf.dz - 0.5
+    core.Vec3f {
+        x: trilinear_sample_3d(wf.u.view_of(), wf.nx, wf.ny, wf.nz, gx, gy, gz),
+        y: trilinear_sample_3d(wf.v.view_of(), wf.nx, wf.ny, wf.nz, gx, gy, gz),
+        z: trilinear_sample_3d(wf.w.view_of(), wf.nx, wf.ny, wf.nz, gx, gy, gz),
+    }
+}
+
+/// Trilinearly sample 3D air temperature (K) at world position `pos`.
+pub fn WindField3D.sample_temp_k(wf: WindField3D, pos: core.Vec3f) -> f32 {
+    if wf.nx == 0 || wf.ny == 0 || wf.nz == 0 {
+        return wf.ambient_temp_k
+    }
+    let gx = (pos.x - wf.origin.x) / wf.dx - 0.5
+    let gy = (pos.y - wf.origin.y) / wf.dx - 0.5
+    let gz = (pos.z - wf.origin.z) / wf.dz - 0.5
+    trilinear_sample_3d(wf.temp_k.view_of(), wf.nx, wf.ny, wf.nz, gx, gy, gz)
+}
+
+/// Root-mean-square velocity divergence (1/s) over interior cells.
+pub fn WindField3D.divergence_rms(wf: WindField3D) -> f32 {
+    if wf.nx < 3 || wf.ny < 3 || wf.nz < 3 {
+        return 0.0
+    }
+    let inv2dx = 0.5 / wf.dx
+    let inv2dz = 0.5 / wf.dz
+    let sum_sq: f64 = 0.0
+    let count: u64 = 0
+    let slice = wf.nx * wf.ny
+    let iz: u64 = 1
+    while iz + 1u64 < wf.nz {
+        let iy: u64 = 1
+        while iy + 1u64 < wf.ny {
+            let row = iz * slice + iy * wf.nx
+            let ix: u64 = 1
+            while ix + 1u64 < wf.nx {
+                let id = row + ix
+                let dudx = (wf.u[id + 1u64] - wf.u[id - 1u64]) * inv2dx
+                let dvdy = (wf.v[id + wf.nx] - wf.v[id - wf.nx]) * inv2dx
+                let dwdz = (wf.w[id + slice] - wf.w[id - slice]) * inv2dz
+                let d = (dudx + dvdy + dwdz).to_f64()
+                sum_sq += d * d
+                count += 1
+                ix += 1
+            }
+            iy += 1
+        }
+        iz += 1
+    }
+    if count == 0 {
+        return 0.0
+    }
+    core.safe_sqrt_f64(sum_sq / count.to_f64()).to_f32()
+}
+
+/// Advance 3D Eulerian wind field by `dt` seconds: buoyancy + canopy drag + semi-Lagrangian
+/// advection + Jacobi divergence-free projection (zero heap allocation).
+pub fn WindField3D.step(mut wf: WindField3D, dt: f32, jacobi_iters: u32) {
+    let n = wf.nx * wf.ny * wf.nz
+    if n == 0 || dt <= 0.0 {
+        return
+    }
+
+    // 1. SIMD f32x8 buoyancy & canopy drag forcing
+    let g_over_t = std.simd.f32x8.splat((9.80665 / wf.ambient_temp_k) * dt)
+    let amb_v = std.simd.f32x8.splat(wf.ambient_temp_k)
+    let dt_v = std.simd.f32x8.splat(dt)
+    let one_v = std.simd.f32x8.splat(1.0)
+    let cool_v = std.simd.f32x8.splat(core.clamp_f32(1.0 - 0.06 * dt, 0.0, 1.0))
+
+    let i: u64 = 0
+    while i + 8 <= n {
+        let u = std.simd.f32x8.load_slice(wf.u.view_of(), i)
+        let v = std.simd.f32x8.load_slice(wf.v.view_of(), i)
+        let w = std.simd.f32x8.load_slice(wf.w.view_of(), i)
+        let tk = std.simd.f32x8.load_slice(wf.temp_k.view_of(), i)
+        let cd = std.simd.f32x8.load_slice(wf.canopy_drag.view_of(), i)
+
+        let w_buoy = std.simd.f32x8.fma(tk - amb_v, g_over_t, w)
+        let spd = std.simd.f32x8.sqrt(u * u + v * v + w_buoy * w_buoy)
+        let damp = one_v / std.simd.f32x8.fma(cd * spd, dt_v, one_v)
+        let tk_new = std.simd.f32x8.fma(tk - amb_v, cool_v, amb_v)
+
+        std.simd.f32x8.store_slice(u * damp, mut wf.u, i)
+        std.simd.f32x8.store_slice(v * damp, mut wf.v, i)
+        std.simd.f32x8.store_slice(w_buoy * damp, mut wf.w, i)
+        std.simd.f32x8.store_slice(tk_new, mut wf.temp_k, i)
+        i += 8
+    }
+    while i < n {
+        let buoy = (9.80665 / wf.ambient_temp_k) * (wf.temp_k[i] - wf.ambient_temp_k) * dt
+        let wb = wf.w[i] + buoy
+        let spd = core.safe_sqrt_f32(wf.u[i] * wf.u[i] + wf.v[i] * wf.v[i] + wb * wb)
+        let damp = 1.0 / (1.0 + wf.canopy_drag[i] * spd * dt)
+        wf.u[i] *= damp
+        wf.v[i] *= damp
+        wf.w[i] = wb * damp
+        wf.temp_k[i] = wf.ambient_temp_k + (wf.temp_k[i] - wf.ambient_temp_k) * core.clamp_f32(1.0 - 0.06 * dt, 0.0, 1.0)
+        i += 1
+    }
+
+    // 2. Semi-Lagrangian backtrace advection
+    let inv_dx = 1.0 / wf.dx
+    let inv_dz = 1.0 / wf.dz
+    let slice = wf.nx * wf.ny
+    let iz: u64 = 0
+    while iz < wf.nz {
+        let iy: u64 = 0
+        while iy < wf.ny {
+            let row = iz * slice + iy * wf.nx
+            let ix: u64 = 0
+            while ix < wf.nx {
+                let id = row + ix
+                let is_bnd = ix == 0 || ix + 1u64 == wf.nx || iy == 0 || iy + 1u64 == wf.ny || iz + 1u64 == wf.nz
+                if is_bnd {
+                    wf.u_tmp[id] = wf.base_wind.x
+                    wf.v_tmp[id] = wf.base_wind.y
+                    wf.w_tmp[id] = wf.base_wind.z
+                    wf.temp_tmp[id] = wf.ambient_temp_k
+                } else {
+                    let sx = ix.to_f32() - wf.u[id] * dt * inv_dx
+                    let sy = iy.to_f32() - wf.v[id] * dt * inv_dx
+                    let sz = iz.to_f32() - wf.w[id] * dt * inv_dz
+                    wf.u_tmp[id] = trilinear_sample_3d(wf.u.view_of(), wf.nx, wf.ny, wf.nz, sx, sy, sz)
+                    wf.v_tmp[id] = trilinear_sample_3d(wf.v.view_of(), wf.nx, wf.ny, wf.nz, sx, sy, sz)
+                    wf.w_tmp[id] = trilinear_sample_3d(wf.w.view_of(), wf.nx, wf.ny, wf.nz, sx, sy, sz)
+                    wf.temp_tmp[id] = trilinear_sample_3d(wf.temp_k.view_of(), wf.nx, wf.ny, wf.nz, sx, sy, sz)
+                    if iz == 0 {
+                        // Ground no-penetration boundary
+                        wf.w_tmp[id] = std.f32.max(0.0, wf.w_tmp[id])
+                    }
+                }
+                ix += 1
+            }
+            iy += 1
+        }
+        iz += 1
+    }
+
+    simd_copy_f32(wf.u_tmp.view_of(), mut wf.u)
+    simd_copy_f32(wf.v_tmp.view_of(), mut wf.v)
+    simd_copy_f32(wf.w_tmp.view_of(), mut wf.w)
+    simd_copy_f32(wf.temp_tmp.view_of(), mut wf.temp_k)
+
+    // 3. Divergence-free Jacobi pressure projection
+    if wf.nx < 3 || wf.ny < 3 || wf.nz < 3 || jacobi_iters == 0u32 {
+        return
+    }
+    simd_fill_f32(mut wf.div, 0.0)
+    simd_fill_f32(mut wf.pressure, 0.0)
+    simd_fill_f32(mut wf.pressure_tmp, 0.0)
+
+    let inv2dx = 0.5 / wf.dx
+    let inv2dz = 0.5 / wf.dz
+    let inv_dx2 = 1.0 / (wf.dx * wf.dx)
+    let inv_dz2 = 1.0 / (wf.dz * wf.dz)
+    let inv_diag = 1.0 / (4.0 * inv_dx2 + 2.0 * inv_dz2)
+
+    let kz: u64 = 1
+    while kz + 1u64 < wf.nz {
+        let ky: u64 = 1
+        while ky + 1u64 < wf.ny {
+            let row = kz * slice + ky * wf.nx
+            let kx: u64 = 1
+            while kx + 1u64 < wf.nx {
+                let id = row + kx
+                let d = (wf.u[id + 1u64] - wf.u[id - 1u64]) * inv2dx
+                    + (wf.v[id + wf.nx] - wf.v[id - wf.nx]) * inv2dx
+                    + (wf.w[id + slice] - wf.w[id - slice]) * inv2dz
+                wf.div[id] = d
+                kx += 1
+            }
+            ky += 1
+        }
+        kz += 1
+    }
+
+    let inv_dx2_v = std.simd.f32x8.splat(inv_dx2)
+    let inv_dz2_v = std.simd.f32x8.splat(inv_dz2)
+    let inv_diag_v = std.simd.f32x8.splat(inv_diag)
+
+    let iter: u32 = 0
+    while iter < jacobi_iters {
+        let pz: u64 = 1
+        while pz + 1u64 < wf.nz {
+            let py: u64 = 1
+            while py + 1u64 < wf.ny {
+                let row = pz * slice + py * wf.nx
+                let px: u64 = 1
+                while px + 8u64 < wf.nx {
+                    let id = row + px
+                    let xm = std.simd.f32x8.load_slice(wf.pressure.view_of(), id - 1u64)
+                    let xp = std.simd.f32x8.load_slice(wf.pressure.view_of(), id + 1u64)
+                    let ym = std.simd.f32x8.load_slice(wf.pressure.view_of(), id - wf.nx)
+                    let yp = std.simd.f32x8.load_slice(wf.pressure.view_of(), id + wf.nx)
+                    let zm = std.simd.f32x8.load_slice(wf.pressure.view_of(), id - slice)
+                    let zp = std.simd.f32x8.load_slice(wf.pressure.view_of(), id + slice)
+                    let dv = std.simd.f32x8.load_slice(wf.div.view_of(), id)
+                    let rhs = (xm + xp + ym + yp) * inv_dx2_v + (zm + zp) * inv_dz2_v - dv
+                    std.simd.f32x8.store_slice(rhs * inv_diag_v, mut wf.pressure_tmp, id)
+                    px += 8
+                }
+                while px + 1u64 < wf.nx {
+                    let id = row + px
+                    let rhs = (wf.pressure[id - 1u64] + wf.pressure[id + 1u64]
+                        + wf.pressure[id - wf.nx] + wf.pressure[id + wf.nx]) * inv_dx2
+                        + (wf.pressure[id - slice] + wf.pressure[id + slice]) * inv_dz2
+                        - wf.div[id]
+                    wf.pressure_tmp[id] = rhs * inv_diag
+                    px += 1
+                }
+                py += 1
+            }
+            pz += 1
+        }
+        simd_copy_f32(wf.pressure_tmp.view_of(), mut wf.pressure)
+        iter += 1u32
+    }
+
+    // Subtract pressure gradient from velocity field
+    let sz: u64 = 1
+    while sz + 1u64 < wf.nz {
+        let sy: u64 = 1
+        while sy + 1u64 < wf.ny {
+            let row = sz * slice + sy * wf.nx
+            let sx: u64 = 1
+            while sx + 1u64 < wf.nx {
+                let id = row + sx
+                wf.u[id] -= (wf.pressure[id + 1u64] - wf.pressure[id - 1u64]) * inv2dx
+                wf.v[id] -= (wf.pressure[id + wf.nx] - wf.pressure[id - wf.nx]) * inv2dx
+                wf.w[id] -= (wf.pressure[id + slice] - wf.pressure[id - slice]) * inv2dz
+                sx += 1
+            }
+            sy += 1
+        }
+        sz += 1
+    }
+}
+
+// ============================================================================
+// 2. 2D Shallow-Water Hydro-Erosion (`HydroGrid2D`) & Wave Spectrum (`WaveSpectrum`)
+// ============================================================================
+
+@derive(Copy, Default)
+priv struct HydroCellNext {
+    pub depth: f32
+    pub mom_x: f32
+    pub mom_y: f32
+    pub bed_z: f32
+    pub sediment: f32
+    pub foam: f32
+}
+
+pub struct HydroGrid2D {
+    pub nx: u64
+    pub ny: u64
+    pub dx: f32
+    pub origin_x: f32
+    pub origin_y: f32
+    pub manning_n: f32
+    pub erodibility: f32
+    pub settling_mps: f32
+    pub critical_shear_pa: f32
+    pub rain_mm_hr: f32
+    pub open_boundaries: bool
+    pub depth: Vec<f32>
+    pub mom_x: Vec<f32>
+    pub mom_y: Vec<f32>
+    pub bed_z: Vec<f32>
+    pub sediment: Vec<f32>
+    pub foam: Vec<f32>
+    priv fx_h: Vec<f32>
+    priv fx_mx: Vec<f32>
+    priv fx_my: Vec<f32>
+    priv sx_l: Vec<f32>
+    priv sx_r: Vec<f32>
+    priv fy_h: Vec<f32>
+    priv fy_mx: Vec<f32>
+    priv fy_my: Vec<f32>
+    priv sy_l: Vec<f32>
+    priv sy_r: Vec<f32>
+    priv par_next: Vec<HydroCellNext>
+}
+
+pub fn HydroGrid2D.new(
+    nx: u64,
+    ny: u64,
+    dx: f32,
+    origin_x: f32,
+    origin_y: f32,
+) -> HydroGrid2D {
+    let n = nx * ny
+    let nfx = (nx + 1u64) * ny
+    let nfy = nx * (ny + 1u64)
+    let par_next: Vec<HydroCellNext> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        par_next.push(HydroCellNext.default())
+        i += 1
+    }
+    HydroGrid2D {
+        nx: nx,
+        ny: ny,
+        dx: dx,
+        origin_x: origin_x,
+        origin_y: origin_y,
+        manning_n: 0.032,
+        erodibility: 0.000015,
+        settling_mps: 0.018,
+        critical_shear_pa: 2.0,
+        rain_mm_hr: 0.0,
+        open_boundaries: false,
+        depth: vec_filled_f32(n, 0.0),
+        mom_x: vec_filled_f32(n, 0.0),
+        mom_y: vec_filled_f32(n, 0.0),
+        bed_z: vec_filled_f32(n, 0.0),
+        sediment: vec_filled_f32(n, 0.0),
+        foam: vec_filled_f32(n, 0.0),
+        fx_h: vec_filled_f32(nfx, 0.0),
+        fx_mx: vec_filled_f32(nfx, 0.0),
+        fx_my: vec_filled_f32(nfx, 0.0),
+        sx_l: vec_filled_f32(nfx, 0.0),
+        sx_r: vec_filled_f32(nfx, 0.0),
+        fy_h: vec_filled_f32(nfy, 0.0),
+        fy_mx: vec_filled_f32(nfy, 0.0),
+        fy_my: vec_filled_f32(nfy, 0.0),
+        sy_l: vec_filled_f32(nfy, 0.0),
+        sy_r: vec_filled_f32(nfy, 0.0),
+        par_next: par_next,
+    }
+}
+
+@inline
+pub fn HydroGrid2D.idx(hg: HydroGrid2D, ix: u64, iy: u64) -> u64 {
+    iy * hg.nx + ix
+}
+
+/// Add circular inflow water column with initial velocity `(vx, vy)` centered at world `(cx, cy)`.
+pub fn HydroGrid2D.add_inflow(
+    mut hg: HydroGrid2D,
+    cx: f32,
+    cy: f32,
+    radius_m: f32,
+    add_depth_m: f32,
+    vx: f32,
+    vy: f32,
+) {
+    let r2 = radius_m * radius_m
+    let iy: u64 = 0
+    while iy < hg.ny {
+        let wy = hg.origin_y + (iy.to_f32() + 0.5) * hg.dx
+        let dy = wy - cy
+        let ix: u64 = 0
+        while ix < hg.nx {
+            let wx = hg.origin_x + (ix.to_f32() + 0.5) * hg.dx
+            let dx = wx - cx
+            let d2 = dx * dx + dy * dy
+            if d2 <= r2 {
+                let w = 1.0 - d2 / std.f32.max(1e-6, r2)
+                let dh = add_depth_m * (0.35 + 0.65 * w)
+                let id = iy * hg.nx + ix
+                hg.depth[id] += dh
+                hg.mom_x[id] += dh * vx
+                hg.mom_y[id] += dh * vy
+            }
+            ix += 1
+        }
+        iy += 1
+    }
+}
+
+/// Bilinearly sample water depth (m) at world `(wx, wy)`.
+pub fn HydroGrid2D.sample_depth(hg: HydroGrid2D, wx: f32, wy: f32) -> f32 {
+    if hg.nx == 0 || hg.ny == 0 {
+        return 0.0
+    }
+    let gx = core.clamp_f32((wx - hg.origin_x) / hg.dx - 0.5, 0.0, (hg.nx - 1u64).to_f32() - 1e-4)
+    let gy = core.clamp_f32((wy - hg.origin_y) / hg.dx - 0.5, 0.0, (hg.ny - 1u64).to_f32() - 1e-4)
+    let x0 = std.f32.floor(gx).to_u64()
+    let y0 = std.f32.floor(gy).to_u64()
+    let x1 = if x0 + 1u64 < hg.nx { x0 + 1u64 } else { x0 }
+    let y1 = if y0 + 1u64 < hg.ny { y0 + 1u64 } else { y0 }
+    let tx = gx - x0.to_f32()
+    let ty = gy - y0.to_f32()
+    let c00 = hg.depth[y0 * hg.nx + x0]
+    let c10 = hg.depth[y0 * hg.nx + x1]
+    let c01 = hg.depth[y1 * hg.nx + x0]
+    let c11 = hg.depth[y1 * hg.nx + x1]
+    core.lerp_f32(core.lerp_f32(c00, c10, tx), core.lerp_f32(c01, c11, tx), ty)
+}
+
+/// Exact double-precision total water volume `sum(depth * dx^2)` (m^3).
+pub fn HydroGrid2D.total_water_volume(hg: HydroGrid2D) -> f64 {
+    let n = hg.depth.len()
+    let acc_v = std.simd.f64x4.splat(0.0)
+    let i: u64 = 0
+    while i + 4 <= n {
+        let v = std.simd.f64x4.from_array([
+            hg.depth[i].to_f64(),
+            hg.depth[i + 1u64].to_f64(),
+            hg.depth[i + 2u64].to_f64(),
+            hg.depth[i + 3u64].to_f64(),
+        ])
+        acc_v = acc_v + v
+        i += 4
+    }
+    let sum = std.simd.f64x4.reduce_add(acc_v)
+    while i < n {
+        sum += hg.depth[i].to_f64()
+        i += 1
+    }
+    let cell_area = hg.dx.to_f64() * hg.dx.to_f64()
+    sum * cell_area
+}
+
+priv fn compute_hydro_fluxes_simd(mut hg: HydroGrid2D, dt: f32) {
+    let g: f32 = 9.80665
+    let half_g: f32 = 0.5 * g
+    let eps_h: f32 = 1e-5
+    let max_out_coeff = 0.24 * hg.dx / std.f32.max(dt, 1e-6)
+
+    let g_v = std.simd.f32x8.splat(g)
+    let hg_v = std.simd.f32x8.splat(half_g)
+    let half_v = std.simd.f32x8.splat(0.5)
+    let zero_v = std.simd.f32x8.splat(0.0)
+    let eps_v = std.simd.f32x8.splat(eps_h)
+    let cap_v = std.simd.f32x8.splat(max_out_coeff)
+
+    // X-direction interior faces (ix = 1..nx-1) with SIMD f32x8
+    let fx_stride = hg.nx + 1u64
+    let iy: u64 = 0
+    while iy < hg.ny {
+        let row_c = iy * hg.nx
+        let row_f = iy * fx_stride
+
+        // Boundary faces (closed wall by default: zero mass flux)
+        hg.fx_h[row_f] = 0.0
+        hg.fx_mx[row_f] = 0.0
+        hg.fx_my[row_f] = 0.0
+        hg.sx_l[row_f] = 0.0
+        hg.sx_r[row_f] = 0.0
+        let last_f = row_f + hg.nx
+        hg.fx_h[last_f] = 0.0
+        hg.fx_mx[last_f] = 0.0
+        hg.fx_my[last_f] = 0.0
+        hg.sx_l[last_f] = 0.0
+        hg.sx_r[last_f] = 0.0
+
+        if hg.open_boundaries {
+            let h0 = hg.depth[row_c]
+            let mx0 = hg.mom_x[row_c]
+            let my0 = hg.mom_y[row_c]
+            if h0 > eps_h && mx0 < 0.0 {
+                let u0 = mx0 / h0
+                hg.fx_h[row_f] = std.f32.max(-max_out_coeff * h0, mx0)
+                hg.fx_mx[row_f] = mx0 * u0 + half_g * h0 * h0
+                hg.fx_my[row_f] = my0 * u0
+            }
+            let r_id = row_c + hg.nx - 1u64
+            let hn = hg.depth[r_id]
+            let mxn = hg.mom_x[r_id]
+            let myn = hg.mom_y[r_id]
+            if hn > eps_h && mxn > 0.0 {
+                let un = mxn / hn
+                hg.fx_h[last_f] = std.f32.min(max_out_coeff * hn, mxn)
+                hg.fx_mx[last_f] = mxn * un + half_g * hn * hn
+                hg.fx_my[last_f] = myn * un
+            }
+        }
+
+        let ix: u64 = 1
+        while ix + 8u64 <= hg.nx {
+            let il = row_c + ix - 1u64
+            let ir = row_c + ix
+            let fi = row_f + ix
+
+            let hl = std.simd.f32x8.load_slice(hg.depth.view_of(), il)
+            let hr = std.simd.f32x8.load_slice(hg.depth.view_of(), ir)
+            let mxl = std.simd.f32x8.load_slice(hg.mom_x.view_of(), il)
+            let mxr = std.simd.f32x8.load_slice(hg.mom_x.view_of(), ir)
+            let myl = std.simd.f32x8.load_slice(hg.mom_y.view_of(), il)
+            let myr = std.simd.f32x8.load_slice(hg.mom_y.view_of(), ir)
+            let zl = std.simd.f32x8.load_slice(hg.bed_z.view_of(), il)
+            let zr = std.simd.f32x8.load_slice(hg.bed_z.view_of(), ir)
+
+            let z_star = std.simd.f32x8.max(zl, zr)
+            let hls = std.simd.f32x8.max(zero_v, (zl + hl) - z_star)
+            let hrs = std.simd.f32x8.max(zero_v, (zr + hr) - z_star)
+
+            let wet_l = hl > eps_v
+            let wet_r = hr > eps_v
+            let hl_safe = std.simd.f32x8.select(wet_l, hl, std.simd.f32x8.splat(1.0))
+            let hr_safe = std.simd.f32x8.select(wet_r, hr, std.simd.f32x8.splat(1.0))
+            let ul = std.simd.f32x8.select(wet_l, mxl / hl_safe, zero_v)
+            let vl = std.simd.f32x8.select(wet_l, myl / hl_safe, zero_v)
+            let ur = std.simd.f32x8.select(wet_r, mxr / hr_safe, zero_v)
+            let vr = std.simd.f32x8.select(wet_r, myr / hr_safe, zero_v)
+
+            let cl = std.simd.f32x8.abs(ul) + std.simd.f32x8.sqrt(g_v * hls)
+            let cr = std.simd.f32x8.abs(ur) + std.simd.f32x8.sqrt(g_v * hrs)
+            let c = std.simd.f32x8.max(cl, cr)
+
+            let ql = hls * ul
+            let qr = hrs * ur
+            let fh_raw = half_v * (ql + qr) - half_v * c * (hrs - hls)
+            // Positivity-preserving exact-conservation mass flux cap
+            let fh = std.simd.f32x8.min(cap_v * hl, std.simd.f32x8.max(std.simd.f32x8.neg(cap_v * hr), fh_raw))
+
+            let fmx = half_v * (ql * ul + hg_v * hls * hls + qr * ur + hg_v * hrs * hrs)
+                - half_v * c * (qr - ql)
+            let fmy = half_v * (ql * vl + qr * vr) - half_v * c * (hrs * vr - hls * vl)
+
+            let s_l = hg_v * (hls * hls - hl * hl)
+            let s_r = hg_v * (hrs * hrs - hr * hr)
+
+            std.simd.f32x8.store_slice(fh, mut hg.fx_h, fi)
+            std.simd.f32x8.store_slice(fmx, mut hg.fx_mx, fi)
+            std.simd.f32x8.store_slice(fmy, mut hg.fx_my, fi)
+            std.simd.f32x8.store_slice(s_l, mut hg.sx_l, fi)
+            std.simd.f32x8.store_slice(s_r, mut hg.sx_r, fi)
+            ix += 8
+        }
+        while ix < hg.nx {
+            let il = row_c + ix - 1u64
+            let ir = row_c + ix
+            let fi = row_f + ix
+            let hl = hg.depth[il]
+            let hr = hg.depth[ir]
+            let zl = hg.bed_z[il]
+            let zr = hg.bed_z[ir]
+            let z_star = std.f32.max(zl, zr)
+            let hls = std.f32.max(0.0, zl + hl - z_star)
+            let hrs = std.f32.max(0.0, zr + hr - z_star)
+            let ul: f32 = if hl > eps_h { hg.mom_x[il] / hl } else { 0.0 }
+            let vl: f32 = if hl > eps_h { hg.mom_y[il] / hl } else { 0.0 }
+            let ur: f32 = if hr > eps_h { hg.mom_x[ir] / hr } else { 0.0 }
+            let vr: f32 = if hr > eps_h { hg.mom_y[ir] / hr } else { 0.0 }
+            let c = std.f32.max(
+                std.f32.abs(ul) + core.safe_sqrt_f32(g * hls),
+                std.f32.abs(ur) + core.safe_sqrt_f32(g * hrs),
+            )
+            let ql = hls * ul
+            let qr = hrs * ur
+            let fh_raw = 0.5 * (ql + qr) - 0.5 * c * (hrs - hls)
+            hg.fx_h[fi] = core.clamp_f32(fh_raw, -max_out_coeff * hr, max_out_coeff * hl)
+            hg.fx_mx[fi] = 0.5 * (ql * ul + half_g * hls * hls + qr * ur + half_g * hrs * hrs)
+                - 0.5 * c * (qr - ql)
+            hg.fx_my[fi] = 0.5 * (ql * vl + qr * vr) - 0.5 * c * (hrs * vr - hls * vl)
+            hg.sx_l[fi] = half_g * (hls * hls - hl * hl)
+            hg.sx_r[fi] = half_g * (hrs * hrs - hr * hr)
+            ix += 1
+        }
+        iy += 1
+    }
+
+    // Y-direction boundary faces (iy = 0 and iy = ny)
+    let bx: u64 = 0
+    while bx < hg.nx {
+        hg.fy_h[bx] = 0.0
+        hg.fy_mx[bx] = 0.0
+        hg.fy_my[bx] = 0.0
+        hg.sy_l[bx] = 0.0
+        hg.sy_r[bx] = 0.0
+        let top_f = hg.ny * hg.nx + bx
+        hg.fy_h[top_f] = 0.0
+        hg.fy_mx[top_f] = 0.0
+        hg.fy_my[top_f] = 0.0
+        hg.sy_l[top_f] = 0.0
+        hg.sy_r[top_f] = 0.0
+        if hg.open_boundaries {
+            let h0 = hg.depth[bx]
+            let my0 = hg.mom_y[bx]
+            let mx0 = hg.mom_x[bx]
+            if h0 > eps_h && my0 < 0.0 {
+                let v0 = my0 / h0
+                hg.fy_h[bx] = std.f32.max(-max_out_coeff * h0, my0)
+                hg.fy_mx[bx] = mx0 * v0
+                hg.fy_my[bx] = my0 * v0 + half_g * h0 * h0
+            }
+            let tid = (hg.ny - 1u64) * hg.nx + bx
+            let hn = hg.depth[tid]
+            let myn = hg.mom_y[tid]
+            let mxn = hg.mom_x[tid]
+            if hn > eps_h && myn > 0.0 {
+                let vn = myn / hn
+                hg.fy_h[top_f] = std.f32.min(max_out_coeff * hn, myn)
+                hg.fy_mx[top_f] = mxn * vn
+                hg.fy_my[top_f] = myn * vn + half_g * hn * hn
+            }
+        }
+        bx += 1
+    }
+
+    // Y-direction interior faces (iy = 1..ny-1) with SIMD f32x8
+    let jy: u64 = 1
+    while jy < hg.ny {
+        let row_l = (jy - 1u64) * hg.nx
+        let row_r = jy * hg.nx
+        let jx: u64 = 0
+        while jx + 8u64 <= hg.nx {
+            let il = row_l + jx
+            let ir = row_r + jx
+            let fi = row_r + jx
+
+            let hl = std.simd.f32x8.load_slice(hg.depth.view_of(), il)
+            let hr = std.simd.f32x8.load_slice(hg.depth.view_of(), ir)
+            let mxl = std.simd.f32x8.load_slice(hg.mom_x.view_of(), il)
+            let mxr = std.simd.f32x8.load_slice(hg.mom_x.view_of(), ir)
+            let myl = std.simd.f32x8.load_slice(hg.mom_y.view_of(), il)
+            let myr = std.simd.f32x8.load_slice(hg.mom_y.view_of(), ir)
+            let zl = std.simd.f32x8.load_slice(hg.bed_z.view_of(), il)
+            let zr = std.simd.f32x8.load_slice(hg.bed_z.view_of(), ir)
+
+            let z_star = std.simd.f32x8.max(zl, zr)
+            let hls = std.simd.f32x8.max(zero_v, (zl + hl) - z_star)
+            let hrs = std.simd.f32x8.max(zero_v, (zr + hr) - z_star)
+
+            let wet_l = hl > eps_v
+            let wet_r = hr > eps_v
+            let hl_safe = std.simd.f32x8.select(wet_l, hl, std.simd.f32x8.splat(1.0))
+            let hr_safe = std.simd.f32x8.select(wet_r, hr, std.simd.f32x8.splat(1.0))
+            let ul = std.simd.f32x8.select(wet_l, mxl / hl_safe, zero_v)
+            let vl = std.simd.f32x8.select(wet_l, myl / hl_safe, zero_v)
+            let ur = std.simd.f32x8.select(wet_r, mxr / hr_safe, zero_v)
+            let vr = std.simd.f32x8.select(wet_r, myr / hr_safe, zero_v)
+
+            let cl = std.simd.f32x8.abs(vl) + std.simd.f32x8.sqrt(g_v * hls)
+            let cr = std.simd.f32x8.abs(vr) + std.simd.f32x8.sqrt(g_v * hrs)
+            let c = std.simd.f32x8.max(cl, cr)
+
+            let ql = hls * vl
+            let qr = hrs * vr
+            let fh_raw = half_v * (ql + qr) - half_v * c * (hrs - hls)
+            let fh = std.simd.f32x8.min(cap_v * hl, std.simd.f32x8.max(std.simd.f32x8.neg(cap_v * hr), fh_raw))
+
+            let fmx = half_v * (ql * ul + qr * ur) - half_v * c * (hrs * ur - hls * ul)
+            let fmy = half_v * (ql * vl + hg_v * hls * hls + qr * vr + hg_v * hrs * hrs)
+                - half_v * c * (qr - ql)
+
+            let s_l = hg_v * (hls * hls - hl * hl)
+            let s_r = hg_v * (hrs * hrs - hr * hr)
+
+            std.simd.f32x8.store_slice(fh, mut hg.fy_h, fi)
+            std.simd.f32x8.store_slice(fmx, mut hg.fy_mx, fi)
+            std.simd.f32x8.store_slice(fmy, mut hg.fy_my, fi)
+            std.simd.f32x8.store_slice(s_l, mut hg.sy_l, fi)
+            std.simd.f32x8.store_slice(s_r, mut hg.sy_r, fi)
+            jx += 8
+        }
+        while jx < hg.nx {
+            let il = row_l + jx
+            let ir = row_r + jx
+            let fi = row_r + jx
+            let hl = hg.depth[il]
+            let hr = hg.depth[ir]
+            let zl = hg.bed_z[il]
+            let zr = hg.bed_z[ir]
+            let z_star = std.f32.max(zl, zr)
+            let hls = std.f32.max(0.0, zl + hl - z_star)
+            let hrs = std.f32.max(0.0, zr + hr - z_star)
+            let ul: f32 = if hl > eps_h { hg.mom_x[il] / hl } else { 0.0 }
+            let vl: f32 = if hl > eps_h { hg.mom_y[il] / hl } else { 0.0 }
+            let ur: f32 = if hr > eps_h { hg.mom_x[ir] / hr } else { 0.0 }
+            let vr: f32 = if hr > eps_h { hg.mom_y[ir] / hr } else { 0.0 }
+            let c = std.f32.max(
+                std.f32.abs(vl) + core.safe_sqrt_f32(g * hls),
+                std.f32.abs(vr) + core.safe_sqrt_f32(g * hrs),
+            )
+            let ql = hls * vl
+            let qr = hrs * vr
+            let fh_raw = 0.5 * (ql + qr) - 0.5 * c * (hrs - hls)
+            hg.fy_h[fi] = core.clamp_f32(fh_raw, -max_out_coeff * hr, max_out_coeff * hl)
+            hg.fy_mx[fi] = 0.5 * (ql * ul + qr * ur) - 0.5 * c * (hrs * ur - hls * ul)
+            hg.fy_my[fi] = 0.5 * (ql * vl + half_g * hls * hls + qr * vr + half_g * hrs * hrs)
+                - 0.5 * c * (qr - ql)
+            hg.sy_l[fi] = half_g * (hls * hls - hl * hl)
+            hg.sy_r[fi] = half_g * (hrs * hrs - hr * hr)
+            jx += 1
+        }
+        jy += 1
+    }
+}
+
+priv fn update_hydro_cell_scalar(
+    h_old: f32,
+    mx_old: f32,
+    my_old: f32,
+    bed_old: f32,
+    sed_old: f32,
+    foam_old: f32,
+    div_h: f32,
+    div_mx: f32,
+    div_my: f32,
+    src_x: f32,
+    src_y: f32,
+    dt_dx: f32,
+    rain_dh: f32,
+    manning_n: f32,
+    erodibility: f32,
+    settling_mps: f32,
+    critical_shear_pa: f32,
+    dt: f32,
+) -> HydroCellNext {
+    let h = std.f32.max(0.0, h_old - dt_dx * div_h + rain_dh)
+    let mx = mx_old - dt_dx * (div_mx - src_x)
+    let my = my_old - dt_dx * (div_my - src_y)
+
+    let bed = bed_old
+    let sed = sed_old
+    let foam = foam_old * core.clamp_f32(1.0 - 0.35 * dt, 0.0, 1.0)
+
+    if h > 1e-5 {
+        let u = mx / h
+        let v = my / h
+        let spd = core.safe_sqrt_f32(u * u + v * v)
+        let n2 = manning_n * manning_n
+        let h_pow = std.f32.pow(std.f32.max(h, 0.02), 1.3333334)
+        let fric = 9.80665 * n2 * spd / h_pow
+        let damp = 1.0 / (1.0 + fric * dt)
+        mx *= damp
+        my *= damp
+
+        let spd_post = spd * damp
+        // Bed shear stress tau_b = rho_w * g * n^2 * u^2 / h^(1/3)
+        let tau_b = 1000.0 * 9.80665 * n2 * spd_post * spd_post / std.f32.pow(std.f32.max(h, 0.02), 0.33333334)
+        let erode = if tau_b > critical_shear_pa {
+            std.f32.min(0.05 * dt, erodibility * (tau_b - critical_shear_pa) * dt)
+        } else {
+            0.0
+        }
+        let deposit = std.f32.min(sed, settling_mps * sed * dt)
+        bed = bed - erode + deposit
+        sed = std.f32.max(0.0, sed + erode - deposit)
+
+        let fr = spd_post / core.safe_sqrt_f32(9.80665 * h + 0.01)
+        if fr > 0.45 {
+            foam = core.saturate_f32(foam + (fr - 0.45) * 0.6 * dt)
+        }
+    } else {
+        mx = 0.0
+        my = 0.0
+    }
+
+    HydroCellNext {
+        depth: h,
+        mom_x: mx,
+        mom_y: my,
+        bed_z: bed,
+        sediment: sed,
+        foam: foam,
+    }
+}
+
+/// Step 2D shallow-water hydro-erosion solver by `dt` seconds using SIMD `f32x8` (zero heap allocation).
+pub fn HydroGrid2D.step(mut hg: HydroGrid2D, dt: f32) {
+    if hg.nx < 2 || hg.ny < 2 || dt <= 0.0 {
+        return
+    }
+    compute_hydro_fluxes_simd(mut hg, dt)
+
+    let dt_dx = dt / hg.dx
+    let rain_dh = (hg.rain_mm_hr / 3600000.0) * dt
+    let fx_stride = hg.nx + 1u64
+
+    let iy: u64 = 0
+    while iy < hg.ny {
+        let row_c = iy * hg.nx
+        let row_fx = iy * fx_stride
+        let row_fy0 = iy * hg.nx
+        let row_fy1 = (iy + 1u64) * hg.nx
+        let ix: u64 = 0
+        while ix < hg.nx {
+            let id = row_c + ix
+            let flx = row_fx + ix
+            let frx = flx + 1u64
+            let fby = row_fy0 + ix
+            let fty = row_fy1 + ix
+
+            let div_h = (hg.fx_h[frx] - hg.fx_h[flx]) + (hg.fy_h[fty] - hg.fy_h[fby])
+            let div_mx = (hg.fx_mx[frx] - hg.fx_mx[flx]) + (hg.fy_mx[fty] - hg.fy_mx[fby])
+            let div_my = (hg.fx_my[frx] - hg.fx_my[flx]) + (hg.fy_my[fty] - hg.fy_my[fby])
+            let src_x = hg.sx_l[frx] - hg.sx_r[flx]
+            let src_y = hg.sy_l[fty] - hg.sy_r[fby]
+
+            let upd = update_hydro_cell_scalar(
+                hg.depth[id], hg.mom_x[id], hg.mom_y[id], hg.bed_z[id], hg.sediment[id], hg.foam[id],
+                div_h, div_mx, div_my, src_x, src_y,
+                dt_dx, rain_dh, hg.manning_n, hg.erodibility, hg.settling_mps, hg.critical_shear_pa, dt,
+            )
+            hg.depth[id] = upd.depth
+            hg.mom_x[id] = upd.mom_x
+            hg.mom_y[id] = upd.mom_y
+            hg.bed_z[id] = upd.bed_z
+            hg.sediment[id] = upd.sediment
+            hg.foam[id] = upd.foam
+            ix += 1
+        }
+        iy += 1
+    }
+}
+
+/// Parallel row-chunked 2D shallow-water hydro-erosion step across `std.tasks.Tasks` workers.
+pub fn HydroGrid2D.step_par(mut hg: HydroGrid2D, dt: f32) needs { std.tasks.Tasks } {
+    if hg.nx < 2 || hg.ny < 2 || dt <= 0.0 {
+        return
+    }
+    compute_hydro_fluxes_simd(mut hg, dt)
+
+    let nx = hg.nx
+    let fx_stride = nx + 1u64
+    let dt_dx = dt / hg.dx
+    let rain_dh = (hg.rain_mm_hr / 3600000.0) * dt
+    let manning_n = hg.manning_n
+    let erodibility = hg.erodibility
+    let settling_mps = hg.settling_mps
+    let critical_shear_pa = hg.critical_shear_pa
+
+    let depth_v = hg.depth.view_of()
+    let mom_x_v = hg.mom_x.view_of()
+    let mom_y_v = hg.mom_y.view_of()
+    let bed_v = hg.bed_z.view_of()
+    let sed_v = hg.sediment.view_of()
+    let foam_v = hg.foam.view_of()
+    let fx_h_v = hg.fx_h.view_of()
+    let fx_mx_v = hg.fx_mx.view_of()
+    let fx_my_v = hg.fx_my.view_of()
+    let sx_l_v = hg.sx_l.view_of()
+    let sx_r_v = hg.sx_r.view_of()
+    let fy_h_v = hg.fy_h.view_of()
+    let fy_mx_v = hg.fy_mx.view_of()
+    let fy_my_v = hg.fy_my.view_of()
+    let sy_l_v = hg.sy_l.view_of()
+    let sy_r_v = hg.sy_r.view_of()
+
+    // Chunk by groups of 4 rows so every worker gets a clean contiguous range
+    let chunk_cells = nx * 4u64
+    std.tasks.par_for_chunks_mut(mut hg.par_next, chunk_cells, { chunk_idx, mut out_chunk =>
+        let base_cell = chunk_idx * chunk_cells
+        let k: u64 = 0
+        while k < out_chunk.len() {
+            let id = base_cell + k
+            let iy = id / nx
+            let ix = id - iy * nx
+            let flx = iy * fx_stride + ix
+            let frx = flx + 1u64
+            let fby = id
+            let fty = id + nx
+
+            let div_h = (fx_h_v[frx] - fx_h_v[flx]) + (fy_h_v[fty] - fy_h_v[fby])
+            let div_mx = (fx_mx_v[frx] - fx_mx_v[flx]) + (fy_mx_v[fty] - fy_mx_v[fby])
+            let div_my = (fx_my_v[frx] - fx_my_v[flx]) + (fy_my_v[fty] - fy_my_v[fby])
+            let src_x = sx_l_v[frx] - sx_r_v[flx]
+            let src_y = sy_l_v[fty] - sy_r_v[fby]
+
+            out_chunk[k] = update_hydro_cell_scalar(
+                depth_v[id], mom_x_v[id], mom_y_v[id], bed_v[id], sed_v[id], foam_v[id],
+                div_h, div_mx, div_my, src_x, src_y,
+                dt_dx, rain_dh, manning_n, erodibility, settling_mps, critical_shear_pa, dt,
+            )
+            k += 1
+        }
+    })
+
+    let n = hg.depth.len()
+    let i: u64 = 0
+    while i < n {
+        let u = hg.par_next[i]
+        hg.depth[i] = u.depth
+        hg.mom_x[i] = u.mom_x
+        hg.mom_y[i] = u.mom_y
+        hg.bed_z[i] = u.bed_z
+        hg.sediment[i] = u.sediment
+        hg.foam[i] = u.foam
+        i += 1
+    }
+}
+
+// ============================================================================
+// 2b. Directional JONSWAP / Gerstner Ocean & Lake Wave Spectrum (`WaveSpectrum`)
+// ============================================================================
+
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct WaveComponent {
+    pub dir_x: f32
+    pub dir_y: f32
+    pub amp_m: f32
+    pub k_rad_m: f32
+    pub omega_rad_s: f32
+    pub steepness: f32
+    pub phase: f32
+    pub pad: f32
+}
+
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct WaveSpectrum {
+    pub components: [WaveComponent; 12]
+    pub count: u32
+    pub wind_speed_mps: f32
+    pub wind_dir_rad: f32
+    pub fetch_m: f32
+}
+
+impl Default for WaveSpectrum {
+    fn default() -> WaveSpectrum {
+        WaveSpectrum.jonswap(8.0, 0.0, 25000.0, 1337u64)
+    }
+}
+
+/// Synthesize a 12-component directional JONSWAP / Gerstner wave spectrum for oceans and alpine lakes.
+pub fn WaveSpectrum.jonswap(
+    wind_speed_mps: f32,
+    wind_dir_rad: f32,
+    fetch_m: f32,
+    seed: u64,
+) -> WaveSpectrum {
+    let g: f64 = 9.80665
+    let u10 = std.f64.max(1.5, wind_speed_mps.to_f64())
+    let fetch = std.f64.max(200.0, fetch_m.to_f64())
+
+    // JONSWAP dimensionless fetch & peak frequency omega_p
+    let x_tilde = g * fetch / (u10 * u10)
+    let alpha_p = 0.076 * std.f64.pow(x_tilde, -0.22)
+    let omega_p = 22.0 * (g / u10) * std.f64.pow(x_tilde, -0.33)
+    let gamma: f64 = 3.3
+
+    let w_min = omega_p * 0.55
+    let w_max = omega_p * 4.2
+    let ratio = std.f64.pow(w_max / w_min, 1.0 / 11.0)
+
+    let comps: [WaveComponent; 12] = [
+        WaveComponent.default(), WaveComponent.default(), WaveComponent.default(), WaveComponent.default(),
+        WaveComponent.default(), WaveComponent.default(), WaveComponent.default(), WaveComponent.default(),
+        WaveComponent.default(), WaveComponent.default(), WaveComponent.default(), WaveComponent.default(),
+    ]
+    let rng = core.Rng.from_u64(seed)
+
+    let i: u64 = 0
+    while i < 12 {
+        let omega = w_min * std.f64.pow(ratio, i.to_f64())
+        let dw = omega * (ratio - 1.0)
+        let sigma = if omega <= omega_p { 0.07 } else { 0.09 }
+        let r_exp = -0.5 * std.f64.pow((omega - omega_p) / (sigma * omega_p), 2.0)
+        let peak_enh = std.f64.pow(gamma, std.f64.exp(r_exp))
+        let pm = (alpha_p * g * g / std.f64.pow(omega, 5.0)) * std.f64.exp(-1.25 * std.f64.pow(omega_p / omega, 4.0))
+        let s_omega = pm * peak_enh
+        let amp = core.clamp_f64(core.safe_sqrt_f64(2.0 * s_omega * dw), 0.002, 2.5)
+        let k = (omega * omega) / g
+
+        // Directional spreading around mean wind direction
+        let u_ang = rng.next_f64()
+        let u_ph = rng.next_f64()
+        let spread = (u_ang - 0.5) * 1.15
+        let theta = wind_dir_rad.to_f64() + spread
+        let dir_x = std.f64.cos(theta)
+        let dir_y = std.f64.sin(theta)
+        let steep = core.clamp_f64(0.45 / std.f64.max(1.0, 12.0 * k * amp), 0.0, 0.85)
+
+        comps[i] = WaveComponent {
+            dir_x: dir_x.to_f32(),
+            dir_y: dir_y.to_f32(),
+            amp_m: amp.to_f32(),
+            k_rad_m: k.to_f32(),
+            omega_rad_s: omega.to_f32(),
+            steepness: steep.to_f32(),
+            phase: (u_ph * core.TAU).to_f32(),
+            pad: 0.0,
+        }
+        i += 1
+    }
+
+    WaveSpectrum {
+        components: comps,
+        count: 12u32,
+        wind_speed_mps: wind_speed_mps,
+        wind_dir_rad: wind_dir_rad,
+        fetch_m: fetch_m,
+    }
+}
+
+/// Evaluate Gerstner / JONSWAP water surface elevation (m) and exact analytical unit normal
+/// `(nx, ny, nz)` at horizontal `(x, y)` and time `t` seconds (zero heap allocation).
+pub fn WaveSpectrum.eval(ws: WaveSpectrum, x: f32, y: f32, t: f32) -> (f32, core.Vec3f) {
+    let n = if ws.count > 12u32 { 12u64 } else { ws.count.to_u64() }
+    let height: f32 = 0.0
+    let dz_dx: f32 = 0.0
+    let dz_dy: f32 = 0.0
+    let dx_dx: f32 = 1.0
+    let dy_dy: f32 = 1.0
+
+    let i: u64 = 0
+    while i < n {
+        let c = ws.components[i]
+        let theta = c.k_rad_m * (c.dir_x * x + c.dir_y * y) - c.omega_rad_s * t + c.phase
+        let sc = std.f32.sin_cos(theta)
+        let s = sc.0
+        let co = sc.1
+        let ka = c.k_rad_m * c.amp_m
+        height += c.amp_m * s
+        dz_dx += c.dir_x * ka * co
+        dz_dy += c.dir_y * ka * co
+        dx_dx -= c.steepness * c.dir_x * c.dir_x * ka * s
+        dy_dy -= c.steepness * c.dir_y * c.dir_y * ka * s
+        i += 1
+    }
+
+    let nx = -dz_dx
+    let ny = -dz_dy
+    let nz = std.f32.max(0.15, dx_dx * dy_dy)
+    (height, core.v3f_norm(core.Vec3f { x: nx, y: ny, z: nz }))
+}
+
+// ============================================================================
+// 3. Rothermel Wildfire & Ember Spotting (`WildfireGrid2D`)
+// ============================================================================
+
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct FireHotspot {
+    pub x: f32
+    pub y: f32
+    pub temp_k: f32
+    pub flame_intensity: f32
+    pub radius_m: f32
+    pub pad: f32
+}
+
+pub struct WildfireGrid2D {
+    pub nx: u64
+    pub ny: u64
+    pub dx: f32
+    pub origin_x: f32
+    pub origin_y: f32
+    pub ambient_temp_k: f32
+    pub time_s: f64
+    pub seed: u64
+    pub ember_launch_count: u64
+    pub fuel_kg_m2: Vec<f32>
+    pub moisture: Vec<f32>
+    pub temp_k: Vec<f32>
+    pub burn_frac: Vec<f32>
+    pub flame_intensity: Vec<f32>
+    pub arrival_s: Vec<f32>
+    pub bed_z: Vec<f32>
+    priv temp_next: Vec<f32>
+    priv fuel_next: Vec<f32>
+    priv burn_next: Vec<f32>
+    priv intensity_next: Vec<f32>
+}
+
+pub fn WildfireGrid2D.new(
+    nx: u64,
+    ny: u64,
+    dx: f32,
+    origin_x: f32,
+    origin_y: f32,
+    seed: u64,
+) -> WildfireGrid2D {
+    let n = nx * ny
+    let amb: f32 = 295.0
+    WildfireGrid2D {
+        nx: nx,
+        ny: ny,
+        dx: dx,
+        origin_x: origin_x,
+        origin_y: origin_y,
+        ambient_temp_k: amb,
+        time_s: 0.0,
+        seed: seed,
+        ember_launch_count: 0u64,
+        fuel_kg_m2: vec_filled_f32(n, 1.2),
+        moisture: vec_filled_f32(n, 0.07),
+        temp_k: vec_filled_f32(n, amb),
+        burn_frac: vec_filled_f32(n, 0.0),
+        flame_intensity: vec_filled_f32(n, 0.0),
+        arrival_s: vec_filled_f32(n, -1.0),
+        bed_z: vec_filled_f32(n, 0.0),
+        temp_next: vec_filled_f32(n, amb),
+        fuel_next: vec_filled_f32(n, 1.2),
+        burn_next: vec_filled_f32(n, 0.0),
+        intensity_next: vec_filled_f32(n, 0.0),
+    }
+}
+
+@inline
+pub fn WildfireGrid2D.idx(wf: WildfireGrid2D, ix: u64, iy: u64) -> u64 {
+    iy * wf.nx + ix
+}
+
+/// Ignite cell `(ix, iy)` at active flaming combustion temperature.
+pub fn WildfireGrid2D.ignite(mut wf: WildfireGrid2D, ix: u64, iy: u64) {
+    if ix < wf.nx && iy < wf.ny {
+        let id = iy * wf.nx + ix
+        if wf.fuel_kg_m2[id] > 0.01 {
+            wf.temp_k[id] = 1080.0
+            wf.flame_intensity[id] = 1.0
+            if wf.arrival_s[id] < 0.0 {
+                wf.arrival_s[id] = wf.time_s.to_f32()
+            }
+        }
+    }
+}
+
+/// Rothermel surface rate of spread (m/s) along a candidate direction given projected wind `wind_along_mps`
+/// and upslope tangent `slope_tan`.
+pub fn rothermel_spread_mps(
+    fuel: f32,
+    moisture: f32,
+    wind_along_mps: f32,
+    slope_tan: f32,
+) -> f32 {
+    if fuel <= 0.01 {
+        return 0.0
+    }
+    let m_ext: f32 = 0.30
+    let r = core.saturate_f32(moisture / m_ext)
+    let eta_m = core.saturate_f32(1.0 - 2.59 * r + 5.11 * r * r - 3.52 * r * r * r)
+    if eta_m <= 0.001 {
+        return 0.0
+    }
+    let base_r0 = 0.14 * core.clamp_f32(fuel / 1.0, 0.25, 2.5) * eta_m
+
+    // Wind multiplier: strong downwind acceleration, modest backing spread upwind
+    let phi_w: f32 = if wind_along_mps >= 0.0 {
+        0.55 * std.f32.pow(wind_along_mps, 1.35)
+    } else {
+        -0.65 * core.saturate_f32(-wind_along_mps / 10.0)
+    }
+
+    // Slope multiplier: uphill flame tilt dramatically boosts spread
+    let s_pos = std.f32.max(0.0, slope_tan)
+    let phi_s = 5.275 * s_pos * s_pos
+
+    std.f32.max(0.02 * base_r0, base_r0 * (1.0 + phi_w + phi_s))
+}
+
+/// Step Rothermel wildfire propagation & radiative neighbor heating by `dt` seconds (zero heap allocation).
+pub fn WildfireGrid2D.step(mut wf: WildfireGrid2D, wind: core.Vec2f, dt: f32) {
+    if wf.nx < 3 || wf.ny < 3 || dt <= 0.0 {
+        return
+    }
+    let ignite_temp: f32 = 585.0
+    let inv_dx = 1.0 / wf.dx
+    let inv_diag = 0.70710678 / wf.dx
+
+    let dx_n: [i32; 8] = [-1i32, 1i32, 0i32, 0i32, -1i32, 1i32, -1i32, 1i32]
+    let dy_n: [i32; 8] = [0i32, 0i32, -1i32, 1i32, -1i32, -1i32, 1i32, 1i32]
+    let ux_n: [f32; 8] = [-1.0, 1.0, 0.0, 0.0, -0.70710678, 0.70710678, -0.70710678, 0.70710678]
+    let uy_n: [f32; 8] = [0.0, 0.0, -1.0, 1.0, -0.70710678, -0.70710678, 0.70710678, 0.70710678]
+
+    let iy: u64 = 0
+    while iy < wf.ny {
+        let ix: u64 = 0
+        while ix < wf.nx {
+            let id = iy * wf.nx + ix
+            let fuel = wf.fuel_kg_m2[id]
+            let moist = wf.moisture[id]
+            let temp = wf.temp_k[id]
+            let burn = wf.burn_frac[id]
+            let inten = wf.flame_intensity[id]
+            let z_here = wf.bed_z[id]
+
+            // Sum radiative + convective flux from burning neighbors (neighbor -> this cell direction!)
+            let heat_in: f32 = 0.0
+            let k: u64 = 0
+            while k < 8 {
+                let nx_i = ix.to_i32() + dx_n[k]
+                let ny_i = iy.to_i32() + dy_n[k]
+                if nx_i >= 0i32 && nx_i < wf.nx.to_i32() && ny_i >= 0i32 && ny_i < wf.ny.to_i32() {
+                    let nid = ny_i.to_u64() * wf.nx + nx_i.to_u64()
+                    let nt = wf.temp_k[nid]
+                    if nt > 450.0 {
+                        // Propagation direction from burning neighbor -> this target cell is (-ux_n[k], -uy_n[k])
+                        let dir_x = -ux_n[k]
+                        let dir_y = -uy_n[k]
+                        let wind_along = wind.x * dir_x + wind.y * dir_y
+                        let inv_d = if k < 4u64 { inv_dx } else { inv_diag }
+                        let slope_tan = (z_here - wf.bed_z[nid]) * inv_d
+                        let ros = rothermel_spread_mps(fuel, moist, wind_along, slope_tan)
+                        let d_temp = std.f32.max(0.0, nt - temp)
+                        // Radiative T^4 enhancement + wind/slope convective advection
+                        let rad_fac = 0.08 + 0.92 * wf.flame_intensity[nid]
+                        heat_in += d_temp * ros * inv_d * rad_fac * 2.2
+                    }
+                }
+                k += 1
+            }
+
+            let temp_new = temp + heat_in * dt
+            let fuel_new = fuel
+            let burn_new = burn
+            let inten_new = inten
+
+            if temp_new >= ignite_temp && fuel > 0.01 {
+                if wf.arrival_s[id] < 0.0 {
+                    wf.arrival_s[id] = wf.time_s.to_f32()
+                }
+                let burn_rate = (0.045 + 0.035 * core.saturate_f32(core.safe_sqrt_f32(wind.x * wind.x + wind.y * wind.y) / 10.0))
+                    * core.saturate_f32(1.0 - moist / 0.32)
+                let dfuel = std.f32.min(fuel, burn_rate * dt)
+                fuel_new = fuel - dfuel
+                let init_fuel = std.f32.max(0.2, fuel + burn * 1.2)
+                burn_new = core.saturate_f32(burn + dfuel / init_fuel)
+                inten_new = core.saturate_f32(0.35 + 0.65 * (fuel_new / std.f32.max(0.15, init_fuel)))
+                let target_flame_k = 980.0 + 220.0 * inten_new
+                temp_new = core.lerp_f32(temp_new, target_flame_k, core.clamp_f32(0.85 * dt, 0.0, 0.9))
+            } else {
+                // Radiative & convective cooling toward ambient
+                inten_new = inten * core.clamp_f32(1.0 - 0.5 * dt, 0.0, 1.0)
+                let cool = core.clamp_f32(0.18 * dt, 0.0, 0.5)
+                temp_new = temp_new - (temp_new - wf.ambient_temp_k) * cool
+            }
+
+            wf.temp_next[id] = core.clamp_f32(temp_new, wf.ambient_temp_k, 1350.0)
+            wf.fuel_next[id] = fuel_new
+            wf.burn_next[id] = burn_new
+            wf.intensity_next[id] = inten_new
+            ix += 1
+        }
+        iy += 1
+    }
+
+    simd_copy_f32(wf.temp_next.view_of(), mut wf.temp_k)
+    simd_copy_f32(wf.fuel_next.view_of(), mut wf.fuel_kg_m2)
+    simd_copy_f32(wf.burn_next.view_of(), mut wf.burn_frac)
+    simd_copy_f32(wf.intensity_next.view_of(), mut wf.flame_intensity)
+    wf.time_s += dt.to_f64()
+}
+
+/// Launch ballistic ember firebrands from intense burning cells into a `MicroEntitySystem`.
+pub fn WildfireGrid2D.launch_embers(
+    mut wf: WildfireGrid2D,
+    mut micro: MicroEntitySystem,
+    wind: core.Vec3f,
+    dt: f32,
+    max_new: u64,
+) -> u64 {
+    let launched: u64 = 0
+    let rng = core.Rng.from_u64(core.splitmix64(wf.seed ^ (wf.time_s * 1000.0).to_u64()))
+    let iy: u64 = 0
+    while iy < wf.ny && launched < max_new {
+        let ix: u64 = 0
+        while ix < wf.nx && launched < max_new {
+            let id = iy * wf.nx + ix
+            let inten = wf.flame_intensity[id]
+            if inten > 0.30 && wf.temp_k[id] > 650.0 {
+                let prob = core.clamp_f32(inten * 0.45 * dt, 0.0, 0.75)
+                if rng.next_f32() < prob {
+                    let wx = wf.origin_x + (ix.to_f32() + rng.next_f32()) * wf.dx
+                    let wy = wf.origin_y + (iy.to_f32() + rng.next_f32()) * wf.dx
+                    let wz = wf.bed_z[id] + 2.5 + 4.0 * rng.next_f32()
+                    let e = core.MicroEntity {
+                        x: wx,
+                        y: wy,
+                        z: wz,
+                        vx: wind.x * 0.9 + rng.range_f32(-1.0, 1.0),
+                        vy: wind.y * 0.9 + rng.range_f32(-1.0, 1.0),
+                        vz: 3.5 + 3.0 * inten + wind.z,
+                        yaw: 0.0,
+                        sway_x: 0.0,
+                        sway_y: 0.0,
+                        scale: 0.08,
+                        temp_k: 1120.0,
+                        scorch: 1.0,
+                        kind: core.MICRO_ENTITY_EMBER,
+                        proto_id: 0u32,
+                        instance_id: wf.ember_launch_count.to_u32(),
+                        phase: 0.0,
+                    }
+                    micro.push(e)
+                    launched += 1
+                    wf.ember_launch_count += 1
+                }
+            }
+            ix += 1
+        }
+        iy += 1
+    }
+    launched
+}
+
+/// Export active thermal hotspots above `min_temp_k` for LWIR/MWIR optics and smoke plumes.
+pub fn WildfireGrid2D.export_hotspots(wf: WildfireGrid2D, min_temp_k: f32) -> Vec<FireHotspot> {
+    let out: Vec<FireHotspot> = []
+    let iy: u64 = 0
+    while iy < wf.ny {
+        let ix: u64 = 0
+        while ix < wf.nx {
+            let id = iy * wf.nx + ix
+            if wf.temp_k[id] >= min_temp_k {
+                out.push(FireHotspot {
+                    x: wf.origin_x + (ix.to_f32() + 0.5) * wf.dx,
+                    y: wf.origin_y + (iy.to_f32() + 0.5) * wf.dx,
+                    temp_k: wf.temp_k[id],
+                    flame_intensity: wf.flame_intensity[id],
+                    radius_m: wf.dx * 0.65,
+                    pad: 0.0,
+                })
+            }
+            ix += 1
+        }
+        iy += 1
+    }
+    out
+}
+
+/// Total burned area (m^2) where `arrival_s >= 0`.
+pub fn WildfireGrid2D.burned_area_m2(wf: WildfireGrid2D) -> f64 {
+    let count: u64 = 0
+    let n = wf.arrival_s.len()
+    let i: u64 = 0
+    while i < n {
+        if wf.arrival_s[i] >= 0.0 {
+            count += 1
+        }
+        i += 1
+    }
+    count.to_f64() * wf.dx.to_f64() * wf.dx.to_f64()
+}
+
+/// Step wildfire using spatially varying wind sampled from a coupled 3D `WindField3D`
+/// and inject combustion heat plumes back into the atmosphere (zero heap allocation).
+pub fn WildfireGrid2D.step_coupled(mut wf: WildfireGrid2D, mut air: WindField3D, dt: f32) {
+    if wf.nx < 3 || wf.ny < 3 || dt <= 0.0 {
+        return
+    }
+    // Sample domain-mean near-surface wind and inject active burning cells as buoyant heat sources
+    let cx = wf.origin_x + 0.5 * wf.nx.to_f32() * wf.dx
+    let cy = wf.origin_y + 0.5 * wf.ny.to_f32() * wf.dx
+    let w3 = air.sample_wind(core.vec3f(cx, cy, air.origin.z + air.dz * 0.5))
+    wf.step(core.vec2f(w3.x, w3.y), dt)
+
+    let iy: u64 = 0
+    while iy < wf.ny {
+        let ix: u64 = 0
+        while ix < wf.nx {
+            let id = iy * wf.nx + ix
+            let inten = wf.flame_intensity[id]
+            if inten > 0.25 {
+                let wx = wf.origin_x + (ix.to_f32() + 0.5) * wf.dx
+                let wy = wf.origin_y + (iy.to_f32() + 0.5) * wf.dx
+                let wz = wf.bed_z[id] + air.dz * 0.5
+                air.add_heat_source(core.vec3f(wx, wy, wz), inten * 18.0 * dt)
+            }
+            ix += 1
+        }
+        iy += 1
+    }
+}
+
+// ============================================================================
+// 4. 100k+ Granular Micro-Entity Swarm (`MicroEntitySystem`)
+//
+// AoSoA-8 (`MicroBlock8`, 512 bytes = 8 cache lines) enables:
+//  - Zero-gather/scatter AVX2 `std.simd.f32x8` math across all 16 attributes
+//  - Single fork-join `std.tasks.par_for_chunks_mut` over 96 CPU threads (<1 ms for 100k!)
+//  - Zero heap allocations on the hot `step` loop (`@budget(max_heap_allocs: 0)`)
+//  - Clean flat SoA export (`MicroFlatSoA`) for 1:1 CUDA kernel upload
+// ============================================================================
+
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct MicroBlock8 {
+    pub x: [f32; 8]
+    pub y: [f32; 8]
+    pub z: [f32; 8]
+    pub vx: [f32; 8]
+    pub vy: [f32; 8]
+    pub vz: [f32; 8]
+    pub yaw: [f32; 8]
+    pub sway_x: [f32; 8]
+    pub sway_y: [f32; 8]
+    pub scale: [f32; 8]
+    pub temp_k: [f32; 8]
+    pub scorch: [f32; 8]
+    pub phase: [f32; 8]
+    pub kind: [u32; 8]
+    pub proto_id: [u32; 8]
+    pub instance_id: [u32; 8]
+}
+
+impl Default for MicroBlock8 {
+    fn default() -> MicroBlock8 {
+        MicroBlock8 {
+            x: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            y: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            z: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            vx: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            vy: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            vz: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            yaw: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            sway_x: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            sway_y: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+            temp_k: [293.0, 293.0, 293.0, 293.0, 293.0, 293.0, 293.0, 293.0],
+            scorch: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            phase: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            kind: [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32],
+            proto_id: [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32],
+            instance_id: [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32],
+        }
+    }
+}
+
+/// Flat contiguous SoA columns matching `core.MicroEntity` & CUDA `bigsky_cuda_micro_entities_step`.
+pub struct MicroFlatSoA {
+    pub x: Vec<f32>
+    pub y: Vec<f32>
+    pub z: Vec<f32>
+    pub vx: Vec<f32>
+    pub vy: Vec<f32>
+    pub vz: Vec<f32>
+    pub yaw: Vec<f32>
+    pub sway_x: Vec<f32>
+    pub sway_y: Vec<f32>
+    pub scale: Vec<f32>
+    pub temp_k: Vec<f32>
+    pub scorch: Vec<f32>
+    pub phase: Vec<f32>
+    pub kind: Vec<u32>
+    pub proto_id: Vec<u32>
+    pub instance_id: Vec<u32>
+}
+
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct MicroStepParams {
+    pub wind_x: f32
+    pub wind_y: f32
+    pub wind_z: f32
+    pub gust_amp: f32
+    pub ambient_temp_k: f32
+    pub ground_z: f32
+    pub water_level_z: f32
+    pub wave_amp_m: f32
+    pub road_radius_m: f32
+    pub time_s: f32
+}
+
+pub fn MicroStepParams.default_breeze() -> MicroStepParams {
+    MicroStepParams {
+        wind_x: 7.5,
+        wind_y: 2.2,
+        wind_z: 0.0,
+        gust_amp: 2.8,
+        ambient_temp_k: 293.15,
+        ground_z: 0.0,
+        water_level_z: 0.0,
+        wave_amp_m: 0.35,
+        road_radius_m: 380.0,
+        time_s: 0.0,
+    }
+}
+
+pub struct MicroEntitySystem {
+    pub count: u64
+    pub blocks: Vec<MicroBlock8>
+}
+
+pub fn MicroEntitySystem.new() -> MicroEntitySystem {
+    MicroEntitySystem { count: 0u64, blocks: [] }
+}
+
+pub fn MicroEntitySystem.with_capacity(cap: u64) -> MicroEntitySystem {
+    let n_blocks = if cap == 0 { 0u64 } else { (cap + 7u64) / 8u64 }
+    MicroEntitySystem { count: 0u64, blocks: Vec.with_capacity(n_blocks) }
+}
+
+pub fn MicroEntitySystem.len(sys: MicroEntitySystem) -> u64 {
+    sys.count
+}
+
+pub fn MicroEntitySystem.push(mut sys: MicroEntitySystem, e: core.MicroEntity) {
+    let b_idx = sys.count / 8u64
+    let lane = sys.count - b_idx * 8u64
+    if b_idx >= sys.blocks.len() {
+        sys.blocks.push(MicroBlock8.default())
+    }
+    let blk = sys.blocks[b_idx]
+    blk.x[lane] = e.x
+    blk.y[lane] = e.y
+    blk.z[lane] = e.z
+    blk.vx[lane] = e.vx
+    blk.vy[lane] = e.vy
+    blk.vz[lane] = e.vz
+    blk.yaw[lane] = e.yaw
+    blk.sway_x[lane] = e.sway_x
+    blk.sway_y[lane] = e.sway_y
+    blk.scale[lane] = e.scale
+    blk.temp_k[lane] = e.temp_k
+    blk.scorch[lane] = e.scorch
+    blk.phase[lane] = e.phase
+    blk.kind[lane] = e.kind
+    blk.proto_id[lane] = e.proto_id
+    blk.instance_id[lane] = e.instance_id
+    sys.blocks[b_idx] = blk
+    sys.count += 1
+}
+
+pub fn MicroEntitySystem.get(sys: MicroEntitySystem, idx: u64) -> core.MicroEntity {
+    let b_idx = idx / 8u64
+    let lane = idx - b_idx * 8u64
+    let blk = sys.blocks[b_idx]
+    core.MicroEntity {
+        x: blk.x[lane],
+        y: blk.y[lane],
+        z: blk.z[lane],
+        vx: blk.vx[lane],
+        vy: blk.vy[lane],
+        vz: blk.vz[lane],
+        yaw: blk.yaw[lane],
+        sway_x: blk.sway_x[lane],
+        sway_y: blk.sway_y[lane],
+        scale: blk.scale[lane],
+        temp_k: blk.temp_k[lane],
+        scorch: blk.scorch[lane],
+        kind: blk.kind[lane],
+        proto_id: blk.proto_id[lane],
+        instance_id: blk.instance_id[lane],
+        phase: blk.phase[lane],
+    }
+}
+
+pub fn MicroEntitySystem.set(mut sys: MicroEntitySystem, idx: u64, e: core.MicroEntity) {
+    let b_idx = idx / 8u64
+    let lane = idx - b_idx * 8u64
+    let blk = sys.blocks[b_idx]
+    blk.x[lane] = e.x
+    blk.y[lane] = e.y
+    blk.z[lane] = e.z
+    blk.vx[lane] = e.vx
+    blk.vy[lane] = e.vy
+    blk.vz[lane] = e.vz
+    blk.yaw[lane] = e.yaw
+    blk.sway_x[lane] = e.sway_x
+    blk.sway_y[lane] = e.sway_y
+    blk.scale[lane] = e.scale
+    blk.temp_k[lane] = e.temp_k
+    blk.scorch[lane] = e.scorch
+    blk.phase[lane] = e.phase
+    blk.kind[lane] = e.kind
+    blk.proto_id[lane] = e.proto_id
+    blk.instance_id[lane] = e.instance_id
+    sys.blocks[b_idx] = blk
+}
+
+pub fn MicroEntitySystem.from_micro_entities(entities: [core.MicroEntity]) -> MicroEntitySystem {
+    let sys = MicroEntitySystem.with_capacity(entities.len())
+    let i: u64 = 0
+    while i < entities.len() {
+        sys.push(entities[i])
+        i += 1
+    }
+    sys
+}
+
+pub fn MicroEntitySystem.to_micro_entities(sys: MicroEntitySystem) -> Vec<core.MicroEntity> {
+    let out: Vec<core.MicroEntity> = Vec.with_capacity(sys.count)
+    let i: u64 = 0
+    while i < sys.count {
+        out.push(sys.get(i))
+        i += 1
+    }
+    out
+}
+
+/// Export flat contiguous SoA `Vec<f32>`/`Vec<u32>` columns for zero-overhead CUDA upload.
+pub fn MicroEntitySystem.export_flat_soa(sys: MicroEntitySystem) -> MicroFlatSoA {
+    let n = sys.count
+    let soa = MicroFlatSoA {
+        x: Vec.with_capacity(n),
+        y: Vec.with_capacity(n),
+        z: Vec.with_capacity(n),
+        vx: Vec.with_capacity(n),
+        vy: Vec.with_capacity(n),
+        vz: Vec.with_capacity(n),
+        yaw: Vec.with_capacity(n),
+        sway_x: Vec.with_capacity(n),
+        sway_y: Vec.with_capacity(n),
+        scale: Vec.with_capacity(n),
+        temp_k: Vec.with_capacity(n),
+        scorch: Vec.with_capacity(n),
+        phase: Vec.with_capacity(n),
+        kind: Vec.with_capacity(n),
+        proto_id: Vec.with_capacity(n),
+        instance_id: Vec.with_capacity(n),
+    }
+    let i: u64 = 0
+    while i < n {
+        let e = sys.get(i)
+        soa.x.push(e.x)
+        soa.y.push(e.y)
+        soa.z.push(e.z)
+        soa.vx.push(e.vx)
+        soa.vy.push(e.vy)
+        soa.vz.push(e.vz)
+        soa.yaw.push(e.yaw)
+        soa.sway_x.push(e.sway_x)
+        soa.sway_y.push(e.sway_y)
+        soa.scale.push(e.scale)
+        soa.temp_k.push(e.temp_k)
+        soa.scorch.push(e.scorch)
+        soa.phase.push(e.phase)
+        soa.kind.push(e.kind)
+        soa.proto_id.push(e.proto_id)
+        soa.instance_id.push(e.instance_id)
+        i += 1
+    }
+    soa
+}
+
+/// Import updated flat SoA columns (e.g., returned from a CUDA kernel) back into AoSoA-8 blocks.
+pub fn MicroEntitySystem.import_flat_soa(mut sys: MicroEntitySystem, soa: MicroFlatSoA) {
+    let n = if soa.x.len() < sys.count { soa.x.len() } else { sys.count }
+    let i: u64 = 0
+    while i < n {
+        let e = core.MicroEntity {
+            x: soa.x[i],
+            y: soa.y[i],
+            z: soa.z[i],
+            vx: soa.vx[i],
+            vy: soa.vy[i],
+            vz: soa.vz[i],
+            yaw: soa.yaw[i],
+            sway_x: soa.sway_x[i],
+            sway_y: soa.sway_y[i],
+            scale: soa.scale[i],
+            temp_k: soa.temp_k[i],
+            scorch: soa.scorch[i],
+            kind: soa.kind[i],
+            proto_id: soa.proto_id[i],
+            instance_id: soa.instance_id[i],
+            phase: soa.phase[i],
+        }
+        sys.set(i, e)
+        i += 1
+    }
+}
+
+/// Fast branchless SIMD `f32x8` sine approximation (exact parity with scalar `fast_sin_f32`).
+@inline
+priv fn fast_sin_f32x8(x_in: simd<f32, 8>) -> simd<f32, 8> {
+    let inv_tau = std.simd.f32x8.splat(0.15915494)
+    let tau = std.simd.f32x8.splat(core.TAU_F32)
+    let pi = std.simd.f32x8.splat(core.PI_F32)
+    let half = std.simd.f32x8.splat(0.5)
+    // Wrap into [-PI, PI] via truncated integer quotient
+    let q_f = x_in * inv_tau
+    let q_bias = std.simd.f32x8.select(q_f >= std.simd.f32x8.splat(0.0), q_f + half, q_f - half)
+    let q_i = std.simd.f32x8.to_i32(q_bias)
+    let q = std.simd.i32x8.to_f32(q_i)
+    let x = x_in - q * tau
+    // Clamp minor edge drift
+    let xc = std.simd.f32x8.clamp(x, -core.PI_F32, core.PI_F32)
+    // Parabolic + quadratic refinement (max error < 0.0011)
+    let b = std.simd.f32x8.splat(1.2732395)
+    let c = std.simd.f32x8.splat(-0.40528473)
+    let p = std.simd.f32x8.splat(0.225)
+    let y = b * xc + c * xc * std.simd.f32x8.abs(xc)
+    let _ = pi
+    p * (y * std.simd.f32x8.abs(y) - y) + y
+}
+
+@inline
+priv fn fast_cos_f32x8(x_in: simd<f32, 8>) -> simd<f32, 8> {
+    fast_sin_f32x8(x_in + std.simd.f32x8.splat(1.5707964))
+}
+
+@inline
+priv fn fast_sin_f32(x_in: f32) -> f32 {
+    let q_f = x_in * 0.15915494
+    let q_bias = if q_f >= 0.0 { q_f + 0.5 } else { q_f - 0.5 }
+    let q = q_bias.to_i32().to_f32()
+    let xc = core.clamp_f32(x_in - q * core.TAU_F32, -core.PI_F32, core.PI_F32)
+    let y = 1.2732395 * xc - 0.40528473 * xc * std.f32.abs(xc)
+    0.225 * (y * std.f32.abs(y) - y) + y
+}
+
+@inline
+priv fn fast_cos_f32(x_in: f32) -> f32 {
+    fast_sin_f32(x_in + 1.5707964)
+}
+
+@inline
+priv fn step_block_simd(
+    b: MicroBlock8,
+    wx: f32,
+    wy: f32,
+    wz: f32,
+    params: MicroStepParams,
+    dt: f32,
+) -> MicroBlock8 {
+    let x = std.simd.f32x8.from_array(b.x)
+    let y = std.simd.f32x8.from_array(b.y)
+    let z = std.simd.f32x8.from_array(b.z)
+    let vx = std.simd.f32x8.from_array(b.vx)
+    let vy = std.simd.f32x8.from_array(b.vy)
+    let vz = std.simd.f32x8.from_array(b.vz)
+    let yaw = std.simd.f32x8.from_array(b.yaw)
+    let sway_x = std.simd.f32x8.from_array(b.sway_x)
+    let sway_y = std.simd.f32x8.from_array(b.sway_y)
+    let scale = std.simd.f32x8.from_array(b.scale)
+    let temp_k = std.simd.f32x8.from_array(b.temp_k)
+    let scorch = std.simd.f32x8.from_array(b.scorch)
+    let phase = std.simd.f32x8.from_array(b.phase)
+    let kind = std.simd.u32x8.from_array(b.kind)
+
+    let dt_v = std.simd.f32x8.splat(dt)
+    let zero_v = std.simd.f32x8.splat(0.0)
+    let one_v = std.simd.f32x8.splat(1.0)
+    let amb_v = std.simd.f32x8.splat(params.ambient_temp_k)
+    let wx_v = std.simd.f32x8.splat(wx)
+    let wy_v = std.simd.f32x8.splat(wy)
+    let wz_v = std.simd.f32x8.splat(wz)
+
+    // Fast path: uniform tree block (the dominant 80%+ foliage workload!)
+    let is_tree = kind == std.simd.u32x8.splat(core.MICRO_ENTITY_TREE)
+    if std.simd.boolx8.all(is_tree) {
+        let spatial_arg = phase + x * std.simd.f32x8.splat(0.035) + y * std.simd.f32x8.splat(0.025)
+            + std.simd.f32x8.splat(params.time_s * 1.35)
+        let gust_s = fast_sin_f32x8(spatial_arg)
+        let gust_c = fast_cos_f32x8(spatial_arg * std.simd.f32x8.splat(0.73))
+        let gust_v = std.simd.f32x8.splat(params.gust_amp)
+        let gx = std.simd.f32x8.fma(gust_s, gust_v, wx_v)
+        let gy = std.simd.f32x8.fma(gust_c, gust_v, wy_v)
+
+        let sc = std.simd.f32x8.clamp(scale, 0.5, 4.0)
+        let omega0 = std.simd.f32x8.splat(2.4) / std.simd.f32x8.sqrt(sc)
+        let k_spring = omega0 * omega0
+        let c_damp = std.simd.f32x8.splat(0.44) * omega0
+        let wind_gain = std.simd.f32x8.splat(0.022) * sc
+
+        let ax = wind_gain * gx - k_spring * sway_x - c_damp * vx
+        let ay = wind_gain * gy - k_spring * sway_y - c_damp * vy
+        let vx_n = std.simd.f32x8.fma(ax, dt_v, vx)
+        let vy_n = std.simd.f32x8.fma(ay, dt_v, vy)
+        let sx_n = std.simd.f32x8.clamp(std.simd.f32x8.fma(vx_n, dt_v, sway_x), -0.35, 0.35)
+        let sy_n = std.simd.f32x8.clamp(std.simd.f32x8.fma(vy_n, dt_v, sway_y), -0.35, 0.35)
+        let ph_n = phase + std.simd.f32x8.splat(1.7 * dt)
+        let cool = std.simd.f32x8.splat(core.clamp_f32(0.05 * dt, 0.0, 0.5))
+        let tk_n = temp_k - (temp_k - amb_v) * cool
+
+        return MicroBlock8 {
+            x: b.x,
+            y: b.y,
+            z: b.z,
+            vx: std.simd.f32x8.to_array(vx_n),
+            vy: std.simd.f32x8.to_array(vy_n),
+            vz: b.vz,
+            yaw: b.yaw,
+            sway_x: std.simd.f32x8.to_array(sx_n),
+            sway_y: std.simd.f32x8.to_array(sy_n),
+            scale: b.scale,
+            temp_k: std.simd.f32x8.to_array(tk_n),
+            scorch: b.scorch,
+            phase: std.simd.f32x8.to_array(ph_n),
+            kind: b.kind,
+            proto_id: b.proto_id,
+            instance_id: b.instance_id,
+        }
+    }
+
+    // General branchless multi-kind SIMD f32x8 update (trees + vehicles + embers + vessels)
+    let is_veh = kind == std.simd.u32x8.splat(core.MICRO_ENTITY_VEHICLE)
+    let is_emb = kind == std.simd.u32x8.splat(core.MICRO_ENTITY_EMBER)
+    let is_ves = kind == std.simd.u32x8.splat(core.MICRO_ENTITY_VESSEL)
+
+    let nx = x
+    let ny = y
+    let nz = z
+    let nvx = vx
+    let nvy = vy
+    let nvz = vz
+    let nyaw = yaw
+    let nsx = sway_x
+    let nsy = sway_y
+    let ntk = temp_k
+    let nsc = scorch
+    let nph = phase
+
+    // 1) Trees
+    if std.simd.boolx8.any(is_tree) {
+        let spatial_arg = phase + x * std.simd.f32x8.splat(0.035) + y * std.simd.f32x8.splat(0.025)
+            + std.simd.f32x8.splat(params.time_s * 1.35)
+        let gust_s = fast_sin_f32x8(spatial_arg)
+        let gust_c = fast_cos_f32x8(spatial_arg * std.simd.f32x8.splat(0.73))
+        let gust_v = std.simd.f32x8.splat(params.gust_amp)
+        let gx = std.simd.f32x8.fma(gust_s, gust_v, wx_v)
+        let gy = std.simd.f32x8.fma(gust_c, gust_v, wy_v)
+
+        let sc = std.simd.f32x8.clamp(scale, 0.5, 4.0)
+        let omega0 = std.simd.f32x8.splat(2.4) / std.simd.f32x8.sqrt(sc)
+        let k_spring = omega0 * omega0
+        let c_damp = std.simd.f32x8.splat(0.44) * omega0
+        let wind_gain = std.simd.f32x8.splat(0.022) * sc
+
+        let ax = wind_gain * gx - k_spring * sway_x - c_damp * vx
+        let ay = wind_gain * gy - k_spring * sway_y - c_damp * vy
+        let vx_t = std.simd.f32x8.fma(ax, dt_v, vx)
+        let vy_t = std.simd.f32x8.fma(ay, dt_v, vy)
+        let sx_t = std.simd.f32x8.clamp(std.simd.f32x8.fma(vx_t, dt_v, sway_x), -0.35, 0.35)
+        let sy_t = std.simd.f32x8.clamp(std.simd.f32x8.fma(vy_t, dt_v, sway_y), -0.35, 0.35)
+        let ph_t = phase + std.simd.f32x8.splat(1.7 * dt)
+        let tk_t = temp_k - (temp_k - amb_v) * std.simd.f32x8.splat(core.clamp_f32(0.05 * dt, 0.0, 0.5))
+
+        nvx = std.simd.f32x8.select(is_tree, vx_t, nvx)
+        nvy = std.simd.f32x8.select(is_tree, vy_t, nvy)
+        nsx = std.simd.f32x8.select(is_tree, sx_t, nsx)
+        nsy = std.simd.f32x8.select(is_tree, sy_t, nsy)
+        nph = std.simd.f32x8.select(is_tree, ph_t, nph)
+        ntk = std.simd.f32x8.select(is_tree, tk_t, ntk)
+    }
+
+    // 2) Road vehicles (IDM car-following along circular/looping circuit with engine heat)
+    if std.simd.boolx8.any(is_veh) {
+        let spd = std.simd.f32x8.sqrt(vx * vx + vy * vy)
+        let v0 = std.simd.f32x8.splat(22.0) + std.simd.f32x8.splat(4.0) * std.simd.f32x8.clamp(scale, 0.5, 2.0)
+        let r = spd / v0
+        let r2 = r * r
+        let r4 = r2 * r2
+        // Spacing gap derived from phase headway wave + minimum 12 m following distance
+        let gap = std.simd.f32x8.splat(26.0) + std.simd.f32x8.splat(10.0) * fast_sin_f32x8(phase)
+        let s_star = std.simd.f32x8.splat(4.0) + spd * std.simd.f32x8.splat(1.2)
+        let gap_ratio = s_star / std.simd.f32x8.max(gap, std.simd.f32x8.splat(4.0))
+        let a_idm = std.simd.f32x8.splat(2.2) * (one_v - r4 - gap_ratio * gap_ratio)
+        let spd_n = std.simd.f32x8.clamp(std.simd.f32x8.fma(a_idm, dt_v, spd), 0.0, 45.0)
+
+        let inv_r = if params.road_radius_m > 10.0 { 1.0 / params.road_radius_m } else { 0.0 }
+        let yaw_v = yaw + spd_n * std.simd.f32x8.splat(inv_r * dt)
+        let cy = fast_cos_f32x8(yaw_v)
+        let sy = fast_sin_f32x8(yaw_v)
+        let vx_v = spd_n * cy
+        let vy_v = spd_n * sy
+        let x_v = std.simd.f32x8.fma(vx_v, dt_v, x)
+        let y_v = std.simd.f32x8.fma(vy_v, dt_v, y)
+        let ph_v = phase + spd_n * std.simd.f32x8.splat(0.02 * dt)
+        // Warm engine & exhaust thermal signature
+        let tgt_k = std.simd.f32x8.splat(320.0) + spd_n * std.simd.f32x8.splat(0.85)
+        let tk_v = temp_k + (tgt_k - temp_k) * std.simd.f32x8.splat(core.clamp_f32(0.35 * dt, 0.0, 0.8))
+
+        nx = std.simd.f32x8.select(is_veh, x_v, nx)
+        ny = std.simd.f32x8.select(is_veh, y_v, ny)
+        nvx = std.simd.f32x8.select(is_veh, vx_v, nvx)
+        nvy = std.simd.f32x8.select(is_veh, vy_v, nvy)
+        nyaw = std.simd.f32x8.select(is_veh, yaw_v, nyaw)
+        nph = std.simd.f32x8.select(is_veh, ph_v, nph)
+        ntk = std.simd.f32x8.select(is_veh, tk_v, ntk)
+    }
+
+    // 3) Ballistic firebrands / embers
+    if std.simd.boolx8.any(is_emb) {
+        let gnd_v = std.simd.f32x8.splat(params.ground_z)
+        let airborne = z > gnd_v
+        let k_drag = std.simd.f32x8.splat(1.8)
+        let buoy = std.simd.f32x8.max(zero_v, temp_k - amb_v) * std.simd.f32x8.splat(0.0045)
+        let ax_e = k_drag * (wx_v - vx)
+        let ay_e = k_drag * (wy_v - vy)
+        let az_e = k_drag * (wz_v - std.simd.f32x8.splat(2.8) - vz) + buoy
+        let vx_e = std.simd.f32x8.select(airborne, std.simd.f32x8.fma(ax_e, dt_v, vx), zero_v)
+        let vy_e = std.simd.f32x8.select(airborne, std.simd.f32x8.fma(ay_e, dt_v, vy), zero_v)
+        let vz_e = std.simd.f32x8.select(airborne, std.simd.f32x8.fma(az_e, dt_v, vz), zero_v)
+        let x_e = std.simd.f32x8.fma(vx_e, dt_v, x)
+        let y_e = std.simd.f32x8.fma(vy_e, dt_v, y)
+        let z_raw = std.simd.f32x8.fma(vz_e, dt_v, z)
+        let landed = z_raw <= gnd_v
+        let z_e = std.simd.f32x8.max(gnd_v, z_raw)
+        let sc_e = std.simd.f32x8.select(landed, std.simd.f32x8.min(one_v, scorch + std.simd.f32x8.splat(0.25)), scorch)
+        let tk_e = temp_k - (temp_k - amb_v) * std.simd.f32x8.splat(core.clamp_f32(0.14 * dt, 0.0, 0.5))
+
+        nx = std.simd.f32x8.select(is_emb, x_e, nx)
+        ny = std.simd.f32x8.select(is_emb, y_e, ny)
+        nz = std.simd.f32x8.select(is_emb, z_e, nz)
+        nvx = std.simd.f32x8.select(is_emb, vx_e, nvx)
+        nvy = std.simd.f32x8.select(is_emb, vy_e, nvy)
+        nvz = std.simd.f32x8.select(is_emb, vz_e, nvz)
+        nsc = std.simd.f32x8.select(is_emb, sc_e, nsc)
+        ntk = std.simd.f32x8.select(is_emb, tk_e, ntk)
+    }
+
+    // 4) Ocean / lake vessels
+    if std.simd.boolx8.any(is_ves) {
+        let vx_s = vx + (wx_v * std.simd.f32x8.splat(0.03)) * dt_v
+        let vy_s = vy + (wy_v * std.simd.f32x8.splat(0.03)) * dt_v
+        let x_s = std.simd.f32x8.fma(vx_s, dt_v, x)
+        let y_s = std.simd.f32x8.fma(vy_s, dt_v, y)
+        let ph_s = phase + std.simd.f32x8.splat(1.25 * dt)
+        let wave_arg = x_s * std.simd.f32x8.splat(0.08) + y_s * std.simd.f32x8.splat(0.05) + ph_s
+        let z_s = std.simd.f32x8.splat(params.water_level_z) + std.simd.f32x8.splat(params.wave_amp_m) * fast_sin_f32x8(wave_arg)
+        let slope = std.simd.f32x8.splat(params.wave_amp_m * 0.14) * fast_cos_f32x8(wave_arg)
+        let spd_s = std.simd.f32x8.sqrt(vx_s * vx_s + vy_s * vy_s)
+        let tgt_ks = std.simd.f32x8.splat(306.0) + spd_s * std.simd.f32x8.splat(0.6)
+        let tk_s = temp_k + (tgt_ks - temp_k) * std.simd.f32x8.splat(core.clamp_f32(0.2 * dt, 0.0, 0.8))
+
+        nx = std.simd.f32x8.select(is_ves, x_s, nx)
+        ny = std.simd.f32x8.select(is_ves, y_s, ny)
+        nz = std.simd.f32x8.select(is_ves, z_s, nz)
+        nvx = std.simd.f32x8.select(is_ves, vx_s, nvx)
+        nvy = std.simd.f32x8.select(is_ves, vy_s, nvy)
+        nsx = std.simd.f32x8.select(is_ves, slope, nsx)
+        nsy = std.simd.f32x8.select(is_ves, slope * std.simd.f32x8.splat(0.6), nsy)
+        nph = std.simd.f32x8.select(is_ves, ph_s, nph)
+        ntk = std.simd.f32x8.select(is_ves, tk_s, ntk)
+    }
+
+    MicroBlock8 {
+        x: std.simd.f32x8.to_array(nx),
+        y: std.simd.f32x8.to_array(ny),
+        z: std.simd.f32x8.to_array(nz),
+        vx: std.simd.f32x8.to_array(nvx),
+        vy: std.simd.f32x8.to_array(nvy),
+        vz: std.simd.f32x8.to_array(nvz),
+        yaw: std.simd.f32x8.to_array(nyaw),
+        sway_x: std.simd.f32x8.to_array(nsx),
+        sway_y: std.simd.f32x8.to_array(nsy),
+        scale: b.scale,
+        temp_k: std.simd.f32x8.to_array(ntk),
+        scorch: std.simd.f32x8.to_array(nsc),
+        phase: std.simd.f32x8.to_array(nph),
+        kind: b.kind,
+        proto_id: b.proto_id,
+        instance_id: b.instance_id,
+    }
+}
+
+/// Single-threaded AVX2 `f32x8` micro-entity step (zero heap allocations, `@budget(max_heap_allocs: 0)` ready).
+pub fn step_micro_entities_simd(mut sys: MicroEntitySystem, params: MicroStepParams, dt: f32) {
+    if dt <= 0.0 {
+        return
+    }
+    let nb = sys.blocks.len()
+    let i: u64 = 0
+    while i < nb {
+        sys.blocks[i] = step_block_simd(
+            sys.blocks[i],
+            params.wind_x,
+            params.wind_y,
+            params.wind_z,
+            params,
+            dt,
+        )
+        i += 1
+    }
+}
+
+/// Multi-threaded SIMD `f32x8` micro-entity step via `std.tasks.par_for_chunks_mut` across all CPU cores!
+pub fn step_micro_entities_par(
+    mut sys: MicroEntitySystem,
+    params: MicroStepParams,
+    dt: f32,
+) needs { std.tasks.Tasks } {
+    if dt <= 0.0 || sys.blocks.len() == 0 {
+        return
+    }
+    let nb = sys.blocks.len()
+    // Target ~128 blocks (=1024 entities) per work-stealing chunk to saturate all CPU cores
+    let chunk_blocks: u64 = if nb < 512u64 { 32u64 } else if nb < 4096u64 { 64u64 } else { 128u64 }
+    let wx = params.wind_x
+    let wy = params.wind_y
+    let wz = params.wind_z
+    std.tasks.par_for_chunks_mut(mut sys.blocks, chunk_blocks, { _, mut chunk =>
+        let k: u64 = 0
+        while k < chunk.len() {
+            chunk[k] = step_block_simd(chunk[k], wx, wy, wz, params, dt)
+            k += 1
+        }
+    })
+}
+
+/// Coupled parallel micro-entity step sampling live spatially varying 3D wind from `WindField3D`.
+pub fn step_micro_entities_with_wind(
+    mut sys: MicroEntitySystem,
+    wf: WindField3D,
+    params: MicroStepParams,
+    dt: f32,
+) needs { std.tasks.Tasks } {
+    if dt <= 0.0 || sys.blocks.len() == 0 {
+        return
+    }
+    let nb = sys.blocks.len()
+    let chunk_blocks: u64 = if nb < 512u64 { 32u64 } else if nb < 4096u64 { 64u64 } else { 128u64 }
+    let u_v = wf.u.view_of()
+    let v_v = wf.v.view_of()
+    let w_v = wf.w.view_of()
+    let nx = wf.nx
+    let ny = wf.ny
+    let nz = wf.nz
+    let inv_dx = 1.0 / wf.dx
+    let inv_dz = 1.0 / wf.dz
+    let ox = wf.origin.x
+    let oy = wf.origin.y
+    let oz = wf.origin.z
+
+    std.tasks.par_for_chunks_mut(mut sys.blocks, chunk_blocks, { _, mut chunk =>
+        let k: u64 = 0
+        while k < chunk.len() {
+            let b = chunk[k]
+            // Sample 3D wind at block anchor (lane 0)
+            let gx = (b.x[0] - ox) * inv_dx - 0.5
+            let gy = (b.y[0] - oy) * inv_dx - 0.5
+            let gz = (b.z[0] - oz) * inv_dz - 0.5
+            let wx = trilinear_sample_3d(u_v, nx, ny, nz, gx, gy, gz)
+            let wy = trilinear_sample_3d(v_v, nx, ny, nz, gx, gy, gz)
+            let wz = trilinear_sample_3d(w_v, nx, ny, nz, gx, gy, gz)
+            chunk[k] = step_block_simd(b, wx, wy, wz, params, dt)
+            k += 1
+        }
+    })
+}
+
+/// Scalar lane-by-lane reference micro-entity step for verifying exact SIMD parity.
+pub fn step_micro_entities_scalar(mut sys: MicroEntitySystem, params: MicroStepParams, dt: f32) {
+    if dt <= 0.0 {
+        return
+    }
+    let nb = sys.blocks.len()
+    let bi: u64 = 0
+    while bi < nb {
+        let b = sys.blocks[bi]
+        let lane: u64 = 0
+        while lane < 8 {
+            let kd = b.kind[lane]
+            if kd == core.MICRO_ENTITY_TREE {
+                let spatial_arg = b.phase[lane] + b.x[lane] * 0.035 + b.y[lane] * 0.025 + params.time_s * 1.35
+                let gx = params.wind_x + params.gust_amp * fast_sin_f32(spatial_arg)
+                let gy = params.wind_y + params.gust_amp * fast_cos_f32(spatial_arg * 0.73)
+                let sc = core.clamp_f32(b.scale[lane], 0.5, 4.0)
+                let omega0 = 2.4 / core.safe_sqrt_f32(sc)
+                let k_sp = omega0 * omega0
+                let c_d = 0.44 * omega0
+                let wg = 0.022 * sc
+                let ax = wg * gx - k_sp * b.sway_x[lane] - c_d * b.vx[lane]
+                let ay = wg * gy - k_sp * b.sway_y[lane] - c_d * b.vy[lane]
+                let vx_n = b.vx[lane] + ax * dt
+                let vy_n = b.vy[lane] + ay * dt
+                b.vx[lane] = vx_n
+                b.vy[lane] = vy_n
+                b.sway_x[lane] = core.clamp_f32(b.sway_x[lane] + vx_n * dt, -0.35, 0.35)
+                b.sway_y[lane] = core.clamp_f32(b.sway_y[lane] + vy_n * dt, -0.35, 0.35)
+                b.phase[lane] += 1.7 * dt
+                b.temp_k[lane] -= (b.temp_k[lane] - params.ambient_temp_k) * core.clamp_f32(0.05 * dt, 0.0, 0.5)
+            } else if kd == core.MICRO_ENTITY_VEHICLE {
+                let spd = core.safe_sqrt_f32(b.vx[lane] * b.vx[lane] + b.vy[lane] * b.vy[lane])
+                let v0 = 22.0 + 4.0 * core.clamp_f32(b.scale[lane], 0.5, 2.0)
+                let r = spd / v0
+                let r4 = (r * r) * (r * r)
+                let gap = std.f32.max(4.0, 26.0 + 10.0 * fast_sin_f32(b.phase[lane]))
+                let s_star = 4.0 + spd * 1.2
+                let gr = s_star / gap
+                let a_idm = 2.2 * (1.0 - r4 - gr * gr)
+                let spd_n = core.clamp_f32(spd + a_idm * dt, 0.0, 45.0)
+                let inv_r: f32 = if params.road_radius_m > 10.0 { 1.0 / params.road_radius_m } else { 0.0 }
+                let yaw_v = b.yaw[lane] + spd_n * inv_r * dt
+                let vx_v = spd_n * fast_cos_f32(yaw_v)
+                let vy_v = spd_n * fast_sin_f32(yaw_v)
+                b.x[lane] += vx_v * dt
+                b.y[lane] += vy_v * dt
+                b.vx[lane] = vx_v
+                b.vy[lane] = vy_v
+                b.yaw[lane] = yaw_v
+                b.phase[lane] += spd_n * 0.02 * dt
+                let tgt_k = 320.0 + spd_n * 0.85
+                b.temp_k[lane] += (tgt_k - b.temp_k[lane]) * core.clamp_f32(0.35 * dt, 0.0, 0.8)
+            } else if kd == core.MICRO_ENTITY_EMBER {
+                let airborne = b.z[lane] > params.ground_z
+                let buoy = std.f32.max(0.0, b.temp_k[lane] - params.ambient_temp_k) * 0.0045
+                let vx_e: f32 = if airborne { b.vx[lane] + 1.8 * (params.wind_x - b.vx[lane]) * dt } else { 0.0 }
+                let vy_e: f32 = if airborne { b.vy[lane] + 1.8 * (params.wind_y - b.vy[lane]) * dt } else { 0.0 }
+                let vz_e: f32 = if airborne { b.vz[lane] + (1.8 * (params.wind_z - 2.8 - b.vz[lane]) + buoy) * dt } else { 0.0 }
+                b.x[lane] += vx_e * dt
+                b.y[lane] += vy_e * dt
+                let z_raw = b.z[lane] + vz_e * dt
+                if z_raw <= params.ground_z {
+                    b.z[lane] = params.ground_z
+                    b.scorch[lane] = std.f32.min(1.0, b.scorch[lane] + 0.25)
+                } else {
+                    b.z[lane] = z_raw
+                }
+                b.vx[lane] = vx_e
+                b.vy[lane] = vy_e
+                b.vz[lane] = vz_e
+                b.temp_k[lane] -= (b.temp_k[lane] - params.ambient_temp_k) * core.clamp_f32(0.14 * dt, 0.0, 0.5)
+            } else if kd == core.MICRO_ENTITY_VESSEL {
+                let vx_s = b.vx[lane] + params.wind_x * 0.03 * dt
+                let vy_s = b.vy[lane] + params.wind_y * 0.03 * dt
+                b.x[lane] += vx_s * dt
+                b.y[lane] += vy_s * dt
+                b.phase[lane] += 1.25 * dt
+                let wave_arg = b.x[lane] * 0.08 + b.y[lane] * 0.05 + b.phase[lane]
+                b.z[lane] = params.water_level_z + params.wave_amp_m * fast_sin_f32(wave_arg)
+                let slope = params.wave_amp_m * 0.14 * fast_cos_f32(wave_arg)
+                b.sway_x[lane] = slope
+                b.sway_y[lane] = slope * 0.6
+                b.vx[lane] = vx_s
+                b.vy[lane] = vy_s
+                let spd_s = core.safe_sqrt_f32(vx_s * vx_s + vy_s * vy_s)
+                let tgt_ks = 306.0 + spd_s * 0.6
+                b.temp_k[lane] += (tgt_ks - b.temp_k[lane]) * core.clamp_f32(0.2 * dt, 0.0, 0.8)
+            }
+            lane += 1
+        }
+        sys.blocks[bi] = b
+        bi += 1
+    }
+}

@@ -1,0 +1,570 @@
+namespace kernel
+
+// ============================================================================
+// BigSky Blood Simulation Kernel CLI (`build/bigsky`)
+//
+// Subcommands:
+//   bigsky info
+//   bigsky assets [--limit N]
+//   bigsky render --domain orbital|flight|racing|basin --out DIR [--width W --height H --spp N --gpu|--cpu --atmo PRESET --spawn ASSET]
+//   bigsky orbital-demo --out DIR [--width W --height H --spp N --gpu|--cpu]
+//   bigsky bench
+// ============================================================================
+
+priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(
+        "BigSky Blood Simulation Kernel (${KERNEL_VERSION})\n"
+    )?
+    std.sys.Stdio.write_out("Usage:\n")?
+    std.sys.Stdio.write_out("  bigsky info\n")?
+    std.sys.Stdio.write_out("  bigsky assets [--limit N]\n")?
+    std.sys.Stdio.write_out("  bigsky render --domain orbital|flight|racing|basin --out DIR [--width W --height H --spp N --gpu|--cpu --atmo PRESET --spawn ASSET]\n")?
+    std.sys.Stdio.write_out("  bigsky render-sierra --asset FILE.so --out DIR [--views hero|closeup|oblique|nadir|all] [--width W --height H --spp N --atmo-preset NAME --sun-elev DEG --sun-azim DEG --exposure EV --no-terrain --sat-profile --no-denoise]\n")?
+    std.sys.Stdio.write_out("  bigsky render-tile --tile FILE.json --out DIR [--views orbital|oblique|street] [--width W --height H --spp N --gsd M --atmo-preset NAME --color-profile natural|maxar|maxar-pan]\n")?
+    std.sys.Stdio.write_out("  bigsky orbital-demo --out DIR [--width W --height H --spp N --gpu|--cpu]\n")?
+    std.sys.Stdio.write_out("  bigsky bench\n")?
+}
+
+priv fn parse_u32_or(s: str, fb: u32) -> u32 {
+    let v = std.num.parse_u64(s) catch {
+        Malformed { .. } => return fb
+        std.Overflow { .. } => return fb
+    }
+    v.to_u32()
+}
+
+priv fn elapsed_ms(t0: u64, t1: u64) -> f64 {
+    if t1 <= t0 { return 0.0 }
+    (t1 - t0).to_f64() * 1.0e-6
+}
+
+priv fn run_info_cmd() -> u8 needs { std.sys.Stdio, CudaBridge, SierraBridge } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("=== BigSky Blood Simulation Kernel ===\n")?
+    std.sys.Stdio.write_out("Version:        ${KERNEL_VERSION} (C-ABI v${KERNEL_VERSION_MAJOR}.${KERNEL_VERSION_MINOR})\n")?
+    std.sys.Stdio.write_out("Domains:        orbital (0), flight (1), racing (2), basin (3)\n")?
+    std.sys.Stdio.write_out("Atmospheres:    alpine, rural, inversion, smoke, cloudy, fog, marine, golden, orbital\n")?
+
+    let gpu_ok = gpu_available()
+    let mode = gpu_mode()
+    if gpu_ok {
+        let info = gpu_device_info()
+        let vram_gb = info.vram_bytes.to_f64() / 1073741824.0
+        std.sys.Stdio.write_out("CUDA GPU:       READY — ${info.name} (${vram_gb} GiB VRAM, ${info.sm_count} SMs, mode=${mode})\n")?
+    } else {
+        std.sys.Stdio.write_out("CUDA GPU:       unavailable (CPU PoolTasks active, mode=${mode})\n")?
+    }
+
+    if sierra_available() {
+        let dir = sierra_default_assets_dir()
+        let n_assets = sierra_count_assets("")
+        let kc = sierra_knowledge_counts("")
+        std.sys.Stdio.write_out("Sierra Bridge:  READY — ${n_assets} procedural C++20 .so assets in ${dir}\n")?
+        std.sys.Stdio.write_out("Knowledge Base: ${kc.material_count} calibrated materials, ${kc.species_count} botanical species\n")?
+    } else {
+        std.sys.Stdio.write_out("Sierra Bridge:  unavailable\n")?
+    }
+    0u8
+}
+
+priv fn run_assets_cmd(args: [str]) -> u8 needs { std.sys.Stdio, SierraBridge } fails { std.sys.IoError } {
+    let limit: u64 = 40u64
+    let i: u64 = 1u64
+    while i < args.len() {
+        if args[i] == "--limit" && i + 1u64 < args.len() {
+            limit = parse_u32_or(args[i + 1u64], 40u32).to_u64()
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+
+    if !sierra_available() {
+        std.sys.Stdio.eprintln("Sierra asset bridge is not available")
+        return 1u8
+    }
+
+    let dir = sierra_default_assets_dir()
+    let total = sierra_count_assets("")
+    std.sys.Stdio.write_out("Sierra 475-Asset Library: ${total} plugins in ${dir}\n")?
+
+    let raw_json = sierra_list_assets_json("")
+    let bytes: [u8] = raw_json
+    let cur = std.json.Cursor.new(bytes)
+    let shown: u64 = 0u64
+    while shown < limit {
+        let elem_opt = cur.next_elem() catch {
+            std.json.Bad { .. } => break
+        }
+        let .Some(elem) = elem_opt else { break }
+        let name = elem.as_str() catch {
+            std.json.Bad { .. } => elem.str_or("name", "?") catch {
+                std.json.Bad { .. } => "?"
+            }
+        }
+        std.sys.Stdio.write_out("  [${shown + 1u64}] ${name}\n")?
+        shown += 1u64
+    }
+    if total.to_u64() > shown {
+        std.sys.Stdio.write_out("  ... (${total.to_u64() - shown} more; pass --limit ${total} to list all)\n")?
+    }
+    0u8
+}
+
+priv fn default_camera_for_domain(s: Session, width: u32, height: u32) -> optics.CameraSpec {
+    if s.domain == DOMAIN_ORBITAL {
+        let cam = optics.CameraSpec.ortho(
+            core.vec3d(0.0, 0.0, 12000.0),
+            core.vec3d(0.0, 0.0, 0.0),
+            width,
+            height,
+            7.5f32,
+        )
+        cam.altitude_asl_m = 500000.0
+        return cam
+    }
+    if s.domain == DOMAIN_FLIGHT {
+        let p = s.flight.pos_enu
+        return optics.CameraSpec.pinhole(
+            core.vec3d(p.x - 42.0, p.y - 26.0, p.z + 14.0),
+            core.vec3d(p.x + 24.0, p.y, p.z - 2.0),
+            width,
+            height,
+            46.0f32,
+        )
+    }
+    if s.domain == DOMAIN_RACING {
+        let p = s.racing.pos_enu
+        let fwd_x = std.f64.cos(s.racing.yaw)
+        let fwd_y = std.f64.sin(s.racing.yaw)
+        let cam = optics.CameraSpec.pinhole(
+            core.vec3d(p.x - fwd_x * 16.0 - fwd_y * 6.0, p.y - fwd_y * 16.0 + fwd_x * 6.0, p.z + 4.5),
+            core.vec3d(p.x + fwd_x * 12.0, p.y + fwd_y * 12.0, p.z + 1.0),
+            width,
+            height,
+            48.0f32,
+        )
+        cam.shutter_mode = optics.SHUTTER_ROLLING_CMOS
+        cam.exposure_s = 0.004f32
+        cam.vel_enu = core.v3d_to_f(s.racing.vel_enu)
+        return cam
+    }
+    optics.CameraSpec.pinhole(
+        core.vec3d(-1150.0, -1250.0, 720.0),
+        core.vec3d(80.0, 140.0, 50.0),
+        width,
+        height,
+        46.0f32,
+    )
+}
+
+priv fn run_render_cmd(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, CudaBridge, SierraBridge } fails { std.sys.IoError } {
+    let domain_str = "basin"
+    let out_dir = "/tmp/bigsky-render"
+    let width: u32 = 640u32
+    let height: u32 = 360u32
+    let spp: u32 = 4u32
+    let use_gpu = true
+    let atmo_override = ""
+    let spawn_asset = ""
+    let detail: u32 = 1u32
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--domain" && i + 1u64 < args.len() {
+            domain_str = args[i + 1u64]
+            i += 2u64
+        } else if a == "--out" && i + 1u64 < args.len() {
+            out_dir = args[i + 1u64]
+            i += 2u64
+        } else if a == "--width" && i + 1u64 < args.len() {
+            width = parse_u32_or(args[i + 1u64], 640u32)
+            i += 2u64
+        } else if a == "--height" && i + 1u64 < args.len() {
+            height = parse_u32_or(args[i + 1u64], 360u32)
+            i += 2u64
+        } else if a == "--spp" && i + 1u64 < args.len() {
+            spp = parse_u32_or(args[i + 1u64], 4u32)
+            i += 2u64
+        } else if a == "--detail" && i + 1u64 < args.len() {
+            detail = parse_u32_or(args[i + 1u64], 1u32)
+            i += 2u64
+        } else if a == "--atmo" && i + 1u64 < args.len() {
+            atmo_override = args[i + 1u64]
+            i += 2u64
+        } else if a == "--spawn" && i + 1u64 < args.len() {
+            spawn_asset = args[i + 1u64]
+            i += 2u64
+        } else if a == "--gpu" {
+            use_gpu = true
+            i += 1u64
+        } else if a == "--cpu" {
+            use_gpu = false
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+
+    std.sys.Fs.make_dir_all(out_dir)?
+    let dom = domain_from_name(domain_str)
+    let t0 = std.sys.Clock.now()
+    let sess = Session.create(dom, 42u64, detail)
+    defer sess.free_gpu()
+    if !atmo_override.is_empty() {
+        sess.set_atmosphere(atmo_override)
+    }
+    if !spawn_asset.is_empty() && sierra_available() {
+        let sx = -260.0
+        let sy = 600.0
+        let _ = sess.spawn_sierra_asset(spawn_asset, core.vec3d(sx, sy, -9999.0), 25.0f32, 1.0f32, 42u64)
+    }
+
+    let zero_ctrl: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    sess.step(zero_ctrl, 0.1)
+
+    let t1 = std.sys.Clock.now()
+    let cam = default_camera_for_domain(sess, width, height)
+    let opts = optics.RenderOptions.reference(spp)
+    let det = if dom == DOMAIN_ORBITAL {
+        optics.DetectorSpec.satellite_maxar()
+    } else {
+        optics.DetectorSpec.clean_reference()
+    }
+    let (frame, out) = sess.observe_camera(cam, opts, det, use_gpu)
+    let t2 = std.sys.Clock.now()
+
+    let p_rgb = std.path.join(out_dir, "rgb.png")
+    let p_cir = std.path.join(out_dir, "cir.png")
+    let p_lwir = std.path.join(out_dir, "lwir.png")
+    let p_ndvi = std.path.join(out_dir, "ndvi.png")
+    let p_sem = std.path.join(out_dir, "semantic.png")
+    let p_crit = std.path.join(out_dir, "critique.json")
+
+    optics.save_png_rgb_f32(p_rgb, width, height, out.rgb_display.view_of())?
+    optics.save_png_rgb_f32(p_cir, width, height, out.cir_display.view_of())?
+    optics.save_png_rgb_f32(p_lwir, width, height, out.thermal_rgb.view_of())?
+    optics.save_ndvi_png(p_ndvi, width, height, out.ndvi.view_of())?
+    optics.save_semantic_png(p_sem, width, height, frame.sem_id.view_of(), sess.scene.ontology)?
+    std.sys.write_text(p_crit, sess.last_critique.to_json())?
+
+    let backend = if use_gpu && gpu_available() { "RTX-CUDA" } else { "CPU-PoolTasks" }
+    std.sys.Stdio.write_out(
+        "Rendered domain=${domain_name(dom)} (${width}x${height} @ ${spp} spp, ${backend})\n"
+    )?
+    std.sys.Stdio.write_out(
+        "  setup=${elapsed_ms(t0, t1)} ms | render+detect=${elapsed_ms(t1, t2)} ms | gsd=${sess.last_gsd_m} m | valid=${sess.last_critique.overall_valid}\n"
+    )?
+    std.sys.Stdio.write_out("  outputs written to ${out_dir}\n")?
+    0u8
+}
+
+priv fn run_orbital_demo_cmd(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, CudaBridge, SierraBridge } fails { std.sys.IoError } {
+    let out_dir = "/tmp/bigsky-orbital-demo"
+    let width: u32 = 640u32
+    let height: u32 = 360u32
+    let spp: u32 = 4u32
+    let use_gpu = true
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--out" && i + 1u64 < args.len() {
+            out_dir = args[i + 1u64]
+            i += 2u64
+        } else if a == "--width" && i + 1u64 < args.len() {
+            width = parse_u32_or(args[i + 1u64], 640u32)
+            i += 2u64
+        } else if a == "--height" && i + 1u64 < args.len() {
+            height = parse_u32_or(args[i + 1u64], 360u32)
+            i += 2u64
+        } else if a == "--spp" && i + 1u64 < args.len() {
+            spp = parse_u32_or(args[i + 1u64], 4u32)
+            i += 2u64
+        } else if a == "--gpu" {
+            use_gpu = true
+            i += 1u64
+        } else if a == "--cpu" {
+            use_gpu = false
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+
+    std.sys.Fs.make_dir_all(out_dir)?
+    let backend = if use_gpu && gpu_available() { "CUDA" } else { "CPU PoolTasks" }
+    std.sys.Stdio.write_out("=== BigSky Orbital-to-Millimeter Multi-Scale Demo (${width}x${height} @ ${spp} spp, ${backend}) ===\n")?
+
+    // 1. Build flagship Sierra Basin world (detail_level=2 -> 10,200+ trees, lake, town, highway, wildfire)
+    let t_start = std.sys.Clock.now()
+    let basin = Session.create(DOMAIN_BASIN_GEO, 2026u64, 2u32)
+    defer basin.free_gpu()
+    let t_world = std.sys.Clock.now()
+    let bstats = basin.scene.stats()
+    std.sys.Stdio.write_out(
+        "  [1/7] Built Sierra Basin (detail=2): ${bstats.instance_count} instances, ${bstats.instanced_tri_count} instanced tris, ${basin.micro.len()} micro-entities (${elapsed_ms(t_start, t_world)} ms)\n"
+    )?
+
+    // 2. Spawn 4 real compiled C++20 475-asset `.so` plugins on clear graded lakeside terrace coordinates!
+    let t_sp0 = std.sys.Clock.now()
+    let spawned_n: u32 = 0u32
+    let cabin_x = -295.0
+    let cabin_y = 538.0
+    let cabin_z = basin.terrain.height_at(cabin_x.to_f32(), cabin_y.to_f32()).to_f64() - 0.55
+    let car_x = -270.0
+    let car_y = 556.0
+    let car_z = basin.terrain.height_at(car_x.to_f32(), car_y.to_f32()).to_f64() - 0.08
+    let hangar_x = -218.0
+    let hangar_y = 632.0
+    let hangar_z = basin.terrain.height_at(hangar_x.to_f32(), hangar_y.to_f32()).to_f64() - 0.45
+    let tower_x = -182.0
+    let tower_y = 658.0
+    let tower_z = basin.terrain.height_at(tower_x.to_f32(), tower_y.to_f32()).to_f64() - 0.40
+    if sierra_available() {
+        let s1 = basin.spawn_sierra_asset("a_frame_cabin.so", core.vec3d(cabin_x, cabin_y, cabin_z), -20.0f32, 1.0f32, 101u64)
+        let s2 = basin.spawn_sierra_asset("aircraft_steel_hangar.so", core.vec3d(hangar_x, hangar_y, hangar_z), 10.0f32, 0.85f32, 102u64)
+        let s3 = basin.spawn_sierra_asset("airport_control_tower.so", core.vec3d(tower_x, tower_y, tower_z), 0.0f32, 0.90f32, 103u64)
+        let s4 = basin.spawn_sierra_asset("compact_hatchback_car.so", core.vec3d(car_x, car_y, car_z), 35.0f32, 1.0f32, 104u64)
+        if s1 != 0xffffffffu32 { spawned_n += 1u32 }
+        if s2 != 0xffffffffu32 { spawned_n += 1u32 }
+        if s3 != 0xffffffffu32 { spawned_n += 1u32 }
+        if s4 != 0xffffffffu32 { spawned_n += 1u32 }
+    }
+    let t_sp1 = std.sys.Clock.now()
+    std.sys.Stdio.write_out(
+        "  [2/7] Spawned ${spawned_n} real BigSky C++20 .so assets (cabin, hangar, tower, car) (${elapsed_ms(t_sp0, t_sp1)} ms)\n"
+    )?
+
+    // 3. Step coupled granular physics (wind + hydro + wildfire + 10k micro-entities)
+    let t_ph0 = std.sys.Clock.now()
+    let zero_ctrl: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    for _k in 0..4 {
+        basin.step(zero_ctrl, 0.05)
+    }
+    let t_ph1 = std.sys.Clock.now()
+    std.sys.Stdio.write_out(
+        "  [3/7] Stepped coupled wind+hydro+wildfire+10k micro-entities x4 (${elapsed_ms(t_ph0, t_ph1)} ms)\n"
+    )?
+
+    let opts = optics.RenderOptions.reference(spp)
+    opts.max_bounces = 3u32
+    let det_clean = optics.DetectorSpec.clean_reference()
+    let det_sat = optics.DetectorSpec.satellite_maxar()
+
+    // Shot 01: 500 km LEO curved-Earth atmospheric limb (deep space -> Rayleigh limb glow -> curved horizon)!
+    let t_r1a = std.sys.Clock.now()
+    basin.set_atmosphere("orbital")
+    basin.set_sun(18.0f32, 42.0f32)
+    let opts_limb = opts
+    opts_limb.enable_clouds = false
+    let cam_limb = optics.CameraSpec.pinhole(
+        core.vec3d(0.0, 0.0, 500000.0),
+        core.vec3d(0.0, 1000000.0, 126000.0),
+        width,
+        height,
+        14.0f32,
+    )
+    cam_limb.altitude_asl_m = 500000.0
+    let (_f_limb, out_limb) = basin.observe_camera(cam_limb, opts_limb, det_clean, use_gpu)
+    optics.save_png_rgb_f32(std.path.join(out_dir, "01_leo_500km_limb.png"), width, height, out_limb.rgb_display.view_of())?
+    let t_r1b = std.sys.Clock.now()
+    std.sys.Stdio.write_out("  [4/7] 01_leo_500km_limb.png (${elapsed_ms(t_r1a, t_r1b)} ms)\n")?
+
+    // Restore crisp fair-weather Sierra partly-cloudy atmosphere for orbital nadir, oblique, flight, and ground views
+    basin.set_atmosphere("cloudy")
+    basin.set_clouds(0.16f32, 2400.0f32, 8.0f32, 2.5f32)
+    basin.set_sun(42.0f32, 142.0f32)
+
+    // Shot 02: High-altitude orbital nadir multispectral (RGB + CIR + LWIR + NDVI)
+    let t_r2a = std.sys.Clock.now()
+    let cam_nadir = optics.CameraSpec.ortho(
+        core.vec3d(120.0, 40.0, 12000.0),
+        core.vec3d(120.0, 40.0, 0.0),
+        width,
+        height,
+        2.6f32,
+    )
+    cam_nadir.altitude_asl_m = 12000.0
+    let (_f_nadir, out_nadir) = basin.observe_camera(cam_nadir, opts, det_sat, use_gpu)
+    let crit_nadir = basin.last_critique
+    optics.save_png_rgb_f32(std.path.join(out_dir, "02_orbital_nadir_rgb.png"), width, height, out_nadir.rgb_display.view_of())?
+    optics.save_png_rgb_f32(std.path.join(out_dir, "02_orbital_nadir_cir.png"), width, height, out_nadir.cir_display.view_of())?
+    optics.save_png_rgb_f32(std.path.join(out_dir, "02_orbital_nadir_lwir.png"), width, height, out_nadir.thermal_rgb.view_of())?
+    optics.save_ndvi_png(std.path.join(out_dir, "02_orbital_nadir_ndvi.png"), width, height, out_nadir.ndvi.view_of())?
+    let t_r2b = std.sys.Clock.now()
+    std.sys.Stdio.write_out(
+        "  [5/7] 02_orbital_nadir_{rgb,cir,lwir,ndvi}.png (${elapsed_ms(t_r2a, t_r2b)} ms | gsd=${crit_nadir.gsd_m} m, snr=${crit_nadir.mean_snr_db} dB)\n"
+    )?
+
+    // Shot 03: High oblique over basin, alpine lake glint, town, granite ridges, and SE wildfire
+    let t_r3a = std.sys.Clock.now()
+    let cam_obl = optics.CameraSpec.pinhole(
+        core.vec3d(-1150.0, -1350.0, 960.0),
+        core.vec3d(140.0, 140.0, -30.0),
+        width,
+        height,
+        42.0f32,
+    )
+    let (_f_obl, out_obl) = basin.observe_camera(cam_obl, opts, det_clean, use_gpu)
+    optics.save_png_rgb_f32(std.path.join(out_dir, "03_high_oblique_rgb.png"), width, height, out_obl.rgb_display.view_of())?
+
+    // Shot 04: Low-altitude flight approach over lakeside town, spawned airfield buildings, trees, and lake
+    let cam_flt = optics.CameraSpec.pinhole(
+        core.vec3d(-520.0, 160.0, 195.0),
+        core.vec3d(-220.0, 560.0, 32.0),
+        width,
+        height,
+        48.0f32,
+    )
+    let (_f_flt, out_flt) = basin.observe_camera(cam_flt, opts, det_clean, use_gpu)
+    optics.save_png_rgb_f32(std.path.join(out_dir, "04_flight_approach_rgb.png"), width, height, out_flt.rgb_display.view_of())?
+
+    // Shot 05: Ground close-up showcasing real spawned C++20 .so cabin, car, hangar, tower, swaying conifers, and lake!
+    let cam_gnd = optics.CameraSpec.pinhole(
+        core.vec3d(cabin_x - 22.0, cabin_y - 36.0, cabin_z + 7.0),
+        core.vec3d(cabin_x + 16.0, cabin_y + 12.0, cabin_z + 5.0),
+        width,
+        height,
+        46.0f32,
+    )
+    let (_f_gnd, out_gnd) = basin.observe_camera(cam_gnd, opts, det_clean, use_gpu)
+    optics.save_png_rgb_f32(std.path.join(out_dir, "05_ground_closeup_rgb.png"), width, height, out_gnd.rgb_display.view_of())?
+    let t_r3b = std.sys.Clock.now()
+    std.sys.Stdio.write_out(
+        "  [6/7] 03_high_oblique + 04_flight_approach + 05_ground_closeup (${elapsed_ms(t_r3a, t_r3b)} ms)\n"
+    )?
+
+    // Shot 06: Banked racing circuit corner with articulated GT3 car, red/white apex kerbs, rolling shutter
+    let t_r6a = std.sys.Clock.now()
+    let race = Session.create(DOMAIN_RACING, 2026u64, 1u32)
+    defer race.free_gpu()
+    if race.corridor is .Some(circ) {
+        let turn1 = circ.sample_at_s(560.0)
+        let t1_yaw = std.f64.atan2(turn1.tangent.y.to_f64(), turn1.tangent.x.to_f64())
+        race.racing = physics.racing_state_init(
+            core.vec3d(turn1.center_x, turn1.center_y, turn1.center_z),
+            t1_yaw,
+            46.0,
+            race.racing_cfg,
+        )
+        race.racing.lap_s_m = 560.0
+    }
+    let r_ctrl: [f32; 3] = [0.14f32, 0.72f32, 0.0f32]
+    for _rs in 0..8 {
+        race.step(r_ctrl, 0.025)
+    }
+    let cam_race = default_camera_for_domain(race, width, height)
+    let (_f_race, out_race) = race.observe_camera(cam_race, opts, det_clean, use_gpu)
+    optics.save_png_rgb_f32(std.path.join(out_dir, "06_racing_circuit_rgb.png"), width, height, out_race.rgb_display.view_of())?
+    let t_r6b = std.sys.Clock.now()
+    std.sys.Stdio.write_out("  [7/7] 06_racing_circuit_rgb.png (${elapsed_ms(t_r6a, t_r6b)} ms)\n")?
+
+    // Save structured critique.json from nadir orbital pass
+    std.sys.write_text(std.path.join(out_dir, "critique.json"), crit_nadir.to_json())?
+
+    let t_end = std.sys.Clock.now()
+    std.sys.Stdio.write_out(
+        "=== Orbital-Demo Complete: 9 PNGs + critique.json in ${out_dir} (total ${elapsed_ms(t_start, t_end)} ms, valid=${crit_nadir.overall_valid}) ===\n"
+    )?
+    0u8
+}
+
+priv fn run_bench_cmd() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, CudaBridge, SierraBridge } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("=== BigSky Kernel Benchmark Suite ===\n")?
+
+    // 1. Batched RL Pool throughput (N=4096 x 100 steps across all 3 domains)
+    let n_envs: u64 = 4096u64
+    let n_steps: u64 = 100u64
+    let acts: Vec<f32> = Vec.filled(n_envs * RL_ACT_DIM, 0.15f32)
+    let rews: Vec<f32> = Vec.filled(n_envs, 0.0f32)
+    let dones: Vec<u8> = Vec.filled(n_envs, 0u8)
+    let names: [str; 3] = ["orbital", "flight", "racing"]
+    let doms: [u32; 3] = [RL_DOMAIN_ORBITAL, RL_DOMAIN_FLIGHT, RL_DOMAIN_RACING]
+    for d in 0..3 {
+        let pool = RlPool.new(doms[d], n_envs, 42u64 + d)
+        pool.step_par(acts.view_of(), mut rews, mut dones)
+        let t0 = std.sys.Clock.now()
+        for _s in 0..n_steps {
+            pool.step_par(acts.view_of(), mut rews, mut dones)
+        }
+        let t1 = std.sys.Clock.now()
+        let sec = std.f64.max(1.0e-6, (t1 - t0).to_f64() * 1.0e-9)
+        let msps = ((n_envs * n_steps).to_f64() / sec) * 1.0e-6
+        std.sys.Stdio.write_out("  [RL ${names[d]}] 4096 envs x 100 steps: ${msps} M env-steps/s\n")?
+    }
+
+    // 2. Basin scene CPU vs CUDA GPU multispectral path tracing (512x512 @ 4 spp)
+    let sess = Session.create(DOMAIN_BASIN_GEO, 42u64, 1u32)
+    defer sess.free_gpu()
+    let cam = default_camera_for_domain(sess, 512u32, 512u32)
+    let opts = optics.RenderOptions.reference(4u32)
+    opts.max_bounces = 3u32
+    let det = optics.DetectorSpec.clean_reference()
+
+    let tc0 = std.sys.Clock.now()
+    let (fc, _oc) = sess.observe_camera(cam, opts, det, false)
+    let tc1 = std.sys.Clock.now()
+    let cpu_ms = elapsed_ms(tc0, tc1)
+    let cpu_mrays = (fc.total_rays.to_f64() / std.f64.max(1.0e-6, cpu_ms * 1.0e-3)) * 1.0e-6
+    std.sys.Stdio.write_out("  [BVH CPU PoolTasks] 512x512 @ 4 spp: ${cpu_ms} ms (${cpu_mrays} MRays/s)\n")?
+
+    if gpu_available() {
+        let info = gpu_device_info()
+        // Warmup BLAS upload
+        let (_fw, _ow) = sess.observe_camera(cam, opts, det, true)
+        gpu_sync()
+        let tg0 = std.sys.Clock.now()
+        let (fg, _og) = sess.observe_camera(cam, opts, det, true)
+        gpu_sync()
+        let tg1 = std.sys.Clock.now()
+        let gpu_ms = elapsed_ms(tg0, tg1)
+        let gpu_mrays = (fg.total_rays.to_f64() / std.f64.max(1.0e-6, gpu_ms * 1.0e-3)) * 1.0e-6
+        std.sys.Stdio.write_out("  [RTX CUDA ${info.name}] 512x512 @ 4 spp: ${gpu_ms} ms (${gpu_mrays} MRays/s)\n")?
+    }
+
+    if sierra_available() {
+        let n_assets = sierra_count_assets("")
+        std.sys.Stdio.write_out("  [Sierra Bridge] ${n_assets} procedural C++20 .so assets online\n")?
+    }
+    0u8
+}
+
+/// Primary CLI entrypoint for `build/bigsky`.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, CudaBridge, SierraBridge, EmbreeBridge } {
+        let args = std.os.args()
+        let rc = try {
+            if args.len() == 0u64 {
+                print_usage()?
+                0u8
+            } else {
+                let cmd = args[0]
+                if cmd == "info" {
+                    run_info_cmd()?
+                } else if cmd == "assets" {
+                    run_assets_cmd(args.view_of())?
+                } else if cmd == "render" {
+                    run_render_cmd(args.view_of())?
+                } else if cmd == "render-sierra" {
+                    run_render_sierra_cmd(args.view_of())?
+                } else if cmd == "render-tile" {
+                    run_render_tile_cmd(args.view_of())?
+                } else if cmd == "orbital-demo" {
+                    run_orbital_demo_cmd(args.view_of())?
+                } else if cmd == "bench" {
+                    run_bench_cmd()?
+                } else {
+                    print_usage()?
+                    if cmd == "--help" || cmd == "-h" || cmd == "help" { 0u8 } else { 2u8 }
+                }
+            }
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("bigsky: I/O error")
+                1u8
+            }
+        }
+        rc
+    }
+}

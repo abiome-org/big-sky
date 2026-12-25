@@ -1,0 +1,30 @@
+namespace kernel
+
+// ============================================================================
+// BigSky Simulation Kernel — Layer E (`pkg/kernel`)
+//
+// Modules in `namespace kernel`:
+//   - `session.blood`      : Resident in-process `Session`, O(1) counterfactual
+//                            `fork()`, coupled physics stepping, JSON mutations,
+//                            Sierra 475-asset spawning, & GPU/CPU sensor capture
+//   - `critique.blood`     : Structured Layer E physical & optical self-critique
+//                            diagnostics (`CritiqueReport`)
+//   - `cabi.blood`         : Zero-copy `@export("bigsky_*")` C-ABI (`libbigsky.so`
+//                            + `bigsky.h`) for Python/NumPy/PyTorch/C++ callers
+//   - `main.blood`         : Rich `build/bigsky` CLI (`info`, `assets`, `render`,
+//                            `orbital-demo`, `bench`)
+//   - `cuda.blood`         : Optional lazy-dlopen CUDA GPU bridge
+//   - `sierra_ffi.blood`   : Lazy-dlopen Sierra 475-asset & knowledge bridge
+//   - `rl.blood`           : Vectorized `@derive(std.SoA)` multi-domain `RlPool`
+//   - `domain_dylib.blood` : Hot-reloadable reward & atmosphere tuning dylib
+//   - `wasm.blood`         : Pure zero-import WASM32 SIMD128 compute module
+// ============================================================================
+
+pub const KERNEL_VERSION: str = "bigsky-kernel-0.1.0"
+pub const KERNEL_VERSION_MAJOR: u32 = 0u32
+pub const KERNEL_VERSION_MINOR: u32 = 1u32
+
+/// Returns `true` when Layer E (`pkg/kernel`) is compiled and linked.
+pub fn kernel_pkg_ready() -> bool {
+    true
+}

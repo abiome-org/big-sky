@@ -1,0 +1,1029 @@
+namespace physics
+
+// ============================================================================
+// 1:1 Port of BigSky C++20 `HydroErosionSolver` (`src/physics/hydro_erosion.cpp`)
+// and `TerrainEventField` (`include/sierra/events.hpp`)
+//
+// Hydrostatic-reconstruction 2D shallow-water solver with local Lax-Friedrichs
+// flux, wall/open outflow boundaries, sustained channel inflows, Manning +
+// Herschel-Bulkley debris-flow rheology, burn-severity-coupled Exner bed
+// erosion & deposition, orographic rain/snow/hail precipitation, and
+// wind-driven snow drift.
+// ============================================================================
+
+/// North-up, edge-inclusive 2D physical event state fields (`sierra::TerrainEventField`).
+/// Row 0 corresponds to `max_xy.y` (north edge), row `rows - 1` to `min_xy.y` (south edge).
+pub struct SierraTerrainEventField {
+    pub min_xy: core.Vec2f
+    pub max_xy: core.Vec2f
+    pub rows: i32
+    pub cols: i32
+
+    // Wildfire state channels
+    pub burn_severity: Vec<f32>
+    pub fire_arrival_s: Vec<f32>
+    pub fireline_intensity_kw_m: Vec<f32>
+    pub flame_length_m: Vec<f32>
+    pub char_temp_k: Vec<f32>
+    pub ash_cover: Vec<f32>
+
+    // Hydrodynamic / flood channels
+    pub water_depth_m: Vec<f32>
+    pub water_vel_x: Vec<f32>
+    pub water_vel_y: Vec<f32>
+    pub water_turbidity: Vec<f32>
+    pub wetness: Vec<f32>
+
+    // Storm / weather accumulation channels
+    pub snow_depth_m: Vec<f32>
+    pub hail_cover: Vec<f32>
+    pub wind_x: Vec<f32>
+    pub wind_y: Vec<f32>
+    pub debris_cover: Vec<f32>
+}
+
+pub fn SierraTerrainEventField.new() -> SierraTerrainEventField {
+    SierraTerrainEventField {
+        min_xy: core.vec2f(0.0, 0.0),
+        max_xy: core.vec2f(0.0, 0.0),
+        rows: 0i32,
+        cols: 0i32,
+        burn_severity: Vec.new(),
+        fire_arrival_s: Vec.new(),
+        fireline_intensity_kw_m: Vec.new(),
+        flame_length_m: Vec.new(),
+        char_temp_k: Vec.new(),
+        ash_cover: Vec.new(),
+        water_depth_m: Vec.new(),
+        water_vel_x: Vec.new(),
+        water_vel_y: Vec.new(),
+        water_turbidity: Vec.new(),
+        wetness: Vec.new(),
+        snow_depth_m: Vec.new(),
+        hail_cover: Vec.new(),
+        wind_x: Vec.new(),
+        wind_y: Vec.new(),
+        debris_cover: Vec.new(),
+    }
+}
+
+@inline
+pub fn SierraTerrainEventField.empty(f: SierraTerrainEventField) -> bool {
+    f.rows < 2i32 || f.cols < 2i32
+}
+
+@inline
+pub fn SierraTerrainEventField.cell_count(f: SierraTerrainEventField) -> u64 {
+    if f.rows > 0i32 && f.cols > 0i32 {
+        f.rows.to_u64() * f.cols.to_u64()
+    } else {
+        0u64
+    }
+}
+
+pub fn SierraTerrainEventField.reset_grid(
+    mut f: SierraTerrainEventField,
+    rows: i32,
+    cols: i32,
+    lo: core.Vec2f,
+    hi: core.Vec2f,
+) {
+    f.rows = rows
+    f.cols = cols
+    f.min_xy = lo
+    f.max_xy = hi
+}
+
+@inline
+pub fn SierraTerrainEventField.in_bounds(f: SierraTerrainEventField, xy: core.Vec2f) -> bool {
+    !f.empty()
+        && xy.x >= f.min_xy.x
+        && xy.x <= f.max_xy.x
+        && xy.y >= f.min_xy.y
+        && xy.y <= f.max_xy.y
+}
+
+pub fn SierraTerrainEventField.sample(
+    f: SierraTerrainEventField,
+    grid: [f32],
+    xy: core.Vec2f,
+    fallback: f32,
+) -> f32 {
+    if f.empty() || grid.len() != f.cell_count() {
+        return fallback
+    }
+    let dx = f.max_xy.x - f.min_xy.x
+    let dy = f.max_xy.y - f.min_xy.y
+    if dx <= 1e-6 || dy <= 1e-6 {
+        return fallback
+    }
+    let u = core.saturate_f32((xy.x - f.min_xy.x) / dx) * (f.cols - 1i32).to_f32()
+    let v = core.saturate_f32((f.max_xy.y - xy.y) / dy) * (f.rows - 1i32).to_f32()
+    let x0_raw = u.to_i32()
+    let y0_raw = v.to_i32()
+    let x0 = if x0_raw < 0i32 { 0i32 } else if x0_raw >= f.cols { f.cols - 1i32 } else { x0_raw }
+    let y0 = if y0_raw < 0i32 { 0i32 } else if y0_raw >= f.rows { f.rows - 1i32 } else { y0_raw }
+    let x1 = if x0 + 1i32 < f.cols { x0 + 1i32 } else { f.cols - 1i32 }
+    let y1 = if y0 + 1i32 < f.rows { y0 + 1i32 } else { f.rows - 1i32 }
+    let fx = u - x0.to_f32()
+    let fy = v - y0.to_f32()
+    let cols_u = f.cols.to_u64()
+    let a = core.lerp_f32(grid[y0.to_u64() * cols_u + x0.to_u64()], grid[y0.to_u64() * cols_u + x1.to_u64()], fx)
+    let b = core.lerp_f32(grid[y1.to_u64() * cols_u + x0.to_u64()], grid[y1.to_u64() * cols_u + x1.to_u64()], fx)
+    core.lerp_f32(a, b, fy)
+}
+
+/// 2D shallow-water cell (`sierra::physics::HydroCell`).
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct SierraHydroCell {
+    pub depth: f32
+    pub momentum: core.Vec2f
+    pub suspended: f32
+    pub bed_change: f32
+    pub foam: f32
+    pub snow: f32
+}
+
+@inline
+pub fn SierraHydroCell.velocity(c: SierraHydroCell) -> core.Vec2f {
+    if c.depth > 1e-5 {
+        core.Vec2f { x: c.momentum.x / c.depth, y: c.momentum.y / c.depth }
+    } else {
+        core.Vec2f { x: 0.0, y: 0.0 }
+    }
+}
+
+/// Manning + Herschel-Bulkley debris-flow + Exner bed rheology (`sierra::physics::Rheology`).
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct SierraRheology {
+    pub manning: f32
+    pub yield_pa: f32
+    pub consistency: f32
+    pub exponent: f32
+    pub erodibility: f32
+    pub critical_shear_pa: f32
+    pub settling_mps: f32
+    pub porosity: f32
+}
+
+pub fn SierraRheology.default_water() -> SierraRheology {
+    SierraRheology {
+        manning: 0.032,
+        yield_pa: 0.0,
+        consistency: 0.0,
+        exponent: 1.0,
+        erodibility: 0.000015,
+        critical_shear_pa: 2.0,
+        settling_mps: 0.018,
+        porosity: 0.4,
+    }
+}
+
+/// Sustained channel inflow boundary region (`sierra::physics::HydroInflow`).
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct SierraHydroInflow {
+    pub center: core.Vec2f
+    pub radius_m: f32
+    pub depth_m: f32
+    pub velocity: core.Vec2f
+    pub sediment: f32
+}
+
+pub fn SierraHydroInflow.new(
+    center: core.Vec2f,
+    radius_m: f32,
+    depth_m: f32,
+    velocity: core.Vec2f,
+    sediment: f32,
+) -> SierraHydroInflow {
+    SierraHydroInflow {
+        center: center,
+        radius_m: radius_m,
+        depth_m: depth_m,
+        velocity: velocity,
+        sediment: sediment,
+    }
+}
+
+@inline
+priv fn v2f_dot(a: core.Vec2f, b: core.Vec2f) -> f32 {
+    a.x * b.x + a.y * b.y
+}
+
+@inline
+priv fn v2f_len(v: core.Vec2f) -> f32 {
+    core.safe_sqrt_f32(v.x * v.x + v.y * v.y)
+}
+
+@inline
+priv fn v2f_add(a: core.Vec2f, b: core.Vec2f) -> core.Vec2f {
+    core.Vec2f { x: a.x + b.x, y: a.y + b.y }
+}
+
+@inline
+priv fn v2f_sub(a: core.Vec2f, b: core.Vec2f) -> core.Vec2f {
+    core.Vec2f { x: a.x - b.x, y: a.y - b.y }
+}
+
+@inline
+priv fn v2f_scale(a: core.Vec2f, s: f32) -> core.Vec2f {
+    core.Vec2f { x: a.x * s, y: a.y * s }
+}
+
+@derive(Copy, Default)
+priv struct HydroFaceFlux {
+    pub q: f32
+    pub sed: f32
+    pub foam_i: f32
+    pub foam_j: f32
+    pub mom_i: core.Vec2f
+    pub mom_j: core.Vec2f
+}
+
+priv fn hydro_vec_filled_f32(n: u64, val: f32) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        v.push(val)
+        i += 1u64
+    }
+    v
+}
+
+priv fn hydro_vec_filled_u8(n: u64, val: u8) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        v.push(val)
+        i += 1u64
+    }
+    v
+}
+
+priv fn hydro_resize_f32(mut v: Vec<f32>, n: u64) {
+    if n > v.len() {
+        v.reserve(n - v.len())
+        while v.len() < n {
+            v.push(0.0)
+        }
+    } else if v.len() > n {
+        v.truncate(n)
+    }
+}
+
+/// 2D hydrostatic-reconstruction shallow-water, debris-flow, & Exner erosion solver
+/// (`sierra::physics::HydroErosionSolver`).
+pub struct SierraHydroErosionSolver {
+    pub field: SierraTerrainEventField
+    pub dx: f32
+    pub dy: f32
+    pub bed: Vec<f32>
+    pub solid: Vec<u8>
+    pub cells: Vec<SierraHydroCell>
+    pub hail: Vec<f32>
+    pub rheology: SierraRheology
+    pub rain_mm_hr: f32
+    pub snow_mm_hr: f32
+    pub open_boundaries: bool
+    pub inflows: Vec<SierraHydroInflow>
+    priv next: Vec<SierraHydroCell>
+}
+
+pub fn SierraHydroErosionSolver.new(
+    lo: core.Vec2f,
+    hi: core.Vec2f,
+    cols: i32,
+    rows: i32,
+) -> SierraHydroErosionSolver {
+    let c_clamped = if cols > 2i32 { cols } else { 2i32 }
+    let r_clamped = if rows > 2i32 { rows } else { 2i32 }
+    let dx = (hi.x - lo.x) / c_clamped.to_f32()
+    let dy = (hi.y - lo.y) / r_clamped.to_f32()
+    let half = core.Vec2f { x: dx * 0.5, y: dy * 0.5 }
+    let field = SierraTerrainEventField.new()
+    field.reset_grid(r_clamped, c_clamped, v2f_add(lo, half), v2f_sub(hi, half))
+    let n = field.cell_count()
+    let cells: Vec<SierraHydroCell> = Vec.with_capacity(n)
+    let next: Vec<SierraHydroCell> = Vec.with_capacity(n)
+    let zero_cell = SierraHydroCell.default()
+    let i: u64 = 0u64
+    while i < n {
+        cells.push(zero_cell)
+        next.push(zero_cell)
+        i += 1u64
+    }
+    SierraHydroErosionSolver {
+        field: move field,
+        dx: dx,
+        dy: dy,
+        bed: hydro_vec_filled_f32(n, 0.0),
+        solid: hydro_vec_filled_u8(n, 0u8),
+        cells: move cells,
+        hail: hydro_vec_filled_f32(n, 0.0),
+        rheology: SierraRheology.default_water(),
+        rain_mm_hr: 0.0,
+        snow_mm_hr: 0.0,
+        open_boundaries: false,
+        inflows: Vec.new(),
+        next: move next,
+    }
+}
+
+@inline
+pub fn SierraHydroErosionSolver.point(s: SierraHydroErosionSolver, i: i32) -> core.Vec2f {
+    core.Vec2f {
+        x: s.field.min_xy.x + (i % s.field.cols).to_f32() * s.dx,
+        y: s.field.max_xy.y - (i / s.field.cols).to_f32() * s.dy,
+    }
+}
+
+@inline
+pub fn SierraHydroErosionSolver.locate(s: SierraHydroErosionSolver, p: core.Vec2f) -> i32 {
+    let x = std.f32.floor((p.x - s.field.min_xy.x) / s.dx + 0.5).to_i32()
+    let y = std.f32.floor((s.field.max_xy.y - p.y) / s.dy + 0.5).to_i32()
+    if x < 0i32 || y < 0i32 || x >= s.field.cols || y >= s.field.rows {
+        -1i32
+    } else {
+        y * s.field.cols + x
+    }
+}
+
+@inline
+pub fn SierraHydroErosionSolver.ground(s: SierraHydroErosionSolver, i: i32) -> f32 {
+    let idx = i.to_u64()
+    s.bed[idx] + s.cells[idx].bed_change
+}
+
+pub fn SierraHydroErosionSolver.upstream_entry(s: SierraHydroErosionSolver) -> core.Vec2f {
+    let cols = s.field.cols
+    let rows = s.field.rows
+    let best_inward: i32 = -1i32
+    let best_any: i32 = -1i32
+    let z_inward: f32 = std.f32.INFINITY
+    let z_any: f32 = std.f32.INFINITY
+
+    // Top (north) and bottom (south) edges
+    let x: i32 = 0i32
+    while x < cols {
+        let top = x
+        let top_in = cols + x
+        if s.solid[top.to_u64()] == 0u8 {
+            let zi = s.ground(top)
+            let zin = s.ground(top_in)
+            if zi < z_any {
+                z_any = zi
+                best_any = top
+            }
+            if zi > zin + 1e-4 && zi < z_inward {
+                z_inward = zi
+                best_inward = top
+            }
+        }
+        let bot = (rows - 1i32) * cols + x
+        let bot_in = (rows - 2i32) * cols + x
+        if s.solid[bot.to_u64()] == 0u8 {
+            let zi = s.ground(bot)
+            let zin = s.ground(bot_in)
+            if zi < z_any {
+                z_any = zi
+                best_any = bot
+            }
+            if zi > zin + 1e-4 && zi < z_inward {
+                z_inward = zi
+                best_inward = bot
+            }
+        }
+        x += 1i32
+    }
+    // Left (west) and right (east) edges
+    let y: i32 = 0i32
+    while y < rows {
+        let left = y * cols
+        let left_in = y * cols + 1i32
+        if s.solid[left.to_u64()] == 0u8 {
+            let zi = s.ground(left)
+            let zin = s.ground(left_in)
+            if zi < z_any {
+                z_any = zi
+                best_any = left
+            }
+            if zi > zin + 1e-4 && zi < z_inward {
+                z_inward = zi
+                best_inward = left
+            }
+        }
+        let right = y * cols + cols - 1i32
+        let right_in = y * cols + cols - 2i32
+        if s.solid[right.to_u64()] == 0u8 {
+            let zi = s.ground(right)
+            let zin = s.ground(right_in)
+            if zi < z_any {
+                z_any = zi
+                best_any = right
+            }
+            if zi > zin + 1e-4 && zi < z_inward {
+                z_inward = zi
+                best_inward = right
+            }
+        }
+        y += 1i32
+    }
+    if best_inward >= 0i32 {
+        return s.point(best_inward)
+    }
+    if best_any >= 0i32 {
+        return s.point(best_any)
+    }
+    v2f_scale(v2f_add(s.field.min_xy, s.field.max_xy), 0.5)
+}
+
+pub fn SierraHydroErosionSolver.water_volume(s: SierraHydroErosionSolver) -> f64 {
+    let v: f64 = 0.0
+    let n = s.cells.len()
+    let i: u64 = 0u64
+    while i < n {
+        v += s.cells[i].depth.to_f64()
+        i += 1u64
+    }
+    v * s.dx.to_f64() * s.dy.to_f64()
+}
+
+pub fn SierraHydroErosionSolver.sediment_volume(s: SierraHydroErosionSolver) -> f64 {
+    let v: f64 = 0.0
+    let one_minus_p = 1.0 - s.rheology.porosity.to_f64()
+    let n = s.cells.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c = s.cells[i]
+        v += c.suspended.to_f64() + one_minus_p * c.bed_change.to_f64()
+        i += 1u64
+    }
+    v * s.dx.to_f64() * s.dy.to_f64()
+}
+
+@inline
+priv fn hydro_wall_flux(
+    cells: [SierraHydroCell],
+    solid: [u8],
+    i: u64,
+    outward: core.Vec2f,
+    spacing: f32,
+    dt: f32,
+) -> HydroFaceFlux {
+    let f = HydroFaceFlux.default()
+    if solid[i] != 0u8 || cells[i].depth <= 0.0 {
+        return f
+    }
+    let h = cells[i].depth
+    let u = v2f_dot(cells[i].velocity(), outward)
+    let spd = std.f32.abs(u) + core.safe_sqrt_f32(SIERRA_GRAVITY * h)
+    f.mom_i = v2f_scale(outward, -dt * h * u * (u + spd) / spacing)
+    f.foam_i = dt * std.f32.max(0.0, u) * h / spacing
+    f
+}
+
+@inline
+priv fn hydro_open_flux(
+    cells: [SierraHydroCell],
+    solid: [u8],
+    i: u64,
+    outward: core.Vec2f,
+    spacing: f32,
+    dt: f32,
+) -> HydroFaceFlux {
+    let f = HydroFaceFlux.default()
+    if solid[i] != 0u8 || cells[i].depth <= 0.0 {
+        return f
+    }
+    let a = cells[i]
+    let h = a.depth
+    let u = a.velocity()
+    let un = std.f32.max(0.0, v2f_dot(u, outward))
+    let q_rate = std.f32.max(un, 0.5 * core.safe_sqrt_f32(SIERRA_GRAVITY * h))
+    let q = std.f32.min(h, dt * h * q_rate / spacing)
+    f.q = q
+    f.mom_i = v2f_scale(u, -q)
+    f.sed = q * a.suspended / std.f32.max(1e-9, h)
+    f.foam_i = -q * a.foam
+    f
+}
+
+@inline
+priv fn hydro_pair_flux(
+    cells: [SierraHydroCell],
+    bed: [f32],
+    solid: [u8],
+    i: u64,
+    j: u64,
+    normal: core.Vec2f,
+    spacing: f32,
+    dt: f32,
+) -> HydroFaceFlux {
+    let f = HydroFaceFlux.default()
+    if solid[i] != 0u8 || solid[j] != 0u8 {
+        if solid[i] == 0u8 {
+            let w = hydro_wall_flux(cells, solid, i, normal, spacing, dt)
+            f.mom_i = w.mom_i
+            f.foam_i = w.foam_i
+        }
+        if solid[j] == 0u8 {
+            let w = hydro_wall_flux(cells, solid, j, v2f_scale(normal, -1.0), spacing, dt)
+            f.mom_j = w.mom_i
+            f.foam_j = w.foam_i
+        }
+        return f
+    }
+    let a = cells[i]
+    let b = cells[j]
+    if a.depth + b.depth <= 0.0 {
+        return f
+    }
+    let dz = (bed[j] + b.bed_change) - (bed[i] + a.bed_change)
+    let l = std.f32.max(0.0, a.depth - std.f32.max(dz, 0.0))
+    let h = std.f32.max(0.0, b.depth + std.f32.min(dz, 0.0))
+    let u = a.velocity()
+    let v = b.velocity()
+    let ul = v2f_dot(u, normal)
+    let ur = v2f_dot(v, normal)
+    let s = std.f32.max(
+        std.f32.abs(ul) + core.safe_sqrt_f32(SIERRA_GRAVITY * l),
+        std.f32.abs(ur) + core.safe_sqrt_f32(SIERRA_GRAVITY * h),
+    )
+    let k = 0.5 * dt / spacing
+    let left = k * l * (ul + s)
+    let right = k * h * (ur - s)
+    let q = left + right
+    let advected = v2f_add(v2f_scale(u, left), v2f_scale(v, right))
+    let pressure = v2f_scale(normal, 0.5 * k * SIERRA_GRAVITY * (h * h - l * l))
+    f.q = q
+    f.mom_i = v2f_sub(v2f_scale(pressure, -1.0), advected)
+    f.mom_j = v2f_sub(advected, pressure)
+    let upstream = if q >= 0.0 { a } else { b }
+    f.sed = q * upstream.suspended / std.f32.max(1e-9, upstream.depth)
+    let aerated = q * upstream.foam
+    let jump = dt * std.f32.max(0.0, ul - ur - 0.12) * std.f32.min(1.0, 4.0 * std.f32.min(h, l)) / spacing
+    f.foam_i = -aerated + jump * a.depth
+    f.foam_j = aerated + jump * b.depth
+    f
+}
+
+priv fn hydro_update_cell(
+    cells: [SierraHydroCell],
+    bed: [f32],
+    solid: [u8],
+    burn_severity: [f32],
+    inflows: [SierraHydroInflow],
+    cols: i32,
+    n: i32,
+    min_x: f32,
+    max_y: f32,
+    dx: f32,
+    dy: f32,
+    r: SierraRheology,
+    rain_mm_hr: f32,
+    snow_mm_hr: f32,
+    open_boundaries: bool,
+    dt: f32,
+    i: i32,
+    oro: f32,
+) -> SierraHydroCell {
+    let idx = i.to_u64()
+    let c = cells[idx]
+    if solid[idx] != 0u8 {
+        return c
+    }
+    c.foam *= c.depth
+    let x = i % cols
+    let cols_u = cols.to_u64()
+
+    // West face
+    if x == 0i32 {
+        let f = if open_boundaries {
+            hydro_open_flux(cells, solid, idx, core.vec2f(-1.0, 0.0), dx, dt)
+        } else {
+            hydro_wall_flux(cells, solid, idx, core.vec2f(-1.0, 0.0), dx, dt)
+        }
+        c.depth -= f.q
+        c.momentum = v2f_add(c.momentum, f.mom_i)
+        c.suspended -= f.sed
+        c.foam += f.foam_i
+    } else {
+        let f = hydro_pair_flux(cells, bed, solid, idx - 1u64, idx, core.vec2f(1.0, 0.0), dx, dt)
+        c.depth += f.q
+        c.momentum = v2f_add(c.momentum, f.mom_j)
+        c.suspended += f.sed
+        c.foam += f.foam_j
+    }
+
+    // East face
+    if x + 1i32 < cols {
+        let f = hydro_pair_flux(cells, bed, solid, idx, idx + 1u64, core.vec2f(1.0, 0.0), dx, dt)
+        c.depth -= f.q
+        c.momentum = v2f_add(c.momentum, f.mom_i)
+        c.suspended -= f.sed
+        c.foam += f.foam_i
+    } else {
+        let f = if open_boundaries {
+            hydro_open_flux(cells, solid, idx, core.vec2f(1.0, 0.0), dx, dt)
+        } else {
+            hydro_wall_flux(cells, solid, idx, core.vec2f(1.0, 0.0), dx, dt)
+        }
+        c.depth -= f.q
+        c.momentum = v2f_add(c.momentum, f.mom_i)
+        c.suspended -= f.sed
+        c.foam += f.foam_i
+    }
+
+    // North face (+Y outward)
+    if i < cols {
+        let f = if open_boundaries {
+            hydro_open_flux(cells, solid, idx, core.vec2f(0.0, 1.0), dy, dt)
+        } else {
+            hydro_wall_flux(cells, solid, idx, core.vec2f(0.0, 1.0), dy, dt)
+        }
+        c.depth -= f.q
+        c.momentum = v2f_add(c.momentum, f.mom_i)
+        c.suspended -= f.sed
+        c.foam += f.foam_i
+    } else {
+        let f = hydro_pair_flux(cells, bed, solid, idx - cols_u, idx, core.vec2f(0.0, -1.0), dy, dt)
+        c.depth += f.q
+        c.momentum = v2f_add(c.momentum, f.mom_j)
+        c.suspended += f.sed
+        c.foam += f.foam_j
+    }
+
+    // South face (-Y outward)
+    if i + cols < n {
+        let f = hydro_pair_flux(cells, bed, solid, idx, idx + cols_u, core.vec2f(0.0, -1.0), dy, dt)
+        c.depth -= f.q
+        c.momentum = v2f_add(c.momentum, f.mom_i)
+        c.suspended -= f.sed
+        c.foam += f.foam_i
+    } else {
+        let f = if open_boundaries {
+            hydro_open_flux(cells, solid, idx, core.vec2f(0.0, -1.0), dy, dt)
+        } else {
+            hydro_wall_flux(cells, solid, idx, core.vec2f(0.0, -1.0), dy, dt)
+        }
+        c.depth -= f.q
+        c.momentum = v2f_add(c.momentum, f.mom_i)
+        c.suspended -= f.sed
+        c.foam += f.foam_i
+    }
+
+    c.depth = std.f32.max(0.0, c.depth) + dt * rain_mm_hr * oro / 3600000.0
+    c.snow += dt * snow_mm_hr * oro / 3600000.0
+
+    if inflows.len() > 0u64 {
+        let p = core.Vec2f { x: min_x + x.to_f32() * dx, y: max_y - (i / cols).to_f32() * dy }
+        let k: u64 = 0u64
+        while k < inflows.len() {
+            let inf = inflows[k]
+            if inf.depth_m > 0.0 && inf.radius_m > 0.0 {
+                let dp = v2f_sub(p, inf.center)
+                if v2f_dot(dp, dp) <= inf.radius_m * inf.radius_m {
+                    let target = inf.depth_m
+                    if c.depth < target {
+                        c.depth = core.lerp_f32(c.depth, target, core.saturate_f32(dt * 4.0))
+                    }
+                    c.depth = std.f32.max(c.depth, 0.65 * target)
+                    let target_mom = v2f_scale(inf.velocity, c.depth)
+                    let alpha = core.saturate_f32(dt * 3.0)
+                    c.momentum = v2f_add(c.momentum, v2f_scale(v2f_sub(target_mom, c.momentum), alpha))
+                    if inf.sediment > 0.0 {
+                        c.suspended = std.f32.max(c.suspended, inf.sediment * c.depth)
+                    }
+                }
+            }
+            k += 1u64
+        }
+    }
+
+    if c.depth < 1e-5 {
+        c.momentum = core.vec2f(0.0, 0.0)
+        c.bed_change += c.suspended / (1.0 - r.porosity)
+        c.suspended = 0.0
+        c.foam = 0.0
+        return c
+    }
+
+    let v = v2f_len(c.velocity())
+    let d = std.f32.max(0.002, c.depth)
+    let shear = 1000.0 * SIERRA_GRAVITY * r.manning * r.manning * v * v / std.f32.cbrt(d)
+    let stress = r.yield_pa + r.consistency * std.f32.pow(v / d, r.exponent)
+    let denom = 1000.0 * d * std.f32.max(v, 1e-7)
+    let drag_scale = std.f32.max(0.0, 1.0 - dt * stress / denom) / (1.0 + dt * shear / denom)
+    c.momentum = v2f_scale(c.momentum, drag_scale)
+
+    // Exner exchange uses one signed solid volume for both reservoirs.
+    let burn: f32 = if burn_severity.len() == cells.len() { burn_severity[idx] } else { 0.0 }
+    let entrain = r.erodibility * std.f32.max(0.0, shear - r.critical_shear_pa * (1.0 - 0.8 * burn))
+    let deposit = r.settling_mps * c.suspended / d
+    let exchange = core.clamp_f32(
+        dt * (entrain - deposit),
+        -c.suspended,
+        std.f32.max(0.0, 0.55 * c.depth - c.suspended),
+    )
+    c.suspended += exchange
+    c.bed_change -= exchange / (1.0 - r.porosity)
+    c.foam = core.saturate_f32(
+        c.foam / c.depth * std.f32.exp(-1.25 * dt)
+            + dt * 0.12 * std.f32.max(0.0, v / core.safe_sqrt_f32(SIERRA_GRAVITY * d) - 0.8),
+    )
+    c
+}
+
+priv fn hydro_snow_drift(
+    mut s: SierraHydroErosionSolver,
+    air: SierraEulerianFluid3D,
+    dt: f32,
+) {
+    let n = s.cells.len().to_i32()
+    let cols = s.field.cols
+    let min_h = std.f32.min(s.dx, s.dy)
+    let i: i32 = 0i32
+    while i < n {
+        let idx = i.to_u64()
+        if s.solid[idx] == 0u8 && s.cells[idx].snow > 0.0 {
+            let p = s.point(i)
+            let u = air.velocity(core.vec3f(p.x, p.y, s.ground(i) + 1.5))
+            let drift = std.f32.max(0.0, v2f_len(core.vec2f(u.x, u.y)) - 5.0)
+            if drift > 0.0 {
+                let dest = i
+                if std.f32.abs(u.x) > std.f32.abs(u.y) {
+                    if u.x > 0.0 {
+                        if (i % cols) + 1i32 < cols {
+                            dest = i + 1i32
+                        }
+                    } else if (i % cols) > 0i32 {
+                        dest = i - 1i32
+                    }
+                } else {
+                    if u.y > 0.0 {
+                        if i >= cols {
+                            dest = i - cols
+                        }
+                    } else if i + cols < n {
+                        dest = i + cols
+                    }
+                }
+                if dest != i && s.solid[dest.to_u64()] == 0u8 {
+                    let du = dest.to_u64()
+                    let rise = (s.ground(dest) + s.cells[du].snow - s.ground(i) - s.cells[idx].snow) / min_h
+                    let mass = s.cells[idx].snow * core.saturate_f32(
+                        dt * 0.002 * drift * drift * core.clamp_f32(1.0 - rise, 0.0, 2.0),
+                    )
+                    s.next[idx].snow -= mass
+                    s.next[du].snow += mass
+                }
+            }
+        }
+        i += 1i32
+    }
+}
+
+/// Step 2D shallow-water, debris-flow, & Exner erosion solver without air coupling (zero-alloc).
+pub fn SierraHydroErosionSolver.step_no_air(mut s: SierraHydroErosionSolver, duration: f32) {
+    let r = s.rheology
+    if !(duration > 0.0 && std.f32.is_finite(duration) && r.porosity >= 0.0 && r.porosity < 1.0 && r.exponent > 0.0) {
+        return
+    }
+    let n = s.cells.len().to_i32()
+    let cols = s.field.cols
+    let min_h = std.f32.min(s.dx, s.dy)
+    let remaining = duration.to_f64()
+    while remaining > 1e-8 {
+        let speed: f32 = 0.01
+        let k: u64 = 0u64
+        while k < s.cells.len() {
+            let c = s.cells[k]
+            if c.depth > 0.0 {
+                speed = std.f32.max(speed, v2f_len(c.velocity()) + core.safe_sqrt_f32(SIERRA_GRAVITY * c.depth))
+            }
+            k += 1u64
+        }
+        let j: u64 = 0u64
+        while j < s.inflows.len() {
+            let inf = s.inflows[j]
+            if inf.depth_m > 0.0 {
+                speed = std.f32.max(speed, v2f_len(inf.velocity) + core.safe_sqrt_f32(SIERRA_GRAVITY * inf.depth_m))
+            }
+            j += 1u64
+        }
+        let dt = std.f32.min(remaining.to_f32(), 0.39 * min_h / speed)
+        remaining -= dt.to_f64()
+
+        let cells_v = s.cells.view_of()
+        let bed_v = s.bed.view_of()
+        let solid_v = s.solid.view_of()
+        let burn_v = s.field.burn_severity.view_of()
+        let inflows_v = s.inflows.view_of()
+        let min_x = s.field.min_xy.x
+        let max_y = s.field.max_xy.y
+        let i: i32 = 0i32
+        while i < n {
+            s.next[i.to_u64()] = hydro_update_cell(
+                cells_v, bed_v, solid_v, burn_v, inflows_v,
+                cols, n, min_x, max_y, s.dx, s.dy,
+                r, s.rain_mm_hr, s.snow_mm_hr, s.open_boundaries, dt, i, 1.0,
+            )
+            i += 1i32
+        }
+        std.mem.swap(mut s.cells, mut s.next)
+    }
+}
+
+/// Step 2D shallow-water, debris-flow, & Exner erosion solver coupled to `SierraEulerianFluid3D`
+/// (orographic precipitation + wind-driven snow drift, zero-alloc).
+pub fn SierraHydroErosionSolver.step(
+    mut s: SierraHydroErosionSolver,
+    duration: f32,
+    air: SierraEulerianFluid3D,
+) {
+    let r = s.rheology
+    if !(duration > 0.0 && std.f32.is_finite(duration) && r.porosity >= 0.0 && r.porosity < 1.0 && r.exponent > 0.0) {
+        return
+    }
+    let n = s.cells.len().to_i32()
+    let cols = s.field.cols
+    let min_h = std.f32.min(s.dx, s.dy)
+    let have_air_flow = air.grid.nx > 2i32 && air.grid.ny > 2i32
+    let has_snow_src = s.snow_mm_hr > 0.0
+    let remaining = duration.to_f64()
+    while remaining > 1e-8 {
+        let speed: f32 = 0.01
+        let any_snow = has_snow_src
+        let k: u64 = 0u64
+        while k < s.cells.len() {
+            let c = s.cells[k]
+            if c.depth > 0.0 {
+                speed = std.f32.max(speed, v2f_len(c.velocity()) + core.safe_sqrt_f32(SIERRA_GRAVITY * c.depth))
+            }
+            if c.snow > 0.0 {
+                any_snow = true
+            }
+            k += 1u64
+        }
+        let j: u64 = 0u64
+        while j < s.inflows.len() {
+            let inf = s.inflows[j]
+            if inf.depth_m > 0.0 {
+                speed = std.f32.max(speed, v2f_len(inf.velocity) + core.safe_sqrt_f32(SIERRA_GRAVITY * inf.depth_m))
+            }
+            j += 1u64
+        }
+        let dt = std.f32.min(remaining.to_f32(), 0.39 * min_h / speed)
+        if any_snow && have_air_flow {
+            dt = std.f32.min(dt, 1.0)
+        }
+        remaining -= dt.to_f64()
+
+        let cells_v = s.cells.view_of()
+        let bed_v = s.bed.view_of()
+        let solid_v = s.solid.view_of()
+        let burn_v = s.field.burn_severity.view_of()
+        let inflows_v = s.inflows.view_of()
+        let min_x = s.field.min_xy.x
+        let max_y = s.field.max_xy.y
+        let do_oro = have_air_flow && (s.rain_mm_hr > 0.0 || s.snow_mm_hr > 0.0)
+        let i: i32 = 0i32
+        while i < n {
+            let oro: f32 = 1.0
+            if do_oro {
+                let p = s.point(i)
+                let u = air.velocity(core.vec3f(p.x, p.y, s.ground(i) + 12.0))
+                let uh = std.f32.max(2.0, v2f_len(core.vec2f(u.x, u.y)))
+                oro = core.clamp_f32(1.0 + 0.6 * (u.z / uh), 0.45, 1.85)
+            }
+            s.next[i.to_u64()] = hydro_update_cell(
+                cells_v, bed_v, solid_v, burn_v, inflows_v,
+                cols, n, min_x, max_y, s.dx, s.dy,
+                r, s.rain_mm_hr, s.snow_mm_hr, s.open_boundaries, dt, i, oro,
+            )
+            i += 1i32
+        }
+        if any_snow && have_air_flow {
+            hydro_snow_drift(mut s, air, dt)
+        }
+        std.mem.swap(mut s.cells, mut s.next)
+    }
+}
+
+/// Parallel 2D shallow-water step via `std.tasks.par_for_chunks_mut` (identical to `step`).
+pub fn SierraHydroErosionSolver.step_par(
+    mut s: SierraHydroErosionSolver,
+    duration: f32,
+    air: SierraEulerianFluid3D,
+) needs { std.tasks.Tasks } {
+    let r = s.rheology
+    if !(duration > 0.0 && std.f32.is_finite(duration) && r.porosity >= 0.0 && r.porosity < 1.0 && r.exponent > 0.0) {
+        return
+    }
+    let n = s.cells.len().to_i32()
+    let cols = s.field.cols
+    let min_h = std.f32.min(s.dx, s.dy)
+    let have_air_flow = air.grid.nx > 2i32 && air.grid.ny > 2i32
+    let has_snow_src = s.snow_mm_hr > 0.0
+    let remaining = duration.to_f64()
+    while remaining > 1e-8 {
+        let speed: f32 = 0.01
+        let any_snow = has_snow_src
+        let k: u64 = 0u64
+        while k < s.cells.len() {
+            let c = s.cells[k]
+            if c.depth > 0.0 {
+                speed = std.f32.max(speed, v2f_len(c.velocity()) + core.safe_sqrt_f32(SIERRA_GRAVITY * c.depth))
+            }
+            if c.snow > 0.0 {
+                any_snow = true
+            }
+            k += 1u64
+        }
+        let j: u64 = 0u64
+        while j < s.inflows.len() {
+            let inf = s.inflows[j]
+            if inf.depth_m > 0.0 {
+                speed = std.f32.max(speed, v2f_len(inf.velocity) + core.safe_sqrt_f32(SIERRA_GRAVITY * inf.depth_m))
+            }
+            j += 1u64
+        }
+        let dt = std.f32.min(remaining.to_f32(), 0.39 * min_h / speed)
+        if any_snow && have_air_flow {
+            dt = std.f32.min(dt, 1.0)
+        }
+        remaining -= dt.to_f64()
+
+        let cells_v = s.cells.view_of()
+        let bed_v = s.bed.view_of()
+        let solid_v = s.solid.view_of()
+        let burn_v = s.field.burn_severity.view_of()
+        let inflows_v = s.inflows.view_of()
+        let min_x = s.field.min_xy.x
+        let max_y = s.field.max_xy.y
+        let dx = s.dx
+        let dy = s.dy
+        let rain_mm_hr = s.rain_mm_hr
+        let snow_mm_hr = s.snow_mm_hr
+        let open_boundaries = s.open_boundaries
+        let do_oro = have_air_flow && (rain_mm_hr > 0.0 || snow_mm_hr > 0.0)
+        let chunk: u64 = 256u64
+        std.tasks.par_for_chunks_mut(mut s.next, chunk, { chunk_idx, mut out_chunk =>
+            let base = chunk_idx * chunk
+            let m: u64 = 0u64
+            while m < out_chunk.len() {
+                let idx = base + m
+                let ii = idx.to_i32()
+                let oro: f32 = 1.0
+                if do_oro {
+                    let px = min_x + (ii % cols).to_f32() * dx
+                    let py = max_y - (ii / cols).to_f32() * dy
+                    let gz = bed_v[idx] + cells_v[idx].bed_change
+                    let u = air.velocity(core.vec3f(px, py, gz + 12.0))
+                    let uh = std.f32.max(2.0, v2f_len(core.vec2f(u.x, u.y)))
+                    oro = core.clamp_f32(1.0 + 0.6 * (u.z / uh), 0.45, 1.85)
+                }
+                out_chunk[m] = hydro_update_cell(
+                    cells_v, bed_v, solid_v, burn_v, inflows_v,
+                    cols, n, min_x, max_y, dx, dy,
+                    r, rain_mm_hr, snow_mm_hr, open_boundaries, dt, ii, oro,
+                )
+                m += 1u64
+            }
+        })
+        if any_snow && have_air_flow {
+            hydro_snow_drift(mut s, air, dt)
+        }
+        std.mem.swap(mut s.cells, mut s.next)
+    }
+}
+
+/// Export hydrodynamic & storm channels into `s.field` (`HydroErosionSolver::export_field`).
+pub fn SierraHydroErosionSolver.export_field(mut s: SierraHydroErosionSolver) {
+    let n = s.cells.len()
+    hydro_resize_f32(mut s.field.water_depth_m, n)
+    hydro_resize_f32(mut s.field.water_vel_x, n)
+    hydro_resize_f32(mut s.field.water_vel_y, n)
+    hydro_resize_f32(mut s.field.water_turbidity, n)
+    hydro_resize_f32(mut s.field.snow_depth_m, n)
+    hydro_resize_f32(mut s.field.hail_cover, n)
+    hydro_resize_f32(mut s.field.debris_cover, n)
+    hydro_resize_f32(mut s.field.wetness, n)
+    let i: u64 = 0u64
+    while i < n {
+        let c = s.cells[i]
+        let v = c.velocity()
+        s.field.water_depth_m[i] = c.depth
+        s.field.water_vel_x[i] = v.x
+        s.field.water_vel_y[i] = v.y
+        s.field.water_turbidity[i] = core.saturate_f32(c.suspended / std.f32.max(0.0001, 0.1 * c.depth))
+        s.field.snow_depth_m[i] = c.snow
+        s.field.hail_cover[i] = if i < s.hail.len() { core.saturate_f32(s.hail[i]) } else { 0.0 }
+        s.field.debris_cover[i] = std.f32.max(s.field.debris_cover[i], core.saturate_f32(8.0 * c.bed_change))
+        s.field.wetness[i] = std.f32.max(s.field.wetness[i], core.saturate_f32(24.0 * c.depth))
+        i += 1u64
+    }
+}

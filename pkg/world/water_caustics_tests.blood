@@ -1,0 +1,306 @@
+namespace world
+
+// ============================================================================
+// Tests for `water_caustics.blood`
+//
+// `cuda/test_micro_materials_v2.cu` recomputes `wc_parity_row` on the host and the
+// GPU; see `core/micro_materials_v2_tests.blood` for exporting the Blood values.
+// ============================================================================
+
+priv fn wc_close(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+@overflow(wrap)
+priv fn wc_draw(row: u32, k: u32) -> f32 {
+    core.mm_hash_unit(core.mm_hash(row * 64u32 + k))
+}
+
+priv fn wc_up() -> core.Vec3f {
+    core.vec3f(0.0, 0.0, 1.0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_water(p: core.Vec2f) -> f32 {
+    let waves = caustic_waves(core.vec2f(0.6, 0.1), 1.0, 3u32)
+    let sun = sun_caustic(waves, p, 0.5, core.vec2f(0.2, 0.1), 0.05, 1.0, 12345u32)
+    let hit = streambed_refracted_hit(p, core.vec3f(0.6, 0.0, -0.8), wc_up(), 0.4, 0.2, 5u32)
+    let foam = riffle_foam(
+        FoamInput { flow_mps: core.vec2f(1.4, 0.0), depth_m: 0.12, rock_protrusion: 0.6, shore_distance_m: 2.0 },
+        p, 777u32, 5u32,
+    )
+    let puddle = road_puddle(waves, p, wc_up(), wc_up(), 1.0, 3.0, 0.8, 99u32)
+    sun + hit.path_m + foam + puddle.film_m
+}
+
+test "water_beer_lambert_shallows_and_pools" {
+    let clear = water_optics(0.0, 0.0)
+    let one = water_transmittance(clear, 1.0)
+    // sigma_a = [0.42, 0.068, 0.038, 4.5] 1/m plus pure-water backscatter below 0.01.
+    assert one.x < std.f32.exp(-0.42) && one.x > std.f32.exp(-0.43)
+    assert one.y < std.f32.exp(-0.068) && one.y > std.f32.exp(-0.078)
+    assert one.z < std.f32.exp(-0.038) && one.z > std.f32.exp(-0.048)
+    assert one.w < 0.0112
+    let two = water_transmittance(clear, 2.0)
+    assert wc_close(two.x, one.x * one.x, 1e-6) && wc_close(two.y, one.y * one.y, 1e-6)
+
+    // Shallows keep the stone's colour; a deep pool turns green-blue whatever its bed.
+    let bed = core.Vec4f { x: 0.25, y: 0.22, z: 0.18, w: 0.30 }
+    let creek = water_optics(0.005, 0.25)
+    let riffle = water_column(creek, bed, 0.2)
+    let pool = water_column(creek, bed, 9.0)
+    assert riffle.x > 0.2 && riffle.x > riffle.z
+    assert pool.y > 3.0 * pool.x && pool.z > 2.0 * pool.x
+    assert pool.y < bed.y && pool.w < 0.001
+
+    let muddy = water_optics(1.0, 0.0)
+    assert water_transmittance(muddy, 0.5).y < 0.5 * water_transmittance(clear, 0.5).y
+    assert muddy.deep_albedo.x > 10.0 * clear.deep_albedo.x
+}
+
+test "water_refraction_obeys_snell_and_fresnel" {
+    for i in 0..64u32 {
+        let s = 0.98 * wc_draw(i, 0u32)
+        let d = core.vec3f(s, 0.0, -std.f32.sqrt(1.0 - s * s))
+        let t = refract_into_water(d, wc_up())
+        assert wc_close(t.x * 1.333, s, 1e-5)
+        assert wc_close(core.v3f_len(t), 1.0, 1e-6)
+    }
+    assert wc_close(water_fresnel(1.0), 0.02037, 1e-4)
+    assert wc_close(water_fresnel(0.0), 1.0, 1e-5)
+    // 60 degrees incidence on n = 1.333.
+    assert wc_close(water_fresnel(0.5), 0.0597, 1e-3)
+}
+
+test "water_streambed_has_stones_and_bars" {
+    let stones: u32 = 0u32
+    let bar_stones: u32 = 0u32
+    let ids: Set<u32> = Set.new()
+    for i in 0..4096u32 {
+        let p = core.vec2f(wc_draw(i, 0u32) * 40.0, wc_draw(i, 1u32) * 40.0)
+        let s = streambed_sample(p, 0.0, 9u32)
+        assert s.height_m > -0.01 && s.height_m < 0.12
+        assert s.albedo.x > 0.04 && s.albedo.x < 0.50
+        assert s.normal.z > 0.2 && wc_close(core.v3f_len(s.normal), 1.0, 1e-5)
+        if s.stone_id != 0u32 {
+            stones += 1u32
+            let _ = ids.insert(s.stone_id)
+        }
+        if streambed_sample(p, 1.0, 9u32).stone_id != 0u32 {
+            bar_stones += 1u32
+        }
+        let wet = wet_albedo(s.albedo, 1.0)
+        assert wet.x < 0.72 * s.albedo.x && wet.w < 0.72 * s.albedo.w
+    }
+    assert stones > 2600u32 && bar_stones < stones / 2u32
+    assert ids.len() > 1000
+
+    assert shoreline_wetness(-0.1, core.vec2f(1.0, 1.0)) == 1.0
+    assert shoreline_wetness(0.25, core.vec2f(1.0, 1.0)) == 0.0
+    let mid = shoreline_wetness(0.1, core.vec2f(1.0, 1.0))
+    assert mid > 0.2 && mid < 0.9
+}
+
+test "water_refracted_view_lands_on_the_stone" {
+    for i in 0..512u32 {
+        let p = core.vec2f(wc_draw(i, 0u32) * 10.0, wc_draw(i, 1u32) * 10.0)
+        let s = 0.9 * wc_draw(i, 2u32)
+        let d = core.vec3f(s, 0.0, -std.f32.sqrt(1.0 - s * s))
+        let hit = streambed_refracted_hit(p, d, wc_up(), 0.6, 0.1, 9u32)
+        // The refracted ray never travels as far sideways as the straight one.
+        let shift = core.v2f_len(core.v2f_sub(hit.xy, p))
+        assert shift <= 0.61 * s / std.f32.sqrt(1.0 - s * s) + 1e-5
+        assert hit.path_m >= 0.45 && hit.path_m <= 0.61 / hit.cos_water
+        assert wc_close(hit.cos_water, std.f32.sqrt(1.0 - s * s / 1.776889), 1e-4)
+    }
+}
+
+// Mean and standard deviation over 12 x 12 m at several instants.
+priv fn caustic_stats(waves: CausticWaves, depth: f32, scatter: f32, vis: f32) -> (f64, f64, f32) {
+    let n: u32 = 40000u32
+    let sum: f64 = 0.0
+    let sq: f64 = 0.0
+    let peak: f32 = 0.0
+    for i in 0..n {
+        let p = core.vec2f(wc_draw(i, 0u32) * 12.0, wc_draw(i, 1u32) * 12.0)
+        let tick = core.mm_hash(i) >> 8u32
+        let e = sun_caustic(waves, p, depth, core.vec2f(0.3, -0.1), scatter, vis, tick)
+        assert e > 0.0
+        sum += e.to_f64()
+        sq += e.to_f64() * e.to_f64()
+        peak = std.f32.max(peak, e)
+    }
+    let mean = sum / n.to_f64()
+    (mean, std.f64.sqrt(std.f64.max(0.0, sq / n.to_f64() - mean * mean)), peak)
+}
+
+test "water_caustics_conserve_mean_irradiance" {
+    let waves = caustic_waves(core.vec2f(0.5, 0.2), 1.0, 17u32)
+    let depths: [f32; 5] = [0.05, 0.2, 0.5, 1.0, 3.0]
+    for k in 0..5 {
+        let (mean, _dev, _peak) = caustic_stats(waves, depths[k], 0.0, 1.0)
+        assert std.f64.abs(mean - 1.0) < 0.012
+    }
+}
+
+test "water_caustics_peak_in_wading_depth" {
+    let waves = caustic_waves(core.vec2f(0.5, 0.2), 1.0, 17u32)
+    let (_a, film, _p0) = caustic_stats(waves, 0.03, 0.0, 1.0)
+    let (_b, knee, knee_peak) = caustic_stats(waves, 0.6, 0.0, 1.0)
+    let (_c, deep, _p2) = caustic_stats(waves, 4.5, 0.0, 1.0)
+    let (_d, muddy, _p3) = caustic_stats(waves, 0.6, 4.0, 1.0)
+    let (_e, shade, _p4) = caustic_stats(waves, 0.6, 0.0, 0.0)
+    assert knee > 0.35 && knee_peak > 3.0
+    assert film < 0.4 * knee && deep < 0.25 * knee && muddy < 0.2 * knee
+    assert shade == 0.0
+}
+
+test "water_caustics_move_with_the_surface" {
+    let waves = caustic_waves(core.vec2f(0.8, 0.0), 1.0, 4u32)
+    let p = core.vec2f(3.3, 1.7)
+    let still = core.vec2f(0.0, 0.0)
+    let a = sun_caustic(waves, p, 0.5, still, 0.0, 1.0, 0u32)
+    let b = sun_caustic(waves, p, 0.5, still, 0.0, 1.0, 64u32)
+    let c = sun_caustic(waves, p, 0.5, still, 0.0, 1.0, 16384u32)
+    assert std.f32.abs(a - b) < 0.1
+    assert std.f32.abs(a - c) > 0.01
+
+    // Slope is the gradient of the height it is returned with.
+    let e: f32 = 1.0 / 1024.0
+    let w0 = wave_surface(waves, core.vec2f(2.0 - e, 1.0), 500u32)
+    let w1 = wave_surface(waves, core.vec2f(2.0 + e, 1.0), 500u32)
+    let mid = wave_surface(waves, core.vec2f(2.0, 1.0), 500u32)
+    assert wc_close((w1.height_m - w0.height_m) / (2.0 * e), mid.slope.x, 2e-3)
+}
+
+test "water_foam_needs_energy" {
+    let calm = FoamInput { flow_mps: core.vec2f(0.05, 0.0), depth_m: 0.8, rock_protrusion: 0.0, shore_distance_m: 4.0 }
+    let riffle = FoamInput { flow_mps: core.vec2f(1.6, 0.3), depth_m: 0.14, rock_protrusion: 0.7, shore_distance_m: 4.0 }
+    let bank = FoamInput { flow_mps: core.vec2f(0.5, 0.0), depth_m: 0.5, rock_protrusion: 0.0, shore_distance_m: 0.05 }
+    let sum_riffle: f32 = 0.0
+    let sum_bank: f32 = 0.0
+    for i in 0..4096u32 {
+        let p = core.vec2f(wc_draw(i, 0u32) * 20.0, wc_draw(i, 1u32) * 20.0)
+        let tick = core.mm_hash(i)
+        assert riffle_foam(calm, p, tick, 3u32) == 0.0
+        let r = riffle_foam(riffle, p, tick, 3u32)
+        let b = riffle_foam(bank, p, tick, 3u32)
+        assert r >= 0.0 && r <= 1.0 && b >= 0.0 && b <= 1.0
+        sum_riffle += r / 4096.0
+        sum_bank += b / 4096.0
+    }
+    assert sum_riffle > 0.6
+    assert sum_bank > 0.01 && sum_bank < 0.4 * sum_riffle
+}
+
+test "water_puddles_pond_on_level_wet_paving" {
+    let waves = caustic_waves(core.vec2f(0.0, 0.0), 1.0, 8u32)
+    let camber = core.v3f_norm(core.vec3f(0.06, 0.0, 1.0))
+    let view = core.v3f_norm(core.vec3f(0.9, 0.0, 0.25))
+    let ponded: u32 = 0u32
+    let edges: u32 = 0u32
+    for i in 0..4096u32 {
+        let p = core.vec2f(wc_draw(i, 0u32) * 60.0, wc_draw(i, 1u32) * 60.0)
+        let dry = road_puddle(waves, p, wc_up(), view, 0.0, 4.0, 0.85, i)
+        assert dry.film_m == 0.0 && dry.pool == 0.0 && dry.albedo_scale == 1.0
+        assert road_puddle(waves, p, camber, view, 0.8, 4.0, 0.85, i).pool < 0.5
+        let wet = road_puddle(waves, p, wc_up(), view, 1.0, 4.0, 0.85, i)
+        assert wet.albedo_scale < 0.5 && wet.roughness < 0.5
+        if wet.pool > 0.99 {
+            ponded += 1u32
+            assert wet.roughness < 0.03 && wet.normal.z > 0.99 && wet.reflectance > 0.1
+        }
+        let drying = road_puddle(waves, p, wc_up(), view, 0.55, 4.0, 0.85, i)
+        if drying.pool == 0.0 && drying.damp > 0.5 {
+            edges += 1u32
+        }
+    }
+    assert ponded > 400u32 && ponded < 2000u32
+    assert edges > 40u32
+}
+
+test "water_abi_and_allocations" {
+    assert std.mem.size_of<CausticWaves>() == 256
+    assert std.mem.size_of<WaterOptics>() == 32
+    assert std.f32.is_finite(zero_alloc_water(core.vec2f(1.5, 2.5)))
+}
+
+// ----------------------------------------------------------------------------
+// Blood / CUDA parity export
+// ----------------------------------------------------------------------------
+
+priv fn wc_push4(mut out: Vec<f32>, v: core.Vec4f) {
+    out.push(v.x)
+    out.push(v.y)
+    out.push(v.z)
+    out.push(v.w)
+}
+
+// Mirrored line by line by `world_row` in test_micro_materials_v2.cu.
+@overflow(wrap)
+priv fn wc_parity_row(row: u32, mut out: Vec<f32>) {
+    let h = core.mm_hash(row)
+    let p = core.vec2f(wc_draw(row, 0u32) * 12.0 - 6.0, wc_draw(row, 1u32) * 12.0 - 6.0)
+    let depth = 0.03 + 2.0 * wc_draw(row, 2u32)
+    let flow = core.vec2f(wc_draw(row, 3u32) * 1.6 - 0.4, wc_draw(row, 4u32) - 0.5)
+    let slope = 0.9 * wc_draw(row, 5u32)
+    let d = core.vec3f(slope, 0.0, -std.f32.sqrt(1.0 - slope * slope))
+
+    let optics = water_optics(wc_draw(row, 6u32), wc_draw(row, 7u32))
+    let bed = streambed_sample(p, wc_draw(row, 8u32), h)
+    wc_push4(mut out, water_column(optics, bed.albedo, depth))
+    out.push(bed.height_m)
+    out.push(bed.normal.x)
+    out.push(bed.normal.y)
+    let hit = streambed_refracted_hit(p, d, wc_up(), depth, 0.2, h)
+    out.push(hit.xy.x)
+    out.push(hit.path_m)
+    out.push(hit.fresnel)
+    out.push(shoreline_wetness(0.3 * wc_draw(row, 9u32), p))
+
+    let waves = caustic_waves(flow, 0.4 + wc_draw(row, 10u32), h)
+    let surface = wave_surface(waves, p, h)
+    out.push(surface.height_m)
+    out.push(surface.slope.x)
+    out.push(surface.slope.y)
+    let sun = sun_water_slope(core.v3f_norm(core.vec3f(wc_draw(row, 11u32) - 0.5, 0.3, 0.9)))
+    out.push(sun_caustic(waves, p, depth, sun, 0.1, 1.0, h))
+
+    let f = FoamInput {
+        flow_mps: flow,
+        depth_m: 0.05 + 0.4 * wc_draw(row, 12u32),
+        rock_protrusion: wc_draw(row, 13u32),
+        shore_distance_m: wc_draw(row, 14u32),
+    }
+    out.push(foam_energy(f, p, h))
+    out.push(riffle_foam(f, p, h, 5u32))
+
+    let view = core.v3f_norm(core.vec3f(0.7, 0.1, 0.1 + wc_draw(row, 15u32)))
+    let q = road_puddle(waves, p, wc_up(), view, wc_draw(row, 16u32), 8.0 * wc_draw(row, 17u32), 0.85, h)
+    out.push(q.film_m)
+    out.push(q.pool)
+    out.push(q.damp)
+    out.push(q.roughness)
+    out.push(q.reflectance)
+    out.push(q.normal.x)
+}
+
+test "water_parity_export" {
+    let out: Vec<f32> = Vec.with_capacity(4096 * 23)
+    for row in 0..4096u32 {
+        wc_parity_row(row, mut out)
+    }
+    assert out.len() == 4096 * 23
+    for x in out {
+        assert std.f32.is_finite(x)
+    }
+    provide { std.sys.Host } {
+        if std.sys.Env.var("BIGSKY_PARITY_DIR") is .Some(dir) {
+            let b = std.bytes.Bytes.with_capacity(out.len() * 4)
+            for x in out {
+                b.push_u32_le(x.to_bits())
+            }
+            std.sys.Fs.write("$dir/world.f32", std.bytes.Bytes.into_vec(move b))?
+        }
+    }
+}

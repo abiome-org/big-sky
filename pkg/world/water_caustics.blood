@@ -1,0 +1,577 @@
+namespace world
+
+// ============================================================================
+// Refractive streambed, spectral absorption, sun caustics, foam & puddles
+//
+// Twin of `cuda/sierra_micro_materials_v2.cuh`, built on the integer-phase and
+// polynomial kernels of `core/micro_materials_v2.blood`. `core.Vec4f` colours are
+// linear sRGB in xyz and 850 nm NIR in w. Positions are tile-local metres, ticks
+// are 1/65536 s.
+// ============================================================================
+
+priv const WATER_ETA: f32 = 0.75018755
+priv const WATER_REFRACT_SLOPE: f32 = 0.24981245
+
+// ----------------------------------------------------------------------------
+// Water column: absorption, backscatter, refraction
+// ----------------------------------------------------------------------------
+
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct WaterOptics {
+    /// Absorption + backscatter, 1/m.
+    pub extinction: core.Vec4f
+    /// Irradiance reflectance of an infinitely deep column.
+    pub deep_albedo: core.Vec4f
+}
+
+/// `turbidity` 0 clear creek .. 1 flood-brown; `tannin` 0 .. 1 tea-stained.
+pub fn water_optics(turbidity: f32, tannin: f32) -> WaterOptics {
+    let t = core.saturate_f32(turbidity)
+    let h = core.saturate_f32(tannin)
+    let a = core.Vec4f {
+        x: 0.42 + 1.20 * t + 0.04 * h,
+        y: 0.068 + 2.20 * t + 0.14 * h,
+        z: 0.038 + 4.00 * t + 0.42 * h,
+        w: 4.5 + 0.90 * t,
+    }
+    let bb = core.Vec4f { x: 0.0035 + 1.40 * t, y: 0.0055 + 1.15 * t, z: 0.0072 + 0.80 * t, w: 0.0012 + 0.55 * t }
+    let k = core.mm_add4(a, bb)
+    WaterOptics {
+        extinction: k,
+        deep_albedo: core.Vec4f {
+            x: 0.33 * bb.x / k.x,
+            y: 0.33 * bb.y / k.y,
+            z: 0.33 * bb.z / k.z,
+            w: 0.33 * bb.w / k.w,
+        },
+    }
+}
+
+pub fn water_transmittance(w: WaterOptics, path_m: f32) -> core.Vec4f {
+    core.mm_exp_neg4(core.mm_scale4(w.extinction, std.f32.max(0.0, path_m)))
+}
+
+/// Bed reflectance seen from just under the surface; `path_m` is down plus up.
+pub fn water_column(w: WaterOptics, bed: core.Vec4f, path_m: f32) -> core.Vec4f {
+    let t = water_transmittance(w, path_m)
+    core.Vec4f {
+        x: core.lerp_f32(w.deep_albedo.x, bed.x, t.x),
+        y: core.lerp_f32(w.deep_albedo.y, bed.y, t.y),
+        z: core.lerp_f32(w.deep_albedo.z, bed.z, t.z),
+        w: core.lerp_f32(w.deep_albedo.w, bed.w, t.w),
+    }
+}
+
+/// Snell refraction of a unit ray `d` travelling down into the water.
+pub fn refract_into_water(d: core.Vec3f, n: core.Vec3f) -> core.Vec3f {
+    let ci = std.f32.max(0.0, -core.v3f_dot(d, n))
+    let ct = std.f32.sqrt(1.0 - WATER_ETA * WATER_ETA * (1.0 - ci * ci))
+    core.v3f_norm(core.v3f_add(core.v3f_scale(d, WATER_ETA), core.v3f_scale(n, WATER_ETA * ci - ct)))
+}
+
+/// Unpolarized air-to-water Fresnel reflectance.
+pub fn water_fresnel(cos_i: f32) -> f32 {
+    let ci = core.saturate_f32(cos_i)
+    let ct = std.f32.sqrt(1.0 - WATER_ETA * WATER_ETA * (1.0 - ci * ci))
+    let a = (WATER_ETA * ci - ct) / (WATER_ETA * ci + ct)
+    let b = (ci - WATER_ETA * ct) / (ci + WATER_ETA * ct)
+    0.5 * (a * a + b * b)
+}
+
+// ----------------------------------------------------------------------------
+// Submerged cobbles, gravel bars, wet shoreline
+// ----------------------------------------------------------------------------
+
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct StreambedSample {
+    /// Dry albedo.
+    pub albedo: core.Vec4f
+    pub normal: core.Vec3f
+    /// Above the mean bed.
+    pub height_m: f32
+    pub roughness: f32
+    pub sand: f32
+    /// 0 on sand and gravel.
+    pub stone_id: u32
+}
+
+priv fn stone_palette(h: u32) -> core.Vec4f {
+    let u = core.mm_hash_unit(h)
+    let v = 0.72 + 0.50 * core.mm_hash_unit(core.mm_hash_next(h))
+    let c = if u < 0.38 {
+        core.Vec4f { x: 0.255, y: 0.248, z: 0.232, w: 0.290 } // granite
+    } else if u < 0.60 {
+        core.Vec4f { x: 0.300, y: 0.245, z: 0.180, w: 0.350 } // quartzite
+    } else if u < 0.78 {
+        core.Vec4f { x: 0.085, y: 0.086, z: 0.090, w: 0.110 } // basalt
+    } else if u < 0.90 {
+        core.Vec4f { x: 0.215, y: 0.128, z: 0.078, w: 0.300 } // iron-stained
+    } else {
+        core.Vec4f { x: 0.140, y: 0.158, z: 0.132, w: 0.200 } // greenstone
+    }
+    core.mm_scale4(c, v)
+}
+
+priv const COBBLE_CELLS_PER_M: [f32; 3] = [3.125, 7.0, 16.0]
+priv const COBBLE_PRESENCE: [f32; 3] = [0.62, 0.78, 0.88]
+
+/// Three sizes of rounded, flattened stones (32, 14 and 6 cm cells) over sandy gravel.
+/// `sandiness` 0 clean cobble riffle .. 1 point bar.
+@overflow(wrap)
+pub fn streambed_sample(p: core.Vec2f, sandiness: f32, seed: u32) -> StreambedSample {
+    let bar = core.gradient_noise(core.vec3f(p.x * 0.22, p.y * 0.22, 0.5))
+    let sand = core.smoothstep_f32(-0.15, 0.25, bar + 0.9 * core.saturate_f32(sandiness) - 0.45)
+    let grit = core.gradient_noise(core.vec3f(p.x * 55.0, p.y * 55.0, 1.5))
+
+    let g = 1.0 + 0.35 * grit
+    let out = StreambedSample {
+        albedo: core.Vec4f { x: 0.225 * g, y: 0.188 * g, z: 0.138 * g, w: 0.290 * g },
+        normal: core.vec3f(0.0, 0.0, 1.0),
+        height_m: 0.004 * grit,
+        roughness: 0.88,
+        sand: sand,
+        stone_id: 0u32,
+    }
+    let sx: f32 = 0.0
+    let sy: f32 = 0.0
+    for layer in 0..3 {
+        let sc = COBBLE_CELLS_PER_M[layer]
+        let x = p.x * sc
+        let y = p.y * sc
+        let bx = std.f32.floor(x)
+        let by = std.f32.floor(y)
+        let fx = x - bx
+        let fy = y - by
+        let buried: f32 = if layer == 2 { 0.55 } else { 0.97 }
+        let keep = COBBLE_PRESENCE[layer] * (1.0 - buried * sand)
+        for j in -1i32..=1i32 {
+            for i in -1i32..=1i32 {
+                let h = core.mm_cell_hash(bx.to_i32() + i, by.to_i32() + j, layer.to_i32(), seed)
+                let h1 = core.mm_hash_next(h)
+                if core.mm_hash_unit(h1) < keep {
+                    let h2 = core.mm_hash_next(h1)
+                    let dx = fx - (i.to_f32() + 0.2 + 0.6 * (h & 1023u32).to_f32() * 0.0009765625)
+                    let dy = fy - (j.to_f32() + 0.2 + 0.6 * ((h >> 10u32) & 1023u32).to_f32() * 0.0009765625)
+                    let rx = 0.34 + 0.22 * (h >> 22u32).to_f32() * 0.0009765625
+                    let ry = rx * (0.62 + 0.38 * core.mm_hash_unit(h2))
+                    let c = core.mm_cos_turns(h2)
+                    let s = core.mm_sin_turns(h2)
+                    let u = (dx * c + dy * s) / rx
+                    let v = (dy * c - dx * s) / ry
+                    let q = u * u + v * v
+                    if q < 1.0 {
+                        let dome = std.f32.sqrt(1.0 - q)
+                        let rise = 0.60 * ry
+                        let height = (rise * dome - 0.14 * rx) / sc
+                        if height > out.height_m {
+                            let k = rise / std.f32.max(dome, 0.22)
+                            let gu = k * u / rx
+                            let gv = k * v / ry
+                            sx = gu * c - gv * s
+                            sy = gu * s + gv * c
+                            out.height_m = height
+                            out.stone_id = h | 1u32
+                            out.albedo = core.mm_scale4(stone_palette(h2), 1.0 + 0.16 * grit)
+                            out.roughness = 0.62 + 0.16 * core.mm_hash_unit(h1 ^ 0x5bd1e995u32)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.normal = core.v3f_norm(core.vec3f(sx, sy, 1.0))
+    out
+}
+
+/// Water filling the pores darkens a rough surface, and dark stones the most.
+pub fn wet_albedo(dry: core.Vec4f, wetness: f32) -> core.Vec4f {
+    let w = core.saturate_f32(wetness)
+    core.Vec4f {
+        x: dry.x * core.lerp_f32(1.0, 0.46 + 0.40 * dry.x, w),
+        y: dry.y * core.lerp_f32(1.0, 0.46 + 0.40 * dry.y, w),
+        z: dry.z * core.lerp_f32(1.0, 0.46 + 0.40 * dry.z, w),
+        w: dry.w * core.lerp_f32(1.0, 0.40 + 0.30 * dry.w, w),
+    }
+}
+
+/// 1 below the waterline, then a splash band that dries out within 0.25 m above it.
+pub fn shoreline_wetness(above_water_m: f32, p: core.Vec2f) -> f32 {
+    if above_water_m <= 0.0 {
+        return 1.0
+    }
+    let n = core.gradient_noise(core.vec3f(p.x * 3.1, p.y * 3.1, 2.5))
+    1.0 - core.smoothstep_f32(0.02, 0.20 + 0.05 * core.clamp_f32(n, -1.0, 1.0), above_water_m)
+}
+
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct StreambedHit {
+    pub bed: StreambedSample
+    pub xy: core.Vec2f
+    /// Water path along the refracted view ray.
+    pub path_m: f32
+    /// Surface reflectance.
+    pub fresnel: f32
+    /// Refracted ray against vertical.
+    pub cos_water: f32
+}
+
+/// View ray `d` (unit, downward) entering at `p`, `depth_m` above the mean bed. Two
+/// height corrections put the hit on the stone rather than on the plane below it.
+pub fn streambed_refracted_hit(
+    p: core.Vec2f,
+    d: core.Vec3f,
+    n: core.Vec3f,
+    depth_m: f32,
+    sandiness: f32,
+    seed: u32,
+) -> StreambedHit {
+    let t = refract_into_water(d, n)
+    let cos_water = std.f32.max(0.05, -t.z)
+    let path = depth_m / cos_water
+    for _i in 0..2 {
+        let bed = streambed_sample(core.vec2f(p.x + t.x * path, p.y + t.y * path), sandiness, seed)
+        path = std.f32.max(0.0, depth_m - bed.height_m) / cos_water
+    }
+    let xy = core.vec2f(p.x + t.x * path, p.y + t.y * path)
+    StreambedHit {
+        bed: streambed_sample(xy, sandiness, seed),
+        xy: xy,
+        path_m: path,
+        fresnel: water_fresnel(-core.v3f_dot(d, n)),
+        cos_water: cos_water,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Animated surface waves and the caustics they focus
+// ----------------------------------------------------------------------------
+
+/// Two layers: 0-3 are gravity ripples riding the current, 4-7 capillary ripples crossing
+/// them. Components 2-5 carry most of the curvature and so draw the caustic web.
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct CausticWaves {
+    pub kx: [f32; 8]
+    pub ky: [f32; 8]
+    pub k: [f32; 8]
+    pub amp_m: [f32; 8]
+    /// Phase turns per 1/1024 m.
+    pub kx_word: [i32; 8]
+    pub ky_word: [i32; 8]
+    /// Phase turns per tick.
+    pub omega_word: [u32; 8]
+    pub phase0: [u32; 8]
+}
+
+priv const RIPPLE_WAVELENGTH_M: [f32; 8] = [0.75, 0.52, 0.36, 0.27, 0.21, 0.16, 0.12, 0.085]
+priv const RIPPLE_SLOPE: [f32; 8] = [0.040, 0.045, 0.085, 0.095, 0.095, 0.085, 0.022, 0.008]
+// Headings off downstream, in turns.
+priv const RIPPLE_HEADING: [f32; 8] = [0.02, -0.09, 0.13, -0.24, 0.01, 0.37, -0.33, 0.44]
+
+@overflow(wrap)
+pub fn caustic_waves(flow_mps: core.Vec2f, chop: f32, seed: u32) -> CausticWaves {
+    let speed = std.f32.sqrt(flow_mps.x * flow_mps.x + flow_mps.y * flow_mps.y)
+    let ux: f32 = if speed > 1e-4 { flow_mps.x / speed } else { 1.0 }
+    let uy: f32 = if speed > 1e-4 { flow_mps.y / speed } else { 0.0 }
+    let zf: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let zi: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let zu: [u32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let w = CausticWaves {
+        kx: zf, ky: zf, k: zf, amp_m: zf, kx_word: zi, ky_word: zi, omega_word: zu, phase0: zu,
+    }
+    for i in 0..8 {
+        let h = core.mm_hash_combine(seed, i.to_u32())
+        let turn = RIPPLE_HEADING[i] + 0.06 * (core.mm_hash_unit(h) - 0.5)
+        let a = (turn * 4294967296.0).to_i32().to_u32()
+        let c = core.mm_cos_turns(a)
+        let s = core.mm_sin_turns(a)
+        let k = 6.28318531 / RIPPLE_WAVELENGTH_M[i]
+        let kx = k * (ux * c - uy * s)
+        let ky = k * (uy * c + ux * s)
+        // Gravity-capillary dispersion in clean water, plus Doppler drift.
+        let omega = std.f32.sqrt(k * (9.81 + 7.2e-5 * k * k)) + kx * flow_mps.x + ky * flow_mps.y
+        w.kx[i] = kx
+        w.ky[i] = ky
+        w.k[i] = k
+        w.amp_m[i] = chop * RIPPLE_SLOPE[i] / k
+        w.kx_word[i] = (kx * 667544.21).to_i32() // 2^32 / (2 pi 1024)
+        w.ky_word[i] = (ky * 667544.21).to_i32()
+        w.omega_word[i] = (omega * 10430.378).to_i32().to_u32() // 2^32 / (2 pi 65536)
+        w.phase0[i] = core.mm_hash(h)
+    }
+    w
+}
+
+// Integer phase of wave `i` at a 1/1024 m lattice corner; the residual is float.
+@overflow(wrap)
+@inline
+priv fn wave_corner(w: CausticWaves, i: u64, ix: i32, iy: i32, tick: u32) -> u32 {
+    w.kx_word[i].to_u32() * ix.to_u32() + w.ky_word[i].to_u32() * iy.to_u32() - w.omega_word[i] * tick + w.phase0[i]
+}
+
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct WaveSurface {
+    pub height_m: f32
+    pub slope: core.Vec2f
+}
+
+/// Height and slope of the same surface that focuses `sun_caustic`.
+@overflow(wrap)
+pub fn wave_surface(w: CausticWaves, p: core.Vec2f, tick: u32) -> WaveSurface {
+    let qx = p.x * 1024.0
+    let qy = p.y * 1024.0
+    let bx = std.f32.floor(qx)
+    let by = std.f32.floor(qy)
+    let rx = (qx - bx) * 0.0009765625
+    let ry = (qy - by) * 0.0009765625
+    let height: f32 = 0.0
+    let sx: f32 = 0.0
+    let sy: f32 = 0.0
+    for i in 0..8 {
+        let ph = wave_corner(w, i, bx.to_i32(), by.to_i32(), tick)
+            + ((w.kx[i] * rx + w.ky[i] * ry) * core.MM_RAD_TO_TURNS).to_i32().to_u32()
+        let c = core.mm_cos_turns(ph) * w.amp_m[i]
+        height += core.mm_sin_turns(ph) * w.amp_m[i]
+        sx += c * w.kx[i]
+        sy += c * w.ky[i]
+    }
+    WaveSurface { height_m: height, slope: core.vec2f(sx, sy) }
+}
+
+/// Sun irradiance on a submerged bed relative to a flat surface.
+///
+/// A surface of height h sends light entering at x to the bed at x + f grad h(x), so
+/// the bed at X receives 1 / det(I + f Hess h) from the x that solves
+/// x + f grad h(x) = X. Holding f below the first fold keeps that map one to one,
+/// which makes the area mean exactly 1 however bright the web gets, and makes the
+/// Newton solve the minimum of a convex function.
+///
+/// `sun_slope` is the horizontal drift per metre of depth of the refracted sun ray,
+/// `scatter` the backscatter or turbidity extinction (1/m) that blurs the web, and
+/// `sun_visibility` 0 on a shaded bank.
+@overflow(wrap)
+pub fn sun_caustic(
+    w: CausticWaves,
+    bed: core.Vec2f,
+    depth_m: f32,
+    sun_slope: core.Vec2f,
+    scatter: f32,
+    sun_visibility: f32,
+    tick: u32,
+) -> f32 {
+    if depth_m <= 0.0 || sun_visibility <= 0.0 {
+        return 1.0
+    }
+    let amp: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let sum: f32 = 0.0
+    let cos2: f32 = 0.0
+    let sin2: f32 = 0.0
+    for i in 0..8 {
+        // The sun's half-degree disc blurs ripples too fine for this depth.
+        let b = w.k[i] * depth_m * 0.0035
+        amp[i] = w.amp_m[i] * core.mm_exp_neg(0.5 * b * b)
+        sum += amp[i] * w.k[i] * w.k[i]
+        cos2 += amp[i] * (w.kx[i] * w.kx[i] - w.ky[i] * w.ky[i])
+        sin2 += 2.0 * amp[i] * w.kx[i] * w.ky[i]
+    }
+    // No direction can curve more than this, whatever the phases.
+    let curvature = 0.5 * (sum + std.f32.sqrt(cos2 * cos2 + sin2 * sin2))
+    let throw_m = depth_m * WATER_REFRACT_SLOPE
+    let bend = throw_m * curvature * 1.1363636
+    let f = throw_m / std.f32.sqrt(1.0 + bend * bend) // f * curvature < 0.88
+
+    let qx = (bed.x - depth_m * sun_slope.x) * 1024.0
+    let qy = (bed.y - depth_m * sun_slope.y) * 1024.0
+    let bx = std.f32.floor(qx)
+    let by = std.f32.floor(qy)
+    let rx = (qx - bx) * 0.0009765625
+    let ry = (qy - by) * 0.0009765625
+    let corner: [u32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..8 {
+        corner[i] = wave_corner(w, i, bx.to_i32(), by.to_i32(), tick)
+    }
+
+    let ox: f32 = 0.0
+    let oy: f32 = 0.0
+    let det: f32 = 1.0
+    for step in 0..6 {
+        let gx: f32 = 0.0
+        let gy: f32 = 0.0
+        let hxx: f32 = 0.0
+        let hxy: f32 = 0.0
+        let hyy: f32 = 0.0
+        for i in 0..8 {
+            // Half turns fit a signed word up to a full cycle of offset either way.
+            let t = core.clamp_f32(w.kx[i] * (rx + ox) + w.ky[i] * (ry + oy), -6.0, 6.0)
+            let ph = corner[i] + ((t * (0.5 * core.MM_RAD_TO_TURNS)).to_i32().to_u32() << 1u32)
+            let c = amp[i] * core.mm_cos_turns(ph)
+            let s = amp[i] * core.mm_sin_turns(ph)
+            gx += c * w.kx[i]
+            gy += c * w.ky[i]
+            hxx -= s * w.kx[i] * w.kx[i]
+            hxy -= s * w.kx[i] * w.ky[i]
+            hyy -= s * w.ky[i] * w.ky[i]
+        }
+        let a = 1.0 + f * hxx
+        let b = f * hxy
+        let d = 1.0 + f * hyy
+        det = a * d - b * b
+        if step < 5 {
+            let ex = ox + f * gx
+            let ey = oy + f * gy
+            ox -= (d * ex - b * ey) / det
+            oy -= (a * ey - b * ex) / det
+        }
+    }
+    let contrast = core.saturate_f32(sun_visibility) * core.mm_exp_neg(std.f32.max(0.0, scatter) * depth_m)
+        * (1.0 - 0.92 * core.smoothstep_f32(1.2, 4.0, depth_m))
+    1.0 + (1.0 / det - 1.0) * contrast
+}
+
+/// Refracted horizontal drift per metre of depth for a unit vector towards the sun.
+pub fn sun_water_slope(to_sun: core.Vec3f) -> core.Vec2f {
+    let sx = -to_sun.x * WATER_ETA
+    let sy = -to_sun.y * WATER_ETA
+    let inv = 1.0 / std.f32.sqrt(std.f32.max(0.1, 1.0 - sx * sx - sy * sy))
+    core.vec2f(sx * inv, sy * inv)
+}
+
+// ----------------------------------------------------------------------------
+// Riffle foam
+// ----------------------------------------------------------------------------
+
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct FoamInput {
+    pub flow_mps: core.Vec2f
+    pub depth_m: f32
+    /// Stone height over water depth.
+    pub rock_protrusion: f32
+    pub shore_distance_m: f32
+}
+
+/// How hard the water is breaking, 0..1: near-critical flow, stones piercing a fast
+/// sheet, and pulses against the bank.
+@overflow(wrap)
+pub fn foam_energy(f: FoamInput, p: core.Vec2f, tick: u32) -> f32 {
+    let speed = std.f32.sqrt(f.flow_mps.x * f.flow_mps.x + f.flow_mps.y * f.flow_mps.y)
+    let froude = speed / std.f32.sqrt(9.81 * std.f32.max(0.01, f.depth_m))
+    // A film of a few millimetres is held smooth by bed friction.
+    let rapid = core.smoothstep_f32(0.55, 1.15, froude) * core.smoothstep_f32(0.008, 0.050, f.depth_m)
+    let rock = core.saturate_f32(f.rock_protrusion) * core.smoothstep_f32(0.25, 0.90, speed)
+    let offset = core.gradient_noise(core.vec3f(p.x * 0.7, p.y * 0.7, 3.5)) * 1.0e9
+    let pulse = tick * 36045u32 + offset.to_i32().to_u32()
+    let shore = (1.0 - core.smoothstep_f32(0.0, 0.35, f.shore_distance_m))
+        * core.smoothstep_f32(0.10, 0.60, speed) * (0.55 + 0.45 * core.mm_sin_turns(pulse))
+    1.0 - (1.0 - rapid) * (1.0 - 0.85 * rock) * (1.0 - 0.5 * shore)
+}
+
+/// Foam cover in [0, 1]. Two copies of the pattern drift with the current and cross-fade
+/// every second, so a sheared flow field never winds them up.
+@overflow(wrap)
+pub fn riffle_foam(f: FoamInput, p: core.Vec2f, tick: u32, seed: u32) -> f32 {
+    let energy = foam_energy(f, p, tick)
+    if energy <= 0.0 {
+        return 0.0
+    }
+    let speed = std.f32.sqrt(f.flow_mps.x * f.flow_mps.x + f.flow_mps.y * f.flow_mps.y)
+    let ux: f32 = if speed > 1e-4 { f.flow_mps.x / speed } else { 1.0 }
+    let uy: f32 = if speed > 1e-4 { f.flow_mps.y / speed } else { 0.0 }
+    let sum: f32 = 0.0
+    for layer in 0u32..2u32 {
+        let t = tick + layer * 65536u32
+        let s = core.mm_hash_combine(seed + layer, t >> 17u32)
+        let age = (t & 131071u32).to_f32() * 7.62939453125e-6
+        let weight = 1.0 - std.f32.abs(2.0 * age - 1.0)
+        let seconds = 2.0 * age - 1.0
+        let x = p.x - f.flow_mps.x * seconds
+        let y = p.y - f.flow_mps.y * seconds
+        let along = x * ux + y * uy
+        let across = y * ux - x * uy
+        let streak = core.mm_voronoi2(along * 2.4, across * 9.0, s)
+        let bubble = core.mm_voronoi2(x * 46.0, y * 46.0, s ^ 0x5bd1e995u32)
+        let body = core.saturate_f32(1.0 - streak.d1)
+        let cover = core.smoothstep_f32(0.92 - 0.62 * energy, 1.22 - 0.62 * energy, body)
+        let lace = 1.0 - core.smoothstep_f32(0.02, 0.30, bubble.d2 - bubble.d1)
+        // Dense foam is a closed raft; thinning foam breaks into bubble walls.
+        sum += weight * cover * core.lerp_f32(lace, 1.0, cover * energy)
+    }
+    core.saturate_f32(sum)
+}
+
+// ----------------------------------------------------------------------------
+// Post-rain puddles
+// ----------------------------------------------------------------------------
+
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct PuddleSample {
+    /// Standing water.
+    pub film_m: f32
+    /// 0 bare texture .. 1 unbroken mirror.
+    pub pool: f32
+    /// Pore wetness, wider than the pool.
+    pub damp: f32
+    pub albedo_scale: f32
+    pub roughness: f32
+    /// Fresnel at the given view cosine.
+    pub reflectance: f32
+    pub normal: core.Vec3f
+}
+
+/// `wetness` 0 dry .. 1 just rained. `n` is the paving normal; `waves` supplies the wind
+/// ripples, scaled down by the thin film.
+pub fn road_puddle(
+    waves: CausticWaves,
+    p: core.Vec2f,
+    n: core.Vec3f,
+    to_view: core.Vec3f,
+    wetness: f32,
+    wind_mps: f32,
+    dry_roughness: f32,
+    tick: u32,
+) -> PuddleSample {
+    let w = core.saturate_f32(wetness)
+    let sag = core.gradient_noise(core.vec3f(p.x * 0.31, p.y * 0.31, 5.5))
+        + 0.35 * core.gradient_noise(core.vec3f(p.x * 1.3, p.y * 1.3, 6.5))
+    let grain = core.gradient_noise(core.vec3f(p.x * 90.0, p.y * 90.0, 7.5))
+    // Ponds need near-level paving: 1 % crossfall holds water, 5 % sheds it.
+    let level = core.smoothstep_f32(0.9985, 0.99995, n.z)
+    let fill = (w * 0.95 - 1.15 - sag) * level
+    let film = std.f32.max(0.0, fill * 0.018 + grain * 0.0006) * core.smoothstep_f32(0.0, 0.25, w)
+    let pool = core.smoothstep_f32(0.0002, 0.0016, film)
+    let damp = core.saturate_f32(std.f32.max(
+        core.smoothstep_f32(-0.45, 0.05, fill) * core.smoothstep_f32(0.0, 0.25, w),
+        core.smoothstep_f32(0.45, 1.0, w),
+    ))
+    let r = wave_surface(waves, p, tick)
+    let ripple = 0.045 * core.saturate_f32(wind_mps * 0.125) * core.smoothstep_f32(0.0006, 0.0050, film)
+    let mirror = core.v3f_norm(core.vec3f(-r.slope.x * ripple, -r.slope.y * ripple, 1.0))
+    let normal = core.v3f_norm(core.v3f_lerp(n, mirror, pool))
+    PuddleSample {
+        film_m: film,
+        pool: pool,
+        damp: damp,
+        albedo_scale: core.lerp_f32(1.0, 0.44, damp),
+        roughness: core.lerp_f32(core.lerp_f32(dry_roughness, dry_roughness * 0.55, damp), 0.015, pool),
+        reflectance: water_fresnel(core.v3f_dot(normal, to_view)) * pool,
+        normal: normal,
+    }
+}
+
+/// The film becomes the renderer's smooth coat over darkened asphalt.
+pub fn puddle_to_surface(q: PuddleSample, s: core.SierraEvaluatedSurface) -> core.SierraEvaluatedSurface {
+    core.SierraEvaluatedSurface {
+        albedo: core.v3f_scale(s.albedo, q.albedo_scale),
+        nir_reflectance: s.nir_reflectance * core.lerp_f32(1.0, 0.36, q.damp),
+        roughness: q.roughness,
+        coat_weight: std.f32.max(s.coat_weight * (1.0 - q.pool), q.pool),
+        coat_roughness: q.roughness,
+        bump_normal: core.v3f_norm(core.v3f_lerp(s.bump_normal, q.normal, q.pool)),
+        ..s
+    }
+}

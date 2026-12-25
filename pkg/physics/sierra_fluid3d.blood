@@ -1,0 +1,948 @@
+namespace physics
+
+// ============================================================================
+// 1:1 Port of BigSky C++20 `EulerianFluid3D` & `Grid3` (`src/physics/fluid3d.cpp`)
+//
+// 3D incompressible Eulerian wind & thermal buoyancy solver on uniform or
+// vertically stretched grids with solid obstacles, porous canopy drag,
+// open-volume combustion heat injection, semi-Lagrangian advection, and
+// Red-Black Gauss-Seidel divergence-free pressure projection.
+// ============================================================================
+
+pub const SIERRA_GRAVITY: f32 = 9.80665
+
+/// Uniform or vertically stretched 3D Eulerian grid (`sierra::physics::Grid3`).
+pub struct SierraGrid3 {
+    pub origin: core.Vec3f
+    pub nx: i32
+    pub ny: i32
+    pub nz: i32
+    pub dx: f32
+    pub z_edges: Vec<f32>
+}
+
+pub fn SierraGrid3.uniform(
+    origin: core.Vec3f,
+    nx: i32,
+    ny: i32,
+    nz: i32,
+    dx: f32,
+) -> SierraGrid3 {
+    let edges: Vec<f32> = Vec.new()
+    SierraGrid3 {
+        origin: origin,
+        nx: nx,
+        ny: ny,
+        nz: nz,
+        dx: dx,
+        z_edges: move edges,
+    }
+}
+
+/// Construct a vertically stretched grid with uniform `dx` up to `fine_depth_m`
+/// and 1.18x geometric stretching (capped at `4 * dx`) above (`Grid3::stretched`).
+pub fn SierraGrid3.stretched(
+    box_aabb: core.Aabbf,
+    spacing: f32,
+    fine_depth_m: f32,
+) -> SierraGrid3 {
+    let e = core.aabbf_extents(box_aabb)
+    let nx_raw = std.f32.ceil(e.x / spacing).to_i32()
+    let ny_raw = std.f32.ceil(e.y / spacing).to_i32()
+    let nx = if nx_raw > 2i32 { nx_raw } else { 2i32 }
+    let ny = if ny_raw > 2i32 { ny_raw } else { 2i32 }
+    let edges: Vec<f32> = Vec.new()
+    edges.push(box_aabb.min.z)
+    let step = spacing
+    while edges[edges.len() - 1u64] < box_aabb.max.z {
+        let next_z = edges[edges.len() - 1u64] + step
+        edges.push(next_z)
+        if next_z - box_aabb.min.z >= fine_depth_m {
+            step = std.f32.min(step * 1.18, 4.0 * spacing)
+        }
+    }
+    let nz = (edges.len() - 1u64).to_i32()
+    SierraGrid3 {
+        origin: box_aabb.min,
+        nx: nx,
+        ny: ny,
+        nz: nz,
+        dx: spacing,
+        z_edges: move edges,
+    }
+}
+
+@inline
+pub fn SierraGrid3.cell_count(g: SierraGrid3) -> u64 {
+    if g.nx <= 0i32 || g.ny <= 0i32 || g.nz <= 0i32 {
+        return 0u64
+    }
+    g.nx.to_u64() * g.ny.to_u64() * g.nz.to_u64()
+}
+
+@inline
+pub fn SierraGrid3.edge(g: SierraGrid3, k: i32) -> f32 {
+    if g.z_edges.is_empty() {
+        g.origin.z + k.to_f32() * g.dx
+    } else {
+        g.z_edges[k.to_u64()]
+    }
+}
+
+@inline
+pub fn SierraGrid3.dz(g: SierraGrid3, k: i32) -> f32 {
+    if g.z_edges.is_empty() {
+        g.dx
+    } else {
+        let idx = k.to_u64()
+        g.z_edges[idx + 1u64] - g.z_edges[idx]
+    }
+}
+
+@inline
+pub fn SierraGrid3.height(g: SierraGrid3, k: i32) -> f32 {
+    g.edge(k) + 0.5 * g.dz(k)
+}
+
+pub fn SierraGrid3.layer(g: SierraGrid3, z: f32) -> i32 {
+    if g.z_edges.is_empty() {
+        let k = std.f32.floor((z - g.origin.z) / g.dx).to_i32()
+        if k < 0i32 {
+            return 0i32
+        }
+        if k >= g.nz {
+            return g.nz - 1i32
+        }
+        return k
+    }
+    // std::upper_bound on z_edges
+    let lo: u64 = 0u64
+    let hi: u64 = g.z_edges.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if g.z_edges[mid] <= z {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let k = lo.to_i32() - 1i32
+    if k < 0i32 {
+        return 0i32
+    }
+    if k >= g.nz {
+        return g.nz - 1i32
+    }
+    k
+}
+
+@inline
+pub fn SierraGrid3.index(g: SierraGrid3, x: i32, y: i32, z: i32) -> i32 {
+    (z * g.ny + y) * g.nx + x
+}
+
+@inline
+pub fn SierraGrid3.center(g: SierraGrid3, i: i32) -> core.Vec3f {
+    let x = i % g.nx
+    let y = (i / g.nx) % g.ny
+    let z = i / (g.nx * g.ny)
+    core.Vec3f {
+        x: g.origin.x + g.dx * (x.to_f32() + 0.5),
+        y: g.origin.y + g.dx * (y.to_f32() + 0.5),
+        z: g.height(z),
+    }
+}
+
+pub fn SierraGrid3.locate(g: SierraGrid3, p: core.Vec3f) -> i32 {
+    let x = std.f32.floor((p.x - g.origin.x) / g.dx).to_i32()
+    let y = std.f32.floor((p.y - g.origin.y) / g.dx).to_i32()
+    if x < 0i32 || x >= g.nx || y < 0i32 || y >= g.ny || p.z < g.edge(0i32) || p.z >= g.edge(g.nz) {
+        return -1i32
+    }
+    g.index(x, y, g.layer(p.z))
+}
+
+priv fn grid3_vertical_index(g: SierraGrid3, z: f32) -> f32 {
+    if g.z_edges.is_empty() {
+        return (z - g.origin.z) / g.dx - 0.5
+    }
+    if z <= g.height(0i32) {
+        return 0.0
+    }
+    if z >= g.height(g.nz - 1i32) {
+        return (g.nz - 1i32).to_f32()
+    }
+    let k = g.layer(z)
+    if z < g.height(k) && k > 0i32 {
+        k -= 1i32
+    }
+    let next = if k + 1i32 < g.nz { k + 1i32 } else { g.nz - 1i32 }
+    let span = std.f32.max(1e-5, g.height(next) - g.height(k))
+    k.to_f32() + core.saturate_f32((z - g.height(k)) / span)
+}
+
+/// Air velocity & temperature cell (`sierra::physics::AirCell`).
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct SierraAirCell {
+    pub velocity: core.Vec3f
+    pub temperature_k: f32
+}
+
+@inline
+priv fn lerp_air_cell(a: SierraAirCell, b: SierraAirCell, t: f32) -> SierraAirCell {
+    SierraAirCell {
+        velocity: core.v3f_lerp(a.velocity, b.velocity, t),
+        temperature_k: core.lerp_f32(a.temperature_k, b.temperature_k, t),
+    }
+}
+
+priv fn sample_air_cell(g: SierraGrid3, src: [SierraAirCell], p: core.Vec3f) -> SierraAirCell {
+    let fx = core.clamp_f32((p.x - g.origin.x) / g.dx - 0.5, 0.0, (g.nx - 1i32).to_f32())
+    let fy = core.clamp_f32((p.y - g.origin.y) / g.dx - 0.5, 0.0, (g.ny - 1i32).to_f32())
+    let fz = core.clamp_f32(grid3_vertical_index(g, p.z), 0.0, (g.nz - 1i32).to_f32())
+    let x0_raw = fx.to_i32()
+    let y0_raw = fy.to_i32()
+    let z0_raw = fz.to_i32()
+    let x0 = if x0_raw < g.nx - 2i32 { x0_raw } else { g.nx - 2i32 }
+    let y0 = if y0_raw < g.ny - 2i32 { y0_raw } else { g.ny - 2i32 }
+    let z0 = if z0_raw < g.nz - 2i32 { z0_raw } else { g.nz - 2i32 }
+    let tx = fx - x0.to_f32()
+    let ty = fy - y0.to_f32()
+    let tz = fz - z0.to_f32()
+
+    let r00 = lerp_air_cell(src[g.index(x0, y0, z0).to_u64()], src[g.index(x0 + 1i32, y0, z0).to_u64()], tx)
+    let r10 = lerp_air_cell(src[g.index(x0, y0 + 1i32, z0).to_u64()], src[g.index(x0 + 1i32, y0 + 1i32, z0).to_u64()], tx)
+    let p0 = lerp_air_cell(r00, r10, ty)
+
+    let r01 = lerp_air_cell(src[g.index(x0, y0, z0 + 1i32).to_u64()], src[g.index(x0 + 1i32, y0, z0 + 1i32).to_u64()], tx)
+    let r11 = lerp_air_cell(src[g.index(x0, y0 + 1i32, z0 + 1i32).to_u64()], src[g.index(x0 + 1i32, y0 + 1i32, z0 + 1i32).to_u64()], tx)
+    let p1 = lerp_air_cell(r01, r11, ty)
+
+    lerp_air_cell(p0, p1, tz)
+}
+
+@inline
+priv fn vec3_axis(v: core.Vec3f, axis: i32) -> f32 {
+    if axis == 0i32 {
+        v.x
+    } else if axis == 1i32 {
+        v.y
+    } else {
+        v.z
+    }
+}
+
+priv fn fluid_simd_zero_f32(mut dst: [f32]) {
+    let n = dst.len()
+    let z = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        std.simd.f32x8.store_slice(z, mut dst, i)
+        i += 8u64
+    }
+    while i < n {
+        dst[i] = 0.0
+        i += 1u64
+    }
+}
+
+priv fn fluid_vec_filled_f32(n: u64, val: f32) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        v.push(val)
+        i += 1u64
+    }
+    v
+}
+
+priv fn fluid_vec_filled_u8(n: u64, val: u8) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        v.push(val)
+        i += 1u64
+    }
+    v
+}
+
+/// 3D Eulerian incompressible wind & thermal buoyancy solver (`sierra::physics::EulerianFluid3D`).
+pub struct SierraEulerianFluid3D {
+    pub grid: SierraGrid3
+    pub wind: core.Vec3f
+    pub ambient_k: f32
+    pub viscosity: f32
+    pub pressure_iterations: i32
+    pub cells: Vec<SierraAirCell>
+    pub solid: Vec<u8>
+    pub canopy_drag: Vec<f32>
+    pub open_volume: Vec<f32>
+    pub time_s: f64
+    priv scratch: Vec<SierraAirCell>
+    priv pressure: Vec<f32>
+    priv pressure_tmp: Vec<f32>
+    priv divergence: Vec<f32>
+}
+
+pub fn SierraEulerianFluid3D.new(move grid: SierraGrid3, wind: core.Vec3f) -> SierraEulerianFluid3D {
+    let n = grid.cell_count()
+    let amb: f32 = 293.0
+    let cells: Vec<SierraAirCell> = Vec.with_capacity(n)
+    let scratch: Vec<SierraAirCell> = Vec.with_capacity(n)
+    let init_cell = SierraAirCell { velocity: wind, temperature_k: amb }
+    let i: u64 = 0u64
+    while i < n {
+        cells.push(init_cell)
+        scratch.push(init_cell)
+        i += 1u64
+    }
+    SierraEulerianFluid3D {
+        grid: move grid,
+        wind: wind,
+        ambient_k: amb,
+        viscosity: 0.018,
+        pressure_iterations: 16i32,
+        cells: move cells,
+        solid: fluid_vec_filled_u8(n, 0u8),
+        canopy_drag: fluid_vec_filled_f32(n, 0.0),
+        open_volume: fluid_vec_filled_f32(n, 1.0),
+        time_s: 0.0,
+        scratch: move scratch,
+        pressure: fluid_vec_filled_f32(n, 0.0),
+        pressure_tmp: fluid_vec_filled_f32(n, 0.0),
+        divergence: fluid_vec_filled_f32(n, 0.0),
+    }
+}
+
+pub fn SierraEulerianFluid3D.set_wind(mut f: SierraEulerianFluid3D, next_wind: core.Vec3f) {
+    f.wind = next_wind
+}
+
+pub fn SierraEulerianFluid3D.velocity(f: SierraEulerianFluid3D, p: core.Vec3f) -> core.Vec3f {
+    if f.grid.locate(p) < 0i32 {
+        return f.wind
+    }
+    sample_air_cell(f.grid, f.cells.view_of(), p).velocity
+}
+
+pub fn SierraEulerianFluid3D.add_combustion(mut f: SierraEulerianFluid3D, i: i32, energy_kj: f32) {
+    if i < 0i32 || i.to_u64() >= f.cells.len() {
+        return
+    }
+    let idx = i.to_u64()
+    if f.solid[idx] != 0u8 {
+        return
+    }
+    let z = i / (f.grid.nx * f.grid.ny)
+    let vol = f.grid.dx * f.grid.dx * f.grid.dz(z) * std.f32.max(0.1, f.open_volume[idx])
+    // Dry air Cp ~ 1.005 kJ/(kg K), rho ~ 1.15 kg/m^3.
+    let dt_k = energy_kj / std.f32.max(1.0, vol * 1.15 * 1.005)
+    f.cells[idx].temperature_k = std.f32.min(1800.0, f.cells[idx].temperature_k + dt_k)
+}
+
+@inline
+priv fn face_velocity(
+    g: SierraGrid3,
+    cells: [SierraAirCell],
+    solid: [u8],
+    wind: core.Vec3f,
+    i: u64,
+    xx: i32,
+    yy: i32,
+    zz: i32,
+    axis: i32,
+) -> f32 {
+    if xx < 0i32 || xx >= g.nx || yy < 0i32 || yy >= g.ny || zz < 0i32 || zz >= g.nz {
+        return vec3_axis(wind, axis)
+    }
+    let j = g.index(xx, yy, zz).to_u64()
+    if solid[j] != 0u8 {
+        return 0.0
+    }
+    0.5 * (vec3_axis(cells[i].velocity, axis) + vec3_axis(cells[j].velocity, axis))
+}
+
+pub fn SierraEulerianFluid3D.divergence_rms(f: SierraEulerianFluid3D) -> f32 {
+    let sum: f64 = 0.0
+    let count: u64 = 0u64
+    let nx = f.grid.nx
+    let ny = f.grid.ny
+    let nz = f.grid.nz
+    let inv_dx = 1.0 / f.grid.dx
+    let cells_v = f.cells.view_of()
+    let solid_v = f.solid.view_of()
+    let z: i32 = 0i32
+    while z < nz {
+        let inv_dz = 1.0 / f.grid.dz(z)
+        let y: i32 = 0i32
+        while y < ny {
+            let x: i32 = 0i32
+            while x < nx {
+                let i = f.grid.index(x, y, z).to_u64()
+                if solid_v[i] == 0u8 {
+                    let ux = (face_velocity(f.grid, cells_v, solid_v, f.wind, i, x + 1i32, y, z, 0i32)
+                        - face_velocity(f.grid, cells_v, solid_v, f.wind, i, x - 1i32, y, z, 0i32)) * inv_dx
+                    let uy = (face_velocity(f.grid, cells_v, solid_v, f.wind, i, x, y + 1i32, z, 1i32)
+                        - face_velocity(f.grid, cells_v, solid_v, f.wind, i, x, y - 1i32, z, 1i32)) * inv_dx
+                    let uz = (face_velocity(f.grid, cells_v, solid_v, f.wind, i, x, y, z + 1i32, 2i32)
+                        - face_velocity(f.grid, cells_v, solid_v, f.wind, i, x, y, z - 1i32, 2i32)) * inv_dz
+                    let d = (ux + uy + uz).to_f64()
+                    sum += d * d
+                    count += 1u64
+                }
+                x += 1i32
+            }
+            y += 1i32
+        }
+        z += 1i32
+    }
+    if count > 0u64 {
+        core.safe_sqrt_f64(sum / count.to_f64()).to_f32()
+    } else {
+        0.0
+    }
+}
+
+@inline
+priv fn corr_face(
+    g: SierraGrid3,
+    cells: [SierraAirCell],
+    solid: [u8],
+    p: [f32],
+    wind: core.Vec3f,
+    i: u64,
+    xx: i32,
+    yy: i32,
+    zz: i32,
+    axis: i32,
+    inv_h: f32,
+    sign: f32,
+) -> f32 {
+    if xx < 0i32 || xx >= g.nx || yy < 0i32 || yy >= g.ny || zz < 0i32 || zz >= g.nz {
+        return vec3_axis(wind, axis) - sign * (0.0 - p[i]) * inv_h
+    }
+    let j = g.index(xx, yy, zz).to_u64()
+    if solid[j] != 0u8 {
+        return 0.0
+    }
+    0.5 * (vec3_axis(cells[i].velocity, axis) + vec3_axis(cells[j].velocity, axis)) - sign * (p[j] - p[i]) * inv_h
+}
+
+@inline
+priv fn rbgs_update_cell(
+    g: SierraGrid3,
+    p: [f32],
+    div: [f32],
+    solid: [u8],
+    x: i32,
+    y: i32,
+    z: i32,
+    inv_dx2: f32,
+    inv_dz2: f32,
+) -> f32 {
+    let i = g.index(x, y, z).to_u64()
+    if solid[i] != 0u8 {
+        return 0.0
+    }
+    let sum: f32 = 0.0
+    let diag: f32 = 0.0
+
+    // x - 1
+    if x - 1i32 < 0i32 {
+        diag += inv_dx2
+    } else {
+        let j = g.index(x - 1i32, y, z).to_u64()
+        if solid[j] == 0u8 {
+            sum += inv_dx2 * p[j]
+            diag += inv_dx2
+        }
+    }
+    // x + 1
+    if x + 1i32 >= g.nx {
+        diag += inv_dx2
+    } else {
+        let j = g.index(x + 1i32, y, z).to_u64()
+        if solid[j] == 0u8 {
+            sum += inv_dx2 * p[j]
+            diag += inv_dx2
+        }
+    }
+    // y - 1
+    if y - 1i32 < 0i32 {
+        diag += inv_dx2
+    } else {
+        let j = g.index(x, y - 1i32, z).to_u64()
+        if solid[j] == 0u8 {
+            sum += inv_dx2 * p[j]
+            diag += inv_dx2
+        }
+    }
+    // y + 1
+    if y + 1i32 >= g.ny {
+        diag += inv_dx2
+    } else {
+        let j = g.index(x, y + 1i32, z).to_u64()
+        if solid[j] == 0u8 {
+            sum += inv_dx2 * p[j]
+            diag += inv_dx2
+        }
+    }
+    // z - 1
+    if z - 1i32 < 0i32 {
+        diag += inv_dz2
+    } else {
+        let j = g.index(x, y, z - 1i32).to_u64()
+        if solid[j] == 0u8 {
+            sum += inv_dz2 * p[j]
+            diag += inv_dz2
+        }
+    }
+    // z + 1
+    if z + 1i32 >= g.nz {
+        diag += inv_dz2
+    } else {
+        let j = g.index(x, y, z + 1i32).to_u64()
+        if solid[j] == 0u8 {
+            sum += inv_dz2 * p[j]
+            diag += inv_dz2
+        }
+    }
+    if diag > 0.0 {
+        (sum - div[i]) / diag
+    } else {
+        p[i]
+    }
+}
+
+priv fn fluid_compute_divergence_serial(mut f: SierraEulerianFluid3D) {
+    let n = f.cells.len()
+    let i: u64 = 0u64
+    while i < n {
+        if f.solid[i] != 0u8 {
+            f.cells[i].velocity = core.vec3f_zero()
+        }
+        i += 1u64
+    }
+    let nx = f.grid.nx
+    let ny = f.grid.ny
+    let nz = f.grid.nz
+    let inv_dx = 1.0 / f.grid.dx
+    let cells_v = f.cells.view_of()
+    let solid_v = f.solid.view_of()
+    let z: i32 = 0i32
+    while z < nz {
+        let inv_dz = 1.0 / f.grid.dz(z)
+        let y: i32 = 0i32
+        while y < ny {
+            let x: i32 = 0i32
+            while x < nx {
+                let idx = f.grid.index(x, y, z).to_u64()
+                if solid_v[idx] == 0u8 {
+                    let ux = (face_velocity(f.grid, cells_v, solid_v, f.wind, idx, x + 1i32, y, z, 0i32)
+                        - face_velocity(f.grid, cells_v, solid_v, f.wind, idx, x - 1i32, y, z, 0i32)) * inv_dx
+                    let uy = (face_velocity(f.grid, cells_v, solid_v, f.wind, idx, x, y + 1i32, z, 1i32)
+                        - face_velocity(f.grid, cells_v, solid_v, f.wind, idx, x, y - 1i32, z, 1i32)) * inv_dx
+                    let uz = (face_velocity(f.grid, cells_v, solid_v, f.wind, idx, x, y, z + 1i32, 2i32)
+                        - face_velocity(f.grid, cells_v, solid_v, f.wind, idx, x, y, z - 1i32, 2i32)) * inv_dz
+                    f.divergence[idx] = ux + uy + uz
+                }
+                x += 1i32
+            }
+            y += 1i32
+        }
+        z += 1i32
+    }
+}
+
+/// Divergence-free pressure projection using Red-Black Gauss-Seidel (serial, zero-alloc).
+pub fn SierraEulerianFluid3D.project(mut f: SierraEulerianFluid3D, iterations: i32) {
+    let nx = f.grid.nx
+    let ny = f.grid.ny
+    let nz = f.grid.nz
+    let inv_dx = 1.0 / f.grid.dx
+    let inv_dx2 = inv_dx * inv_dx
+
+    fluid_simd_zero_f32(mut f.pressure)
+    fluid_simd_zero_f32(mut f.divergence)
+    fluid_compute_divergence_serial(mut f)
+
+    let iters = if iterations > 1i32 { iterations } else { 1i32 }
+    let it: i32 = 0i32
+    while it < iters {
+        let parity: i32 = 0i32
+        while parity < 2i32 {
+            let z: i32 = 0i32
+            while z < nz {
+                let dz = f.grid.dz(z)
+                let inv_dz2 = 1.0 / (dz * dz)
+                let y: i32 = 0i32
+                while y < ny {
+                    let x = (y + z + parity) & 1i32
+                    while x < nx {
+                        let idx = f.grid.index(x, y, z).to_u64()
+                        if f.solid[idx] == 0u8 {
+                            f.pressure[idx] = rbgs_update_cell(
+                                f.grid,
+                                f.pressure.view_of(),
+                                f.divergence.view_of(),
+                                f.solid.view_of(),
+                                x,
+                                y,
+                                z,
+                                inv_dx2,
+                                inv_dz2,
+                            )
+                        }
+                        x += 2i32
+                    }
+                    y += 1i32
+                }
+                z += 1i32
+            }
+            parity += 1i32
+        }
+        it += 1i32
+    }
+
+    let cells_v = f.cells.view_of()
+    let solid_v = f.solid.view_of()
+    let p_v = f.pressure.view_of()
+    let z: i32 = 0i32
+    while z < nz {
+        let inv_dz = 1.0 / f.grid.dz(z)
+        let y: i32 = 0i32
+        while y < ny {
+            let x: i32 = 0i32
+            while x < nx {
+                let idx = f.grid.index(x, y, z).to_u64()
+                let cell = cells_v[idx]
+                if solid_v[idx] != 0u8 {
+                    cell.velocity = core.vec3f_zero()
+                } else {
+                    cell.velocity.x = 0.5 * (
+                        corr_face(f.grid, cells_v, solid_v, p_v, f.wind, idx, x + 1i32, y, z, 0i32, inv_dx, 1.0)
+                        + corr_face(f.grid, cells_v, solid_v, p_v, f.wind, idx, x - 1i32, y, z, 0i32, inv_dx, -1.0)
+                    )
+                    cell.velocity.y = 0.5 * (
+                        corr_face(f.grid, cells_v, solid_v, p_v, f.wind, idx, x, y + 1i32, z, 1i32, inv_dx, 1.0)
+                        + corr_face(f.grid, cells_v, solid_v, p_v, f.wind, idx, x, y - 1i32, z, 1i32, inv_dx, -1.0)
+                    )
+                    cell.velocity.z = 0.5 * (
+                        corr_face(f.grid, cells_v, solid_v, p_v, f.wind, idx, x, y, z + 1i32, 2i32, inv_dz, 1.0)
+                        + corr_face(f.grid, cells_v, solid_v, p_v, f.wind, idx, x, y, z - 1i32, 2i32, inv_dz, -1.0)
+                    )
+                }
+                f.scratch[idx] = cell
+                x += 1i32
+            }
+            y += 1i32
+        }
+        z += 1i32
+    }
+    std.mem.swap(mut f.cells, mut f.scratch)
+}
+
+/// Parallel Red-Black Gauss-Seidel pressure projection (`std.tasks.par_for_chunks_mut`),
+/// bit-for-bit deterministic and identical to `project()`.
+pub fn SierraEulerianFluid3D.project_par(mut f: SierraEulerianFluid3D, iterations: i32) needs { std.tasks.Tasks } {
+    let nx = f.grid.nx
+    let ny = f.grid.ny
+    let nz = f.grid.nz
+    let inv_dx = 1.0 / f.grid.dx
+    let inv_dx2 = inv_dx * inv_dx
+    let slice = (nx * ny).to_u64()
+    let chunk_layers: u64 = if nz >= 4i32 { slice * 2u64 } else { slice }
+
+    fluid_simd_zero_f32(mut f.pressure)
+    fluid_simd_zero_f32(mut f.divergence)
+    fluid_compute_divergence_serial(mut f)
+
+    let iters = if iterations > 1i32 { iterations } else { 1i32 }
+    let it: i32 = 0i32
+    while it < iters {
+        let parity: i32 = 0i32
+        while parity < 2i32 {
+            let p_v = f.pressure.view_of()
+            let div_v = f.divergence.view_of()
+            let solid_v = f.solid.view_of()
+            let g = f.grid
+            std.tasks.par_for_chunks_mut(mut f.pressure_tmp, chunk_layers, { chunk_idx, mut out_chunk =>
+                let base = chunk_idx * chunk_layers
+                let k: u64 = 0u64
+                while k < out_chunk.len() {
+                    let idx = base + k
+                    let id = idx.to_i32()
+                    let z = id / (nx * ny)
+                    let rem = id - z * (nx * ny)
+                    let y = rem / nx
+                    let x = rem - y * nx
+                    if ((x + y + z) & 1i32) == parity && solid_v[idx] == 0u8 {
+                        let dz = g.dz(z)
+                        let inv_dz2 = 1.0 / (dz * dz)
+                        out_chunk[k] = rbgs_update_cell(g, p_v, div_v, solid_v, x, y, z, inv_dx2, inv_dz2)
+                    } else {
+                        out_chunk[k] = p_v[idx]
+                    }
+                    k += 1u64
+                }
+            })
+            std.mem.swap(mut f.pressure, mut f.pressure_tmp)
+            parity += 1i32
+        }
+        it += 1i32
+    }
+
+    let cells_v = f.cells.view_of()
+    let solid_v = f.solid.view_of()
+    let p_v = f.pressure.view_of()
+    let wind = f.wind
+    let g = f.grid
+    std.tasks.par_for_chunks_mut(mut f.scratch, chunk_layers, { chunk_idx, mut out_chunk =>
+        let base = chunk_idx * chunk_layers
+        let k: u64 = 0u64
+        while k < out_chunk.len() {
+            let idx = base + k
+            let id = idx.to_i32()
+            let z = id / (nx * ny)
+            let rem = id - z * (nx * ny)
+            let y = rem / nx
+            let x = rem - y * nx
+            let cell = cells_v[idx]
+            if solid_v[idx] != 0u8 {
+                cell.velocity = core.vec3f_zero()
+            } else {
+                let inv_dz = 1.0 / g.dz(z)
+                cell.velocity.x = 0.5 * (
+                    corr_face(g, cells_v, solid_v, p_v, wind, idx, x + 1i32, y, z, 0i32, inv_dx, 1.0)
+                    + corr_face(g, cells_v, solid_v, p_v, wind, idx, x - 1i32, y, z, 0i32, inv_dx, -1.0)
+                )
+                cell.velocity.y = 0.5 * (
+                    corr_face(g, cells_v, solid_v, p_v, wind, idx, x, y + 1i32, z, 1i32, inv_dx, 1.0)
+                    + corr_face(g, cells_v, solid_v, p_v, wind, idx, x, y - 1i32, z, 1i32, inv_dx, -1.0)
+                )
+                cell.velocity.z = 0.5 * (
+                    corr_face(g, cells_v, solid_v, p_v, wind, idx, x, y, z + 1i32, 2i32, inv_dz, 1.0)
+                    + corr_face(g, cells_v, solid_v, p_v, wind, idx, x, y, z - 1i32, 2i32, inv_dz, -1.0)
+                )
+            }
+            out_chunk[k] = cell
+            k += 1u64
+        }
+    })
+    std.mem.swap(mut f.cells, mut f.scratch)
+}
+
+priv fn fluid_forcing_simd(
+    mut cells: [SierraAirCell],
+    solid: [u8],
+    canopy_drag: [f32],
+    base_idx: u64,
+    dt: f32,
+    ambient_k: f32,
+    buoy_scale: f32,
+    cool_factor: f32,
+) {
+    let n = cells.len()
+    let dt_v = std.simd.f32x8.splat(dt)
+    let amb_v = std.simd.f32x8.splat(ambient_k)
+    let buoy_v = std.simd.f32x8.splat(buoy_scale)
+    let cool_v = std.simd.f32x8.splat(cool_factor)
+    let one_v = std.simd.f32x8.splat(1.0)
+
+    let k: u64 = 0u64
+    while k + 8u64 <= n {
+        let g0 = base_idx + k
+        let any_solid = (solid[g0] | solid[g0 + 1u64] | solid[g0 + 2u64] | solid[g0 + 3u64]
+            | solid[g0 + 4u64] | solid[g0 + 5u64] | solid[g0 + 6u64] | solid[g0 + 7u64]) != 0u8
+        if !any_solid {
+            let vx = std.simd.f32x8.from_array([
+                cells[k].velocity.x, cells[k + 1u64].velocity.x, cells[k + 2u64].velocity.x, cells[k + 3u64].velocity.x,
+                cells[k + 4u64].velocity.x, cells[k + 5u64].velocity.x, cells[k + 6u64].velocity.x, cells[k + 7u64].velocity.x,
+            ])
+            let vy = std.simd.f32x8.from_array([
+                cells[k].velocity.y, cells[k + 1u64].velocity.y, cells[k + 2u64].velocity.y, cells[k + 3u64].velocity.y,
+                cells[k + 4u64].velocity.y, cells[k + 5u64].velocity.y, cells[k + 6u64].velocity.y, cells[k + 7u64].velocity.y,
+            ])
+            let vz = std.simd.f32x8.from_array([
+                cells[k].velocity.z, cells[k + 1u64].velocity.z, cells[k + 2u64].velocity.z, cells[k + 3u64].velocity.z,
+                cells[k + 4u64].velocity.z, cells[k + 5u64].velocity.z, cells[k + 6u64].velocity.z, cells[k + 7u64].velocity.z,
+            ])
+            let tk = std.simd.f32x8.from_array([
+                cells[k].temperature_k, cells[k + 1u64].temperature_k, cells[k + 2u64].temperature_k, cells[k + 3u64].temperature_k,
+                cells[k + 4u64].temperature_k, cells[k + 5u64].temperature_k, cells[k + 6u64].temperature_k, cells[k + 7u64].temperature_k,
+            ])
+            let cd = std.simd.f32x8.load_slice(canopy_drag, g0)
+            let dt_temp = tk - amb_v
+            let vz_b = vz + dt_temp * buoy_v
+            let spd = std.simd.f32x8.sqrt(vx * vx + vy * vy + vz_b * vz_b)
+            let inv_d = one_v / (one_v + dt_v * cd * spd)
+            let ox = std.simd.f32x8.to_array(vx * inv_d)
+            let oy = std.simd.f32x8.to_array(vy * inv_d)
+            let oz = std.simd.f32x8.to_array(vz_b * inv_d)
+            let ot = std.simd.f32x8.to_array(amb_v + dt_temp * cool_v)
+            let lane: u64 = 0u64
+            while lane < 8u64 {
+                cells[k + lane] = SierraAirCell {
+                    velocity: core.Vec3f { x: ox[lane], y: oy[lane], z: oz[lane] },
+                    temperature_k: ot[lane],
+                }
+                lane += 1u64
+            }
+        } else {
+            let lane: u64 = 0u64
+            while lane < 8u64 {
+                let gi = g0 + lane
+                if solid[gi] != 0u8 {
+                    cells[k + lane] = SierraAirCell { velocity: core.vec3f_zero(), temperature_k: ambient_k }
+                } else {
+                    let c = cells[k + lane]
+                    let dt_temp = c.temperature_k - ambient_k
+                    c.velocity.z += dt_temp * buoy_scale
+                    let drag = canopy_drag[gi] * core.v3f_len(c.velocity)
+                    if drag > 0.0 {
+                        c.velocity = core.v3f_scale(c.velocity, 1.0 / (1.0 + dt * drag))
+                    }
+                    c.temperature_k = ambient_k + dt_temp * cool_factor
+                    cells[k + lane] = c
+                }
+                lane += 1u64
+            }
+        }
+        k += 8u64
+    }
+    while k < n {
+        let gi = base_idx + k
+        if solid[gi] != 0u8 {
+            cells[k] = SierraAirCell { velocity: core.vec3f_zero(), temperature_k: ambient_k }
+        } else {
+            let c = cells[k]
+            let dt_temp = c.temperature_k - ambient_k
+            c.velocity.z += dt_temp * buoy_scale
+            let drag = canopy_drag[gi] * core.v3f_len(c.velocity)
+            if drag > 0.0 {
+                c.velocity = core.v3f_scale(c.velocity, 1.0 / (1.0 + dt * drag))
+            }
+            c.temperature_k = ambient_k + dt_temp * cool_factor
+            cells[k] = c
+        }
+        k += 1u64
+    }
+}
+
+@inline
+priv fn advect_one_cell(
+    g: SierraGrid3,
+    cells: [SierraAirCell],
+    solid: [u8],
+    wind: core.Vec3f,
+    ambient_k: f32,
+    dt: f32,
+    relax: f32,
+    idx: u64,
+) -> SierraAirCell {
+    if solid[idx] != 0u8 {
+        return cells[idx]
+    }
+    let id = idx.to_i32()
+    let nx = g.nx
+    let ny = g.ny
+    let x = id % nx
+    let y = (id / nx) % ny
+    let z = id / (nx * ny)
+    let pos = g.center(id)
+    let back = core.v3f_sub(pos, core.v3f_scale(cells[idx].velocity, dt))
+    let adv = if g.locate(back) < 0i32 {
+        SierraAirCell { velocity: wind, temperature_k: ambient_k }
+    } else {
+        sample_air_cell(g, cells, back)
+    }
+    let upwind = (x == 0i32 && wind.x > 0.0)
+        || (x == nx - 1i32 && wind.x < 0.0)
+        || (y == 0i32 && wind.y > 0.0)
+        || (y == ny - 1i32 && wind.y < 0.0)
+    if upwind {
+        adv.velocity = core.v3f_lerp(adv.velocity, wind, relax)
+        adv.temperature_k = core.lerp_f32(adv.temperature_k, ambient_k, relax)
+    }
+    if z == 0i32 && adv.velocity.z < 0.0 {
+        adv.velocity.z = 0.0
+    }
+    adv
+}
+
+/// Advance 3D Eulerian wind & buoyancy by `dt` seconds (serial + SIMD f32x8, zero-alloc).
+pub fn SierraEulerianFluid3D.step(mut f: SierraEulerianFluid3D, dt: f32) {
+    if !(dt > 0.0 && std.f32.is_finite(dt)) {
+        return
+    }
+    let buoy_scale = dt * SIERRA_GRAVITY / std.f32.max(200.0, f.ambient_k)
+    let cool_factor = std.f32.exp(-dt * 0.08)
+
+    // 1. Buoyancy, canopy drag, and radiative/turbulent cooling (SIMD f32x8).
+    fluid_forcing_simd(
+        mut f.cells,
+        f.solid.view_of(),
+        f.canopy_drag.view_of(),
+        0u64,
+        dt,
+        f.ambient_k,
+        buoy_scale,
+        cool_factor,
+    )
+
+    // 2. Semi-Lagrangian advection with upwind lateral wind relaxation.
+    let n = f.cells.len()
+    let relax = core.saturate_f32(dt * 2.0)
+    let cells_v = f.cells.view_of()
+    let solid_v = f.solid.view_of()
+    let i: u64 = 0u64
+    while i < n {
+        f.scratch[i] = advect_one_cell(f.grid, cells_v, solid_v, f.wind, f.ambient_k, dt, relax, i)
+        i += 1u64
+    }
+    std.mem.swap(mut f.cells, mut f.scratch)
+
+    // 3. Divergence-free pressure projection.
+    f.project(f.pressure_iterations)
+    f.time_s += dt.to_f64()
+}
+
+/// Parallel 3D Eulerian step via `std.tasks.par_for_chunks_mut` + SIMD `f32x8`,
+/// producing bit-for-bit identical output to `step()`.
+pub fn SierraEulerianFluid3D.step_par(mut f: SierraEulerianFluid3D, dt: f32) needs { std.tasks.Tasks } {
+    if !(dt > 0.0 && std.f32.is_finite(dt)) {
+        return
+    }
+    let buoy_scale = dt * SIERRA_GRAVITY / std.f32.max(200.0, f.ambient_k)
+    let cool_factor = std.f32.exp(-dt * 0.08)
+    let amb = f.ambient_k
+    let solid_v = f.solid.view_of()
+    let drag_v = f.canopy_drag.view_of()
+
+    // 1. Parallel SIMD buoyancy, canopy drag, and cooling.
+    let chunk: u64 = 2048u64
+    std.tasks.par_for_chunks_mut(mut f.cells, chunk, { chunk_idx, mut cell_chunk =>
+        let base = chunk_idx * chunk
+        fluid_forcing_simd(mut cell_chunk, solid_v, drag_v, base, dt, amb, buoy_scale, cool_factor)
+    })
+
+    // 2. Parallel semi-Lagrangian advection.
+    let relax = core.saturate_f32(dt * 2.0)
+    let cells_v = f.cells.view_of()
+    let wind = f.wind
+    let g = f.grid
+    std.tasks.par_for_chunks_mut(mut f.scratch, chunk, { chunk_idx, mut out_chunk =>
+        let base = chunk_idx * chunk
+        let k: u64 = 0u64
+        while k < out_chunk.len() {
+            out_chunk[k] = advect_one_cell(g, cells_v, solid_v, wind, amb, dt, relax, base + k)
+            k += 1u64
+        }
+    })
+    std.mem.swap(mut f.cells, mut f.scratch)
+
+    // 3. Parallel divergence-free pressure projection.
+    f.project_par(f.pressure_iterations)
+    f.time_s += dt.to_f64()
+}

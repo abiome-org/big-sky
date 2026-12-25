@@ -1,0 +1,430 @@
+namespace kernel.wasm
+
+// ============================================================================
+// Pure WebAssembly (`wasm32-unknown-unknown` + SIMD128) Entry Graph
+//
+// Strictly ZERO host imports: never touches `CudaBridge`, `SierraBridge`,
+// `CabiSlots`, or `std.sys`. Exposes WGS84 geodesy, orbital RK4, 6-DoF flight,
+// Pacejka racing, 16-band spherical atmosphere, Planck LWIR, and SIMD128 math.
+// ============================================================================
+
+priv fn preset_from_id(id: u32) -> atmo.AtmospherePreset {
+    if id == 0u32 { return .AlpineClear }
+    if id == 1u32 { return .SierraRural }
+    if id == 2u32 { return .ValleyInversion }
+    if id == 3u32 { return .WildfireSmoke }
+    if id == 4u32 { return .PartlyCloudyCirrus }
+    if id == 5u32 { return .MorningValleyFog }
+    if id == 6u32 { return .MarineHaze }
+    if id == 7u32 { return .GoldenCumulus }
+    .OrbitalLimb
+}
+
+/// BigSky WASM32 SIMD128 kernel ABI version.
+@export("bigsky_wasm_version")
+pub fn bigsky_wasm_version() -> u32 {
+    1u32
+}
+
+/// Convert WGS84 geodetic `(lat_deg, lon_deg, alt_m)` to ECEF `[x, y, z]` meters.
+/// Returns `0` on success, `-1` if `out_ecef.len() < 3`.
+@export("bigsky_wasm_geodetic_to_ecef")
+pub fn bigsky_wasm_geodetic_to_ecef(
+    lat_deg: f64,
+    lon_deg: f64,
+    alt_m: f64,
+    mut out_ecef: [f64],
+) -> i32 {
+    if out_ecef.len() < 3u64 {
+        return -1i32
+    }
+    let e = core.geodetic_to_ecef(core.Geodetic {
+        lat_deg: lat_deg,
+        lon_deg: lon_deg,
+        alt_m: alt_m,
+    })
+    out_ecef[0] = e.x
+    out_ecef[1] = e.y
+    out_ecef[2] = e.z
+    0i32
+}
+
+/// Convert ECEF `(x, y, z)` meters to WGS84 geodetic `[lat_deg, lon_deg, alt_m]`.
+/// Returns `0` on success, `-1` if `out_geo.len() < 3`.
+@export("bigsky_wasm_ecef_to_geodetic")
+pub fn bigsky_wasm_ecef_to_geodetic(
+    x: f64,
+    y: f64,
+    z: f64,
+    mut out_geo: [f64],
+) -> i32 {
+    if out_geo.len() < 3u64 {
+        return -1i32
+    }
+    let g = core.ecef_to_geodetic(core.Ecef { x: x, y: y, z: z })
+    out_geo[0] = g.lat_deg
+    out_geo[1] = g.lon_deg
+    out_geo[2] = g.alt_m
+    0i32
+}
+
+/// Advance an orbital ECI state vector (`state_io` length >= 16) by `n_steps * dt_s` using f64 RK4.
+/// Layout of `state_io[0..16]`:
+///   `[rx, ry, rz, vx, vy, vz, qw, qx, qy, qz, epoch_s, mass_kg, drag_area, cd, srp_cr, fuel_kg]`
+/// `flags`: bit0=J2, bit1=J3, bit2=J4, bit3=drag, bit4=SRP.
+@export("bigsky_wasm_orbital_step_rk4")
+pub fn bigsky_wasm_orbital_step_rk4(
+    mut state_io: [f64],
+    thrust_body: [f64],
+    dt_s: f64,
+    n_steps: u32,
+    flags: u32,
+) -> i32 {
+    if state_io.len() < 16u64 {
+        return -1i32
+    }
+    let cfg = physics.OrbitalConfig.full_leo()
+    cfg.enable_j2 = if (flags & 1u32) != 0u32 { 1u32 } else { 0u32 }
+    cfg.enable_j3 = if (flags & 2u32) != 0u32 { 1u32 } else { 0u32 }
+    cfg.enable_j4 = if (flags & 4u32) != 0u32 { 1u32 } else { 0u32 }
+    cfg.enable_drag = if (flags & 8u32) != 0u32 { 1u32 } else { 0u32 }
+    cfg.enable_srp = if (flags & 16u32) != 0u32 { 1u32 } else { 0u32 }
+
+    let st = physics.OrbitalState {
+        pos_eci: core.vec3d(state_io[0], state_io[1], state_io[2]),
+        vel_eci: core.vec3d(state_io[3], state_io[4], state_io[5]),
+        att_q: core.quatd_norm(core.Quatd {
+            w: state_io[6],
+            x: state_io[7],
+            y: state_io[8],
+            z: state_io[9],
+        }),
+        ang_vel_body: core.vec3d_zero(),
+        epoch_s: state_io[10],
+        gmst_rad: physics.gmst_at_epoch(state_io[10]),
+        mass_kg: state_io[11],
+        drag_area_m2: state_io[12],
+        cd: state_io[13],
+        srp_cr: state_io[14],
+        fuel_kg: state_io[15],
+    }
+    let thr = if thrust_body.len() >= 3u64 {
+        core.vec3d(thrust_body[0], thrust_body[1], thrust_body[2])
+    } else {
+        core.vec3d_zero()
+    }
+    let k: u32 = 0u32
+    while k < n_steps {
+        physics.orbital_step_rk4(mut st, thr, .NadirTrack, cfg, dt_s)
+        k += 1u32
+    }
+    state_io[0] = st.pos_eci.x
+    state_io[1] = st.pos_eci.y
+    state_io[2] = st.pos_eci.z
+    state_io[3] = st.vel_eci.x
+    state_io[4] = st.vel_eci.y
+    state_io[5] = st.vel_eci.z
+    state_io[6] = st.att_q.w
+    state_io[7] = st.att_q.x
+    state_io[8] = st.att_q.y
+    state_io[9] = st.att_q.z
+    state_io[10] = st.epoch_s
+    state_io[11] = st.mass_kg
+    state_io[15] = st.fuel_kg
+    0i32
+}
+
+/// Advance 6-DoF aerodynamic flight state (`state_io` length >= 16) by `n_steps * dt_s`.
+/// Layout of `state_io[0..16]`:
+///   `[px, py, pz, vx, vy, vz, qw, qx, qy, qz, wx, wy, wz, fuel_kg, airspeed_out, g_load_out]`
+/// `ctrl_in[0..6]`: `[aileron, elevator, rudder, throttle, flaps, brake]`.
+/// `air_wind[0..3]`: `[wind_x, wind_y, wind_z]` (optional).
+@export("bigsky_wasm_flight_step")
+pub fn bigsky_wasm_flight_step(
+    mut state_io: [f64],
+    ctrl_in: [f32],
+    air_wind: [f32],
+    ground_z: f32,
+    dt_s: f64,
+    n_steps: u32,
+) -> i32 {
+    if state_io.len() < 16u64 || ctrl_in.len() < 4u64 {
+        return -1i32
+    }
+    let cfg = physics.AeroConfig.general_aviation()
+    let st = physics.FlightState {
+        pos_enu: core.vec3d(state_io[0], state_io[1], state_io[2]),
+        vel_enu: core.vec3d(state_io[3], state_io[4], state_io[5]),
+        att_q: core.quatd_norm(core.Quatd {
+            w: state_io[6],
+            x: state_io[7],
+            y: state_io[8],
+            z: state_io[9],
+        }),
+        omega_body: core.vec3d(state_io[10], state_io[11], state_io[12]),
+        fuel_kg: state_io[13],
+        throttle: ctrl_in[3],
+        airspeed_mps: 0.0f32,
+        aoa_rad: 0.0f32,
+        sideslip_rad: 0.0f32,
+        g_load: 1.0f32,
+        on_ground: 0u32,
+    }
+    let ctrl = physics.FlightControl {
+        aileron: ctrl_in[0],
+        elevator: ctrl_in[1],
+        rudder: ctrl_in[2],
+        throttle: ctrl_in[3],
+        flaps: if ctrl_in.len() > 4u64 { ctrl_in[4] } else { 0.0f32 },
+        brake: if ctrl_in.len() > 5u64 { ctrl_in[5] } else { 0.0f32 },
+    }
+    let wx: f32 = if air_wind.len() >= 3u64 { air_wind[0] } else { 0.0f32 }
+    let wy: f32 = if air_wind.len() >= 3u64 { air_wind[1] } else { 0.0f32 }
+    let wz: f32 = if air_wind.len() >= 3u64 { air_wind[2] } else { 0.0f32 }
+    let ground = core.SurfaceQuery {
+        height_m: ground_z,
+        normal_x: 0.0f32,
+        normal_y: 0.0f32,
+        normal_z: 1.0f32,
+        roughness: 0.3f32,
+        grip: 0.9f32,
+        wetness: 0.0f32,
+        fuel_load_kg_m2: 0.0f32,
+        material_id: core.MAT_ASPHALT,
+        semantic_id: core.SEM_ROAD_SURFACE,
+    }
+    let k: u32 = 0u32
+    while k < n_steps {
+        let alt = st.pos_enu.z
+        let air = core.AirSample {
+            wind_x: wx,
+            wind_y: wy,
+            wind_z: wz,
+            density_kg_m3: atmo.density_kg_m3(alt).to_f32(),
+            pressure_pa: atmo.pressure_pa(alt).to_f32(),
+            temperature_k: atmo.temperature_k(alt).to_f32(),
+            cloud_lwc_g_m3: 0.0f32,
+            visibility_m: 40000.0f32,
+        }
+        physics.flight_step(mut st, ctrl, cfg, air, ground, dt_s)
+        k += 1u32
+    }
+    state_io[0] = st.pos_enu.x
+    state_io[1] = st.pos_enu.y
+    state_io[2] = st.pos_enu.z
+    state_io[3] = st.vel_enu.x
+    state_io[4] = st.vel_enu.y
+    state_io[5] = st.vel_enu.z
+    state_io[6] = st.att_q.w
+    state_io[7] = st.att_q.x
+    state_io[8] = st.att_q.y
+    state_io[9] = st.att_q.z
+    state_io[10] = st.omega_body.x
+    state_io[11] = st.omega_body.y
+    state_io[12] = st.omega_body.z
+    state_io[13] = st.fuel_kg
+    state_io[14] = st.airspeed_mps.to_f64()
+    state_io[15] = st.g_load.to_f64()
+    0i32
+}
+
+/// Advance 4-wheel Pacejka multibody racing vehicle state (`state_io` length >= 16) by `n_steps * dt_s`.
+/// Layout of `state_io[0..16]`:
+///   `[px, py, pz, vx, vy, vz, yaw, yaw_rate, w0, w1, w2, w3, tire_t0, tire_t1, gear, lap_s_m]`
+/// `ctrl_in[0..3]`: `[steer, throttle, brake]`.
+@export("bigsky_wasm_racing_step")
+pub fn bigsky_wasm_racing_step(
+    mut state_io: [f64],
+    ctrl_in: [f32],
+    banking_rad: f32,
+    grip: f32,
+    wetness: f32,
+    dt_s: f64,
+    n_steps: u32,
+) -> i32 {
+    if state_io.len() < 16u64 || ctrl_in.len() < 3u64 {
+        return -1i32
+    }
+    let cfg = physics.CarConfig.gt3_racecar()
+    let st = physics.RacingState {
+        pos_enu: core.vec3d(state_io[0], state_io[1], state_io[2]),
+        vel_enu: core.vec3d(state_io[3], state_io[4], state_io[5]),
+        yaw: state_io[6],
+        pitch: 0.0,
+        roll: 0.0,
+        yaw_rate: state_io[7],
+        wheel_omega: [
+            state_io[8].to_f32(),
+            state_io[9].to_f32(),
+            state_io[10].to_f32(),
+            state_io[11].to_f32(),
+        ],
+        susp_comp: [0.027f32, 0.027f32, 0.027f32, 0.027f32],
+        tire_temp_k: [
+            state_io[12].to_f32(),
+            state_io[13].to_f32(),
+            state_io[12].to_f32(),
+            state_io[13].to_f32(),
+        ],
+        gear: if state_io[14] >= 1.0 { state_io[14].to_u32() } else { 2u32 },
+        rpm: 4200.0f32,
+        lap_s_m: state_io[15],
+    }
+    let ctrl = physics.RacingControl {
+        steer: ctrl_in[0],
+        throttle: ctrl_in[1],
+        brake: ctrl_in[2],
+    }
+    let k: u32 = 0u32
+    while k < n_steps {
+        let track = core.CorridorSample {
+            s_m: st.lap_s_m,
+            lateral_offset_m: 0.0f32,
+            center_x: st.pos_enu.x,
+            center_y: st.pos_enu.y,
+            center_z: st.pos_enu.z,
+            tangent: core.vec3f(std.f64.cos(st.yaw).to_f32(), std.f64.sin(st.yaw).to_f32(), 0.0f32),
+            normal: core.vec3f(0.0f32, 0.0f32, 1.0f32),
+            banking_rad: banking_rad,
+            half_width_m: 7.5f32,
+            grip: grip,
+            wetness: wetness,
+            roughness: 0.28f32,
+            on_kerb: 0u32,
+            off_track: 0u32,
+        }
+        physics.racing_step(mut st, ctrl, cfg, track, dt_s)
+        k += 1u32
+    }
+    state_io[0] = st.pos_enu.x
+    state_io[1] = st.pos_enu.y
+    state_io[2] = st.pos_enu.z
+    state_io[3] = st.vel_enu.x
+    state_io[4] = st.vel_enu.y
+    state_io[5] = st.vel_enu.z
+    state_io[6] = st.yaw
+    state_io[7] = st.yaw_rate
+    state_io[8] = st.wheel_omega[0].to_f64()
+    state_io[9] = st.wheel_omega[1].to_f64()
+    state_io[10] = st.wheel_omega[2].to_f64()
+    state_io[11] = st.wheel_omega[3].to_f64()
+    state_io[12] = st.tire_temp_k[0].to_f64()
+    state_io[13] = st.tire_temp_k[1].to_f64()
+    state_io[14] = st.gear.to_f64()
+    state_io[15] = st.lap_s_m
+    0i32
+}
+
+/// Evaluate Pacejka Magic Formula tire curve directly in WebAssembly.
+@export("bigsky_wasm_pacejka_magic")
+pub fn bigsky_wasm_pacejka_magic(slip: f64, b: f64, c: f64, d: f64, e: f64) -> f64 {
+    physics.pacejka_magic(slip, b, c, d, e)
+}
+
+/// Evaluate 16-band spherical-shell clear-sky / orbital-limb radiance (`out_spec16` + `out_rgb`).
+/// `preset_id`: 0=AlpineClear, 1=SierraRural, 2=ValleyInversion, 3=WildfireSmoke,
+/// 4=PartlyCloudyCirrus, 5=MorningValleyFog, 6=MarineHaze, 7=GoldenCumulus, 8=OrbitalLimb.
+@export("bigsky_wasm_atmo_sky_16")
+pub fn bigsky_wasm_atmo_sky_16(
+    preset_id: u32,
+    cam_alt_m: f32,
+    view_x: f32,
+    view_y: f32,
+    view_z: f32,
+    sun_x: f32,
+    sun_y: f32,
+    sun_z: f32,
+    mut out_spec16: [f32],
+    mut out_rgb: [f32],
+) -> i32 {
+    let spec = atmo.preset_spec(preset_from_id(preset_id))
+    let tbl = atmo.AtmosphereTable.build(spec, core.vec3f(sun_x, sun_y, sun_z))
+    let rad = tbl.sky_radiance(cam_alt_m, core.vec3f(view_x, view_y, view_z))
+    if out_spec16.len() >= 16u64 {
+        for i in 0..16 {
+            out_spec16[i] = rad.b[i]
+        }
+    }
+    if out_rgb.len() >= 3u64 {
+        let rgb = rad.to_linear_srgb()
+        out_rgb[0] = rgb.x
+        out_rgb[1] = rgb.y
+        out_rgb[2] = rgb.z
+    }
+    0i32
+}
+
+/// Evaluate 16-band spherical-shell solar transmittance from `alt_m` (0 m .. 600 km LEO) at cosine `mu_sun`.
+@export("bigsky_wasm_atmo_transmittance_16")
+pub fn bigsky_wasm_atmo_transmittance_16(
+    preset_id: u32,
+    alt_m: f32,
+    mu_sun: f32,
+    mut out_trans16: [f32],
+) -> i32 {
+    if out_trans16.len() < 16u64 {
+        return -1i32
+    }
+    let spec = atmo.preset_spec(preset_from_id(preset_id))
+    let tbl = atmo.AtmosphereTable.build(spec, core.vec3f(0.0f32, 0.0f32, 1.0f32))
+    let tr = tbl.sun_transmittance(alt_m, mu_sun)
+    for i in 0..16 {
+        out_trans16[i] = tr.b[i]
+    }
+    0i32
+}
+
+/// Evaluate U.S. Standard Atmosphere 1976 air density (kg/m^3) from -500 m to 600 km+ LEO.
+@export("bigsky_wasm_atmo_density_kg_m3")
+pub fn bigsky_wasm_atmo_density_kg_m3(alt_m: f64) -> f64 {
+    atmo.density_kg_m3(alt_m)
+}
+
+/// Exact Planck spectral radiance B(lambda, T) in W / (m^2 * sr * um).
+@export("bigsky_wasm_planck_radiance_nm")
+pub fn bigsky_wasm_planck_radiance_nm(wavelength_nm: f64, temp_k: f64) -> f64 {
+    core.planck_radiance_nm(wavelength_nm, temp_k)
+}
+
+/// Exact inverse Planck brightness temperature (K) at wavelength `wavelength_nm`.
+@export("bigsky_wasm_inverse_planck_temp_k")
+pub fn bigsky_wasm_inverse_planck_temp_k(wavelength_nm: f64, radiance_w_m2_sr_um: f64) -> f64 {
+    core.inverse_planck_temp_k(wavelength_nm, radiance_w_m2_sr_um)
+}
+
+/// Full 10.5 um LWIR sensor radiative transfer & brightness temperature (K).
+@export("bigsky_wasm_lwir_brightness_temp_k")
+pub fn bigsky_wasm_lwir_brightness_temp_k(
+    surface_temp_k: f64,
+    emissivity: f64,
+    bg_temp_k: f64,
+    atmo_trans: f64,
+    path_radiance_w_m2_sr_um: f64,
+) -> f64 {
+    let em = core.clamp_f64(emissivity, 0.0, 1.0)
+    let tr = core.clamp_f64(atmo_trans, 0.0, 1.0)
+    let rad_surf = core.planck_radiance_nm(10500.0, surface_temp_k)
+    let rad_bg = core.planck_radiance_nm(10500.0, bg_temp_k)
+    let rad_sensor = tr * (em * rad_surf + (1.0 - em) * rad_bg) + std.f64.max(0.0, path_radiance_w_m2_sr_um)
+    core.inverse_planck_temp_k(10500.0, rad_sensor)
+}
+
+/// WASM32 SIMD128 (`f32x4`) vectorized spectral dot-product kernel for sensor response integration.
+@export("bigsky_wasm_simd_spectrum_dot")
+pub fn bigsky_wasm_simd_spectrum_dot(a: [f32], b: [f32]) -> f32 {
+    let n = std.num.min(a.len(), b.len())
+    let acc = std.simd.f32x4.splat(0.0f32)
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let va = std.simd.f32x4.load_slice(a, i)
+        let vb = std.simd.f32x4.load_slice(b, i)
+        acc = acc + va * vb
+        i += 4u64
+    }
+    let sum = std.simd.f32x4.reduce_add(acc)
+    while i < n {
+        sum += a[i] * b[i]
+        i += 1u64
+    }
+    sum
+}

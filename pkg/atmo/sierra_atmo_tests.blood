@@ -1,0 +1,615 @@
+namespace atmo
+
+// ============================================================================
+// BigSky Exact 1:1 Port — Comprehensive Numerical Parity & Zero-Alloc Tests
+//
+// Verifies exact numerical parity of `sierra_sky.blood` and `sierra_clouds.blood`
+// against C++20 `src/core/atmosphere.cpp`, `src/render/atmosphere.cpp`, and
+// `plugins/science/science_plugin.cpp` (lines 1-1416), plus multi-threaded PoolTasks
+// bit-exact parity and `@budget(max_heap_allocs: 0)` proofs on all hot paths.
+// ============================================================================
+
+@inline
+priv fn near_f32(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+@inline
+priv fn near_f64(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+@inline
+priv fn near_v3(a: core.Vec3f, b: core.Vec3f, tol: f32) -> bool {
+    near_f32(a.x, b.x, tol) && near_f32(a.y, b.y, tol) && near_f32(a.z, b.z, tol)
+}
+
+@inline
+priv fn near_light(a: SierraLight, r: f32, g: f32, bl: f32, nir: f32, tol: f32) -> bool {
+    near_f32(a.rgb.x, r, tol) && near_f32(a.rgb.y, g, tol) && near_f32(a.rgb.z, bl, tol) && near_f32(a.nir, nir, tol)
+}
+
+// ============================================================================
+// Zero-Allocation Budget Wrappers (`@budget(max_heap_allocs: 0)`)
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_sierra_dome(
+    sky: SierraSky,
+    pos: core.Vec3f,
+    dir: core.Vec3f,
+    mut rng: core.Rng,
+    use_clouds: bool,
+) -> SierraLight {
+    sky.dome(pos, dir, mut rng, false, use_clouds)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_sierra_direct(
+    sky: SierraSky,
+    pos: core.Vec3f,
+    dir: core.Vec3f,
+) -> SierraLight {
+    sky.direct(pos, dir, false, false)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_sierra_segment(
+    sky: SierraSky,
+    from: core.Vec3f,
+    to: core.Vec3f,
+    dir: core.Vec3f,
+    mut rng: core.Rng,
+) -> (SierraLight, SierraLight) {
+    let res = sierra_light_zero()
+    let wt = sierra_light_splat(1.0f32)
+    sky.segment(from, to, dir, mut res, mut wt, mut rng)
+    (res, wt)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_sierra_sensor_segment(
+    sky: SierraSky,
+    hit: core.Vec3f,
+    dir: core.Vec3f,
+    mut rng: core.Rng,
+) -> (SierraLight, SierraLight) {
+    let res = sierra_light_zero()
+    let wt = sierra_light_splat(1.0f32)
+    sky.sensor_segment(hit, dir, mut res, mut wt, mut rng)
+    (res, wt)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_sierra_cloud_guide(
+    sky: SierraSky,
+    eye: core.Vec3f,
+    dir: core.Vec3f,
+    distance: f32,
+) -> SierraCloudGuide {
+    sky.cloud_guide(eye, dir, distance)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_clouds_direct(c: SierraClouds, pos: core.Vec3f, dir: core.Vec3f) -> f32 {
+    c.cloud_direct(pos, dir)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_clouds_volume(
+    c: SierraClouds,
+    pos: core.Vec3f,
+    dir: core.Vec3f,
+    dist: f32,
+    mut rng: core.Rng,
+) -> SierraCloudVolume {
+    c.cloud_volume(pos, dir, dist, mut rng)
+}
+
+// ============================================================================
+// 1. Exact USSA76 Pressure, Bodhaine eq. 30 Rayleigh, & All Presets / Aliases
+// ============================================================================
+
+test "sierra_ussa76_pressure_and_bodhaine_rayleigh_exact" {
+    // Exact USSA76 pressure ratios at 0, 11, 20, 50 km
+    assert near_f64(sierra_pressure(0.0), 1.0, 1e-12)
+    assert near_f64(sierra_pressure(11000.0), 0.224030958174, 1e-10)
+    assert near_f64(sierra_pressure(20000.0), 0.054570001842, 1e-10)
+    assert near_f64(sierra_pressure(50000.0), 0.000787358209, 1e-10)
+    assert sierra_pressure(0.0) > sierra_pressure(11000.0)
+    assert sierra_pressure(11000.0) > sierra_pressure(20000.0)
+    assert sierra_pressure(20000.0) > sierra_pressure(50000.0)
+
+    // Exact Bodhaine et al. (1999) eq. 30 sea-level vertical Rayleigh optical depth
+    let r440 = sierra_rayleigh_depth(440.0f32)
+    let r560 = sierra_rayleigh_depth(560.0f32)
+    let r600 = sierra_rayleigh_depth(600.0f32)
+    let r850 = sierra_rayleigh_depth(850.0f32)
+    assert near_f32(r440, 0.24260544f32, 1e-5f32)
+    assert near_f32(r560, 0.09018413f32, 1e-5f32)
+    assert near_f32(r600, 0.06808714f32, 1e-5f32)
+    assert near_f32(r850, 0.01662129f32, 1e-5f32)
+    assert r440 > r560 && r560 > r600 && r600 > r850
+}
+
+test "sierra_all_presets_and_cloud_regime_aliases" {
+    let core_names: [str; 9] = [
+        "legacy", "alpine", "rural", "inversion", "smoke",
+        "cloudy", "fog", "marine", "golden",
+    ]
+    for i in 0..9 {
+        let spec = sierra_atmo_preset_by_name(core_names[i])
+        assert spec.validate()
+    }
+
+    // Verify specific preset physical signatures
+    let leg = sierra_atmo_preset_by_name("legacy")
+    assert leg.legacy_turbidity
+    let alp = sierra_atmo_preset_by_name("Alpine_Clear")
+    assert near_f32(alp.site_elevation_m, 1800.0f32, 1e-4f32) && near_f32(alp.pbl_aod_550, 0.02f32, 1e-5f32)
+    let inv = sierra_atmo_preset_by_name("valley-inversion")
+    assert near_f32(inv.pbl_aod_550, 0.36f32, 1e-5f32) && near_f32(inv.adjacency_strength, 0.68f32, 1e-5f32)
+    let smk = sierra_atmo_preset_by_name("WildfireSmoke")
+    assert near_f32(smk.lofted_aod_550, 0.80f32, 1e-5f32) && near_f32(smk.ssa_spectral_slope, 1.15f32, 1e-5f32)
+    let fog = sierra_atmo_preset_by_name("MorningValleyFog")
+    assert near_f32(fog.fog_extinction_550, 0.014f32, 1e-5f32) && near_f32(fog.fog_patchiness, 0.78f32, 1e-5f32)
+    let mar = sierra_atmo_preset_by_name("MarineHaze")
+    assert near_f32(mar.site_elevation_m, 20.0f32, 1e-4f32) && near_f32(mar.pwv_g_cm2, 3.4f32, 1e-5f32)
+
+    // Verify all 9 cloud-regime aliases & full genus names
+    let cloudy_aliases: [str; 14] = [
+        "humilis", "CumulusHumilis", "mediocris", "CumulusMediocris",
+        "sc", "Stratocumulus", "ac", "Altocumulus", "wave", "Lenticularis",
+        "uncinus", "CirrusUncinus", "fibratus", "CirrusFibratus",
+    ]
+    for i in 0..14 {
+        let sp = sierra_atmo_preset_by_name(cloudy_aliases[i])
+        assert sp.has_clouds()
+        assert near_f32(sp.cumulus_coverage, 0.40f32, 1e-5f32)
+        assert near_f32(sp.cumulus_od, 45.0f32, 1e-5f32)
+        assert near_f32(sp.cirrus_od, 0.14f32, 1e-5f32)
+    }
+
+    let golden_aliases: [str; 4] = [
+        "congestus", "CumulusCongestus", "incus", "CumulonimbusIncus",
+    ]
+    for i in 0..4 {
+        let sp = sierra_atmo_preset_by_name(golden_aliases[i])
+        assert sp.has_clouds()
+        assert near_f32(sp.cumulus_coverage, 0.38f32, 1e-5f32)
+        assert near_f32(sp.cumulus_od, 90.0f32, 1e-5f32)
+        assert near_f32(sp.cumulus_thickness_m, 1600.0f32, 1e-4f32)
+    }
+}
+
+// ============================================================================
+// 2. Exact C++20 `src/render/atmosphere.cpp` Spectral & Physical Parity
+// ============================================================================
+
+test "sierra_sky_alpine_clear_cpp_parity_and_zero_alloc" {
+    let spec = SierraSunSkySpec.default_spec()
+    spec.sun_elevation_deg = 40.0f32
+    spec.sun_azimuth_deg = 135.0f32
+    spec.atmosphere = sierra_atmo_preset_by_name("alpine")
+
+    let sky_par = provide { std.tasks.PoolTasks } {
+        SierraSky.build(spec, 0.0, false, core.aabbf_empty(), core.vec3d_zero(), .None)
+    }
+    let sky_ser = SierraSky.build_serial(spec, 0.0, false, core.aabbf_empty(), core.vec3d_zero(), .None)
+
+    // Exact C++20 reference parity (captured from compiled `src/render/atmosphere.cpp`)
+    let tr0 = sky_par.transmittance(0.0f32, 1.0f32)
+    assert near_f32(tr0.v[1], 0.77857757f32, 1e-5f32)
+    assert near_f32(tr0.v[4], 0.86540329f32, 1e-5f32)
+    assert near_f32(tr0.v[5], 0.87501889f32, 1e-5f32)
+    assert near_f32(tr0.v[10], 0.93865883f32, 1e-5f32)
+
+    let ms0 = sky_par.multiple_scattering(0.0f32, 0.6f32)
+    assert near_f32(ms0.v[1], 0.02659513f32, 2e-5f32)
+    assert near_f32(ms0.v[4], 0.02650207f32, 2e-5f32)
+    assert near_f32(ms0.v[10], 0.04302802f32, 2e-5f32)
+
+    let rng = sierra_rng_from_u64(1u64)
+    let d_zen = zero_alloc_sierra_dome(sky_par, core.vec3f_zero(), core.vec3f(0.0, 0.0, 1.0), mut rng, true)
+    let d_hor = zero_alloc_sierra_dome(sky_par, core.vec3f_zero(), core.v3f_norm(core.vec3f(0.5, 0.5, 0.25)), mut rng, true)
+    let dir = zero_alloc_sierra_direct(sky_par, core.vec3f_zero(), sky_par.sun)
+    let inc = sky_par.incident(core.vec3f_zero())
+
+    assert near_light(d_zen, 0.03347152f32, 0.06078244f32, 0.11904249f32, 0.01599290f32, 2e-5f32)
+    assert near_light(d_hor, 0.06296393f32, 0.11728744f32, 0.21589048f32, 0.03093693f32, 2e-5f32)
+    assert near_light(dir, 4.83435059f32, 4.56790495f32, 3.94234872f32, 3.94234681f32, 2e-4f32)
+    assert near_light(inc, 1.06688070f32, 1.05939889f32, 1.01491570f32, 0.84599090f32, 2e-4f32)
+
+    // Parallel PoolTasks vs serial bit-exact parity
+    let d_zen_ser = sky_ser.dome_det(core.vec3f_zero(), core.vec3f(0.0, 0.0, 1.0), true)
+    assert near_light(d_zen_ser, d_zen.rgb.x, d_zen.rgb.y, d_zen.rgb.z, d_zen.nir, 1e-6f32)
+
+    // Solar disk cone sampling & on_disk test
+    let s_rng = sierra_rng_from_u64(42u64)
+    for _i in 0..64 {
+        let d_sun = sky_par.sample_sun(mut s_rng)
+        assert near_f32(core.v3f_len(d_sun), 1.0f32, 1e-5f32)
+        assert sky_par.on_disk(d_sun)
+    }
+    assert !sky_par.on_disk(core.v3f_neg(sky_par.sun))
+}
+
+test "sierra_sky_spectral_atmosphere_test_render_suite" {
+    // Mirrors `tests/test_render.cpp::check_spectral_atmosphere()` 1:1
+    let spec = SierraSunSkySpec.default_spec()
+    spec.sun_elevation_deg = 40.0f32
+    spec.atmosphere = SierraAtmoSpec.default_spec()
+    spec.atmosphere.pbl_aod_550 = 0.0f32
+    spec.atmosphere.tropo_aod_550 = 0.0f32
+    spec.atmosphere.strato_aod_550 = 0.0f32
+    spec.atmosphere.pwv_g_cm2 = 0.0f32
+    spec.atmosphere.ozone_du = 0.0f32
+
+    let sea = provide { std.tasks.PoolTasks } {
+        let s = SierraSky.build(spec, 0.0, false, core.aabbf_empty(), core.vec3d_zero(), .None)
+        s.transmittance(0.0f32, 1.0f32)
+    }
+    let tau1 = -std.f32.ln(sea.v[1])
+    let tau3 = -std.f32.ln(sea.v[3])
+    let tau4 = -std.f32.ln(sea.v[4])
+    let tau10 = -std.f32.ln(sea.v[10])
+    let alpha = std.f32.ln(tau3 / tau4) / std.f32.ln(560.0f32 / 520.0f32)
+    let green = tau4 * std.f32.pow(560.0f32 / 550.0f32, alpha)
+    assert green > 0.095f32 && green < 0.100f32 && tau1 > 2.2f32 * green && tau10 > 0.015f32 && tau10 < 0.022f32
+
+    // 2000 m pressure ratio
+    spec.atmosphere.site_elevation_m = 2000.0f32
+    let high = provide { std.tasks.PoolTasks } {
+        let s = SierraSky.build(spec, 0.0, false, core.aabbf_empty(), core.vec3d_zero(), .None)
+        s.transmittance(0.0f32, 1.0f32)
+    }
+    for b in 0..12 {
+        let tau_sea_b = -std.f32.ln(sea.v[b])
+        let tau_hi_b = -std.f32.ln(high.v[b])
+        assert std.f32.abs(tau_hi_b / tau_sea_b - 0.785f32) < 0.002f32
+    }
+
+    // Absolute vs site-relative datum invariance
+    spec.atmosphere.pbl_aod_550 = 0.2f32
+    let (site_path, site_weight) = provide { std.tasks.PoolTasks } {
+        let s = SierraSky.build(spec, 6500.0, false, core.aabbf_empty(), core.vec3d_zero(), .None)
+        let r = sierra_rng_from_u64(1u64)
+        zero_alloc_sierra_sensor_segment(s, core.vec3f_zero(), core.vec3f(0.0, 0.0, -1.0), mut r)
+    }
+    spec.atmosphere.datum_z_m = 2000.0
+    let (abs_path, abs_weight) = provide { std.tasks.PoolTasks } {
+        let s = SierraSky.build(spec, 6500.0, false, core.aabbf_empty(), core.vec3d(0.0, 0.0, 2000.0), .None)
+        let r = sierra_rng_from_u64(1u64)
+        zero_alloc_sierra_sensor_segment(s, core.vec3f_zero(), core.vec3f(0.0, 0.0, -1.0), mut r)
+    }
+    assert near_v3(site_path.rgb, abs_path.rgb, 1e-6f32) && near_f32(site_weight.nir, abs_weight.nir, 1e-6f32)
+
+    // Chappuis ozone absorption & PWV water bands
+    spec.atmosphere.datum_z_m = 0.0
+    spec.atmosphere.pbl_aod_550 = 0.0f32
+    spec.atmosphere.site_elevation_m = 0.0f32
+    spec.atmosphere.ozone_du = 300.0f32
+    let ozone_tr = provide { std.tasks.PoolTasks } {
+        let s = SierraSky.build(spec, 0.0, false, core.aabbf_empty(), core.vec3d_zero(), .None)
+        s.transmittance(0.0f32, 1.0f32)
+    }
+    assert ozone_tr.v[5] / sea.v[5] < 0.965f32 && ozone_tr.v[5] / sea.v[5] > 0.955f32 && ozone_tr.v[1] / sea.v[1] > 0.997f32
+
+    spec.atmosphere.pwv_g_cm2 = 4.5f32
+    let wet_tr = provide { std.tasks.PoolTasks } {
+        let s = SierraSky.build(spec, 0.0, false, core.aabbf_empty(), core.vec3d_zero(), .None)
+        s.transmittance(0.0f32, 1.0f32)
+    }
+    assert wet_tr.v[11] / ozone_tr.v[11] < 0.7f32 && wet_tr.v[10] / ozone_tr.v[10] < 0.94f32
+    assert wet_tr.v[9] < ozone_tr.v[9] && wet_tr.v[8] < ozone_tr.v[8] && near_f32(wet_tr.v[4], ozone_tr.v[4], 1e-5f32)
+
+    // Orbital 617 km WildfireSmoke + exact C++ reference parity + sensor_calibration + thin 20 m slab
+    spec.atmosphere = sierra_atmo_preset_by_name("smoke")
+    let smoke = provide { std.tasks.PoolTasks } {
+        SierraSky.build(spec, 617000.0, true, core.aabbf_empty(), core.vec3d_zero(), .None)
+    }
+    let smoky = smoke.transmittance(0.0f32, 1.0f32)
+    let r_smk = sierra_rng_from_u64(1u64)
+    let (sat_path, sat_wt) = zero_alloc_sierra_sensor_segment(smoke, core.vec3f_zero(), core.vec3f(0.0, 0.0, -1.0), mut r_smk)
+    let (loc_path, loc_wt) = zero_alloc_sierra_segment(smoke, core.vec3f(0.0, 0.0, 617000.0), core.vec3f_zero(), core.vec3f(0.0, 0.0, -1.0), mut r_smk)
+    assert near_light(sat_path, 0.20446801f32, 0.21612608f32, 0.19732121f32, 0.12612556f32, 2e-4f32)
+    assert near_light(sat_wt, 0.39209193f32, 0.27293190f32, 0.14115034f32, 0.57054043f32, 2e-4f32)
+    assert near_v3(sat_wt.rgb, smoky.to_linear_srgb(), 1e-5f32) && near_f32(sat_wt.nir, smoky.nir_850nm(), 1e-5f32)
+    assert core.v3f_len(core.v3f_sub(sat_wt.rgb, loc_wt.rgb)) < 1e-4f32 && core.v3f_len(core.v3f_sub(sat_path.rgb, loc_path.rgb)) < 0.002f32
+
+    let meta = smoke.sensor_calibration(core.vec3f(0.0, 0.0, -1.0), 0.3f32)
+    assert near_f32(meta.panel_radiance.x, 0.29313359f32, 2e-4f32)
+    assert near_f32(meta.panel_radiance.y, 0.14203957f32, 2e-4f32)
+    assert near_f32(meta.panel_radiance.z, 0.03061705f32, 2e-4f32)
+    assert near_f32(meta.panel_radiance.w, 0.41872704f32, 2e-4f32)
+    assert near_v3(meta.adjacency_rgb, core.vec3f(0.24692498f32, 0.28898224f32, 0.32279941f32), 2e-4f32)
+    assert near_f32(meta.adjacency_nir, 0.17661695f32, 2e-4f32)
+    assert near_f32(meta.adjacency_sigma_pixels, 216.666656f32, 1e-3f32)
+    assert near_f32(meta.gsd_m, 0.3f32, 1e-6f32)
+    assert meta.rgb_to_reflectance.x > 0.0f32 && meta.nir_to_reflectance > 0.0f32
+
+    // Thin 20 m lofted slab column conservation
+    spec.atmosphere.lofted_aod_550 = 0.0f32
+    spec.atmosphere.pbl_aod_550 = 0.0f32
+    let clean = provide { std.tasks.PoolTasks } {
+        let s = SierraSky.build(spec, 0.0, false, core.aabbf_empty(), core.vec3d_zero(), .None)
+        s.transmittance(0.0f32, 1.0f32)
+    }
+    spec.atmosphere.lofted_aod_550 = 0.8f32
+    spec.atmosphere.lofted_thickness_m = 20.0f32
+    let slab = provide { std.tasks.PoolTasks } {
+        let s = SierraSky.build(spec, 617000.0, true, core.aabbf_empty(), core.vec3d_zero(), .None)
+        s.transmittance(0.0f32, 1.0f32)
+    }
+    let expected_tau = 0.8f32 * std.f32.pow(560.0f32 / 550.0f32, -1.9f32)
+    assert std.f32.abs(-std.f32.ln(slab.v[4] / clean.v[4]) - expected_tau) < 0.001f32
+}
+
+test "sierra_sky_morning_valley_fog_and_legacy_parity" {
+    // Exact C++20 MorningValleyFog parity (including 3D `sierra_fbm3` patchy fog!)
+    let spec = SierraSunSkySpec.default_spec()
+    spec.sun_elevation_deg = 42.0f32
+    spec.atmosphere = sierra_atmo_preset_by_name("fog")
+
+    let fog = provide { std.tasks.PoolTasks } {
+        SierraSky.build(spec, 0.0, false, core.aabbf_empty(), core.vec3d_zero(), .None)
+    }
+    let rng = sierra_rng_from_u64(1u64)
+    let (p1, w1) = zero_alloc_sierra_segment(fog, core.vec3f(0.0, 0.0, 1.0), core.vec3f(200.0, 0.0, 1.0), core.vec3f(1.0, 0.0, 0.0), mut rng)
+    let (p15, w15) = zero_alloc_sierra_segment(fog, core.vec3f(0.0, 0.0, 15.0), core.vec3f(200.0, 0.0, 15.0), core.vec3f(1.0, 0.0, 0.0), mut rng)
+    assert near_f32(sierra_fbm3(core.vec3f(1.5f32, 0.0f32, 6.24f32), 3i32), -0.32270211f32, 1e-6f32)
+    assert near_f32(sierra_fbm3(core.vec3f(-1.5f32, 2.3f32, 6.24f32), 3i32), 0.31623858f32, 1e-6f32)
+
+    assert near_light(p1, 0.15380646f32, 0.17571625f32, 0.17104748f32, 0.20540383f32, 2e-5f32)
+    assert near_light(w1, 0.10486978f32, 0.10465328f32, 0.10413194f32, 0.10473926f32, 2e-5f32)
+    assert near_light(p15, 0.00154959f32, 0.00256300f32, 0.00412637f32, 0.00106663f32, 2e-5f32)
+    assert near_light(w15, 0.99327022f32, 0.99121881f32, 0.98628426f32, 0.99204844f32, 2e-5f32)
+    assert w1.rgb.y < 0.3f32 && w15.rgb.y > 0.97f32
+
+    // LegacyDefault turbidity + exponential haze segment
+    let leg_spec = SierraSunSkySpec.default_spec()
+    let leg = provide { std.tasks.PoolTasks } {
+        SierraSky.build(leg_spec, 0.0, false, core.aabbf_empty(), core.vec3d_zero(), .None)
+    }
+    let (lp, lw) = zero_alloc_sierra_segment(leg, core.vec3f_zero(), core.vec3f(1000.0, 0.0, 0.0), core.vec3f(1.0, 0.0, 0.0), mut rng)
+    assert lp.rgb.y > 0.0f32 && lw.rgb.y > 0.0f32 && lw.rgb.y < 1.0f32
+    assert lw.rgb.z < lw.rgb.x
+}
+
+// ============================================================================
+// 3. Exact C++20 `plugins/science/science_plugin.cpp` Volumetric Cloud Parity
+// ============================================================================
+
+test "sierra_clouds_golden_cumulus_cpp_parity_and_zero_alloc" {
+    let spec = SierraSunSkySpec.default_spec()
+    spec.sun_elevation_deg = 6.0f32
+    spec.sun_azimuth_deg = 135.0f32
+    spec.atmosphere = sierra_atmo_preset_by_name("golden")
+
+    let sky = provide { std.tasks.PoolTasks } {
+        SierraSky.build(spec, 0.0, false, core.aabbf_empty(), core.vec3d_zero(), .None)
+    }
+    assert sky.clouds.is_some()
+
+    // Exact C++20 `GoldenCumulus` coupled Sky + Clouds parity (with exact `Rng(12345)`!)
+    let rng = sierra_rng_from_u64(12345u64)
+    let dir_ray = core.v3f_norm(core.vec3f(0.4f32, 0.3f32, 0.5f32))
+    let d0 = zero_alloc_sierra_dome(sky, core.vec3f_zero(), dir_ray, mut rng, true)
+    let dir0 = zero_alloc_sierra_direct(sky, core.vec3f(500.0f32, -300.0f32, 0.0f32), sky.sun)
+    let g0 = zero_alloc_sierra_cloud_guide(sky, core.vec3f_zero(), dir_ray, std.f32.INFINITY)
+    let inc = sky.incident(core.vec3f_zero())
+
+    // Clear dome (use_clouds = false) must differ from cloudy dome
+    let d_clear = zero_alloc_sierra_dome(sky, core.vec3f_zero(), dir_ray, mut rng, false)
+    assert !near_v3(d_clear.rgb, d0.rgb, 1e-3f32)
+
+    assert near_light(d0, 0.15392922f32, 0.12565473f32, 0.07401111f32, 0.17725512f32, 2e-3f32)
+    assert near_light(dir0, 0.40471786f32, 0.25361469f32, 0.08875554f32, 0.43109536f32, 2e-3f32)
+    assert near_v3(g0.albedo, core.vec3f(0.89349848f32, 0.89349848f32, 0.89349848f32), 2e-3f32)
+    assert near_v3(g0.normal, core.vec3f(0.36499640f32, -0.35553047f32, -0.79054570f32), 3e-3f32)
+    assert near_f32(g0.opacity, 0.94052470f32, 2e-3f32)
+    assert near_light(inc, 0.09585723f32, 0.09767348f32, 0.09079153f32, 0.08411445f32, 3e-3f32)
+
+    // Verify zero-alloc direct & volume calls on standalone `SierraClouds` + cauliflower modulation
+    match sky.clouds {
+        .Some(c) => {
+            let tr_c = zero_alloc_clouds_direct(c, core.vec3f(500.0f32, -300.0f32, 0.0f32), sky.sun)
+            assert tr_c >= 0.0f32 && tr_c <= 1.0f32
+            let rng_v = sierra_rng_from_u64(777u64)
+            let cv = zero_alloc_clouds_volume(c, core.vec3f_zero(), dir_ray, std.f32.INFINITY, mut rng_v)
+            assert cv.rgb.x >= 0.0f32 && cv.rgb.y >= 0.0f32 && cv.rgb.z >= 0.0f32 && cv.nir >= 0.0f32
+            assert cv.tr_nir >= 0.0f32 && cv.tr_nir <= 1.0f32
+
+            // Curved-Earth shell_intersect verification: ground, inside shell, and 617 km orbit
+            let (h_up, a_up, b_up) = c.shell_intersect(core.vec3f_zero(), core.vec3f(0.0, 0.0, 1.0), c.base_z, c.top_z, std.f32.INFINITY)
+            assert h_up && near_f32(a_up, c.base_z, 0.1f32) && near_f32(b_up, c.top_z, 0.1f32)
+            let (h_down, _ad, _bd) = c.shell_intersect(core.vec3f_zero(), core.vec3f(0.0, 0.0, -1.0), c.base_z, c.top_z, std.f32.INFINITY)
+            assert !h_down
+            let (h_orb, a_orb, b_orb) = c.shell_intersect(core.vec3f(0.0, 0.0, 617000.0), core.vec3f(0.0, 0.0, -1.0), c.base_z, c.top_z, std.f32.INFINITY)
+            assert h_orb && near_f32(a_orb, 617000.0f32 - c.top_z, 1.0f32) && near_f32(b_orb, 617000.0f32 - c.base_z, 1.0f32)
+
+            // Non-zero cauliflower 3D density modulation & non-zero cirrus modulation
+            let d_min: f32 = 1e6
+            let d_max: f32 = 0.0
+            let cir_max: f32 = 0.0
+            for k in 0..64 {
+                let x = (k.to_f32() - 32.0f32) * 180.0f32
+                let d_val = c.sample_cumulus(core.vec3f(x, 0.0f32, c.base_z + 0.45f32 * c.thick))
+                if d_val < d_min {
+                    d_min = d_val
+                }
+                if d_val > d_max {
+                    d_max = d_val
+                }
+                let cir_val = c.sample_cirrus_column(core.vec2f(x * 4.0f32, 0.0f32))
+                if cir_val > cir_max {
+                    cir_max = cir_val
+                }
+            }
+            assert d_max > 0.005f32 && d_min < d_max * 0.25f32
+            assert cir_max > 0.001f32
+        }
+        .None => {
+            assert false
+        }
+    }
+}
+
+test "sierra_clouds_partly_cloudy_and_orbital_overcast_parity" {
+    // 1. PartlyCloudyCirrus C++20 parity + broken shadows + directional variation + non-flat 3D normals
+    let spec = SierraSunSkySpec.default_spec()
+    spec.sun_elevation_deg = 42.0f32
+    spec.atmosphere = sierra_atmo_preset_by_name("cloudy")
+
+    let cloudy = provide { std.tasks.PoolTasks } {
+        SierraSky.build(spec, 0.0, false, core.aabbf_empty(), core.vec3d_zero(), .None)
+    }
+    let darkest: f32 = 1e6
+    let lightest: f32 = 0.0
+    let dir_varies = false
+    let alt_dir = core.v3f_norm(core.vec3f(-cloudy.sun.x, -cloudy.sun.y, cloudy.sun.z))
+    for i in 0..64 {
+        let p = core.vec3f(i.to_f32() * 100.0f32, 0.0f32, 0.0f32)
+        let d_sun = cloudy.direct(p, cloudy.sun, false, false).rgb.y
+        let d_alt = cloudy.direct(p, alt_dir, false, false).rgb.y
+        if std.f32.abs(d_sun - d_alt) > 0.05f32 * std.f32.max(d_sun, d_alt) {
+            dir_varies = true
+        }
+        if d_sun < darkest {
+            darkest = d_sun
+        }
+        if d_sun > lightest {
+            lightest = d_sun
+        }
+    }
+    let dir0 = cloudy.direct(core.vec3f_zero(), cloudy.sun, false, false)
+    let dir1 = cloudy.direct(core.vec3f(1200.0f32, 800.0f32, 0.0f32), cloudy.sun, false, false)
+    let rng = sierra_rng_from_u64(999u64)
+    let d_up = cloudy.dome(core.vec3f_zero(), core.v3f_norm(core.vec3f(0.2f32, 0.6f32, 0.7f32)), mut rng, false, true)
+
+    assert dir_varies
+    assert darkest < lightest * 0.85f32 && lightest > 1.0f32
+    assert near_f32(darkest, 0.00000191f32, 1e-4f32)
+    assert near_f32(lightest, 3.87518644f32, 3e-3f32)
+    assert near_f32(dir0.rgb.y, 0.00064346f32, 2e-4f32)
+    assert near_f32(dir1.rgb.y, 1.84816694f32, 3e-3f32)
+    assert near_light(d_up, 0.11155129f32, 0.15982942f32, 0.24158660f32, 0.06741607f32, 3e-3f32)
+
+    let non_flat_normal = false
+    for i in 0..64 {
+        let d = core.v3f_norm(core.vec3f(-0.7f32 + 1.4f32 * (i.to_f32() / 63.0f32), 0.2f32, 0.7f32))
+        let g = cloudy.cloud_guide(core.vec3f_zero(), d, std.f32.INFINITY)
+        if g.opacity > 0.1f32 && std.f32.max(std.f32.abs(g.normal.x), std.f32.abs(g.normal.y)) > 0.03f32 {
+            non_flat_normal = true
+        }
+    }
+    assert non_flat_normal
+
+    // 2. Orbital 617 km overcast cloud top brightness & white balance (mirrors `test_render.cpp`)
+    let overcast = spec
+    overcast.atmosphere.cumulus_coverage = 0.96f32
+    overcast.atmosphere.cumulus_od = 38.0f32
+    overcast.atmosphere.cumulus_altitude_m = 1200.0f32
+    overcast.atmosphere.cumulus_thickness_m = 600.0f32
+    let orb = provide { std.tasks.PoolTasks } {
+        SierraSky.build(overcast, 617000.0, true, core.aabbf_empty(), core.vec3d_zero(), .None)
+    }
+    let sat_path = sierra_light_zero()
+    let sat_weight = sierra_light_zero()
+    let crng = sierra_rng_from_u64(12345u64)
+    for _s in 0..16 {
+        let (p, w) = zero_alloc_sierra_sensor_segment(orb, core.vec3f_zero(), core.vec3f(0.0, 0.0, -1.0), mut crng)
+        sat_path = sierra_light_add(sat_path, sierra_light_scale(p, 1.0f32 / 16.0f32))
+        sat_weight = sierra_light_add(sat_weight, sierra_light_scale(w, 1.0f32 / 16.0f32))
+    }
+    let cmin = std.f32.min(sat_path.rgb.x, std.f32.min(sat_path.rgb.y, sat_path.rgb.z))
+    let cmax = std.f32.max(sat_path.rgb.x, std.f32.max(sat_path.rgb.y, sat_path.rgb.z))
+    assert sat_weight.rgb.y < 0.25f32 && sat_path.rgb.y > 0.35f32 && cmin > 0.75f32 * cmax
+
+    // 3. Parallel PoolTasks vs Serial bit-exact parity for `SierraClouds`
+    let c_par = provide { std.tasks.PoolTasks } {
+        SierraClouds.build(
+            spec.atmosphere, core.vec3d_zero(), cloudy.sun,
+            core.vec3f(4.5, 4.4, 4.1), 3.8f32,
+            core.vec3f(0.12, 0.18, 0.30), 0.04f32,
+        )
+    }
+    let c_ser = SierraClouds.build_serial(
+        spec.atmosphere, core.vec3d_zero(), cloudy.sun,
+        core.vec3f(4.5, 4.4, 4.1), 3.8f32,
+        core.vec3f(0.12, 0.18, 0.30), 0.04f32,
+    )
+    assert near_f32(c_par.weather_th, c_ser.weather_th, 1e-6f32)
+    assert near_v3(c_par.ground_rgb, c_ser.ground_rgb, 1e-6f32)
+    let tr_p = c_par.cloud_direct(core.vec3f(1200.0f32, 800.0f32, 0.0f32), cloudy.sun)
+    let tr_s = c_ser.cloud_direct(core.vec3f(1200.0f32, 800.0f32, 0.0f32), cloudy.sun)
+    assert near_f32(tr_p, tr_s, 1e-6f32)
+
+    // Verify passing an externally built `Option<SierraClouds>.Some(move c_par)` into `SierraSky.build`
+    let sky_attached = provide { std.tasks.PoolTasks } {
+        SierraSky.build(spec, 0.0, false, core.aabbf_empty(), core.vec3d_zero(), .Some(move c_par))
+    }
+    assert sky_attached.clouds.is_some()
+    let dir_att = sky_attached.direct(core.vec3f(1200.0f32, 800.0f32, 0.0f32), sky_attached.sun, false, false)
+    assert near_f32(dir_att.rgb.y, dir1.rgb.y, 2e-3f32)
+
+    // Multiple-scattering continuity & stability check across 100 altitude/angle points (`test_render.cpp`)
+    let bright_spec = SierraSunSkySpec.default_spec()
+    bright_spec.sun_elevation_deg = 40.0f32
+    bright_spec.atmosphere = sierra_atmo_preset_by_name("rural")
+    bright_spec.atmosphere.pbl_aod_550 = 0.48f32
+    bright_spec.atmosphere.surface_albedo = sierra_spec12_splat(0.65f32)
+    let bright = provide { std.tasks.PoolTasks } {
+        SierraSky.build(bright_spec, 0.0, false, core.aabbf_empty(), core.vec3d_zero(), .None)
+    }
+    for i in 0..100 {
+        let z = i.to_f32() * 150.0f32
+        let mu = 0.1f32 + i.to_f32() * 0.008f32
+        let m = bright.multiple_scattering(z, mu)
+        let nearby = bright.multiple_scattering(z + 2.0f32, mu + 0.001f32)
+        for band in 0..12 {
+            assert m.v[band] > 0.0f32 && m.v[band] < 0.5f32 && std.f32.abs(m.v[band] - nearby.v[band]) < 0.002f32
+        }
+    }
+}
+
+test "sierra_atmo_and_clouds_build_and_eval_timing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t0 = std.sys.Clock.now()
+        let alp_spec = SierraSunSkySpec.default_spec()
+        alp_spec.sun_elevation_deg = 40.0f32
+        alp_spec.atmosphere = sierra_atmo_preset_by_name("alpine")
+        let sky_clear = SierraSky.build(alp_spec, 0.0, false, core.aabbf_empty(), core.vec3d_zero(), .None)
+        let t1 = std.sys.Clock.now()
+
+        let g_spec = SierraSunSkySpec.default_spec()
+        g_spec.sun_elevation_deg = 6.0f32
+        g_spec.atmosphere = sierra_atmo_preset_by_name("golden")
+        let sky_golden = SierraSky.build(g_spec, 0.0, false, core.aabbf_empty(), core.vec3d_zero(), .None)
+        let t2 = std.sys.Clock.now()
+
+        let rng = sierra_rng_from_u64(42u64)
+        let acc = sierra_light_zero()
+        for i in 0..4096 {
+            let mu = 0.05f32 + 0.9f32 * (i.to_f32() / 4096.0f32)
+            let d = core.v3f_norm(core.vec3f(0.4f32, 0.3f32, mu))
+            acc = sierra_light_add(acc, sky_clear.dome(core.vec3f_zero(), d, mut rng, false, false))
+        }
+        let t3 = std.sys.Clock.now()
+
+        let acc_c = sierra_light_zero()
+        for i in 0..256 {
+            let mu = 0.1f32 + 0.85f32 * (i.to_f32() / 256.0f32)
+            let d = core.v3f_norm(core.vec3f(0.4f32, 0.3f32, mu))
+            acc_c = sierra_light_add(acc_c, sky_golden.dome(core.vec3f_zero(), d, mut rng, false, true))
+        }
+        let t4 = std.sys.Clock.now()
+
+        assert acc.rgb.y > 0.0f32 && acc_c.rgb.y > 0.0f32
+        let clear_build_ms = (t1 - t0).to_f64() / 1e6
+        let golden_build_ms = (t2 - t1).to_f64() / 1e6
+        let clear_eval_us = (t3 - t2).to_f64() / (4096.0 * 1e3)
+        let cloud_eval_us = (t4 - t3).to_f64() / (256.0 * 1e3)
+        std.sys.Stdio.eprintln("[SIERRA TIMING 96T] clear_sky_build=${clear_build_ms} ms | golden_sky+clouds_build=${golden_build_ms} ms | clear_dome=${clear_eval_us} us/ray | cloud_dome=${cloud_eval_us} us/ray")
+    }
+}

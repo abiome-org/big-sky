@@ -1,0 +1,89 @@
+namespace atmo
+
+// ============================================================================
+// Atmosphere Sim v2 — Unified Package Entry & Coupled Model Convenience Facade
+//
+// Combines the 16-band spherical-shell radiative transfer `AtmosphereTable`
+// (`radiative.blood`) with the unified 3D multi-scale volumetric `CloudField`
+// (`clouds.blood`) and USSA76 gas/aerosol profiles (`profile.blood`).
+// ============================================================================
+
+pub fn atmo_pkg_ready() -> bool {
+    true
+}
+
+/// Coupled clear-sky spherical radiative transfer + 3D volumetric cloudscape model.
+pub struct AtmosphereModel {
+    pub table: AtmosphereTable
+    pub clouds: CloudField
+}
+
+/// Build a coupled Atmosphere Sim v2 model from an `AtmosphereSpec` and sun direction.
+pub fn AtmosphereModel.build(spec: AtmosphereSpec, sun_dir: core.Vec3f) -> AtmosphereModel {
+    let table = AtmosphereTable.build(spec, sun_dir)
+    let clouds = CloudField.build(spec, sun_dir)
+    AtmosphereModel { table: table, clouds: clouds }
+}
+
+/// Build a coupled Atmosphere Sim v2 model directly from one of the 9 calibrated presets.
+pub fn AtmosphereModel.from_preset(preset: AtmospherePreset, sun_dir: core.Vec3f) -> AtmosphereModel {
+    AtmosphereModel.build(preset_spec(preset), sun_dir)
+}
+
+/// Evaluate coupled clear-sky + 3D volumetric cloud radiance for a sky/limb ray.
+pub fn AtmosphereModel.eval_sky(
+    m: AtmosphereModel,
+    cam_pos_enu: core.Vec3f,
+    view_dir: core.Vec3f,
+    time_s: f32,
+    mut rng: core.Rng,
+) -> core.Spectrum16 {
+    let sky = m.table.sky_radiance(cam_pos_enu.z, view_dir)
+    if !m.clouds.has_cumulus && !m.clouds.has_cirrus {
+        return sky
+    }
+    let cloud_alt = if m.clouds.has_cumulus { m.clouds.base_z_m + 0.5 * m.clouds.thick_m } else { m.clouds.cirrus_z_m }
+    let sun_at_cloud = m.table.direct_sun_radiance(cloud_alt)
+    let sky_at_cloud = m.table.sky_radiance(cloud_alt, core.vec3f(0.0, 0.0, 1.0))
+    let (c_tr, c_in) = m.clouds.march_segment(
+        cam_pos_enu, view_dir, 95000.0, m.table.sun_dir,
+        sun_at_cloud, sky_at_cloud, time_s, mut rng,
+    )
+    core.spec16_add(c_in, core.spec16_mul(c_tr, sky))
+}
+
+/// Evaluate coupled clear-sky aerial perspective + 3D volumetric cloud attenuation along a finite ray.
+pub fn AtmosphereModel.eval_segment(
+    m: AtmosphereModel,
+    cam_pos_enu: core.Vec3f,
+    hit_alt_m: f32,
+    view_dir: core.Vec3f,
+    dist_m: f32,
+    time_s: f32,
+    mut rng: core.Rng,
+) -> (core.Spectrum16, core.Spectrum16) {
+    let (a_tr, a_in) = m.table.aerial_perspective(cam_pos_enu.z, hit_alt_m, view_dir, dist_m)
+    if !m.clouds.has_cumulus && !m.clouds.has_cirrus {
+        return (a_tr, a_in)
+    }
+    let cloud_alt = if m.clouds.has_cumulus { m.clouds.base_z_m + 0.5 * m.clouds.thick_m } else { m.clouds.cirrus_z_m }
+    let sun_at_cloud = m.table.direct_sun_radiance(cloud_alt)
+    let sky_at_cloud = m.table.sky_radiance(cloud_alt, core.vec3f(0.0, 0.0, 1.0))
+    let (c_tr, c_in) = m.clouds.march_segment(
+        cam_pos_enu, view_dir, dist_m, m.table.sun_dir,
+        sun_at_cloud, sky_at_cloud, time_s, mut rng,
+    )
+    let tr = core.spec16_mul(a_tr, c_tr)
+    let rad = core.spec16_add(a_in, core.spec16_mul(a_tr, c_in))
+    (tr, rad)
+}
+
+/// Sample coupled air state (wind, density, pressure, temperature, cloud LWC, visibility) for flight sim.
+pub fn AtmosphereModel.sample_air(
+    m: AtmosphereModel,
+    pos_enu: core.Vec3f,
+    base_wind: core.Vec3f,
+    time_s: f32,
+) -> core.AirSample {
+    m.table.sample_air(pos_enu, m.clouds, base_wind, time_s)
+}

@@ -1,0 +1,596 @@
+namespace atmo
+
+// ============================================================================
+// Atmosphere Sim v2 — U.S. Standard Atmosphere 1976 (0 m .. 600 km LEO)
+// + 16-Band Physical Gas, Aerosol, Phase, & Polarization Optical Properties
+// ============================================================================
+
+pub const ATMO_TOP_MSL_M: f64 = 100000.0
+pub const ATMO_ORBIT_MAX_M: f64 = 600000.0
+
+// Standard atmosphere physical constants (USSA 1976)
+pub const STD_SEA_LEVEL_TEMP_K: f64 = 288.15
+pub const STD_SEA_LEVEL_PRESSURE_PA: f64 = 101325.0
+pub const STD_SEA_LEVEL_DENSITY_KG_M3: f64 = 1.225000018124288
+pub const AIR_GAS_CONST_J_KG_K: f64 = 287.05287
+pub const AIR_GAMMA: f64 = 1.4
+priv const USSA_EARTH_RADIUS_M: f64 = 6356766.0
+priv const USSA_G_OVER_R: f64 = 9.80665 / 287.05287
+
+// USSA 1976 lower atmosphere geopotential layers (0 .. 84,852 m geopotential = 86,000 m geometric)
+priv const USSA_H_BASE: [f64; 7] = [0.0, 11000.0, 20000.0, 32000.0, 47000.0, 51000.0, 71000.0]
+priv const USSA_T_BASE: [f64; 7] = [288.15, 216.65, 216.65, 228.65, 270.65, 270.65, 214.65]
+priv const USSA_P_BASE: [f64; 7] = [
+    101325.0,
+    22632.06397346291,
+    5474.8886696777745,
+    868.0186847552279,
+    110.90630555496608,
+    66.93887311868738,
+    3.956420428040732,
+]
+priv const USSA_LAPSE: [f64; 7] = [-0.0065, 0.0, 0.001, 0.0028, 0.0, -0.0028, -0.002]
+
+// Geometric boundary at 86 km (exact USSA76 top of homosphere)
+priv const UPPER_BASE_ALT_M: f64 = 86000.0
+
+// USSA 1976 / MSIS moderate-solar thermospheric & exospheric knots (86 km .. 600 km LEO)
+// Guarantees C0 continuity at 86 km and physically accurate orbital drag up to 600 km+.
+priv const UPPER_Z_M: [f64; 9] = [
+    86000.0, 100000.0, 120000.0, 150000.0, 200000.0, 300000.0, 400000.0, 500000.0, 600000.0,
+]
+priv const UPPER_T_K: [f64; 9] = [
+    186.9460, 195.08, 360.0, 634.39, 854.56, 976.01, 995.83, 999.24, 999.85,
+]
+priv const UPPER_P_PA: [f64; 9] = [
+    0.3733835899762159,
+    3.2011e-2,
+    2.5382e-3,
+    4.5422e-4,
+    8.4736e-5,
+    8.7704e-6,
+    1.4518e-6,
+    3.0236e-7,
+    8.2130e-8,
+]
+priv const UPPER_RHO_KG_M3: [f64; 9] = [
+    6.95788e-6,
+    5.604e-7,
+    2.222e-8,
+    2.076e-9,
+    2.541e-10,
+    1.916e-11,
+    2.803e-12,
+    5.215e-13,
+    1.137e-13,
+]
+priv const UPPER_SCALE_H_TOP_M: f64 = 67000.0
+
+priv fn geopotential_alt_m(alt_m: f64) -> f64 {
+    let z = core.clamp_f64(alt_m, -2000.0, UPPER_BASE_ALT_M)
+    z * USSA_EARTH_RADIUS_M / (USSA_EARTH_RADIUS_M + z)
+}
+
+priv fn lower_layer_index(h: f64) -> u64 {
+    let i: u64 = 0
+    while i < 6 && h >= USSA_H_BASE[i + 1] {
+        i += 1
+    }
+    i
+}
+
+priv fn lower_pressure_exact(alt_m: f64) -> f64 {
+    let h = geopotential_alt_m(alt_m)
+    let i = lower_layer_index(h)
+    let dh = h - USSA_H_BASE[i]
+    let tb = USSA_T_BASE[i]
+    let l = USSA_LAPSE[i]
+    if std.f64.abs(l) > 1e-12 {
+        let ratio = std.f64.max(1e-6, 1.0 + l * dh / tb)
+        USSA_P_BASE[i] * std.f64.pow(ratio, -USSA_G_OVER_R / l)
+    } else {
+        USSA_P_BASE[i] * std.f64.exp(-USSA_G_OVER_R * dh / tb)
+    }
+}
+
+priv fn lower_temp_exact(alt_m: f64) -> f64 {
+    let h = geopotential_alt_m(alt_m)
+    let i = lower_layer_index(h)
+    USSA_T_BASE[i] + USSA_LAPSE[i] * (h - USSA_H_BASE[i])
+}
+
+/// Exact U.S. Standard Atmosphere 1976 kinetic temperature (K) from -500 m to 600 km+ LEO.
+pub fn temperature_k(alt_m: f64) -> f64 {
+    if alt_m <= UPPER_BASE_ALT_M {
+        return lower_temp_exact(alt_m)
+    }
+    if alt_m >= UPPER_Z_M[8] {
+        return UPPER_T_K[8]
+    }
+    let i: u64 = 0
+    while i < 7 && alt_m >= UPPER_Z_M[i + 1] {
+        i += 1
+    }
+    let t = (alt_m - UPPER_Z_M[i]) / (UPPER_Z_M[i + 1] - UPPER_Z_M[i])
+    let t0 = if i == 0 { lower_temp_exact(UPPER_BASE_ALT_M) } else { UPPER_T_K[i] }
+    core.lerp_f64(t0, UPPER_T_K[i + 1], t)
+}
+
+/// Exact U.S. Standard Atmosphere 1976 hydrostatic pressure (Pa) from -500 m to 600 km+ LEO.
+pub fn pressure_pa(alt_m: f64) -> f64 {
+    if alt_m <= UPPER_BASE_ALT_M {
+        return lower_pressure_exact(alt_m)
+    }
+    if alt_m >= UPPER_Z_M[8] {
+        return UPPER_P_PA[8] * std.f64.exp(-(alt_m - UPPER_Z_M[8]) / UPPER_SCALE_H_TOP_M)
+    }
+    let i: u64 = 0
+    while i < 7 && alt_m >= UPPER_Z_M[i + 1] {
+        i += 1
+    }
+    let t = (alt_m - UPPER_Z_M[i]) / (UPPER_Z_M[i + 1] - UPPER_Z_M[i])
+    let p0 = if i == 0 { lower_pressure_exact(UPPER_BASE_ALT_M) } else { UPPER_P_PA[i] }
+    let p1 = UPPER_P_PA[i + 1]
+    p0 * std.f64.exp(t * std.f64.ln(p1 / p0))
+}
+
+/// Dimensionless pressure ratio `P(alt_m) / P(0)`.
+pub fn pressure_ratio(alt_m: f64) -> f64 {
+    pressure_pa(alt_m) / STD_SEA_LEVEL_PRESSURE_PA
+}
+
+/// Exact U.S. Standard Atmosphere 1976 air density (kg/m^3) from -500 m to 600 km+ LEO.
+pub fn density_kg_m3(alt_m: f64) -> f64 {
+    if alt_m <= UPPER_BASE_ALT_M {
+        let p = lower_pressure_exact(alt_m)
+        let tk = lower_temp_exact(alt_m)
+        return p / (AIR_GAS_CONST_J_KG_K * tk)
+    }
+    if alt_m >= UPPER_Z_M[8] {
+        return UPPER_RHO_KG_M3[8] * std.f64.exp(-(alt_m - UPPER_Z_M[8]) / UPPER_SCALE_H_TOP_M)
+    }
+    let i: u64 = 0
+    while i < 7 && alt_m >= UPPER_Z_M[i + 1] {
+        i += 1
+    }
+    let t = (alt_m - UPPER_Z_M[i]) / (UPPER_Z_M[i + 1] - UPPER_Z_M[i])
+    let r0 = if i == 0 {
+        lower_pressure_exact(UPPER_BASE_ALT_M) / (AIR_GAS_CONST_J_KG_K * lower_temp_exact(UPPER_BASE_ALT_M))
+    } else {
+        UPPER_RHO_KG_M3[i]
+    }
+    let r1 = UPPER_RHO_KG_M3[i + 1]
+    r0 * std.f64.exp(t * std.f64.ln(r1 / r0))
+}
+
+/// Local speed of sound (m/s) in dry air from U.S. Standard Atmosphere 1976.
+pub fn speed_of_sound_mps(alt_m: f64) -> f64 {
+    core.safe_sqrt_f64(AIR_GAMMA * AIR_GAS_CONST_J_KG_K * temperature_k(alt_m))
+}
+
+// ============================================================================
+// 16-Band Molecular & Aerosol Optical Cross-Sections
+// Matching `core.WAVELENGTHS_NM`:
+//   0..8 : VIS   400, 440, 480, 520, 560, 600, 640, 680, 720 nm
+//   9..11: NIR   780, 850, 950 nm
+//  12..13: SWIR  1610, 2200 nm
+//  14    : MWIR  4000 nm (CO2 4.26 um shoulder + H2O wing)
+//  15    : LWIR  10500 nm (8-14 um clean window + H2O continuum + O3 9.6 um wing)
+// ============================================================================
+
+/// Bodhaine et al. (1999) eq. 30 sea-level vertical Rayleigh optical depth,
+/// smoothly joined to exact `lambda^-4` dispersion above 1200 nm for SWIR/MWIR/LWIR.
+pub fn rayleigh_optical_depth(wavelength_nm: f32) -> f32 {
+    let nm = std.f32.max(200.0, wavelength_nm)
+    if nm <= 1200.0 {
+        let x = nm * nm * 1e-6
+        let num = 1.0455996 - 341.29061 / x - 0.90230850 * x
+        let den = 1.0 + 0.0027059889 / x - 85.968563 * x
+        return std.f32.max(0.0, 0.0021520 * num / den)
+    }
+    // Exact Bodhaine value at 1200 nm (x = 1.44) extended by physical lambda^-4 scaling.
+    let x_ref: f32 = 1.44
+    let tau_1200 = 0.0021520 * (1.0455996 - 341.29061 / x_ref - 0.90230850 * x_ref) / (1.0 + 0.0027059889 / x_ref - 85.968563 * x_ref)
+    let r = 1200.0 / nm
+    let r2 = r * r
+    tau_1200 * r2 * r2
+}
+
+/// Sea-level 16-band vertical Rayleigh optical depth spectrum.
+pub fn rayleigh_column_spectrum() -> core.Spectrum16 {
+    let out = core.spec16_zero()
+    for i in 0..16 {
+        out.b[i] = rayleigh_optical_depth(core.WAVELENGTHS_NM[i])
+    }
+    out
+}
+
+/// Mean SCIAMACHY FM v4.1 Chappuis ozone cross-sections (10^-21 cm^2/molecule)
+/// plus 9.6 um LWIR wing at 10.5 um (band 15).
+pub const OZONE_XSEC_1E21: [f32; 16] = [
+    0.0121, 0.1369, 0.6475, 2.0810, 4.0933, 4.8436,
+    3.1201, 1.4471, 0.5815, 0.2592, 0.0963, 0.0203,
+    0.0000, 0.0000, 0.0080, 2.2300,
+]
+
+/// Ozone vertical column optical depth for a given Dobson Unit column (`ozone_du`, typical ~300 DU).
+pub fn ozone_column_spectrum(ozone_du: f32) -> core.Spectrum16 {
+    let du = std.f32.max(0.0, ozone_du)
+    // 1 DU = 2.687e16 molecules/cm^2 -> * 1e-21 cm^2/molecule = 2.687e-5
+    let scale = du * 2.687e-5
+    let out = core.spec16_zero()
+    for i in 0..16 {
+        out.b[i] = OZONE_XSEC_1E21[i] * scale
+    }
+    out
+}
+
+/// Precipitable water vapor (H2O, g/cm^2) 16-band vertical optical depth.
+/// Combines Bird & Riordan SPECTRL2 sublinear NIR bands with SWIR/MWIR wings
+/// and self+foreign-broadened LWIR 10.5 um atmospheric window continuum.
+pub fn water_vapor_column_spectrum(pwv_g_cm2: f32) -> core.Spectrum16 {
+    let pwv = std.f32.max(0.0, pwv_g_cm2)
+    if pwv <= 1e-6 {
+        return core.spec16_zero()
+    }
+    let out = core.spec16_zero()
+    // VIS/NIR SPECTRL2 fits (bands 5..11)
+    out.b[5] = 0.00590 * std.f32.pow(pwv, 0.69)
+    out.b[7] = 0.00178 * std.f32.pow(pwv, 0.84)
+    out.b[8] = 0.03717 * std.f32.pow(pwv, 0.56)
+    out.b[9] = 0.01014 * std.f32.pow(pwv, 0.58)
+    out.b[10] = 0.03549 * std.f32.pow(pwv, 0.54)
+    out.b[11] = 0.20519 * std.f32.pow(pwv, 0.50)
+    // SWIR-1 (1.61 um) & SWIR-2 (2.20 um) weak H2O wings
+    out.b[12] = 0.0180 * std.f32.pow(pwv, 0.60)
+    out.b[13] = 0.0350 * std.f32.pow(pwv, 0.62)
+    // MWIR (4.0 um) H2O absorption wing
+    out.b[14] = 0.0850 * std.f32.pow(pwv, 0.70)
+    // LWIR (10.5 um) clean atmospheric window H2O foreign + self-broadened continuum
+    out.b[15] = 0.0420 * pwv + 0.0180 * pwv * pwv
+    out
+}
+
+/// Well-mixed dry-air gas absorption (O2, CO2, CH4, N2O) vertical optical depth at sea level
+/// scaled by atmospheric CO2 concentration (`co2_ppm`, nominal 420 ppm).
+pub fn well_mixed_gas_column_spectrum(co2_ppm: f32) -> core.Spectrum16 {
+    let co2_scale = core.clamp_f32(co2_ppm / 420.0, 0.2, 5.0)
+    let out = core.spec16_zero()
+    // O2-B / O2-A wings in Red/NIR
+    out.b[7] = 0.0040
+    out.b[8] = 0.0020
+    out.b[9] = 0.0120
+    out.b[10] = 0.0010
+    out.b[11] = 0.0020
+    // SWIR-1 (1.61 um: CO2 1.57/1.60 um + CH4)
+    out.b[12] = 0.0120 + 0.0200 * co2_scale
+    // SWIR-2 (2.20 um: CO2 2.05 um wing + CH4 2.25 um)
+    out.b[13] = 0.0250 + 0.0300 * co2_scale
+    // MWIR (4.0 um: strong CO2 4.26 um shoulder + N2O)
+    out.b[14] = 0.0600 + 0.3600 * co2_scale
+    // LWIR (10.5 um: clean atmospheric window, weak CO2 hot-band)
+    out.b[15] = 0.0040 + 0.0080 * co2_scale
+    out
+}
+
+// ============================================================================
+// Phase Functions & Rayleigh Polarization
+// ============================================================================
+
+/// Normalized Rayleigh scattering phase function `P_R(mu)` (`integral_{4pi} P_R dOmega = 1`).
+@inline
+pub fn phase_rayleigh(mu: f32) -> f32 {
+    let m = core.clamp_f32(mu, -1.0, 1.0)
+    (3.0 / (16.0 * core.PI_F32)) * (1.0 + m * m)
+}
+
+/// Normalized single Henyey-Greenstein phase function `P_HG(g, mu)` (`integral_{4pi} P dOmega = 1`).
+@inline
+pub fn phase_hg(g: f32, mu: f32) -> f32 {
+    let gc = core.clamp_f32(g, -0.995, 0.995)
+    let m = core.clamp_f32(mu, -1.0, 1.0)
+    let d = std.f32.max(1e-5, (1.0 - gc) * (1.0 - gc) + 2.0 * gc * (1.0 - m))
+    (1.0 - gc * gc) / (4.0 * core.PI_F32 * d * core.safe_sqrt_f32(d))
+}
+
+/// Normalized dual-lobe Henyey-Greenstein Mie phase function combining forward aureole & backscatter glory.
+@inline
+pub fn phase_dual_hg(g_fwd: f32, g_back: f32, fwd_w: f32, mu: f32) -> f32 {
+    let w = core.saturate_f32(fwd_w)
+    core.lerp_f32(phase_hg(g_back, mu), phase_hg(g_fwd, mu), w)
+}
+
+/// Rayleigh linear polarization factor `(1 - mu^2) / (1 + mu^2)` in `[0, 1]`
+/// (zero at forward/backscatter `mu = +/- 1`, peak `1.0` at 90 degrees `mu = 0`).
+@inline
+pub fn rayleigh_polarization(mu: f32) -> f32 {
+    let m = core.clamp_f32(mu, -1.0, 1.0)
+    let m2 = m * m
+    (1.0 - m2) / (1.0 + m2)
+}
+
+// ============================================================================
+// Vertical Column Distribution Helpers (used by radiative.blood)
+// ============================================================================
+
+/// Exact integral of a unit-area Gaussian layer `N(center, sigma)` over `[a, b]`.
+pub fn gaussian_column_frac(a: f64, b: f64, center: f64, sigma: f64) -> f64 {
+    let inv_s = 1.0 / (1.4142135623730951 * std.f64.max(1.0, sigma))
+    0.5 * (std.f64.erf((b - center) * inv_s) - std.f64.erf((a - center) * inv_s))
+}
+
+/// Integral of a well-mixed boundary layer with smoothstep inversion cap.
+pub fn capped_pbl_integral(z: f64, height: f64, width: f64) -> f64 {
+    let w = std.f64.max(1.0, width)
+    let t = core.clamp_f64((z - height + w) / (2.0 * w), 0.0, 1.0)
+    std.f64.min(z, height - w) + 2.0 * w * (t - t * t * t * (1.0 - 0.5 * t))
+}
+
+// ============================================================================
+// AtmosphereSpec & 9 Calibrated Presets
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum AtmospherePreset {
+    AlpineClear
+    SierraRural
+    ValleyInversion
+    WildfireSmoke
+    PartlyCloudyCirrus
+    MorningValleyFog
+    MarineHaze
+    GoldenCumulus
+    OrbitalLimb
+}
+
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct AtmosphereSpec {
+    pub site_elevation_m: f32
+    pub surface_albedo: core.Spectrum16
+    pub ozone_du: f32
+    pub pwv_g_cm2: f32
+    pub co2_ppm: f32
+
+    pub pbl_height_m: f32
+    pub pbl_aod_550: f32
+    pub angstrom_alpha: f32
+    pub ssa_550: f32
+    pub ssa_spectral_slope: f32
+    pub g_forward: f32
+    pub g_back: f32
+    pub forward_weight: f32
+
+    pub tropo_aod_550: f32
+    pub tropo_scale_height_m: f32
+    pub strato_aod_550: f32
+
+    pub lofted_aod_550: f32
+    pub lofted_altitude_m: f32
+    pub lofted_thickness_m: f32
+    pub lofted_angstrom: f32
+    pub lofted_ssa_550: f32
+    pub lofted_g_forward: f32
+
+    pub fog_extinction_550: f32
+    pub fog_top_z_m: f32
+    pub fog_falloff_m: f32
+    pub fog_g_forward: f32
+    pub fog_patchiness: f32
+
+    pub cirrus_od: f32
+    pub cirrus_altitude_m: f32
+    pub cirrus_coverage: f32
+    pub cirrus_scale_m: f32
+
+    pub cumulus_coverage: f32
+    pub cumulus_altitude_m: f32
+    pub cumulus_thickness_m: f32
+    pub cumulus_scale_m: f32
+    pub cumulus_od: f32
+
+    pub cloud_seed: u64
+    pub cloud_wind_x_mps: f32
+    pub cloud_wind_y_mps: f32
+    pub surface_temp_k: f32
+    pub sky_scale: f32
+    pub sun_scale: f32
+}
+
+priv fn default_earth_albedo() -> core.Spectrum16 {
+    core.Spectrum16 {
+        b: [
+            0.06, 0.06, 0.08, 0.11, 0.14, 0.13,
+            0.12, 0.11, 0.21, 0.32, 0.34, 0.32,
+            0.22, 0.15, 0.08, 0.04,
+        ],
+    }
+}
+
+/// Baseline SierraRural atmosphere specification.
+pub fn AtmosphereSpec.default_spec() -> AtmosphereSpec {
+    AtmosphereSpec {
+        site_elevation_m: 900.0,
+        surface_albedo: default_earth_albedo(),
+        ozone_du: 300.0,
+        pwv_g_cm2: 1.4,
+        co2_ppm: 420.0,
+
+        pbl_height_m: 1600.0,
+        pbl_aod_550: 0.10,
+        angstrom_alpha: 1.35,
+        ssa_550: 0.93,
+        ssa_spectral_slope: 0.0,
+        g_forward: 0.76,
+        g_back: -0.28,
+        forward_weight: 0.94,
+
+        tropo_aod_550: 0.015,
+        tropo_scale_height_m: 3500.0,
+        strato_aod_550: 0.005,
+
+        lofted_aod_550: 0.0,
+        lofted_altitude_m: 2800.0,
+        lofted_thickness_m: 1200.0,
+        lofted_angstrom: 1.9,
+        lofted_ssa_550: 0.84,
+        lofted_g_forward: 0.68,
+
+        fog_extinction_550: 0.0,
+        fog_top_z_m: 12.0,
+        fog_falloff_m: 6.0,
+        fog_g_forward: 0.84,
+        fog_patchiness: 0.0,
+
+        cirrus_od: 0.0,
+        cirrus_altitude_m: 10500.0,
+        cirrus_coverage: 0.65,
+        cirrus_scale_m: 1400.0,
+
+        cumulus_coverage: 0.0,
+        cumulus_altitude_m: 1600.0,
+        cumulus_thickness_m: 900.0,
+        cumulus_scale_m: 220.0,
+        cumulus_od: 45.0,
+
+        cloud_seed: 42u64,
+        cloud_wind_x_mps: 6.0,
+        cloud_wind_y_mps: 2.5,
+        surface_temp_k: 294.0,
+        sky_scale: 1.0,
+        sun_scale: 1.0,
+    }
+}
+
+/// Returns true if the specification enables either cumulus or cirrus clouds.
+pub fn AtmosphereSpec.has_clouds(spec: AtmosphereSpec) -> bool {
+    (spec.cumulus_coverage > 0.0 && spec.cumulus_od > 0.0) || (spec.cirrus_coverage > 0.0 && spec.cirrus_od > 0.0)
+}
+
+/// Construct one of the 9 calibrated Atmosphere Sim v2 presets.
+pub fn preset_spec(preset: AtmospherePreset) -> AtmosphereSpec {
+    let p = AtmosphereSpec.default_spec()
+    match preset {
+        .AlpineClear => {
+            p.site_elevation_m = 1800.0
+            p.pbl_aod_550 = 0.02
+            p.tropo_aod_550 = 0.010
+            p.pwv_g_cm2 = 0.6
+            p.surface_temp_k = 282.0
+        }
+        .SierraRural => {
+            // Default calibrated Sierra Nevada rural atmosphere
+        }
+        .ValleyInversion => {
+            p.site_elevation_m = 200.0
+            p.pbl_height_m = 1350.0
+            p.pbl_aod_550 = 0.36
+            p.angstrom_alpha = 1.30
+            p.ssa_550 = 0.91
+            p.pwv_g_cm2 = 2.6
+            p.surface_temp_k = 301.0
+        }
+        .WildfireSmoke => {
+            p.pbl_aod_550 = 0.33
+            p.lofted_aod_550 = 0.80
+            p.angstrom_alpha = p.lofted_angstrom
+            p.ssa_550 = p.lofted_ssa_550
+            p.ssa_spectral_slope = 1.15
+            p.g_forward = p.lofted_g_forward
+            p.surface_temp_k = 303.0
+        }
+        .PartlyCloudyCirrus => {
+            p.cumulus_coverage = 0.40
+            p.cumulus_altitude_m = 1600.0
+            p.cumulus_thickness_m = 900.0
+            p.cumulus_scale_m = 220.0
+            p.cumulus_od = 45.0
+            p.cirrus_od = 0.14
+            p.cirrus_coverage = 0.65
+        }
+        .MorningValleyFog => {
+            p.pbl_aod_550 = 0.045
+            p.fog_extinction_550 = 0.014
+            p.fog_top_z_m = 18.0
+            p.fog_falloff_m = 7.0
+            p.fog_patchiness = 0.78
+            p.pwv_g_cm2 = 1.8
+            p.surface_temp_k = 283.0
+        }
+        .MarineHaze => {
+            p.site_elevation_m = 20.0
+            p.pbl_height_m = 850.0
+            p.pbl_aod_550 = 0.23
+            p.angstrom_alpha = 0.40
+            p.ssa_550 = 0.98
+            p.g_forward = 0.81
+            p.pwv_g_cm2 = 3.4
+            p.surface_temp_k = 290.0
+        }
+        .GoldenCumulus => {
+            p.cumulus_coverage = 0.38
+            p.cumulus_altitude_m = 1900.0
+            p.cumulus_thickness_m = 1600.0
+            p.cumulus_scale_m = 360.0
+            p.cumulus_od = 90.0
+            p.cirrus_od = 0.10
+            p.cirrus_coverage = 0.55
+            p.pbl_aod_550 = 0.055
+        }
+        .OrbitalLimb => {
+            p.site_elevation_m = 0.0
+            p.pbl_height_m = 1400.0
+            p.pbl_aod_550 = 0.06
+            p.tropo_aod_550 = 0.015
+            p.strato_aod_550 = 0.008
+            p.ozone_du = 300.0
+            p.pwv_g_cm2 = 1.6
+            p.cumulus_coverage = 0.32
+            p.cumulus_altitude_m = 1800.0
+            p.cumulus_thickness_m = 1100.0
+            p.cumulus_scale_m = 320.0
+            p.cumulus_od = 55.0
+            p.cirrus_od = 0.12
+            p.cirrus_coverage = 0.45
+            p.surface_temp_k = 288.0
+        }
+    }
+    p
+}
+
+/// Convenience constructor for `AtmosphereSpec` from a preset enum.
+pub fn AtmosphereSpec.from_preset(preset: AtmospherePreset) -> AtmosphereSpec {
+    preset_spec(preset)
+}
+
+/// Resolve an `AtmospherePreset` from a case-insensitive preset name (defaults to `SierraRural`).
+pub fn atmosphere_preset_by_name(name: str) -> AtmospherePreset {
+    if name == "alpine" || name == "AlpineClear" || name == "alpine_clear" {
+        return .AlpineClear
+    }
+    if name == "rural" || name == "SierraRural" || name == "sierra_rural" {
+        return .SierraRural
+    }
+    if name == "inversion" || name == "ValleyInversion" || name == "valley_inversion" {
+        return .ValleyInversion
+    }
+    if name == "smoke" || name == "WildfireSmoke" || name == "wildfire_smoke" {
+        return .WildfireSmoke
+    }
+    if name == "cloudy" || name == "PartlyCloudyCirrus" || name == "partly_cloudy_cirrus" {
+        return .PartlyCloudyCirrus
+    }
+    if name == "fog" || name == "MorningValleyFog" || name == "morning_valley_fog" {
+        return .MorningValleyFog
+    }
+    if name == "marine" || name == "MarineHaze" || name == "marine_haze" {
+        return .MarineHaze
+    }
+    if name == "golden" || name == "GoldenCumulus" || name == "golden_cumulus" {
+        return .GoldenCumulus
+    }
+    if name == "orbital" || name == "OrbitalLimb" || name == "orbital_limb" {
+        return .OrbitalLimb
+    }
+    .SierraRural
+}

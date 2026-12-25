@@ -1,0 +1,1059 @@
+namespace optics
+
+// ============================================================================
+// Optics & Detector Sim v2 Post-Processing Pipeline (CUDA 1:1 Parity)
+//
+// Stages:
+//  1. Atmospheric adjacency diffuse scatter
+//  2. Lateral chromatic aberration (radial R/B channel shift)
+//  3. Nyquist-calibrated parity-normalized separable PSF / MTF convolution
+//  4. Guided 4:1 pansharpening (contrast-stopping edge preservation)
+//  5. Veiling glare / solar flare highlight bloom
+//  6. Local-range-clamped MTF compensation sharpening
+//  7. Optional Bayer RGGB CFA mosaic + bilinear demosaic
+//  8. Deterministic Philox-4x32-10 Poisson shot + dark current + read + PRNU noise
+//  9. 11..14-bit ADC quantization + clipped fraction / SNR / dynamic range metrics
+// 10. Atmospheric haze compensation (`atcor_strength`) + AgX / Maxar / MaxarPan / Natural
+// 11. Derived CIR false-color, NDVI `[-1, 1]`, SWIR burn/geology, & Inferno LWIR thermal
+// ============================================================================
+
+pub const COLOR_NATURAL: u32 = 0u32
+pub const COLOR_MAXAR: u32 = 1u32
+pub const COLOR_MAXAR_PAN: u32 = 2u32
+pub const COLOR_AGX: u32 = 3u32
+
+priv const MAX_KERNEL_RADIUS: u64 = 32u64
+
+@repr(C)
+@derive(Copy, Show, Default, core.SensorModel, abi.C)
+pub struct DetectorSpec {
+    pub mtf_nyquist: f32
+    pub pansharpen_ratio: f32
+    pub snr_ref: f32
+    pub read_noise_e: f32
+    pub dark_current_e: f32
+    pub prnu_sigma: f32
+    pub bit_depth: u32
+    pub exposure_ev: f32
+    pub atcor_strength: f32
+    pub sharpen_strength: f32
+    pub glare_strength: f32
+    pub chromatic_aberration_px: f32
+    pub color_profile: u32
+    pub bayer_cfa: u32
+    pub seed: u64
+}
+
+pub struct SensorOutput {
+    pub width: u32
+    pub height: u32
+    pub rgb_display: Vec<f32>
+    pub cir_display: Vec<f32>
+    pub ndvi: Vec<f32>
+    pub swir_falsecolor: Vec<f32>
+    pub thermal_k: Vec<f32>
+    pub thermal_rgb: Vec<f32>
+    pub clipped_fraction: f32
+    pub mean_snr_db: f32
+    pub dynamic_range_stops: f32
+}
+
+// ============================================================================
+// Calibrated Sensor Presets
+// ============================================================================
+
+/// Commercial 30 cm EO satellite (WorldView/Maxar-class 4:1 pan:MS, 11-bit ADC).
+pub fn DetectorSpec.satellite_maxar() -> DetectorSpec {
+    DetectorSpec {
+        mtf_nyquist: 0.14,
+        pansharpen_ratio: 4.0,
+        snr_ref: 160.0,
+        read_noise_e: 4.5,
+        dark_current_e: 1.5,
+        prnu_sigma: 0.004,
+        bit_depth: 11u32,
+        exposure_ev: 0.0,
+        atcor_strength: 0.45,
+        sharpen_strength: 0.35,
+        glare_strength: 0.05,
+        chromatic_aberration_px: 0.0,
+        color_profile: COLOR_MAXAR,
+        bayer_cfa: 0u32,
+        seed: 0x5a7e1117u64,
+    }
+}
+
+/// High-altitude airborne metric photogrammetry sensor (NAIP-class 4-band RGBN, 12-bit ADC).
+pub fn DetectorSpec.aerial_naip() -> DetectorSpec {
+    DetectorSpec {
+        mtf_nyquist: 0.22,
+        pansharpen_ratio: 1.0,
+        snr_ref: 210.0,
+        read_noise_e: 3.0,
+        dark_current_e: 0.8,
+        prnu_sigma: 0.003,
+        bit_depth: 12u32,
+        exposure_ev: 0.0,
+        atcor_strength: 0.25,
+        sharpen_strength: 0.20,
+        glare_strength: 0.04,
+        chromatic_aberration_px: 0.35,
+        color_profile: COLOR_NATURAL,
+        bayer_cfa: 0u32,
+        seed: 0xae41a101u64,
+    }
+}
+
+/// UAV / onboard robotics CMOS camera with Bayer RGGB CFA, chromatic aberration, and AgX.
+pub fn DetectorSpec.drone_cmos() -> DetectorSpec {
+    DetectorSpec {
+        mtf_nyquist: 0.30,
+        pansharpen_ratio: 1.0,
+        snr_ref: 95.0,
+        read_noise_e: 5.5,
+        dark_current_e: 2.2,
+        prnu_sigma: 0.008,
+        bit_depth: 12u32,
+        exposure_ev: 0.0,
+        atcor_strength: 0.0,
+        sharpen_strength: 0.15,
+        glare_strength: 0.08,
+        chromatic_aberration_px: 0.8,
+        color_profile: COLOR_AGX,
+        bayer_cfa: 1u32,
+        seed: 0xd40ae002u64,
+    }
+}
+
+/// Clean noiseless radiometric reference detector (no blur, no noise, no quantization, AgX).
+pub fn DetectorSpec.clean_reference() -> DetectorSpec {
+    DetectorSpec {
+        mtf_nyquist: 1.0,
+        pansharpen_ratio: 1.0,
+        snr_ref: 0.0,
+        read_noise_e: 0.0,
+        dark_current_e: 0.0,
+        prnu_sigma: 0.0,
+        bit_depth: 0u32,
+        exposure_ev: 0.0,
+        atcor_strength: 0.0,
+        sharpen_strength: 0.0,
+        glare_strength: 0.0,
+        chromatic_aberration_px: 0.0,
+        color_profile: COLOR_AGX,
+        bayer_cfa: 0u32,
+        seed: 0u64,
+    }
+}
+
+/// Convert `RenderFrame` + `DetectorSpec` into exact 88-byte `CudaSensorPostParams`.
+pub fn detector_to_cuda_params(frame: RenderFrame, spec: DetectorSpec) -> CudaSensorPostParams {
+    let tone_mode: u32 = if spec.color_profile == COLOR_AGX {
+        1u32
+    } else if spec.color_profile == COLOR_MAXAR {
+        2u32
+    } else if spec.color_profile == COLOR_MAXAR_PAN {
+        3u32
+    } else {
+        0u32
+    }
+    let adj_frac: f32 = if spec.mtf_nyquist < 0.999 { 0.04 } else { 0.0 }
+    CudaSensorPostParams {
+        width: frame.width,
+        height: frame.height,
+        bit_depth: spec.bit_depth,
+        tone_map_mode: tone_mode,
+        mtf_nyquist: if spec.mtf_nyquist > 0.0 { spec.mtf_nyquist } else { 1.0 },
+        pansharpen_ratio: std.f32.max(1.0, spec.pansharpen_ratio),
+        sharpen_strength: std.f32.max(0.0, spec.sharpen_strength),
+        adjacency_frac: adj_frac,
+        adjacency_sigma_px: 3.0,
+        snr_ref: std.f32.max(0.0, spec.snr_ref),
+        read_noise_e: std.f32.max(0.0, spec.read_noise_e),
+        prnu_sigma: std.f32.max(0.0, spec.prnu_sigma),
+        exposure_gain: std.f32.exp2(spec.exposure_ev),
+        path_rgb: [frame.path_rgb.x, frame.path_rgb.y, frame.path_rgb.z],
+        path_nir: frame.path_nir,
+        max_radiance_rgb: 1.0,
+        max_radiance_nir: 1.0,
+        pad: 0u32,
+        seed: spec.seed,
+    }
+}
+
+// ============================================================================
+// Exact Philox-4x32-10 Bijection (Salmon et al. 2011 — Bit-Exact with CUDA)
+// ============================================================================
+
+@overflow(wrap)
+priv fn philox4x32_10(
+    c0_in: u32,
+    c1_in: u32,
+    c2_in: u32,
+    c3_in: u32,
+    k0_in: u32,
+    k1_in: u32,
+) -> (u32, u32, u32, u32) {
+    let m0: u64 = 0xD2511F53u64
+    let m1: u64 = 0xCD9E8D57u64
+    let w0: u32 = 0x9E3779B9u32
+    let w1: u32 = 0xBB67AE85u32
+    let c0 = c0_in
+    let c1 = c1_in
+    let c2 = c2_in
+    let c3 = c3_in
+    let k0 = k0_in
+    let k1 = k1_in
+
+    let r: u32 = 0u32
+    while r < 10u32 {
+        let p0 = m0 * c0.to_u64()
+        let hi0 = (p0 >> 32u64).to_u32()
+        let lo0 = (p0 & 0xffffffffu64).to_u32()
+
+        let p1 = m1 * c2.to_u64()
+        let hi1 = (p1 >> 32u64).to_u32()
+        let lo1 = (p1 & 0xffffffffu64).to_u32()
+
+        let n0 = hi1 ^ c1 ^ k0
+        let n1 = lo1
+        let n2 = hi0 ^ c3 ^ k1
+        let n3 = lo0
+
+        c0 = n0
+        c1 = n1
+        c2 = n2
+        c3 = n3
+        k0 = k0 + w0
+        k1 = k1 + w1
+        r += 1u32
+    }
+    (c0, c1, c2, c3)
+}
+
+@inline
+priv fn u32_to_unit_f32(u: u32) -> f32 {
+    (u >> 8u32).to_f32() * (1.0 / 16777216.0)
+}
+
+@inline
+priv fn box_muller_pair(a: u32, b: u32) -> (f32, f32) {
+    let u1 = std.f32.max(1e-7, u32_to_unit_f32(a))
+    let u2 = u32_to_unit_f32(b)
+    let rad = core.safe_sqrt_f32(-2.0 * std.f32.ln(u1))
+    let ang = core.TAU_F32 * u2
+    (rad * std.f32.cos(ang), rad * std.f32.sin(ang))
+}
+
+// ============================================================================
+// Separable 1D Symmetric Convolution & Kernel Builders (CUDA 1:1 Parity)
+// ============================================================================
+
+@derive(Copy, Default)
+priv struct Rgbn4 {
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub n: f32
+}
+
+@inline
+priv fn rgbn_add(a: Rgbn4, b: Rgbn4) -> Rgbn4 {
+    Rgbn4 { r: a.r + b.r, g: a.g + b.g, b: a.b + b.b, n: a.n + b.n }
+}
+
+@inline
+priv fn rgbn_scale(a: Rgbn4, s: f32) -> Rgbn4 {
+    Rgbn4 { r: a.r * s, g: a.g * s, b: a.b * s, n: a.n * s }
+}
+
+@inline
+priv fn rgbn_lerp(a: Rgbn4, b: Rgbn4, t: f32) -> Rgbn4 {
+    Rgbn4 {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        n: a.n + (b.n - a.n) * t,
+    }
+}
+
+@inline
+priv fn reflect_idx(p_in: i64, extent: i64) -> u64 {
+    if extent <= 1i64 {
+        return 0u64
+    }
+    if p_in >= 0i64 && p_in < extent {
+        return p_in.to_u64()
+    }
+    let period = 2i64 * extent
+    let p = (if p_in < 0i64 { -1i64 - p_in } else { p_in }) % period
+    let out = if p < extent { p } else { period - 1i64 - p }
+    out.to_u64()
+}
+
+/// Parity-normalized Nyquist-calibrated 1D Gaussian MTF kernel (exact match to `bigsky_cuda_post.cu`).
+pub fn build_mtf_weights(mtf_in: f32, pitch: f32) -> Vec<f32> {
+    if mtf_in >= 0.9999 {
+        return []
+    }
+    let mtf = core.clamp_f32(mtf_in, 1e-4, 0.9999)
+    let sigma = (core.safe_sqrt_f32(-2.0 * std.f32.ln(mtf)) / core.PI_F32) * pitch
+    let response = std.f32.pow(mtf, pitch * pitch)
+    let rad_raw = std.f32.ceil(4.0 * sigma).to_u64()
+    let radius = if rad_raw < 1u64 {
+        1u64
+    } else if rad_raw > MAX_KERNEL_RADIUS {
+        MAX_KERNEL_RADIUS
+    } else {
+        rad_raw
+    }
+
+    let w: Vec<f32> = Vec.with_capacity(radius + 1u64)
+    let sum_even: f32 = 0.0
+    let sum_odd: f32 = 0.0
+    let inv_2s2 = 0.5 / std.f32.max(1e-8, sigma * sigma)
+    let i: u64 = 0u64
+    while i <= radius {
+        let parity = i & 1u64
+        let fi = i.to_f32()
+        let v = std.f32.exp(-(fi * fi - parity.to_f32()) * inv_2s2)
+        w.push(v)
+        let mult: f32 = if i == 0u64 { 1.0 } else { 2.0 }
+        if parity == 0u64 {
+            sum_even += v * mult
+        } else {
+            sum_odd += v * mult
+        }
+        i += 1u64
+    }
+
+    let target_even = 0.5 * (1.0 + response)
+    let target_odd = 0.5 * (1.0 - response)
+    let j: u64 = 0u64
+    while j <= radius {
+        if (j & 1u64) == 0u64 {
+            w[j] = if sum_even > 1e-12 { w[j] * (target_even / sum_even) } else { 0.0 }
+        } else {
+            w[j] = if sum_odd > 1e-12 { w[j] * (target_odd / sum_odd) } else { 0.0 }
+        }
+        j += 1u64
+    }
+    w
+}
+
+priv fn build_gaussian_weights(sigma: f32) -> Vec<f32> {
+    if sigma < 0.25 {
+        return []
+    }
+    let rad_raw = std.f32.ceil(3.0 * sigma).to_u64()
+    let radius = if rad_raw < 1u64 {
+        1u64
+    } else if rad_raw > MAX_KERNEL_RADIUS {
+        MAX_KERNEL_RADIUS
+    } else {
+        rad_raw
+    }
+    let w: Vec<f32> = Vec.with_capacity(radius + 1u64)
+    let sum: f32 = 0.0
+    let inv_2s2 = 0.5 / (sigma * sigma)
+    let i: u64 = 0u64
+    while i <= radius {
+        let fi = i.to_f32()
+        let v = std.f32.exp(-(fi * fi) * inv_2s2)
+        w.push(v)
+        sum += v * (if i == 0u64 { 1.0 } else { 2.0 })
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j <= radius {
+        w[j] = w[j] / sum
+        j += 1u64
+    }
+    w
+}
+
+priv fn convolve_1d_rgbn(
+    w: u64,
+    h: u64,
+    vertical: bool,
+    weights: [f32],
+    src: [Rgbn4],
+    mut dst: Vec<Rgbn4>,
+    guide: [f32],
+    use_guide: bool,
+) {
+    let radius = weights.len() - 1u64
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    let y: u64 = 0u64
+    while y < h {
+        let x: u64 = 0u64
+        while x < w {
+            let idx = y * w + x
+            let center = src[idx]
+            let acc = rgbn_scale(center, weights[0])
+            let g_c: f32 = if use_guide { guide[idx] } else { 0.0 }
+
+            let j: u64 = 1u64
+            while j <= radius {
+                let wj = weights[j]
+                let ji = j.to_i64()
+                let k0: u64 = if vertical {
+                    reflect_idx(y.to_i64() - ji, hi) * w + x
+                } else {
+                    y * w + reflect_idx(x.to_i64() - ji, wi)
+                }
+                let k1: u64 = if vertical {
+                    reflect_idx(y.to_i64() + ji, hi) * w + x
+                } else {
+                    y * w + reflect_idx(x.to_i64() + ji, wi)
+                }
+                let s0 = src[k0]
+                let s1 = src[k1]
+                if use_guide {
+                    let g0 = guide[k0]
+                    let c0 = std.f32.abs(g0 - g_c) / std.f32.max(0.01, g0 + g_c)
+                    s0 = rgbn_lerp(s0, center, core.smoothstep_f32(0.005, 0.035, c0))
+
+                    let g1 = guide[k1]
+                    let c1 = std.f32.abs(g1 - g_c) / std.f32.max(0.01, g1 + g_c)
+                    s1 = rgbn_lerp(s1, center, core.smoothstep_f32(0.005, 0.035, c1))
+                }
+                acc = rgbn_add(acc, rgbn_scale(rgbn_add(s0, s1), wj))
+                j += 1u64
+            }
+            dst[idx] = acc
+            x += 1u64
+        }
+        y += 1u64
+    }
+}
+
+priv fn run_separable_rgbn(
+    w: u64,
+    h: u64,
+    weights: [f32],
+    mut buf: Vec<Rgbn4>,
+    mut tmp: Vec<Rgbn4>,
+    guide: [f32],
+    use_guide: bool,
+) {
+    if weights.len() <= 1u64 {
+        return
+    }
+    convolve_1d_rgbn(w, h, false, weights, buf.view_of(), mut tmp, guide, use_guide)
+    convolve_1d_rgbn(w, h, true, weights, tmp.view_of(), mut buf, guide, use_guide)
+}
+
+priv fn sample_rgbn_bilinear(buf: [Rgbn4], w: u64, h: u64, fx: f32, fy: f32) -> Rgbn4 {
+    let cx = core.clamp_f32(fx, 0.0, (w - 1u64).to_f32())
+    let cy = core.clamp_f32(fy, 0.0, (h - 1u64).to_f32())
+    let x0 = std.f32.floor(cx).to_u64()
+    let y0 = std.f32.floor(cy).to_u64()
+    let x1 = if x0 + 1u64 < w { x0 + 1u64 } else { x0 }
+    let y1 = if y0 + 1u64 < h { y0 + 1u64 } else { y0 }
+    let tx = cx - x0.to_f32()
+    let ty = cy - y0.to_f32()
+    let a = rgbn_lerp(buf[y0 * w + x0], buf[y0 * w + x1], tx)
+    let b = rgbn_lerp(buf[y1 * w + x0], buf[y1 * w + x1], tx)
+    rgbn_lerp(a, b, ty)
+}
+
+// ============================================================================
+// Tone Mapping Profiles (AgX, Maxar, Maxar-Pan, Natural) + sRGB OETF
+// ============================================================================
+
+@inline
+priv fn agx_sigmoid(x: f32) -> f32 {
+    let x2 = x * x
+    let x4 = x2 * x2
+    15.5 * x4 * x2
+        - 40.14 * x4 * x
+        + 31.96 * x4
+        - 6.868 * x2 * x
+        + 0.4298 * x2
+        + 0.1191 * x
+        - 0.00232
+}
+
+/// Troy Sobotka AgX filmic tone mapper (exact match to `cuda/bigsky_cuda_post.cu`).
+pub fn tonemap_agx(c: core.Vec3f) -> core.Vec3f {
+    let r = std.f32.max(1e-10, 0.84247906 * c.x + 0.07843360 * c.y + 0.07922375 * c.z)
+    let g = std.f32.max(1e-10, 0.04232824 * c.x + 0.87846864 * c.y + 0.07916613 * c.z)
+    let b = std.f32.max(1e-10, 0.04237565 * c.x + 0.07843360 * c.y + 0.87914297 * c.z)
+
+    let min_ev: f32 = -12.47393
+    let inv_span: f32 = 1.0 / (4.026069 - min_ev)
+    let lr = agx_sigmoid(core.saturate_f32((std.f32.log2(r) - min_ev) * inv_span))
+    let lg = agx_sigmoid(core.saturate_f32((std.f32.log2(g) - min_ev) * inv_span))
+    let lb = agx_sigmoid(core.saturate_f32((std.f32.log2(b) - min_ev) * inv_span))
+
+    let out_r = 1.19687900 * lr - 0.09802088 * lg - 0.09902974 * lb
+    let out_g = -0.05289685 * lr + 1.15190313 * lg - 0.09896118 * lb
+    let out_b = -0.05297164 * lr - 0.09804345 * lg + 1.15107367 * lb
+
+    core.vec3f(
+        std.f32.pow(core.saturate_f32(out_r), 1.08),
+        std.f32.pow(core.saturate_f32(out_g), 1.08),
+        std.f32.pow(core.saturate_f32(out_b), 1.08),
+    )
+}
+
+@inline
+priv fn maxar_curve_ch(v_in: f32) -> f32 {
+    let v = std.f32.max(0.0, v_in)
+    core.saturate_f32((v * (2.25 * v + 0.12)) / (v * (2.15 * v + 0.82) + 0.06))
+}
+
+/// Commercial satellite Maxar EO color profile (exact match to `cuda/bigsky_cuda_post.cu`).
+pub fn tonemap_maxar(c: core.Vec3f) -> core.Vec3f {
+    let r = maxar_curve_ch(c.x * 1.12)
+    let g = maxar_curve_ch(c.y * 1.10)
+    let b = maxar_curve_ch(c.z * 1.06)
+    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    let sat: f32 = 1.12
+    core.vec3f(
+        core.saturate_f32(luma + (r - luma) * sat),
+        core.saturate_f32(luma + (g - luma) * sat),
+        core.saturate_f32(luma + (b - luma) * sat),
+    )
+}
+
+/// Natural neutral radiometric shoulder tone mapper.
+pub fn tonemap_natural(c: core.Vec3f) -> core.Vec3f {
+    let r = std.f32.max(0.0, c.x)
+    let g = std.f32.max(0.0, c.y)
+    let b = std.f32.max(0.0, c.z)
+    core.vec3f(
+        core.saturate_f32(r / (1.0 + 0.65 * r)),
+        core.saturate_f32(g / (1.0 + 0.65 * g)),
+        core.saturate_f32(b / (1.0 + 0.65 * b)),
+    )
+}
+
+/// Standard IEC 61966-2-1 linear -> sRGB transfer curve in `[0, 1]`.
+@inline
+pub fn linear_to_srgb_f32(x_in: f32) -> f32 {
+    let x = core.saturate_f32(x_in)
+    if x <= 0.0031308 {
+        12.92 * x
+    } else {
+        core.saturate_f32(1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055)
+    }
+}
+
+/// Sample crisp Inferno / Ironbow LWIR thermal colormap at normalized `t in [0, 1]`.
+pub fn inferno_color(t_in: f32) -> core.Vec3f {
+    let t = core.saturate_f32(t_in)
+    // 7-stop perceptually uniform Inferno / Ironbow ramp (deep indigo -> violet -> magenta -> crimson -> orange -> gold -> white-yellow)
+    let stops_r: [f32; 7] = [0.002, 0.145, 0.420, 0.735, 0.935, 0.992, 0.990]
+    let stops_g: [f32; 7] = [0.001, 0.047, 0.065, 0.165, 0.435, 0.765, 0.995]
+    let stops_b: [f32; 7] = [0.014, 0.305, 0.435, 0.320, 0.125, 0.165, 0.650]
+    let pos = t * 6.0
+    let idx = std.f32.floor(pos).to_u64()
+    if idx >= 6u64 {
+        return core.vec3f(stops_r[6], stops_g[6], stops_b[6])
+    }
+    let f = pos - idx.to_f32()
+    core.vec3f(
+        core.lerp_f32(stops_r[idx], stops_r[idx + 1u64], f),
+        core.lerp_f32(stops_g[idx], stops_g[idx + 1u64], f),
+        core.lerp_f32(stops_b[idx], stops_b[idx + 1u64], f),
+    )
+}
+
+/// Colorize a temperature field (K) into `[0, 1]` RGB using the Inferno/Ironbow palette.
+pub fn colorize_thermal_inferno(temp_k: [f32], min_k: f32, max_k: f32) -> Vec<f32> {
+    let n = temp_k.len()
+    let out: Vec<f32> = Vec.with_capacity(n * 3u64)
+    let span = std.f32.max(1e-3, max_k - min_k)
+    let i: u64 = 0u64
+    while i < n {
+        let tk = temp_k[i]
+        let c = if tk <= 1.0 {
+            core.vec3f(0.0, 0.0, 0.0)
+        } else {
+            inferno_color((tk - min_k) / span)
+        }
+        out.push(c.x)
+        out.push(c.y)
+        out.push(c.z)
+        i += 1u64
+    }
+    out
+}
+
+// ============================================================================
+// Full Detector Post-Processing Entrypoint
+// ============================================================================
+
+priv fn apply_detector_channel(
+    val: f32,
+    prnu_s: f32,
+    gain: f32,
+    read_noise_e: f32,
+    dark_current_e: f32,
+    levels: f32,
+    g_shot: f32,
+    g_prnu: f32,
+) -> (f32, bool) {
+    let v = std.f32.max(0.0, val) * (1.0 + prnu_s * g_prnu)
+    if gain > 0.0 {
+        let sig_e = std.f32.max(0.0, v * gain)
+        let dark_e = std.f32.max(0.0, dark_current_e)
+        let sigma_e = core.safe_sqrt_f32(sig_e + dark_e + read_noise_e * read_noise_e)
+        v = std.f32.max(0.0, v + (g_shot * sigma_e) / gain)
+    }
+    if levels > 0.0 {
+        let clipped = v >= 1.0
+        let q = std.f32.floor(core.saturate_f32(v) * levels + 0.5)
+        (q / levels, clipped)
+    } else {
+        (v, v > 1.0)
+    }
+}
+
+/// Execute the full Optics & Detector Sim v2 post-processing pipeline on a `RenderFrame`.
+pub fn apply_detector(frame: RenderFrame, spec: DetectorSpec) -> SensorOutput {
+    let w = frame.width.to_u64()
+    let h = frame.height.to_u64()
+    let npix = w * h
+    if npix == 0u64 {
+        return SensorOutput {
+            width: frame.width,
+            height: frame.height,
+            rgb_display: [],
+            cir_display: [],
+            ndvi: [],
+            swir_falsecolor: [],
+            thermal_k: [],
+            thermal_rgb: [],
+            clipped_fraction: 0.0,
+            mean_snr_db: 0.0,
+            dynamic_range_stops: 0.0,
+        }
+    }
+
+    // 1. Pack RGB + NIR into contiguous Rgbn4 working buffers
+    let buf: Vec<Rgbn4> = Vec.with_capacity(npix)
+    let tmp: Vec<Rgbn4> = Vec.with_capacity(npix)
+    let zero4 = Rgbn4 { r: 0.0, g: 0.0, b: 0.0, n: 0.0 }
+    let i: u64 = 0u64
+    while i < npix {
+        let r = std.f32.max(0.0, frame.rgb_hdr[i * 3u64 + 0u64])
+        let g = std.f32.max(0.0, frame.rgb_hdr[i * 3u64 + 1u64])
+        let b = std.f32.max(0.0, frame.rgb_hdr[i * 3u64 + 2u64])
+        let n = std.f32.max(0.0, frame.nir_850[i])
+        buf.push(Rgbn4 { r: r, g: g, b: b, n: n })
+        tmp.push(zero4)
+        i += 1u64
+    }
+
+    let empty_guide: Vec<f32> = []
+
+    // 2. Atmospheric adjacency diffuse scatter (subtle halo when optics/atmo active)
+    let mtf = if spec.mtf_nyquist > 0.0 && spec.mtf_nyquist <= 1.0 { spec.mtf_nyquist } else { 1.0 }
+    if mtf < 0.9999 && (frame.path_rgb.x + frame.path_rgb.y + frame.path_rgb.z > 0.01) {
+        let orig: Vec<Rgbn4> = Vec.with_capacity(npix)
+        let k: u64 = 0u64
+        while k < npix {
+            orig.push(buf[k])
+            k += 1u64
+        }
+        let adj_w = build_gaussian_weights(2.5)
+        run_separable_rgbn(w, h, adj_w.view_of(), mut buf, mut tmp, empty_guide.view_of(), false)
+        let frac: f32 = 0.04
+        let m: u64 = 0u64
+        while m < npix {
+            buf[m] = rgbn_lerp(orig[m], buf[m], frac)
+            m += 1u64
+        }
+    }
+
+    // 3. Lateral chromatic aberration (radial R outward / B inward shift)
+    if std.f32.abs(spec.chromatic_aberration_px) > 0.01 && w > 2u64 && h > 2u64 {
+        let cx = 0.5 * (w - 1u64).to_f32()
+        let cy = 0.5 * (h - 1u64).to_f32()
+        let inv_r = 1.0 / std.f32.max(1.0, std.f32.hypot(cx, cy))
+        let y: u64 = 0u64
+        while y < h {
+            let x: u64 = 0u64
+            while x < w {
+                let idx = y * w + x
+                let dx = x.to_f32() - cx
+                let dy = y.to_f32() - cy
+                let r_norm = std.f32.hypot(dx, dy) * inv_r
+                let shift = spec.chromatic_aberration_px * r_norm * inv_r
+                let sr = sample_rgbn_bilinear(buf.view_of(), w, h, x.to_f32() - dx * shift, y.to_f32() - dy * shift)
+                let sb = sample_rgbn_bilinear(buf.view_of(), w, h, x.to_f32() + dx * shift, y.to_f32() + dy * shift)
+                let cur = buf[idx]
+                tmp[idx] = Rgbn4 { r: sr.r, g: cur.g, b: sb.b, n: cur.n }
+                x += 1u64
+            }
+            y += 1u64
+        }
+        let k: u64 = 0u64
+        while k < npix {
+            buf[k] = tmp[k]
+            k += 1u64
+        }
+    }
+
+    // Snapshot pre-MTF native buffer for local-range-clamped sharpening
+    let native: Vec<Rgbn4> = Vec.with_capacity(if spec.sharpen_strength > 0.0 { npix } else { 0u64 })
+    if spec.sharpen_strength > 0.0 {
+        let k: u64 = 0u64
+        while k < npix {
+            native.push(buf[k])
+            k += 1u64
+        }
+    }
+
+    // 4. Native Nyquist-calibrated optical PSF / MTF convolution
+    if mtf < 0.9999 {
+        let pan_w = build_mtf_weights(mtf, 1.0)
+        run_separable_rgbn(w, h, pan_w.view_of(), mut buf, mut tmp, empty_guide.view_of(), false)
+    }
+
+    // 5. Guided 4:1 pansharpening (preserves pan-resolved high-frequency edges!)
+    if spec.pansharpen_ratio > 1.01 && mtf < 0.9999 {
+        let pitch = std.f32.min(16.0, spec.pansharpen_ratio)
+        let guide: Vec<f32> = Vec.with_capacity(npix)
+        let k: u64 = 0u64
+        while k < npix {
+            let s = buf[k]
+            let sr = std.f32.max(0.0, s.r - frame.path_rgb.x)
+            let sg = std.f32.max(0.0, s.g - frame.path_rgb.y)
+            let sb = std.f32.max(0.0, s.b - frame.path_rgb.z)
+            let sn = std.f32.max(0.0, s.n - frame.path_nir)
+            guide.push(0.25 * (sr + sg + sb + sn))
+            k += 1u64
+        }
+        let residual = std.f32.min(0.999, mtf / std.f32.pow(mtf, 1.0 / (pitch * pitch)))
+        let ms_w = build_mtf_weights(residual, pitch)
+        run_separable_rgbn(w, h, ms_w.view_of(), mut buf, mut tmp, guide.view_of(), true)
+    }
+
+    // 6. Veiling glare / solar flare bloom on high-radiance speculars
+    if spec.glare_strength > 1e-4 {
+        let glare_buf: Vec<Rgbn4> = Vec.with_capacity(npix)
+        let k: u64 = 0u64
+        while k < npix {
+            let s = buf[k]
+            let luma = 0.2126 * s.r + 0.7152 * s.g + 0.0722 * s.b
+            if luma > 0.85 {
+                let excess = (luma - 0.85) / std.f32.max(1e-4, luma)
+                glare_buf.push(rgbn_scale(s, excess))
+            } else {
+                glare_buf.push(zero4)
+            }
+            k += 1u64
+        }
+        let glare_w = build_gaussian_weights(4.0)
+        run_separable_rgbn(w, h, glare_w.view_of(), mut glare_buf, mut tmp, empty_guide.view_of(), false)
+        let gs = core.clamp_f32(spec.glare_strength, 0.0, 2.0)
+        let m: u64 = 0u64
+        while m < npix {
+            buf[m] = rgbn_add(buf[m], rgbn_scale(glare_buf[m], gs))
+            m += 1u64
+        }
+    }
+
+    // 7. Local-range-clamped MTF compensation sharpening (no ringing overshoot!)
+    if spec.sharpen_strength > 0.0 && native.len() == npix {
+        let y: u64 = 0u64
+        while y < h {
+            let x: u64 = 0u64
+            while x < w {
+                let idx = y * w + x
+                let i_l = if x > 0u64 { idx - 1u64 } else { idx }
+                let i_r = if x + 1u64 < w { idx + 1u64 } else { idx }
+                let i_u = if y > 0u64 { idx - w } else { idx }
+                let i_d = if y + 1u64 < h { idx + w } else { idx }
+
+                let nc = native[idx]
+                let nl = native[i_l]
+                let nr = native[i_r]
+                let nu = native[i_u]
+                let nd = native[i_d]
+
+                let lo_r = std.f32.min(nc.r, std.f32.min(std.f32.min(nl.r, nr.r), std.f32.min(nu.r, nd.r)))
+                let lo_g = std.f32.min(nc.g, std.f32.min(std.f32.min(nl.g, nr.g), std.f32.min(nu.g, nd.g)))
+                let lo_b = std.f32.min(nc.b, std.f32.min(std.f32.min(nl.b, nr.b), std.f32.min(nu.b, nd.b)))
+                let lo_n = std.f32.min(nc.n, std.f32.min(std.f32.min(nl.n, nr.n), std.f32.min(nu.n, nd.n)))
+
+                let hi_r = std.f32.max(nc.r, std.f32.max(std.f32.max(nl.r, nr.r), std.f32.max(nu.r, nd.r)))
+                let hi_g = std.f32.max(nc.g, std.f32.max(std.f32.max(nl.g, nr.g), std.f32.max(nu.g, nd.g)))
+                let hi_b = std.f32.max(nc.b, std.f32.max(std.f32.max(nl.b, nr.b), std.f32.max(nu.b, nd.b)))
+                let hi_n = std.f32.max(nc.n, std.f32.max(std.f32.max(nl.n, nr.n), std.f32.max(nu.n, nd.n)))
+
+                let bc = buf[idx]
+                let nb = rgbn_scale(rgbn_add(rgbn_add(buf[i_l], buf[i_r]), rgbn_add(buf[i_u], buf[i_d])), 0.25)
+                let surf = Rgbn4 {
+                    r: bc.r - frame.path_rgb.x,
+                    g: bc.g - frame.path_rgb.y,
+                    b: bc.b - frame.path_rgb.z,
+                    n: bc.n - frame.path_nir,
+                }
+                let signal = 0.2126 * surf.r + 0.7152 * surf.g + 0.0722 * surf.b
+                let detail = 0.2126 * (bc.r - nb.r) + 0.7152 * (bc.g - nb.g) + 0.0722 * (bc.b - nb.b)
+                let sh_gain = core.clamp_f32((spec.sharpen_strength * detail) / std.f32.max(0.01, signal), -0.5, 0.5)
+
+                tmp[idx] = Rgbn4 {
+                    r: core.clamp_f32(bc.r + surf.r * sh_gain, lo_r, hi_r),
+                    g: core.clamp_f32(bc.g + surf.g * sh_gain, lo_g, hi_g),
+                    b: core.clamp_f32(bc.b + surf.b * sh_gain, lo_b, hi_b),
+                    n: core.clamp_f32(bc.n + surf.n * sh_gain, lo_n, hi_n),
+                }
+                x += 1u64
+            }
+            y += 1u64
+        }
+        let k: u64 = 0u64
+        while k < npix {
+            buf[k] = tmp[k]
+            k += 1u64
+        }
+    }
+
+    // 8. Optional Bayer RGGB mosaic + bilinear demosaic
+    if spec.bayer_cfa != 0u32 && w >= 2u64 && h >= 2u64 {
+        let cfa: Vec<f32> = Vec.with_capacity(npix)
+        let y: u64 = 0u64
+        while y < h {
+            let x: u64 = 0u64
+            while x < w {
+                let s = buf[y * w + x]
+                let xe = (x & 1u64) == 0u64
+                let ye = (y & 1u64) == 0u64
+                let raw = if ye && xe {
+                    s.r
+                } else if !ye && !xe {
+                    s.b
+                } else {
+                    s.g
+                }
+                cfa.push(raw)
+                x += 1u64
+            }
+            y += 1u64
+        }
+
+        let wi = w.to_i64()
+        let hi = h.to_i64()
+        let dy: u64 = 0u64
+        while dy < h {
+            let dx: u64 = 0u64
+            while dx < w {
+                let idx = dy * w + dx
+                let xm = reflect_idx(dx.to_i64() - 1i64, wi)
+                let xp = reflect_idx(dx.to_i64() + 1i64, wi)
+                let ym = reflect_idx(dy.to_i64() - 1i64, hi)
+                let yp = reflect_idx(dy.to_i64() + 1i64, hi)
+
+                let c_l = cfa[dy * w + xm]
+                let c_r = cfa[dy * w + xp]
+                let c_u = cfa[ym * w + dx]
+                let c_d = cfa[yp * w + dx]
+                let c_ul = cfa[ym * w + xm]
+                let c_ur = cfa[ym * w + xp]
+                let c_dl = cfa[yp * w + xm]
+                let c_dr = cfa[yp * w + xp]
+                let c_c = cfa[idx]
+
+                let xe = (dx & 1u64) == 0u64
+                let ye = (dy & 1u64) == 0u64
+                let r_out: f32 = 0.0
+                let g_out: f32 = 0.0
+                let b_out: f32 = 0.0
+                if ye && xe {
+                    // R site
+                    r_out = c_c
+                    g_out = 0.25 * (c_l + c_r + c_u + c_d)
+                    b_out = 0.25 * (c_ul + c_ur + c_dl + c_dr)
+                } else if ye && !xe {
+                    // G site on R row
+                    r_out = 0.5 * (c_l + c_r)
+                    g_out = c_c
+                    b_out = 0.5 * (c_u + c_d)
+                } else if !ye && xe {
+                    // G site on B row
+                    r_out = 0.5 * (c_u + c_d)
+                    g_out = c_c
+                    b_out = 0.5 * (c_l + c_r)
+                } else {
+                    // B site
+                    r_out = 0.25 * (c_ul + c_ur + c_dl + c_dr)
+                    g_out = 0.25 * (c_l + c_r + c_u + c_d)
+                    b_out = c_c
+                }
+                buf[idx] = Rgbn4 { r: r_out, g: g_out, b: b_out, n: buf[idx].n }
+                dx += 1u64
+            }
+            dy += 1u64
+        }
+    }
+
+    // 9..11. Philox-4x32-10 noise, ADC quantization, atcor, tone mapping, & derived products
+    let rgb_display: Vec<f32> = Vec.with_capacity(npix * 3u64)
+    let cir_display: Vec<f32> = Vec.with_capacity(npix * 3u64)
+    let ndvi: Vec<f32> = Vec.with_capacity(npix)
+    let swir_falsecolor: Vec<f32> = Vec.with_capacity(npix * 3u64)
+    let thermal_k: Vec<f32> = Vec.with_capacity(npix)
+
+    let k0 = (spec.seed & 0xffffffffu64).to_u32()
+    let k1 = (spec.seed >> 32u64).to_u32()
+    let prnu_s = std.f32.max(0.0, spec.prnu_sigma)
+    let read_e = std.f32.max(0.0, spec.read_noise_e)
+    let dark_e = std.f32.max(0.0, spec.dark_current_e)
+    let gain: f32 = if spec.snr_ref > 0.0 {
+        let snr = spec.snr_ref
+        (0.5 * snr * (snr + std.f32.hypot(snr, 2.0 * read_e))) / 0.30
+    } else {
+        0.0
+    }
+
+    let bd = if spec.bit_depth > 16u32 { 16u32 } else { spec.bit_depth }
+    let levels: f32 = if bd > 0u32 { ((1u32 << bd) - 1u32).to_f32() } else { 0.0 }
+    let exp_gain = std.f32.exp2(spec.exposure_ev)
+    let atcor = core.saturate_f32(spec.atcor_strength) * 0.65
+
+    let clipped_count: u64 = 0u64
+    let snr_sum_db: f64 = 0.0
+    let snr_count: u64 = 0u64
+    let min_pos_luma: f32 = 1e30
+    let max_pos_luma: f32 = 0.0
+    let min_tk: f32 = 1e30
+    let max_tk: f32 = 0.0
+
+    let y: u64 = 0u64
+    while y < h {
+        let x: u64 = 0u64
+        while x < w {
+            let idx = y * w + x
+            let s = buf[idx]
+
+            let (rs0, rs1, rs2, rs3) = philox4x32_10(idx.to_u32(), 0x1337u32, x.to_u32(), y.to_u32(), k0, k1)
+            let (rp0, rp1, rp2, rp3) = philox4x32_10(x.to_u32(), y.to_u32(), 0x50F7u32, 0xA5A5u32, k0, k1)
+            let (n_r, n_g) = box_muller_pair(rs0, rs1)
+            let (n_b, n_n) = box_muller_pair(rs2, rs3)
+            let (p_r, p_g) = box_muller_pair(rp0, rp1)
+            let (p_b, p_n) = box_muller_pair(rp2, rp3)
+
+            let (r_det, cl_r) = apply_detector_channel(s.r, prnu_s, gain, read_e, dark_e, levels, n_r, p_r)
+            let (g_det, cl_g) = apply_detector_channel(s.g, prnu_s, gain, read_e, dark_e, levels, n_g, p_g)
+            let (b_det, cl_b) = apply_detector_channel(s.b, prnu_s, gain, read_e, dark_e, levels, n_b, p_b)
+            let (n_det, _cl_n) = apply_detector_channel(s.n, prnu_s, gain, read_e, dark_e, levels, n_n, p_n)
+            if cl_r || cl_g || cl_b {
+                clipped_count += 1u64
+            }
+
+            // Radiometric SNR & dynamic range statistics
+            let luma_lin = 0.2126 * r_det + 0.7152 * g_det + 0.0722 * b_det
+            if luma_lin > 1e-5 {
+                if luma_lin < min_pos_luma { min_pos_luma = luma_lin }
+                if luma_lin > max_pos_luma { max_pos_luma = luma_lin }
+                if gain > 0.0 {
+                    let sig_e = luma_lin * gain
+                    let noise_e = core.safe_sqrt_f32(sig_e + dark_e + read_e * read_e)
+                    let snr_lin = sig_e / std.f32.max(1e-6, noise_e)
+                    snr_sum_db += 20.0 * std.f64.log10(std.f64.max(1e-4, snr_lin.to_f64()))
+                    snr_count += 1u64
+                }
+            }
+
+            // Atmospheric path radiance compensation
+            let r_c = std.f32.max(0.0, r_det - atcor * frame.path_rgb.x)
+            let g_c = std.f32.max(0.0, g_det - atcor * frame.path_rgb.y)
+            let b_c = std.f32.max(0.0, b_det - atcor * frame.path_rgb.z)
+            let n_c = std.f32.max(0.0, n_det - atcor * frame.path_nir)
+
+            // Normalized Difference Vegetation Index in [-1, 1] from linear radiometric NIR & Red
+            let ndvi_den = n_c + r_c
+            let ndvi_v = if ndvi_den > 1e-6 {
+                core.clamp_f32((n_c - r_c) / ndvi_den, -1.0, 1.0)
+            } else {
+                0.0
+            }
+            ndvi.push(ndvi_v)
+
+            // RGB display tone mapping + sRGB transfer
+            let col = core.vec3f(r_c * exp_gain, g_c * exp_gain, b_c * exp_gain)
+            let tm = if spec.color_profile == COLOR_AGX {
+                tonemap_agx(col)
+            } else if spec.color_profile == COLOR_MAXAR {
+                tonemap_maxar(col)
+            } else if spec.color_profile == COLOR_MAXAR_PAN {
+                let pan = (0.26 * r_c + 0.42 * g_c + 0.14 * b_c + 0.18 * n_c) * exp_gain
+                let pv = tonemap_maxar(core.vec3f(pan, pan, pan))
+                core.vec3f(pv.y, pv.y, pv.y)
+            } else {
+                tonemap_natural(col)
+            }
+            rgb_display.push(linear_to_srgb_f32(tm.x))
+            rgb_display.push(linear_to_srgb_f32(tm.y))
+            rgb_display.push(linear_to_srgb_f32(tm.z))
+
+            // Color-Infrared (CIR) false-color: (NIR, Red, Green)
+            let cir_tm = tonemap_natural(core.vec3f(n_c * exp_gain, r_c * exp_gain, g_c * exp_gain))
+            cir_display.push(linear_to_srgb_f32(cir_tm.x))
+            cir_display.push(linear_to_srgb_f32(cir_tm.y))
+            cir_display.push(linear_to_srgb_f32(cir_tm.z))
+
+            // SWIR burn/geology false-color: (SWIR2, NIR, Red)
+            let sw2 = std.f32.max(0.0, frame.swir2_2200[idx])
+            let sw_tm = tonemap_natural(core.vec3f(sw2 * exp_gain, n_c * exp_gain, r_c * exp_gain))
+            swir_falsecolor.push(linear_to_srgb_f32(sw_tm.x))
+            swir_falsecolor.push(linear_to_srgb_f32(sw_tm.y))
+            swir_falsecolor.push(linear_to_srgb_f32(sw_tm.z))
+
+            // LWIR brightness temperature with subtle NEDT noise when detector noise active
+            let tk_raw = frame.lwir_temp_k[idx]
+            let tk = if tk_raw > 1.0 && gain > 0.0 {
+                std.f32.max(1.0, tk_raw + 0.06 * n_n)
+            } else {
+                tk_raw
+            }
+            thermal_k.push(tk)
+            if tk > 1.0 {
+                if tk < min_tk { min_tk = tk }
+                if tk > max_tk { max_tk = tk }
+            }
+
+            x += 1u64
+        }
+        y += 1u64
+    }
+
+    let t_lo = if min_tk < 1e20 { min_tk } else { 260.0 }
+    let t_hi = if max_tk > t_lo + 1.0 { max_tk } else { t_lo + 40.0 }
+    let thermal_rgb = colorize_thermal_inferno(thermal_k.view_of(), t_lo, t_hi)
+
+    let clipped_fraction = clipped_count.to_f32() / npix.to_f32()
+    let mean_snr_db: f32 = if snr_count > 0u64 {
+        (snr_sum_db / snr_count.to_f64()).to_f32()
+    } else if gain == 0.0 {
+        100.0
+    } else {
+        0.0
+    }
+    let dynamic_range_stops: f32 = if max_pos_luma > min_pos_luma && min_pos_luma > 0.0 {
+        std.f32.log2(max_pos_luma / min_pos_luma)
+    } else {
+        0.0
+    }
+
+    SensorOutput {
+        width: frame.width,
+        height: frame.height,
+        rgb_display: move rgb_display,
+        cir_display: move cir_display,
+        ndvi: move ndvi,
+        swir_falsecolor: move swir_falsecolor,
+        thermal_k: move thermal_k,
+        thermal_rgb: move thermal_rgb,
+        clipped_fraction: clipped_fraction,
+        mean_snr_db: mean_snr_db,
+        dynamic_range_stops: dynamic_range_stops,
+    }
+}

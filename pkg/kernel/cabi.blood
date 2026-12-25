@@ -1,0 +1,385 @@
+namespace kernel
+
+// ============================================================================
+// Layer E — Zero-Copy `@export("bigsky_*")` C-ABI (`libbigsky.so` + `bigsky.h`)
+//
+// All exported entrypoints are `needs`-free capability roots that manage
+// resident `Session` and `RlPool` handles via `std.hot` heap boxes and write
+// rendered spectral/AOV/RL tensors directly into caller-owned NumPy/PyTorch buffers.
+// ============================================================================
+
+priv fn decode_utf8_arg(bytes: [u8]) -> Option<str> {
+    match (try std.text.from_utf8_slice(bytes)) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+priv fn camera_from_cabi_d(cam_d: [f64], width: u32, height: u32, seed: u64, time_s: f32) -> optics.CameraSpec {
+    let px = if cam_d.len() > 0u64 { cam_d[0] } else { 0.0 }
+    let py = if cam_d.len() > 1u64 { cam_d[1] } else { -120.0 }
+    let pz = if cam_d.len() > 2u64 { cam_d[2] } else { 80.0 }
+    let lx = if cam_d.len() > 3u64 { cam_d[3] } else { 0.0 }
+    let ly = if cam_d.len() > 4u64 { cam_d[4] } else { 0.0 }
+    let lz = if cam_d.len() > 5u64 { cam_d[5] } else { 0.0 }
+    let vfov = if cam_d.len() > 6u64 && cam_d[6] > 0.0 { cam_d[6].to_f32() } else { 45.0f32 }
+    let ortho_gsd = if cam_d.len() > 7u64 && cam_d[7] > 0.0 { cam_d[7].to_f32() } else { 1.0f32 }
+    let alt_asl = if cam_d.len() > 8u64 && cam_d[8] > 0.0 { cam_d[8] } else { std.f64.max(0.0, pz) }
+    let lens_model: u32 = if cam_d.len() > 9u64 && cam_d[9] >= 0.0 { cam_d[9].to_u32() } else { optics.LENS_PINHOLE }
+    let shutter_mode: u32 = if cam_d.len() > 10u64 && cam_d[10] >= 0.0 { cam_d[10].to_u32() } else { optics.SHUTTER_GLOBAL }
+    let exposure_s: f32 = if cam_d.len() > 11u64 && cam_d[11] >= 0.0 { cam_d[11].to_f32() } else { 0.0f32 }
+
+    let cam = if lens_model == optics.LENS_ORTHO {
+        optics.CameraSpec.ortho(core.vec3d(px, py, pz), core.vec3d(lx, ly, lz), width, height, ortho_gsd)
+    } else {
+        optics.CameraSpec.pinhole(core.vec3d(px, py, pz), core.vec3d(lx, ly, lz), width, height, vfov)
+    }
+    cam.lens_model = lens_model
+    cam.ortho_gsd_m = ortho_gsd
+    cam.altitude_asl_m = alt_asl
+    cam.shutter_mode = shutter_mode
+    cam.exposure_s = exposure_s
+    cam.time_s = time_s
+    cam.seed = seed
+    cam
+}
+
+priv fn detector_for_profile(color_profile: u32, seed: u64) -> optics.DetectorSpec {
+    let det = if color_profile == optics.COLOR_MAXAR || color_profile == optics.COLOR_MAXAR_PAN {
+        optics.DetectorSpec.satellite_maxar()
+    } else if color_profile == optics.COLOR_NATURAL {
+        optics.DetectorSpec.aerial_naip()
+    } else {
+        optics.DetectorSpec.clean_reference()
+    }
+    det.color_profile = color_profile
+    det.seed = seed
+    det
+}
+
+priv fn copy_slice_f32(src: [f32], mut dst: [f32]) {
+    let n = std.num.min(src.len(), dst.len())
+    let i: u64 = 0u64
+    while i < n {
+        dst[i] = src[i]
+        i += 1u64
+    }
+}
+
+priv fn copy_slice_u32(src: [u32], mut dst: [u32]) {
+    let n = std.num.min(src.len(), dst.len())
+    let i: u64 = 0u64
+    while i < n {
+        dst[i] = src[i]
+        i += 1u64
+    }
+}
+
+/// BigSky Kernel C-ABI major version.
+@export("bigsky_version_major")
+pub fn bigsky_version_major() -> u32 {
+    KERNEL_VERSION_MAJOR
+}
+
+/// BigSky Kernel C-ABI minor version.
+@export("bigsky_version_minor")
+pub fn bigsky_version_minor() -> u32 {
+    KERNEL_VERSION_MINOR
+}
+
+/// Returns `1` when an RTX/CUDA GPU acceleration device is available, else `0`.
+@export("bigsky_cabi_gpu_available")
+pub fn bigsky_cabi_gpu_available() -> i32 {
+    provide { CudaBridge } {
+        CudaBridge.available()
+    }
+}
+
+/// Returns the number of discovered BigSky compiled C++20 `.so` procedural assets (`>= 475` when built).
+@export("bigsky_cabi_sierra_asset_count")
+pub fn bigsky_cabi_sierra_asset_count() -> i32 {
+    provide { SierraBridge } {
+        sierra_count_assets("")
+    }
+}
+
+/// Create a resident `Session` for `domain` (`0`=orbital, `1`=flight, `2`=racing, `3`=basin).
+/// Returns an opaque non-zero handle.
+@export("bigsky_session_create")
+pub fn bigsky_session_create(domain: u32, seed: u64, detail_level: u32) -> u64 {
+    let sess = Session.create(domain, seed, detail_level)
+    std.hot.box_new<Session>(move sess)
+}
+
+/// Counterfactual fork of an existing resident `Session` with derived child `branch_seed`.
+/// Returns a new opaque non-zero handle, or `0` on invalid handle.
+@export("bigsky_session_fork")
+pub fn bigsky_session_fork(handle: u64, branch_seed: u64) -> u64 {
+    let child_opt = std.hot.try_with_box<Session, Session>(handle) { s =>
+        s.fork(branch_seed)
+    }
+    let .Some(child) = child_opt else {
+        return 0u64
+    }
+    std.hot.box_new<Session>(move child)
+}
+
+/// Release GPU VRAM (if uploaded) and destroy a resident `Session` handle.
+@export("bigsky_session_destroy")
+pub fn bigsky_session_destroy(handle: u64) {
+    if handle == 0u64 {
+        return
+    }
+    provide { CudaBridge } {
+        let _ = std.hot.try_with_box_mut<Session, ()>(handle) { mut s =>
+            s.free_gpu()
+        }
+    }
+    let _ = std.hot.try_box_drop<Session>(handle)
+}
+
+/// Advance coupled physics + micro-entity swarm + hero articulation + TLAS refit by `dt` seconds.
+/// Returns `0` on success, `-1` on invalid handle.
+@export("bigsky_session_step")
+pub fn bigsky_session_step(handle: u64, controls: [f32], dt: f64) -> i32 {
+    let .Some(s) = std.hot.try_box_take<Session>(handle) else { return -1i32 }
+    provide { std.tasks.PoolTasks, CudaBridge } {
+        s.step(controls, dt)
+    }
+    std.hot.box_put<Session>(handle, move s)
+    0i32
+}
+
+/// Apply a structured JSON mutation (`set_sun`, `set_atmo`, `set_clouds`, `ignite`, `spawn_sierra`).
+/// Returns `0` on success, `-1` on invalid handle, `-2` on invalid UTF-8, `-3` on mutation error.
+@export("bigsky_session_mutate")
+pub fn bigsky_session_mutate(handle: u64, op_json: [u8]) -> i32 {
+    let .Some(json_str) = decode_utf8_arg(op_json) else { return -2i32 }
+    let .Some(s) = std.hot.try_box_take<Session>(handle) else { return -1i32 }
+    let resp = provide { SierraBridge } {
+        s.mutate(json_str)
+    }
+    std.hot.box_put<Session>(handle, move s)
+    if resp.contains("\"ok\":true") { 0i32 } else { -3i32 }
+}
+
+/// Spawn any of BigSky's 475 compiled C++20 `.so` procedural assets directly into the session scene.
+/// Pass `z <= -9000.0` to auto-snap onto the local terrain surface.
+/// Returns non-negative `instance_id` on success, or `< 0` on error.
+@export("bigsky_session_spawn_sierra_asset")
+pub fn bigsky_session_spawn_sierra_asset(
+    handle: u64,
+    asset_name: [u8],
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw_deg: f32,
+    scale: f32,
+    seed: u64,
+) -> i32 {
+    let .Some(name_str) = decode_utf8_arg(asset_name) else { return -2i32 }
+    let .Some(s) = std.hot.try_box_take<Session>(handle) else { return -1i32 }
+    let inst_id = provide { SierraBridge } {
+        s.spawn_sierra_asset(name_str, core.vec3d(x, y, z), yaw_deg, scale, seed)
+    }
+    std.hot.box_put<Session>(handle, move s)
+    if inst_id == 0xffffffffu32 { -3i32 } else { inst_id.to_i32() }
+}
+
+/// Render a full multispectral + thermal + geometric AOV frame directly into caller-owned
+/// NumPy / PyTorch zero-copy buffers (`out_rgb`, `out_nir`, `out_lwir_k`, `out_depth`, `out_sem`, `out_inst`).
+/// `cam_d` layout (12 f64s): `[pos_x, pos_y, pos_z, look_x, look_y, look_z, vfov_deg, ortho_gsd_m, alt_asl_m, lens_model, shutter_mode, exposure_s]`.
+/// Returns `0` on success, `< 0` on error.
+@export("bigsky_session_render_zero_copy")
+pub fn bigsky_session_render_zero_copy(
+    handle: u64,
+    cam_d: [f64],
+    width: u32,
+    height: u32,
+    spp: u32,
+    color_profile: u32,
+    use_gpu: u32,
+    mut out_rgb: [f32],
+    mut out_nir: [f32],
+    mut out_lwir_k: [f32],
+    mut out_depth: [f32],
+    mut out_sem: [u32],
+    mut out_inst: [u32],
+) -> i32 {
+    if width == 0u32 || height == 0u32 {
+        return -2i32
+    }
+    let .Some(s) = std.hot.try_box_take<Session>(handle) else { return -1i32 }
+    let cam = camera_from_cabi_d(cam_d, width, height, s.seed.val ^ s.step_count, s.sim_time_s.to_f32())
+    let opts = if spp <= 1u32 {
+        let o = optics.RenderOptions.reference(1u32)
+        o.max_bounces = 2u32
+        o.seed = s.seed.val ^ s.step_count
+        o
+    } else {
+        let o = optics.RenderOptions.reference(spp)
+        o.seed = s.seed.val ^ s.step_count
+        o
+    }
+    let det = detector_for_profile(color_profile, s.seed.val ^ 0x51a7u64)
+
+    let (frame, out) = provide { std.tasks.PoolTasks, CudaBridge } {
+        s.observe_camera(cam, opts, det, use_gpu != 0u32)
+    }
+
+    if out_rgb.len() > 0u64 {
+        copy_slice_f32(out.rgb_display.view_of(), mut out_rgb)
+    }
+    if out_nir.len() > 0u64 {
+        copy_slice_f32(frame.nir_850.view_of(), mut out_nir)
+    }
+    if out_lwir_k.len() > 0u64 {
+        copy_slice_f32(out.thermal_k.view_of(), mut out_lwir_k)
+    }
+    if out_depth.len() > 0u64 {
+        copy_slice_f32(frame.depth.view_of(), mut out_depth)
+    }
+    if out_sem.len() > 0u64 {
+        copy_slice_u32(frame.sem_id.view_of(), mut out_sem)
+    }
+    if out_inst.len() > 0u64 {
+        copy_slice_u32(frame.inst_id.view_of(), mut out_inst)
+    }
+
+    std.hot.box_put<Session>(handle, move s)
+    0i32
+}
+
+/// Render and encode a PNG directly to `path`.
+/// `channel`: `0`=RGB, `1`=CIR, `2`=LWIR thermal, `3`=NDVI, `4`=SWIR, `5`=semantic, `6`=depth.
+/// Returns `0` on success, `< 0` on error.
+@export("bigsky_session_save_png")
+pub fn bigsky_session_save_png(
+    handle: u64,
+    path: [u8],
+    cam_d: [f64],
+    width: u32,
+    height: u32,
+    spp: u32,
+    channel: u32,
+    use_gpu: u32,
+) -> i32 {
+    if width == 0u32 || height == 0u32 {
+        return -2i32
+    }
+    let .Some(path_str) = decode_utf8_arg(path) else { return -2i32 }
+    let .Some(s) = std.hot.try_box_take<Session>(handle) else { return -1i32 }
+    let cam = camera_from_cabi_d(cam_d, width, height, s.seed.val ^ s.step_count, s.sim_time_s.to_f32())
+    let opts = optics.RenderOptions.reference(if spp > 0u32 { spp } else { 2u32 })
+    opts.seed = s.seed.val ^ s.step_count
+    let det = detector_for_profile(optics.COLOR_AGX, s.seed.val ^ 0x51a7u64)
+
+    let rc: i32 = provide { std.sys.Host, std.tasks.PoolTasks, CudaBridge } {
+        let (frame, out) = s.observe_camera(cam, opts, det, use_gpu != 0u32)
+        let write_res: Result<(), std.sys.IoError> = if channel == 1u32 {
+            try optics.save_png_rgb_f32(path_str, width, height, out.cir_display.view_of())
+        } else if channel == 2u32 {
+            try optics.save_png_rgb_f32(path_str, width, height, out.thermal_rgb.view_of())
+        } else if channel == 3u32 {
+            try optics.save_ndvi_png(path_str, width, height, out.ndvi.view_of())
+        } else if channel == 4u32 {
+            try optics.save_png_rgb_f32(path_str, width, height, out.swir_falsecolor.view_of())
+        } else if channel == 5u32 {
+            try optics.save_semantic_png(path_str, width, height, frame.sem_id.view_of(), s.scene.ontology)
+        } else if channel == 6u32 {
+            try optics.save_depth_png(path_str, width, height, frame.depth.view_of(), 5000.0f32)
+        } else {
+            try optics.save_png_rgb_f32(path_str, width, height, out.rgb_display.view_of())
+        }
+        match write_res {
+            .Ok(_) => 0i32
+            .Err(_) => -4i32
+        }
+    }
+
+    std.hot.box_put<Session>(handle, move s)
+    rc
+}
+
+/// Write the 14 structured `CritiqueReport` metrics into `out_metrics` (`len >= 14`).
+/// Returns `0` on success, `-1` on invalid handle, `-2` on short buffer.
+@export("bigsky_session_critique")
+pub fn bigsky_session_critique(handle: u64, mut out_metrics: [f32]) -> i32 {
+    let .Some(s) = std.hot.try_box_take<Session>(handle) else { return -1i32 }
+    let rep = evaluate_session_critique(s)
+    let rc = rep.write_metrics_f32(mut out_metrics)
+    std.hot.box_put<Session>(handle, move s)
+    rc
+}
+
+/// Write compact session state JSON into `out_buf` and return the full byte length
+/// (pass empty `out_buf` to query required size; returns `0` on invalid handle).
+@export("bigsky_session_state_json")
+pub fn bigsky_session_state_json(handle: u64, mut out_buf: [u8]) -> u64 {
+    let .Some(s) = std.hot.try_box_take<Session>(handle) else { return 0u64 }
+    let js = s.state_json()
+    let n = js.len()
+    let copy_n = std.num.min(n, out_buf.len())
+    let i: u64 = 0u64
+    while i < copy_n {
+        out_buf[i] = js.byte(i)
+        i += 1u64
+    }
+    std.hot.box_put<Session>(handle, move s)
+    n
+}
+
+/// Create a vectorized `@derive(std.SoA)` RL pool (`0`=orbital, `1`=flight, `2`=racing).
+@export("bigsky_rl_create")
+pub fn bigsky_rl_create(domain: u32, n_envs: u64, seed: u64) -> u64 {
+    let pool = RlPool.new(domain, n_envs, seed)
+    std.hot.box_new<RlPool>(move pool)
+}
+
+/// Step all `n_envs` environments in lockstep via SIMD + `PoolTasks`, writing directly into
+/// caller-owned zero-copy `out_obs` (`n_envs * 8`), `out_rew` (`n_envs`), and `out_done` (`n_envs`).
+@export("bigsky_rl_step")
+pub fn bigsky_rl_step(
+    handle: u64,
+    actions: [f32],
+    dt: f32,
+    mut out_obs: [f32],
+    mut out_rew: [f32],
+    mut out_done: [u8],
+) -> i32 {
+    let .Some(pool) = std.hot.try_box_take<RlPool>(handle) else { return -1i32 }
+    if dt > 0.0f32 {
+        pool.config.dt_s = dt
+    }
+    if pool.n_envs >= 512u64 {
+        provide { std.tasks.PoolTasks } {
+            pool.step_par(actions, mut out_rew, mut out_done)
+        }
+    } else {
+        pool.step(actions, mut out_rew, mut out_done)
+    }
+    if out_obs.len() > 0u64 {
+        pool.copy_obs_flat(mut out_obs)
+    }
+    std.hot.box_put<RlPool>(handle, move pool)
+    0i32
+}
+
+/// O(1) zero-allocation counterfactual per-env fork inside a resident `RlPool`.
+/// Returns `0` on success, `-1` on invalid handle, `-2` on out-of-range env index.
+@export("bigsky_rl_fork_env")
+pub fn bigsky_rl_fork_env(handle: u64, src_env: u64, dst_env: u64, seed: u64) -> i32 {
+    let .Some(pool) = std.hot.try_box_take<RlPool>(handle) else { return -1i32 }
+    let ok = pool.fork_env(src_env, dst_env, seed)
+    std.hot.box_put<RlPool>(handle, move pool)
+    if ok { 0i32 } else { -2i32 }
+}
+
+/// Destroy a resident `RlPool` handle.
+@export("bigsky_rl_destroy")
+pub fn bigsky_rl_destroy(handle: u64) {
+    if handle == 0u64 {
+        return
+    }
+    let _ = std.hot.try_box_drop<RlPool>(handle)
+}

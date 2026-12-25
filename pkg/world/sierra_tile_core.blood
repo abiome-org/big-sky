@@ -1,0 +1,3057 @@
+namespace world
+
+// ============================================================================
+// Exact 1:1 Port of BigSky C++20 Core Tile Builders
+// Reference: src/core/tile_terrain.cpp, src/core/tile_water.cpp,
+//            src/core/tile_roads.cpp, src/core/tile_ground.cpp,
+//            src/core/world_internal.hpp
+// ============================================================================
+
+// ============================================================================
+// 1. North-Up DEM Grid & Terrain Mesher (`tile_terrain.cpp`)
+// ============================================================================
+
+pub struct SierraDemGrid {
+    pub min_xy: core.Vec2f
+    pub max_xy: core.Vec2f
+    pub rows: i32
+    pub cols: i32
+    pub elevation_m: Vec<f32>
+    pub cliff_slope_deg: f32
+    pub default_ground_material: u32
+    pub cliff_rock_material: u32
+    pub albedo_blend: f32
+    pub raster: Option<SierraTerrainRaster>
+    pub cutouts: Vec<SierraCutoutVolume>
+    pub add_skirt: bool
+    pub skirt_rings: i32
+    pub skirt_max_dist_m: f32
+}
+
+pub fn SierraDemGrid.new(
+    min_xy: core.Vec2f,
+    max_xy: core.Vec2f,
+    rows: i32,
+    cols: i32,
+    move elevation_m: Vec<f32>,
+) -> SierraDemGrid {
+    SierraDemGrid {
+        min_xy: min_xy,
+        max_xy: max_xy,
+        rows: rows,
+        cols: cols,
+        elevation_m: move elevation_m,
+        cliff_slope_deg: 34.0,
+        default_ground_material: core.SIERRA_BUILTIN_SIERRA_SOIL,
+        cliff_rock_material: core.SIERRA_BUILTIN_SIERRA_GRANITE,
+        albedo_blend: 0.75,
+        raster: .None,
+        cutouts: [],
+        add_skirt: false,
+        skirt_rings: 12i32,
+        skirt_max_dist_m: 500.0,
+    }
+}
+
+pub fn SierraDemGrid.grid_coord(dem: SierraDemGrid, p: core.Vec2f) -> core.Vec2f {
+    let sx = std.f32.max(1e-6, dem.max_xy.x - dem.min_xy.x)
+    let sy = std.f32.max(1e-6, dem.max_xy.y - dem.min_xy.y)
+    core.vec2f(
+        core.clamp_f32((p.x - dem.min_xy.x) / sx, 0.0, 1.0) * (dem.cols - 1i32).to_f32(),
+        core.clamp_f32((dem.max_xy.y - p.y) / sy, 0.0, 1.0) * (dem.rows - 1i32).to_f32(),
+    )
+}
+
+/// Exact `on_triangle` elevation interpolation matching the DEM's triangle split:
+/// `(i, i + cols, i + 1)` and `(i + 1, i + cols, i + cols + 1)`.
+pub fn SierraDemGrid.elevation_at(dem: SierraDemGrid, p: core.Vec2f) -> f32 {
+    if dem.rows < 2i32 || dem.cols < 2i32 || dem.elevation_m.is_empty() {
+        return 0.0
+    }
+    let g = dem.grid_coord(p)
+    let x = if g.x.to_i32() > dem.cols - 2i32 { dem.cols - 2i32 } else { g.x.to_i32() }
+    let y = if g.y.to_i32() > dem.rows - 2i32 { dem.rows - 2i32 } else { g.y.to_i32() }
+    let u = g.x - x.to_f32()
+    let v = g.y - y.to_f32()
+    let idx = y.to_u64() * dem.cols.to_u64() + x.to_u64()
+    let b = dem.elevation_m[idx + 1u64]
+    let c = dem.elevation_m[idx + dem.cols.to_u64()]
+    if u + v <= 1.0 {
+        let a = dem.elevation_m[idx]
+        a + u * (b - a) + v * (c - a)
+    } else {
+        let d = dem.elevation_m[idx + dem.cols.to_u64() + 1u64]
+        d + (1.0 - u) * (c - d) + (1.0 - v) * (b - d)
+    }
+}
+
+pub fn SierraDemGrid.normal_at(dem: SierraDemGrid, p: core.Vec2f) -> core.Vec3f {
+    let e: f32 = 0.35
+    let x0 = std.f32.max(dem.min_xy.x, p.x - e)
+    let x1 = std.f32.min(dem.max_xy.x, p.x + e)
+    let y0 = std.f32.max(dem.min_xy.y, p.y - e)
+    let y1 = std.f32.min(dem.max_xy.y, p.y + e)
+    let dx = std.f32.max(1e-4, x1 - x0)
+    let dy = std.f32.max(1e-4, y1 - y0)
+    let dzdx = (dem.elevation_at(core.vec2f(x0, p.y)) - dem.elevation_at(core.vec2f(x1, p.y))) / dx
+    let dzdy = (dem.elevation_at(core.vec2f(p.x, y0)) - dem.elevation_at(core.vec2f(p.x, y1))) / dy
+    core.v3f_norm(core.vec3f(dzdx, dzdy, 1.0))
+}
+
+pub fn SierraDemGrid.to_height_grid(dem: SierraDemGrid) -> SierraHeightGrid {
+    let elev: Vec<f32> = Vec.with_capacity(dem.elevation_m.len())
+    let i: u64 = 0u64
+    while i < dem.elevation_m.len() {
+        elev.push(dem.elevation_m[i])
+        i += 1u64
+    }
+    SierraHeightGrid {
+        min_xy: dem.min_xy,
+        max_xy: dem.max_xy,
+        rows: dem.rows,
+        cols: dem.cols,
+        elevation_m: move elev,
+    }
+}
+
+@inline
+priv fn tile_node_xy(min_xy: core.Vec2f, max_xy: core.Vec2f, rows: i32, cols: i32, x: i32, y: i32) -> core.Vec2f {
+    core.vec2f(
+        core.lerp_f32(min_xy.x, max_xy.x, x.to_f32() / (cols - 1i32).to_f32()),
+        core.lerp_f32(max_xy.y, min_xy.y, y.to_f32() / (rows - 1i32).to_f32()),
+    )
+}
+
+priv fn bilinear_f32(data: [f32], rows: i32, cols: i32, g: core.Vec2f) -> f32 {
+    let gx = core.clamp_f32(g.x, 0.0, (cols - 1i32).to_f32())
+    let gy = core.clamp_f32(g.y, 0.0, (rows - 1i32).to_f32())
+    let x = gx.to_i32()
+    let y = gy.to_i32()
+    let rx = if x + 1i32 < cols { x + 1i32 } else { cols - 1i32 }
+    let by = if y + 1i32 < rows { y + 1i32 } else { rows - 1i32 }
+    let fx = gx - x.to_f32()
+    let fy = gy - y.to_f32()
+    let r0 = core.lerp_f32(data[y.to_u64() * cols.to_u64() + x.to_u64()], data[y.to_u64() * cols.to_u64() + rx.to_u64()], fx)
+    let r1 = core.lerp_f32(data[by.to_u64() * cols.to_u64() + x.to_u64()], data[by.to_u64() * cols.to_u64() + rx.to_u64()], fx)
+    core.lerp_f32(r0, r1, fy)
+}
+
+priv fn bilinear_v2f(data: [core.Vec2f], rows: i32, cols: i32, g: core.Vec2f) -> core.Vec2f {
+    let gx = core.clamp_f32(g.x, 0.0, (cols - 1i32).to_f32())
+    let gy = core.clamp_f32(g.y, 0.0, (rows - 1i32).to_f32())
+    let x = gx.to_i32()
+    let y = gy.to_i32()
+    let rx = if x + 1i32 < cols { x + 1i32 } else { cols - 1i32 }
+    let by = if y + 1i32 < rows { y + 1i32 } else { rows - 1i32 }
+    let fx = gx - x.to_f32()
+    let fy = gy - y.to_f32()
+    let r0 = sierra_v2f_lerp(data[y.to_u64() * cols.to_u64() + x.to_u64()], data[y.to_u64() * cols.to_u64() + rx.to_u64()], fx)
+    let r1 = sierra_v2f_lerp(data[by.to_u64() * cols.to_u64() + x.to_u64()], data[by.to_u64() * cols.to_u64() + rx.to_u64()], fx)
+    sierra_v2f_lerp(r0, r1, fy)
+}
+
+/// Exact 1:1 port of `sierra::tile::reconstruct_ground` (NAIP bilinear sharpening
+/// clamped to local neighbor extrema so no ringing is introduced).
+pub fn reconstruct_ground_raster(mut r: SierraTerrainRaster) {
+    let w = r.albedo_cols
+    let h = r.albedo_rows
+    if w < 3i32 || h < 3i32 || r.albedo_rgbnir.len() != w.to_u64() * h.to_u64() {
+        return
+    }
+    let src: Vec<core.Vec4f> = Vec.with_capacity(r.albedo_rgbnir.len())
+    let si: u64 = 0u64
+    while si < r.albedo_rgbnir.len() {
+        src.push(r.albedo_rgbnir[si])
+        si += 1u64
+    }
+    let wu = w.to_u64()
+    let y: i32 = 1i32
+    while y + 1i32 < h {
+        let x: i32 = 1i32
+        while x + 1i32 < w {
+            let i = y.to_u64() * wu + x.to_u64()
+            let c = src[i]
+            let n0 = src[i - 1u64]
+            let n1 = src[i + 1u64]
+            let n2 = src[i - wu]
+            let n3 = src[i + wu]
+
+            let rx = core.clamp_f32(c.x + 0.125 * (4.0 * c.x - (n0.x + n1.x + n2.x + n3.x)), std.f32.min(c.x, std.f32.min(std.f32.min(n0.x, n1.x), std.f32.min(n2.x, n3.x))), std.f32.max(c.x, std.f32.max(std.f32.max(n0.x, n1.x), std.f32.max(n2.x, n3.x))))
+            let ry = core.clamp_f32(c.y + 0.125 * (4.0 * c.y - (n0.y + n1.y + n2.y + n3.y)), std.f32.min(c.y, std.f32.min(std.f32.min(n0.y, n1.y), std.f32.min(n2.y, n3.y))), std.f32.max(c.y, std.f32.max(std.f32.max(n0.y, n1.y), std.f32.max(n2.y, n3.y))))
+            let rz = core.clamp_f32(c.z + 0.125 * (4.0 * c.z - (n0.z + n1.z + n2.z + n3.z)), std.f32.min(c.z, std.f32.min(std.f32.min(n0.z, n1.z), std.f32.min(n2.z, n3.z))), std.f32.max(c.z, std.f32.max(std.f32.max(n0.z, n1.z), std.f32.max(n2.z, n3.z))))
+            let rw = core.clamp_f32(c.w + 0.125 * (4.0 * c.w - (n0.w + n1.w + n2.w + n3.w)), std.f32.min(c.w, std.f32.min(std.f32.min(n0.w, n1.w), std.f32.min(n2.w, n3.w))), std.f32.max(c.w, std.f32.max(std.f32.max(n0.w, n1.w), std.f32.max(n2.w, n3.w))))
+            r.albedo_rgbnir[i] = core.vec4f(rx, ry, rz, rw)
+            x += 1i32
+        }
+        y += 1i32
+    }
+}
+
+/// Exact 1:1 port of `sierra::tile::paving_color` (rejects residual tree/lawn NDVI
+/// spectra along pavement edges while keeping neutral mineral albedo).
+pub fn paving_color_raster(source: SierraTerrainRaster) -> SierraTerrainRaster {
+    let r = SierraTerrainRaster.new(source.min_xy, source.max_xy)
+    r.albedo_rows = source.albedo_rows
+    r.albedo_cols = source.albedo_cols
+    r.albedo_rgbnir.reserve(source.albedo_rgbnir.len())
+    let i: u64 = 0u64
+    while i < source.albedo_rgbnir.len() {
+        let a = source.albedo_rgbnir[i]
+        let rgb = sierra_v4f_xyz(a)
+        let light = core.sierra_luminance(rgb)
+        let ndvi = (a.w - a.x) / std.f32.max(0.01, a.w + a.x)
+        let neutral = core.smoothstep_f32(0.12, 0.3, ndvi)
+        let val = core.v3f_clamp(core.v3f_lerp(rgb, core.vec3f_splat(light), neutral), 0.065, 0.5)
+        let nir = core.clamp_f32(core.lerp_f32(a.w, light, neutral), 0.07, 0.5)
+        r.albedo_rgbnir.push(core.vec4f(val.x, val.y, val.z, nir))
+        i += 1u64
+    }
+    r
+}
+
+/// Exact 1:1 port of `sierra::tile::terrain` (north-up DEM meshing, cliff rock classification,
+/// opaque turfgrass/ground registration, cutout grading/excavation, SurfaceAttrs, and seamless skirt).
+pub fn build_terrain_mesh_1to1(
+    dem: SierraDemGrid,
+    mut lib: core.SierraMaterialLibrary,
+) -> SierraMesh {
+    let m = SierraMesh.with_mat(dem.default_ground_material, 1u16)
+    m.name = "tile_terrain"
+    if dem.rows < 2i32 || dem.cols < 2i32 {
+        return m
+    }
+    let rows = dem.rows
+    let cols = dem.cols
+    let count = rows.to_u64() * cols.to_u64()
+    if dem.elevation_m.len() != count {
+        return m
+    }
+
+    if dem.raster is .Some(src_r) {
+        let r = clone_terrain_raster(src_r)
+        r.materials[1] = dem.default_ground_material
+        r.materials[2] = dem.cliff_rock_material
+        // DEM turf layer backed by soil: opaque dielectric with zero transmission
+        let turf = lib.get(core.SIERRA_BUILTIN_LIVE_GRASS)
+        turf.mat_class = core.SIERRA_MAT_CLASS_OPAQUE_DIELECTRIC
+        turf.transmittance = core.SierraSpectrum12.splat(0.0)
+        turf.roughness = 0.95
+        turf.ior = 1.14
+        turf.coat_weight = 0.0
+        r.materials[3] = lib.set_material("turfgrass/ground", mut turf)
+        r.materials[4] = core.SIERRA_BUILTIN_SHALLOW_WATER
+        r.materials[5] = core.SIERRA_BUILTIN_ASPHALT_WEATHERED
+        r.materials[14] = core.SIERRA_BUILTIN_CAST_CONCRETE
+        m.albedo_blend = core.saturate_f32(dem.albedo_blend)
+        m.terrain_raster = .Some(move r)
+    }
+
+    m.positions.reserve(count)
+    m.uvs.reserve(count)
+    m.attrs.reserve(count)
+    m.indices.reserve(6u64 * count)
+    m.face_materials.reserve(2u64 * count)
+    m.face_parts.reserve(2u64 * count)
+
+    let y: i32 = 0i32
+    while y < rows {
+        let x: i32 = 0i32
+        while x < cols {
+            let idx = y.to_u64() * cols.to_u64() + x.to_u64()
+            let z = dem.elevation_m[idx]
+            let xy = tile_node_xy(dem.min_xy, dem.max_xy, rows, cols, x, y)
+            let pos = core.vec3f(xy.x, xy.y, if std.f32.is_finite(z) { z } else { 0.0 })
+            m.positions.push(pos)
+            m.uvs.push(xy)
+            let a = core.sierra_surface_attrs_default()
+            a.height_above_ground = 0.0
+            a.color_jitter = core.gradient_noise(core.v3f_scale(pos, 1.9))
+            m.attrs.push(a)
+            x += 1i32
+        }
+        y += 1i32
+    }
+
+    // Apply cutout grading to DEM vertices before triangulating
+    if !dem.cutouts.is_empty() {
+        let order: [SierraCutoutKind; 3] = [
+            SierraCutoutKind.EmbankmentBerm,
+            SierraCutoutKind.FlattenPad,
+            SierraCutoutKind.ChannelTrough,
+        ]
+        let vi: u64 = 0u64
+        while vi < m.positions.len() {
+            let p = m.positions[vi]
+            let p_xy = core.vec3f(p.x, p.y, 0.0)
+            let z = p.z
+            let ok: u64 = 0u64
+            while ok < 3u64 {
+                let kind = order[ok]
+                let ci: u64 = 0u64
+                while ci < dem.cutouts.len() {
+                    let c = dem.cutouts[ci]
+                    if c.kind == kind {
+                        let target = c.target_z
+                        if kind == SierraCutoutKind.EmbankmentBerm {
+                            target = std.f32.max(z, target)
+                        } else if kind == SierraCutoutKind.ChannelTrough {
+                            target = std.f32.min(z, target)
+                        }
+                        let w = cutout_field_weight(p_xy, c)
+                        z = core.lerp_f32(z, target, w)
+                        if kind == SierraCutoutKind.ChannelTrough {
+                            m.attrs[vi].moisture = std.f32.max(m.attrs[vi].moisture, 0.78 * w)
+                        }
+                    }
+                    ci += 1u64
+                }
+                ok += 1u64
+            }
+            m.positions[vi].z = z
+            vi += 1u64
+        }
+    }
+
+    let limit = std.f32.cos(core.sierra_deg_to_rad(dem.cliff_slope_deg))
+    let ty: i32 = 0i32
+    while ty < rows - 1i32 {
+        let tx: i32 = 0i32
+        while tx < cols - 1i32 {
+            let i0 = (ty * cols + tx).to_u32()
+            let i1 = i0 + 1u32
+            let i2 = i0 + cols.to_u32()
+            let i3 = i2 + 1u32
+            let tris: [u32; 6] = [i0, i2, i1, i1, i2, i3]
+            let k: u64 = 0u64
+            while k < 6u64 {
+                let va = tris[k]
+                let vb = tris[k + 1u64]
+                let vc = tris[k + 2u64]
+                let pa = m.positions[va.to_u64()]
+                let pb = m.positions[vb.to_u64()]
+                let pc = m.positions[vc.to_u64()]
+                let cut_out = false
+                let ci: u64 = 0u64
+                while ci < dem.cutouts.len() && !cut_out {
+                    if dem.cutouts[ci].kind == SierraCutoutKind.TunnelHole {
+                        if cutout_tunnel_intersects(dem.cutouts[ci], pa, pb, pc) {
+                            cut_out = true
+                        }
+                    }
+                    ci += 1u64
+                }
+                if !cut_out {
+                    let normal = core.v3f_norm(core.v3f_cross(core.v3f_sub(pb, pa), core.v3f_sub(pc, pa)))
+                    let rock = normal.z < limit
+                    let mat = if rock { dem.cliff_rock_material } else { dem.default_ground_material }
+                    let part: u16 = if rock { 2u16 } else { 1u16 }
+                    if !dem.cutouts.is_empty() {
+                        let tri_c = core.v3f_scale(core.v3f_add(core.v3f_add(pa, pb), pc), 1.0 / 3.0)
+                        let cmi: u64 = 0u64
+                        while cmi < dem.cutouts.len() {
+                            let c = dem.cutouts[cmi]
+                            if c.kind != SierraCutoutKind.TunnelHole && c.surface_material != 0u32 &&
+                               cutout_footprint_distance(tri_c, c) <= 0.0 {
+                                mat = c.surface_material
+                            }
+                            cmi += 1u64
+                        }
+                    }
+                    m.indices.push(va)
+                    m.indices.push(vb)
+                    m.indices.push(vc)
+                    m.face_materials.push(mat)
+                    m.face_parts.push(part)
+                }
+                k += 3u64
+            }
+            tx += 1i32
+        }
+        ty += 1i32
+    }
+
+    // Seamless boundary skirt stitching outward from the exact DEM perimeter vertices
+    if dem.add_skirt && dem.skirt_rings > 0i32 {
+        let center_xy = core.vec2f(0.5 * (dem.min_xy.x + dem.max_xy.x), 0.5 * (dem.min_xy.y + dem.max_xy.y))
+        let half_ext = std.f32.max(0.5 * (dem.max_xy.x - dem.min_xy.x), 0.5 * (dem.max_xy.y - dem.min_xy.y))
+        let max_dist = std.f32.max(dem.skirt_max_dist_m, half_ext * 2.0)
+
+        // Perimeter ring ordered counterclockwise in XY (south -> east -> north -> west)
+        let ring: Vec<u32> = Vec.with_capacity(2u64 * (rows + cols).to_u64())
+        let x: i32 = 0i32
+        while x < cols - 1i32 {
+            ring.push(((rows - 1i32) * cols + x).to_u32())
+            x += 1i32
+        }
+        let ry = rows - 1i32
+        while ry > 0i32 {
+            ring.push((ry * cols + (cols - 1i32)).to_u32())
+            ry -= 1i32
+        }
+        x = cols - 1i32
+        while x > 0i32 {
+            ring.push(x.to_u32())
+            x -= 1i32
+        }
+        ry = 0i32
+        while ry < rows - 1i32 {
+            ring.push((ry * cols).to_u32())
+            ry += 1i32
+        }
+
+        let prev_ring: Vec<u32> = Vec.with_capacity(ring.len())
+        let pi: u64 = 0u64
+        while pi < ring.len() {
+            prev_ring.push(ring[pi])
+            pi += 1u64
+        }
+        let r_idx: i32 = 1i32
+        while r_idx <= dem.skirt_rings {
+            let t = r_idx.to_f32() / dem.skirt_rings.to_f32()
+            let scale = 1.0 + (max_dist / std.f32.max(1.0, half_ext) - 1.0) * (t * t * t)
+            let cur_ring: Vec<u32> = Vec.with_capacity(ring.len())
+            let k: u64 = 0u64
+            while k < ring.len() {
+                let bp = m.positions[ring[k].to_u64()]
+                let dx = bp.x - center_xy.x
+                let dy = bp.y - center_xy.y
+                let sx = center_xy.x + dx * scale
+                let sy = center_xy.y + dy * scale
+                let d_out = core.v2f_len(core.vec2f(sx - bp.x, sy - bp.y))
+                let sz = bp.z + core.smoothstep_f32(0.0, max_dist, d_out) * 8.0 * core.fbm(core.vec3f(sx * 0.008, sy * 0.008, 0.25), 3i32)
+                let vid = m.positions.len().to_u32()
+                m.positions.push(core.vec3f(sx, sy, sz))
+                m.uvs.push(core.vec2f(sx, sy))
+                let a = core.sierra_surface_attrs_default()
+                a.height_above_ground = 0.0
+                a.color_jitter = core.gradient_noise(core.vec3f(sx * 0.04, sy * 0.04, 0.0))
+                m.attrs.push(a)
+                cur_ring.push(vid)
+                k += 1u64
+            }
+            k = 0u64
+            while k < ring.len() {
+                let kn = (k + 1u64) % ring.len()
+                let va = prev_ring[k]
+                let vb = prev_ring[kn]
+                let vc = cur_ring[kn]
+                let vd = cur_ring[k]
+                m.indices.push(va)
+                m.indices.push(vd)
+                m.indices.push(vc)
+                m.indices.push(va)
+                m.indices.push(vc)
+                m.indices.push(vb)
+                m.face_materials.push(dem.default_ground_material)
+                m.face_materials.push(dem.default_ground_material)
+                m.face_parts.push(1u16)
+                m.face_parts.push(1u16)
+                k += 1u64
+            }
+            prev_ring = move cur_ring
+            r_idx += 1i32
+        }
+    }
+
+    compute_normals(mut m)
+    compute_tangents(mut m)
+    compute_mesh_curvature(mut m)
+    m
+}
+
+// ============================================================================
+// 2. Refractive Flowing Water Mesh, Capillary Banks, & Submerged Cobble Bed
+//    (Exact 1:1 Port of src/core/tile_water.cpp)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum SierraHydroKind {
+    Stream
+    River
+    Pond
+    Puddle
+    Canal
+    Sea
+}
+
+@derive(Copy, Show)
+pub struct SierraHydroBody {
+    pub instance_id: u32
+    pub code: u8
+    pub kind: SierraHydroKind
+    pub turbidity: f32
+}
+
+/// Surveyed or synthesized water surface field over the tile DEM.
+pub struct SierraWaterSheet {
+    pub rows: i32
+    pub cols: i32
+    pub surface: Vec<f32>
+    pub flow: Vec<core.Vec2f>
+    pub foam: Vec<f32>
+    pub body: Vec<u8>
+    pub bodies: Vec<SierraHydroBody>
+    pub target_cell_m: f32
+}
+
+pub fn SierraWaterSheet.new(rows: i32, cols: i32) -> SierraWaterSheet {
+    let n = rows.to_u64() * cols.to_u64()
+    let surf: Vec<f32> = Vec.with_capacity(n)
+    let bod: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        surf.push(std.f32.NAN)
+        bod.push(0u8)
+        i += 1u64
+    }
+    SierraWaterSheet {
+        rows: rows,
+        cols: cols,
+        surface: move surf,
+        flow: [],
+        foam: [],
+        body: move bod,
+        bodies: [],
+        target_cell_m: 0.25,
+    }
+}
+
+/// Construct a continuous `cell_m` (e.g. 0.25 m) water sheet following a polyline channel
+/// across `dem`, with physically plausible water surface elevation, velocity field, and riffle foam.
+pub fn SierraWaterSheet.from_stream_channel(
+    dem: SierraDemGrid,
+    centerline_xy: [core.Vec2f],
+    half_width_m: f32,
+    water_depth_m: f32,
+    flow_speed_m_s: f32,
+    kind: SierraHydroKind,
+    turbidity: f32,
+    cell_m: f32,
+) -> SierraWaterSheet {
+    let span_x = std.f32.max(1e-3, dem.max_xy.x - dem.min_xy.x)
+    let span_y = std.f32.max(1e-3, dem.max_xy.y - dem.min_xy.y)
+    let step = std.f32.max(0.1, cell_m)
+    let raw_cols = std.f32.ceil(span_x / step).to_i32() + 1i32
+    let raw_rows = std.f32.ceil(span_y / step).to_i32() + 1i32
+    let cols = if raw_cols < 2i32 { 2i32 } else { raw_cols }
+    let rows = if raw_rows < 2i32 { 2i32 } else { raw_rows }
+    let n = rows.to_u64() * cols.to_u64()
+
+    let surf: Vec<f32> = Vec.with_capacity(n)
+    let flow: Vec<core.Vec2f> = Vec.with_capacity(n)
+    let foam: Vec<f32> = Vec.with_capacity(n)
+    let bod: Vec<u8> = Vec.with_capacity(n)
+
+    let y: i32 = 0i32
+    while y < rows {
+        let x: i32 = 0i32
+        while x < cols {
+            let p = tile_node_xy(dem.min_xy, dem.max_xy, rows, cols, x, y)
+            let best_d: f32 = 1e9
+            let best_dir = core.vec2f(1.0, 0.0)
+            let best_c = p
+            let si: u64 = 1u64
+            while si < centerline_xy.len() {
+                let a = centerline_xy[si - 1u64]
+                let b = centerline_xy[si]
+                let ab = core.v2f_sub(b, a)
+                let len2 = std.f32.max(1e-10, core.v2f_dot(ab, ab))
+                let t = core.saturate_f32(core.v2f_dot(core.v2f_sub(p, a), ab) / len2)
+                let c = core.v2f_add(a, core.v2f_scale(ab, t))
+                let d = core.v2f_len(core.v2f_sub(p, c))
+                if d < best_d {
+                    best_d = d
+                    best_dir = sierra_v2f_unit(ab)
+                    best_c = c
+                }
+                si += 1u64
+            }
+            if best_d <= half_width_m {
+                let u = core.saturate_f32(best_d / std.f32.max(1e-4, half_width_m))
+                let bed_z = dem.elevation_at(p)
+                let center_z = dem.elevation_at(best_c)
+                let local_depth = water_depth_m * (1.0 - 0.85 * u * u)
+                let surf_z = std.f32.max(bed_z + local_depth, center_z + 0.5 * water_depth_m)
+                // Parabolic cross-channel velocity profile (fastest in thalweg)
+                let v_mag = flow_speed_m_s * (1.0 - 0.45 * u * u)
+                let f_noise = core.saturate_f32(0.5 + 0.7 * core.gradient_noise(core.vec3f(p.x * 1.4, p.y * 1.4, 2.3)))
+                let foam_v = core.saturate_f32((0.18 + 0.45 * core.smoothstep_f32(0.6, 2.2, v_mag)) * f_noise * (0.4 + 0.6 * u))
+                surf.push(surf_z)
+                flow.push(core.v2f_scale(best_dir, v_mag))
+                foam.push(foam_v)
+                bod.push(1u8)
+            } else {
+                surf.push(std.f32.NAN)
+                flow.push(core.vec2f(0.0, 0.0))
+                foam.push(0.0)
+                bod.push(0u8)
+            }
+            x += 1i32
+        }
+        y += 1i32
+    }
+    let bodies: Vec<SierraHydroBody> = [
+        SierraHydroBody { instance_id: 1u32, code: 1u8, kind: kind, turbidity: core.saturate_f32(turbidity) },
+    ]
+    SierraWaterSheet {
+        rows: rows,
+        cols: cols,
+        surface: move surf,
+        flow: move flow,
+        foam: move foam,
+        body: move bod,
+        bodies: move bodies,
+        target_cell_m: step,
+    }
+}
+
+@derive(Copy, Show)
+pub struct SierraShoreSegment {
+    pub a: core.Vec2f
+    pub b: core.Vec2f
+    pub level: f32
+    pub flow: core.Vec2f
+    pub kind: SierraHydroKind
+}
+
+pub fn shore_segment_distance(s: SierraShoreSegment, p: core.Vec2f) -> f32 {
+    let axis = core.v2f_sub(s.b, s.a)
+    let along = core.saturate_f32(core.v2f_dot(core.v2f_sub(p, s.a), axis) / std.f32.max(1e-10, core.v2f_dot(axis, axis)))
+    core.v2f_len(core.v2f_sub(p, core.v2f_add(s.a, core.v2f_scale(axis, along))))
+}
+
+pub struct SierraWaterBuildResult {
+    pub water_meshes: Vec<SierraMesh>
+    pub body_areas_m2: Vec<f32>
+    pub shores: Vec<SierraShoreSegment>
+    pub bank_moisture: Vec<f32>
+    pub moisture_rows: i32
+    pub moisture_cols: i32
+    pub bed_prototypes: Vec<SierraPrototype>
+    pub bed_instances: Vec<SierraInstanceGroup>
+}
+
+/// Exact 1:1 port of `sierra::tile::channel` (bank-tapered waterway excavation into `cuts`).
+pub fn carve_waterway_channel(
+    dem: SierraDemGrid,
+    a: core.Vec2f,
+    b: core.Vec2f,
+    half: f32,
+    depth: f32,
+    mut cuts: Vec<f32>,
+) {
+    let sx = dem.max_xy.x - dem.min_xy.x
+    let sy = dem.max_xy.y - dem.min_xy.y
+    let spacing = std.f32.max(sx / (dem.cols - 1i32).to_f32(), sy / (dem.rows - 1i32).to_f32())
+    let bank = std.f32.max(0.42 * half, spacing)
+    let rad = half + bank
+    let nw = dem.grid_coord(core.vec2f(std.f32.min(a.x, b.x) - rad, std.f32.max(a.y, b.y) + rad))
+    let se = dem.grid_coord(core.vec2f(std.f32.max(a.x, b.x) + rad, std.f32.min(a.y, b.y) - rad))
+    let axis = core.v2f_sub(b, a)
+    let inv = 1.0 / std.f32.max(1e-10, core.v2f_dot(axis, axis))
+    let y0 = nw.y.to_i32()
+    let y1 = if se.y.to_i32() < dem.rows { se.y.to_i32() } else { dem.rows - 1i32 }
+    let x0 = nw.x.to_i32()
+    let x1 = if se.x.to_i32() < dem.cols { se.x.to_i32() } else { dem.cols - 1i32 }
+    let y = if y0 < 0i32 { 0i32 } else { y0 }
+    while y <= y1 {
+        let x = if x0 < 0i32 { 0i32 } else { x0 }
+        while x <= x1 {
+            let idx = y.to_u64() * dem.cols.to_u64() + x.to_u64()
+            let p = tile_node_xy(dem.min_xy, dem.max_xy, dem.rows, dem.cols, x, y)
+            let q = core.v2f_sub(p, a)
+            let dist = core.v2f_len(core.v2f_sub(q, core.v2f_scale(axis, core.saturate_f32(core.v2f_dot(q, axis) * inv))))
+            let taper = 1.0 - core.smoothstep_f32(std.f32.max(0.0, half - bank), half + 0.67 * bank, dist)
+            cuts[idx] = std.f32.max(cuts[idx], depth * taper)
+            x += 1i32
+        }
+        y += 1i32
+    }
+}
+
+/// Exact 1:1 port of `sierra::tile::water_material` matching `SIERRA_MICRO_WATER_FLOW` in `sierra_material.blood`.
+pub fn water_material_1to1(lib: core.SierraMaterialLibrary, body: SierraHydroBody) -> core.SierraMaterial {
+    let abs_base = match body.kind {
+        .Stream => core.vec3f(0.60, 0.27, 0.34),
+        .River => core.vec3f(0.66, 0.33, 0.47),
+        .Pond => core.vec3f(0.78, 0.42, 0.74),
+        .Puddle => core.vec3f(0.70, 0.55, 0.75),
+        .Canal => core.vec3f(0.74, 0.43, 0.62),
+        .Sea => core.vec3f(0.50, 0.115, 0.085),
+    }
+    let silt = match body.kind {
+        .Stream => core.vec3f(0.150, 0.122, 0.078),
+        .River => core.vec3f(0.138, 0.124, 0.076),
+        .Pond => core.vec3f(0.082, 0.092, 0.046),
+        .Puddle => core.vec3f(0.168, 0.128, 0.078),
+        .Canal => core.vec3f(0.104, 0.108, 0.068),
+        .Sea => core.vec3f(0.085, 0.122, 0.108),
+    }
+    let ripple: f32 = match body.kind {
+        .Stream => 0.085,
+        .River => 0.085,
+        .Pond => 0.055,
+        .Puddle => 0.030,
+        .Canal => 0.060,
+        .Sea => 0.150,
+    }
+    let t = core.saturate_f32(body.turbidity)
+    let absorption = core.v3f_add(
+        core.v3f_add(abs_base, core.v3f_scale(core.vec3f(0.35, 0.55, 1.3), t)),
+        core.v3f_scale(core.vec3f(1.6, 2.4, 4.8), t * t),
+    )
+    let mat = lib.get(core.SIERRA_BUILTIN_SHALLOW_WATER)
+    mat.transmittance = core.SierraSpectrum12.from_rgb_and_nir(
+        core.vec3f(std.f32.exp(-absorption.x), std.f32.exp(-absorption.y), std.f32.exp(-absorption.z)),
+        0.0136,
+    )
+    mat.micro_detail = core.SIERRA_MICRO_WATER_FLOW
+    let refl_scale = core.lerp_f32(0.4, 1.0, core.smoothstep_f32(0.0, 0.45, t))
+    let nir_refl: f32 = if body.kind == SierraHydroKind.Sea { 0.001 } else { 0.030 }
+    mat.reflectance = core.SierraSpectrum12.from_rgb_and_nir(core.v3f_scale(silt, refl_scale), nir_refl)
+    mat.subsurface = 0.06 + 14.0 * t * t
+    mat.bump_strength = ripple
+    if body.kind == SierraHydroKind.Sea {
+        mat.roughness_variation = 0.025
+        mat.bump_scale = 2.6
+    } else {
+        mat.bump_scale = 8.0
+    }
+    mat
+}
+
+priv struct CompiledWaterSheet {
+    pub rows: i32
+    pub cols: i32
+    pub level: Vec<f32>
+    pub depth: Vec<f32>
+    pub slope: Vec<core.Vec2f>
+    pub flow: Vec<core.Vec2f>
+    pub foam: Vec<f32>
+    pub body: Vec<u8>
+}
+
+@derive(Copy)
+priv struct WaterExtendSample {
+    pub idx: u64
+    pub level: f32
+    pub slope: core.Vec2f
+    pub flow: core.Vec2f
+    pub body: u8
+}
+
+priv fn extend_water_sheet(
+    dem: SierraDemGrid,
+    mut surface: Vec<f32>,
+    mut flow: Vec<core.Vec2f>,
+    mut body: Vec<u8>,
+    rows: i32,
+    cols: i32,
+) -> Vec<core.Vec2f> {
+    let n = surface.len()
+    let known: Vec<u8> = Vec.with_capacity(n)
+    let slope: Vec<core.Vec2f> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        known.push(if std.f32.is_nan(surface[i]) { 0u8 } else { 1u8 })
+        slope.push(core.vec2f(0.0, 0.0))
+        i += 1u64
+    }
+    let span_x = std.f32.max(1e-6, dem.max_xy.x - dem.min_xy.x)
+    let span_y = std.f32.max(1e-6, dem.max_xy.y - dem.min_xy.y)
+    let dx_step = span_x / (cols - 1i32).to_f32()
+    let dy_step = span_y / (rows - 1i32).to_f32()
+    let cu = cols.to_u64()
+
+    let y: i32 = 0i32
+    while y < rows {
+        let x: i32 = 0i32
+        while x < cols {
+            let idx = y.to_u64() * cu + x.to_u64()
+            if known[idx] != 0u8 {
+                let x_lo = if x > 0i32 && known[idx - 1u64] != 0u8 { idx - 1u64 } else { idx }
+                let x_hi = if x + 1i32 < cols && known[idx + 1u64] != 0u8 { idx + 1u64 } else { idx }
+                let sx: f32 = if x_hi == x_lo { 0.0 } else { (surface[x_hi] - surface[x_lo]) / (dx_step * (x_hi - x_lo).to_f32()) }
+                let y_lo = if y > 0i32 && known[idx - cu] != 0u8 { idx - cu } else { idx }
+                let y_hi = if y + 1i32 < rows && known[idx + cu] != 0u8 { idx + cu } else { idx }
+                let sy: f32 = if y_hi == y_lo { 0.0 } else { -(surface[y_hi] - surface[y_lo]) / (dy_step * ((y_hi - y_lo) / cu).to_f32()) }
+                slope[idx] = core.vec2f(sx, sy)
+            }
+            x += 1i32
+        }
+        y += 1i32
+    }
+
+    let has_flow = !flow.is_empty()
+    let step: i32 = 0i32
+    while step < 4i32 {
+        let ring: Vec<WaterExtendSample> = []
+        let ry: i32 = 0i32
+        while ry < rows {
+            let rx: i32 = 0i32
+            while rx < cols {
+                let idx = ry.to_u64() * cu + rx.to_u64()
+                if known[idx] == 0u8 {
+                    let level_sum: f32 = 0.0
+                    let slope_sum = core.vec2f(0.0, 0.0)
+                    let flow_sum = core.vec2f(0.0, 0.0)
+                    let weight: f32 = 0.0
+                    let nearest: f32 = 0.0
+                    let best_body: u8 = 0u8
+                    let v0 = if ry > 0i32 { ry - 1i32 } else { 0i32 }
+                    let v1 = if ry + 1i32 < rows { ry + 1i32 } else { rows - 1i32 }
+                    let u0 = if rx > 0i32 { rx - 1i32 } else { 0i32 }
+                    let u1 = if rx + 1i32 < cols { rx + 1i32 } else { cols - 1i32 }
+                    let v = v0
+                    while v <= v1 {
+                        let u = u0
+                        while u <= u1 {
+                            let j = v.to_u64() * cu + u.to_u64()
+                            if known[j] != 0u8 {
+                                let w: f32 = if u == rx || v == ry { 1.0 } else { 0.5 }
+                                weight += w
+                                level_sum += w * surface[j]
+                                slope_sum = core.v2f_add(slope_sum, core.v2f_scale(slope[j], w))
+                                if has_flow {
+                                    flow_sum = core.v2f_add(flow_sum, core.v2f_scale(flow[j], w))
+                                }
+                                if w > nearest {
+                                    nearest = w
+                                    best_body = body[j]
+                                }
+                            }
+                            u += 1i32
+                        }
+                        v += 1i32
+                    }
+                    if weight > 0.0 {
+                        let lvl = level_sum / weight
+                        let slp = core.v2f_scale(slope_sum, 1.0 / weight)
+                        let flw = core.v2f_scale(flow_sum, 1.0 / weight)
+                        let z = dem.elevation_at(tile_node_xy(dem.min_xy, dem.max_xy, rows, cols, rx, ry))
+                        let overrun: f32 = if step == 0i32 { 0.1 } else { 0.0 }
+                        if lvl > z + overrun {
+                            lvl = z - 0.06
+                        }
+                        ring.push(WaterExtendSample { idx: idx, level: lvl, slope: slp, flow: flw, body: best_body })
+                    }
+                }
+                rx += 1i32
+            }
+            ry += 1i32
+        }
+        let ri: u64 = 0u64
+        while ri < ring.len() {
+            let q = ring[ri]
+            known[q.idx] = 1u8
+            surface[q.idx] = q.level
+            slope[q.idx] = q.slope
+            if has_flow {
+                flow[q.idx] = q.flow
+            }
+            body[q.idx] = q.body
+            ri += 1u64
+        }
+        step += 1i32
+    }
+    slope
+}
+
+priv fn compile_water_sheet(dem: SierraDemGrid, h: SierraWaterSheet) -> CompiledWaterSheet {
+    let ext_surface: Vec<f32> = Vec.with_capacity(h.surface.len())
+    let i: u64 = 0u64
+    while i < h.surface.len() {
+        ext_surface.push(h.surface[i])
+        i += 1u64
+    }
+    let ext_flow: Vec<core.Vec2f> = Vec.with_capacity(h.flow.len())
+    i = 0u64
+    while i < h.flow.len() {
+        ext_flow.push(h.flow[i])
+        i += 1u64
+    }
+    let ext_body: Vec<u8> = Vec.with_capacity(h.body.len())
+    i = 0u64
+    while i < h.body.len() {
+        ext_body.push(h.body[i])
+        i += 1u64
+    }
+    let ext_slope = extend_water_sheet(dem, mut ext_surface, mut ext_flow, mut ext_body, h.rows, h.cols)
+
+    let s_rows = if h.rows > dem.rows { h.rows } else { dem.rows }
+    let s_cols = if h.cols > dem.cols { h.cols } else { dem.cols }
+    if h.target_cell_m > 0.0 {
+        let tgt_cols = std.f32.ceil(std.f32.max(1e-3, dem.max_xy.x - dem.min_xy.x) / h.target_cell_m).to_i32() + 1i32
+        let tgt_rows = std.f32.ceil(std.f32.max(1e-3, dem.max_xy.y - dem.min_xy.y) / h.target_cell_m).to_i32() + 1i32
+        if tgt_rows > s_rows { s_rows = tgt_rows }
+        if tgt_cols > s_cols { s_cols = tgt_cols }
+    }
+    let cnt = s_rows.to_u64() * s_cols.to_u64()
+    let level: Vec<f32> = Vec.with_capacity(cnt)
+    let depth: Vec<f32> = Vec.with_capacity(cnt)
+    let slope: Vec<core.Vec2f> = Vec.with_capacity(cnt)
+    let flow: Vec<core.Vec2f> = Vec.with_capacity(cnt)
+    let foam: Vec<f32> = Vec.with_capacity(cnt)
+    let body: Vec<u8> = Vec.with_capacity(cnt)
+
+    let same_grid = s_rows == h.rows && s_cols == h.cols
+    let has_flow = !ext_flow.is_empty()
+    let has_foam = !h.foam.is_empty()
+    let y: i32 = 0i32
+    while y < s_rows {
+        let x: i32 = 0i32
+        while x < s_cols {
+            let g = core.vec2f(
+                x.to_f32() * (h.cols - 1i32).to_f32() / (s_cols - 1i32).to_f32(),
+                y.to_f32() * (h.rows - 1i32).to_f32() / (s_rows - 1i32).to_f32(),
+            )
+            let nx = std.f32.round(g.x).to_u64()
+            let ny = std.f32.round(g.y).to_u64()
+            let nearest = ny * h.cols.to_u64() + nx
+            let lvl = if same_grid { ext_surface[nearest] } else { bilinear_f32(ext_surface.view_of(), h.rows, h.cols, g) }
+            level.push(lvl)
+            body.push(ext_body[nearest])
+            if std.f32.is_nan(lvl) {
+                depth.push(0.0)
+                slope.push(core.vec2f(0.0, 0.0))
+                flow.push(core.vec2f(0.0, 0.0))
+                foam.push(0.0)
+            } else {
+                let xy = tile_node_xy(dem.min_xy, dem.max_xy, s_rows, s_cols, x, y)
+                depth.push(lvl - dem.elevation_at(xy))
+                slope.push(bilinear_v2f(ext_slope.view_of(), h.rows, h.cols, g))
+                flow.push(if has_flow { bilinear_v2f(ext_flow.view_of(), h.rows, h.cols, g) } else { core.vec2f(0.0, 0.0) })
+                foam.push(if has_foam { bilinear_f32(h.foam.view_of(), h.rows, h.cols, g) } else { 0.0 })
+            }
+            x += 1i32
+        }
+        y += 1i32
+    }
+    CompiledWaterSheet {
+        rows: s_rows,
+        cols: s_cols,
+        level: move level,
+        depth: move depth,
+        slope: move slope,
+        flow: move flow,
+        foam: move foam,
+        body: move body,
+    }
+}
+
+@derive(Copy)
+priv struct WaterCorner {
+    pub p: core.Vec3f
+    pub slope: core.Vec2f
+    pub flow: core.Vec2f
+    pub depth: f32
+    pub foam: f32
+}
+
+priv fn water_corner_lerp(a: WaterCorner, b: WaterCorner, t: f32) -> WaterCorner {
+    WaterCorner {
+        p: core.v3f_lerp(a.p, b.p, t),
+        slope: sierra_v2f_lerp(a.slope, b.slope, t),
+        flow: sierra_v2f_lerp(a.flow, b.flow, t),
+        depth: core.lerp_f32(a.depth, b.depth, t),
+        foam: core.lerp_f32(a.foam, b.foam, t),
+    }
+}
+
+priv fn clip_water_poly(poly: [WaterCorner], offset: f32) -> Vec<WaterCorner> {
+    let out: Vec<WaterCorner> = []
+    let n = poly.len()
+    if n == 0u64 {
+        return out
+    }
+    let a = poly[n - 1u64]
+    let da = a.depth + offset
+    let i: u64 = 0u64
+    while i < n {
+        let b = poly[i]
+        let db = b.depth + offset
+        if (da < 0.0) != (db < 0.0) {
+            out.push(water_corner_lerp(a, b, da / (da - db)))
+        }
+        if db >= 0.0 {
+            out.push(b)
+        }
+        a = b
+        da = db
+        i += 1u64
+    }
+    out
+}
+
+priv fn flat_water_area(poly: [WaterCorner]) -> f32 {
+    let sum: f32 = 0.0
+    let k: u64 = 2u64
+    while k < poly.len() {
+        let e1 = core.vec2f(poly[k - 1u64].p.x - poly[0].p.x, poly[k - 1u64].p.y - poly[0].p.y)
+        let e2 = core.vec2f(poly[k].p.x - poly[0].p.x, poly[k].p.y - poly[0].p.y)
+        sum += sierra_v2f_cross(e1, e2)
+        k += 1u64
+    }
+    0.5 * std.f32.abs(sum)
+}
+
+priv fn push_water_vertex(mut m: SierraMesh, c: WaterCorner) -> u32 {
+    let speed = core.v2f_len(c.flow)
+    m.positions.push(c.p)
+    m.normals.push(core.v3f_norm(core.vec3f(-c.slope.x, -c.slope.y, 1.0)))
+    m.tangents.push(if speed > 1e-4 { core.vec3f(c.flow.x / speed, c.flow.y / speed, 0.0) } else { core.vec3f(1.0, 0.0, 0.0) })
+    // Encode flow velocity directly in `uv`, depth in `height_above_ground`, foam in `wear`
+    // matching `SIERRA_MICRO_WATER_FLOW` in `pkg/core/sierra_material.blood` 1:1!
+    m.uvs.push(c.flow)
+    let a = core.sierra_surface_attrs_default()
+    a.height_above_ground = std.f32.max(0.0, c.depth)
+    a.moisture = 1.0
+    a.wear = core.saturate_f32(c.foam)
+    m.attrs.push(a)
+    (m.positions.len() - 1u64).to_u32()
+}
+
+priv fn mesh_water_body(
+    dem: SierraDemGrid,
+    s: CompiledWaterSheet,
+    body: SierraHydroBody,
+    mut area_out: f32,
+    mut shores: Vec<SierraShoreSegment>,
+) -> SierraMesh {
+    let m = SierraMesh.with_mat(0u32, 4u16)
+    let shared: Map<u32, u32> = Map.new()
+    let k_buried: f32 = 0.02
+
+    let y: i32 = 0i32
+    while y + 1i32 < s.rows {
+        let x: i32 = 0i32
+        while x + 1i32 < s.cols {
+            let c0 = s.body[y.to_u64() * s.cols.to_u64() + x.to_u64()]
+            let c1 = s.body[y.to_u64() * s.cols.to_u64() + (x + 1i32).to_u64()]
+            let c2 = s.body[(y + 1i32).to_u64() * s.cols.to_u64() + x.to_u64()]
+            let c3 = s.body[(y + 1i32).to_u64() * s.cols.to_u64() + (x + 1i32).to_u64()]
+            let codes: [u8; 4] = [c0, c1, c2, c3]
+            let owner: u8 = 0u8
+            let owner_cnt: i32 = 0i32
+            let ci: u64 = 0u64
+            while ci < 4u64 {
+                let code = codes[ci]
+                if code != 0u8 {
+                    let cnt: i32 = 0i32
+                    let cj: u64 = 0u64
+                    while cj < 4u64 {
+                        if codes[cj] == code { cnt += 1i32 }
+                        cj += 1u64
+                    }
+                    if cnt > owner_cnt || (cnt == owner_cnt && code > owner) {
+                        owner = code
+                        owner_cnt = cnt
+                    }
+                }
+                ci += 1u64
+            }
+            if owner == body.code {
+                let tris_x: [i32; 6] = [x, x, x + 1i32, x + 1i32, x, x + 1i32]
+                let tris_y: [i32; 6] = [y, y + 1i32, y, y, y + 1i32, y + 1i32]
+                let f_off: u64 = 0u64
+                while f_off < 6u64 {
+                    let cs: Vec<WaterCorner> = Vec.with_capacity(3u64)
+                    let wet: i32 = 0i32
+                    let whole: i32 = 0i32
+                    let has_nan = false
+                    let k: u64 = 0u64
+                    while k < 3u64 {
+                        let gx = tris_x[f_off + k]
+                        let gy = tris_y[f_off + k]
+                        let idx = gy.to_u64() * s.cols.to_u64() + gx.to_u64()
+                        let lvl = s.level[idx]
+                        if std.f32.is_nan(lvl) {
+                            has_nan = true
+                        }
+                        let xy = tile_node_xy(dem.min_xy, dem.max_xy, s.rows, s.cols, gx, gy)
+                        let d = s.depth[idx]
+                        if d > 0.0 { wet += 1i32 }
+                        if d >= -k_buried { whole += 1i32 }
+                        cs.push(WaterCorner {
+                            p: core.vec3f(xy.x, xy.y, lvl),
+                            slope: s.slope[idx],
+                            flow: s.flow[idx],
+                            depth: d,
+                            foam: s.foam[idx],
+                        })
+                        k += 1u64
+                    }
+                    if !has_nan && wet > 0i32 {
+                        if wet < 3i32 {
+                            let ends: Vec<WaterCorner> = Vec.with_capacity(2u64)
+                            let ek: u64 = 0u64
+                            while ek < 3u64 {
+                                let ca = cs[ek]
+                                let cb = cs[(ek + 1u64) % 3u64]
+                                if (ca.depth > 0.0) != (cb.depth > 0.0) {
+                                    ends.push(water_corner_lerp(ca, cb, ca.depth / (ca.depth - cb.depth)))
+                                }
+                                ek += 1u64
+                            }
+                            if ends.len() >= 2u64 {
+                                let ea = ends[0]
+                                let eb = ends[1]
+                                shores.push(SierraShoreSegment {
+                                    a: core.vec2f(ea.p.x, ea.p.y),
+                                    b: core.vec2f(eb.p.x, eb.p.y),
+                                    level: 0.5 * (ea.p.z + eb.p.z),
+                                    flow: core.v2f_scale(core.v2f_add(ea.flow, eb.flow), 0.5),
+                                    kind: body.kind,
+                                })
+                            }
+                            let wet_poly = clip_water_poly(cs.view_of(), 0.0)
+                            area_out += flat_water_area(wet_poly.view_of())
+                        } else {
+                            area_out += flat_water_area(cs.view_of())
+                        }
+                        let v_idx: Vec<u32> = Vec.with_capacity(4u64)
+                        if whole == 3i32 {
+                            let vk: u64 = 0u64
+                            while vk < 3u64 {
+                                let key = tris_y[f_off + vk].to_u32() * s.cols.to_u32() + tris_x[f_off + vk].to_u32()
+                                let vid = if shared.lookup(key) is .Some(v) {
+                                    v
+                                } else {
+                                    let nv = push_water_vertex(mut m, cs[vk])
+                                    shared.insert(key, nv)
+                                    nv
+                                }
+                                v_idx.push(vid)
+                                vk += 1u64
+                            }
+                        } else {
+                            let clipped = clip_water_poly(cs.view_of(), k_buried)
+                            let ck: u64 = 0u64
+                            while ck < clipped.len() {
+                                v_idx.push(push_water_vertex(mut m, clipped[ck]))
+                                ck += 1u64
+                            }
+                        }
+                        let tk: u64 = 2u64
+                        while tk < v_idx.len() {
+                            let p0 = m.positions[v_idx[0].to_u64()]
+                            let p1 = m.positions[v_idx[tk - 1u64].to_u64()]
+                            let p2 = m.positions[v_idx[tk].to_u64()]
+                            if core.v3f_len_sq(core.v3f_cross(core.v3f_sub(p1, p0), core.v3f_sub(p2, p0))) > 1e-14 {
+                                m.indices.push(v_idx[0])
+                                m.indices.push(v_idx[tk - 1u64])
+                                m.indices.push(v_idx[tk])
+                            }
+                            tk += 1u64
+                        }
+                    }
+                    f_off += 3u64
+                }
+            }
+            x += 1i32
+        }
+        y += 1i32
+    }
+    m
+}
+
+priv fn compute_capillary_bank_moisture(
+    dem: SierraDemGrid,
+    s: CompiledWaterSheet,
+    shores: [SierraShoreSegment],
+) -> Vec<f32> {
+    let k_reach: f32 = 2.4
+    let k_soaked: f32 = 0.6
+    let rows = s.rows
+    let cols = s.cols
+    let count = rows.to_u64() * cols.to_u64()
+    let distance: Vec<f32> = Vec.with_capacity(count)
+    let level: Vec<f32> = Vec.with_capacity(count)
+    let reach: Vec<f32> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        distance.push(k_reach)
+        level.push(0.0)
+        reach.push(1.0)
+        i += 1u64
+    }
+    let step_x = (dem.max_xy.x - dem.min_xy.x) / (cols - 1i32).to_f32()
+    let step_y = (dem.max_xy.y - dem.min_xy.y) / (rows - 1i32).to_f32()
+    let si: u64 = 0u64
+    while si < shores.len() {
+        let sh = shores[si]
+        let x0_raw = ((std.f32.min(sh.a.x, sh.b.x) - k_reach - dem.min_xy.x) / step_x).to_i32()
+        let x1_raw = ((std.f32.max(sh.a.x, sh.b.x) + k_reach - dem.min_xy.x) / step_x).to_i32() + 1i32
+        let y0_raw = ((dem.max_xy.y - std.f32.max(sh.a.y, sh.b.y) - k_reach) / step_y).to_i32()
+        let y1_raw = ((dem.max_xy.y - std.f32.min(sh.a.y, sh.b.y) + k_reach) / step_y).to_i32() + 1i32
+        let x0 = if x0_raw < 0i32 { 0i32 } else { x0_raw }
+        let x1 = if x1_raw >= cols { cols - 1i32 } else { x1_raw }
+        let y0 = if y0_raw < 0i32 { 0i32 } else { y0_raw }
+        let y1 = if y1_raw >= rows { rows - 1i32 } else { y1_raw }
+        let r_scale: f32 = if sh.kind == SierraHydroKind.Sea { 2.0 } else if sh.kind == SierraHydroKind.Puddle { 0.5 } else { 1.0 }
+        let y = y0
+        while y <= y1 {
+            let x = x0
+            while x <= x1 {
+                let p = core.vec2f(dem.min_xy.x + x.to_f32() * step_x, dem.max_xy.y - y.to_f32() * step_y)
+                let d = shore_segment_distance(sh, p)
+                let idx = y.to_u64() * cols.to_u64() + x.to_u64()
+                if d < distance[idx] {
+                    distance[idx] = d
+                    level[idx] = sh.level
+                    reach[idx] = r_scale
+                }
+                x += 1i32
+            }
+            y += 1i32
+        }
+        si += 1u64
+    }
+
+    let moisture: Vec<f32> = Vec.with_capacity(count)
+    let y: i32 = 0i32
+    while y < rows {
+        let x: i32 = 0i32
+        while x < cols {
+            let idx = y.to_u64() * cols.to_u64() + x.to_u64()
+            let p = tile_node_xy(dem.min_xy, dem.max_xy, rows, cols, x, y)
+            let wet: f32 = 0.0
+            if !std.f32.is_nan(s.level[idx]) && s.depth[idx] > 0.0 {
+                wet = if distance[idx] < 0.1 { 1.0 } else { k_soaked }
+            } else if distance[idx] < k_reach {
+                let rise = std.f32.max(0.0, dem.elevation_at(p) - level[idx])
+                wet = (1.0 - core.smoothstep_f32(0.12, 1.15, distance[idx] / reach[idx])) *
+                      (1.0 - core.smoothstep_f32(0.05, 0.42, rise))
+            }
+            moisture.push(wet)
+            x += 1i32
+        }
+        y += 1i32
+    }
+    moisture
+}
+
+@derive(Copy)
+priv struct BedCell {
+    pub p: core.Vec2f
+    pub flow: core.Vec2f
+    pub cover: f32
+    pub shear: f32
+    pub id: u64
+}
+
+priv fn lay_submerged_cobble_bed(
+    dem: SierraDemGrid,
+    h: SierraWaterSheet,
+    s: CompiledWaterSheet,
+    biome: SierraGroundBiome,
+    seed: core.Seed,
+    mut lib: core.SierraMaterialLibrary,
+    mut protos: Vec<SierraPrototype>,
+    mut insts: Vec<SierraInstanceGroup>,
+) {
+    let any_flowing = false
+    let bi: u64 = 0u64
+    while bi < h.bodies.len() {
+        if h.bodies[bi].kind == SierraHydroKind.Stream || h.bodies[bi].kind == SierraHydroKind.River {
+            any_flowing = true
+        }
+        bi += 1u64
+    }
+    if !any_flowing {
+        return
+    }
+    let palette = SierraGroundPalette.build(mut lib, seed.child("palette", 0u64), biome, false)
+    let info = palette.info_family(SierraGroundFamily.RiverCobble)
+    let groups: Vec<SierraInstanceGroup> = Vec.with_capacity(palette.prototypes.len())
+    let gi: u64 = 0u64
+    while gi < palette.prototypes.len() {
+        groups.push(SierraInstanceGroup.new(gi.to_u32()))
+        gi += 1u64
+    }
+
+    let cell: f32 = 0.5
+    let budget: f64 = 60000.0
+    let span_x = std.f32.max(1e-6, dem.max_xy.x - dem.min_xy.x)
+    let span_y = std.f32.max(1e-6, dem.max_xy.y - dem.min_xy.y)
+    let cols = std.f32.ceil(span_x / cell).to_i32()
+    let rows = std.f32.ceil(span_y / cell).to_i32()
+    let beds: Vec<BedCell> = []
+    let expected: f64 = 0.0
+    let has_flow = !h.flow.is_empty()
+
+    let y: i32 = 0i32
+    while y < rows {
+        let x: i32 = 0i32
+        while x < cols {
+            let p = core.vec2f(dem.min_xy.x + (x.to_f32() + 0.5) * cell, dem.min_xy.y + (y.to_f32() + 0.5) * cell)
+            if p.x <= dem.max_xy.x && p.y <= dem.max_xy.y {
+                let gx = std.f32.round(core.clamp_f32((p.x - dem.min_xy.x) / span_x, 0.0, 1.0) * (s.cols - 1i32).to_f32()).to_u64()
+                let gy = std.f32.round(core.clamp_f32((dem.max_xy.y - p.y) / span_y, 0.0, 1.0) * (s.rows - 1i32).to_f32()).to_u64()
+                let idx = gy * s.cols.to_u64() + gx
+                let bcode = s.body[idx]
+                let found_turb: f32 = -1.0
+                let bk: u64 = 0u64
+                while bk < h.bodies.len() {
+                    if h.bodies[bk].code == bcode &&
+                       (h.bodies[bk].kind == SierraHydroKind.Stream || h.bodies[bk].kind == SierraHydroKind.River) {
+                        found_turb = h.bodies[bk].turbidity
+                    }
+                    bk += 1u64
+                }
+                if found_turb >= 0.0 && !std.f32.is_nan(s.level[idx]) && s.depth[idx] > 0.0 {
+                    if s.depth[idx] * (0.8 + 14.0 * found_turb * found_turb) <= 4.0 {
+                        let speed = core.v2f_len(s.flow[idx])
+                        let shear: f32 = if !has_flow { 0.5 } else { speed / std.f32.pow(std.f32.max(0.05, s.depth[idx]), 1.0 / 6.0) }
+                        let patch = core.gradient_noise(core.vec3f(p.x * 0.37, p.y * 0.37, 4.1)) +
+                                    0.6 * core.gradient_noise(core.vec3f(p.x * 1.1, p.y * 1.1, 8.3))
+                        let cover = (0.35 + 4.6 * core.smoothstep_f32(0.12, 0.85, shear)) * core.clamp_f32(1.0 + 1.5 * patch, 0.1, 2.0)
+                        beds.push(BedCell {
+                            p: p,
+                            flow: sierra_v2f_unit(s.flow[idx]),
+                            cover: cover,
+                            shear: shear,
+                            id: y.to_u64() * cols.to_u64() + x.to_u64(),
+                        })
+                        expected += cover.to_f64()
+                    }
+                }
+            }
+            x += 1i32
+        }
+        y += 1i32
+    }
+
+    let footprint = core.SIERRA_PI * info.radius * info.radius
+    expected *= (cell * cell / footprint).to_f64()
+    let keep = std.f64.min(1.0, budget / std.f64.max(1.0, expected)).to_f32()
+    let ci: u64 = 0u64
+    while ci < beds.len() {
+        let bed = beds[ci]
+        let rng = core.Rng.from_seed(seed.child("cell", bed.id))
+        let count = (keep * bed.cover * cell * cell / footprint + rng.next_f32()).to_i32()
+        let k: i32 = 0i32
+        while k < count {
+            let dx = rng.next_f32() - 0.5
+            let dy = rng.next_f32() - 0.5
+            let turn = rng.range_f32(-0.7, 0.7)
+            let scale = rng.range_f32(0.6, 1.25)
+            let rise = rng.range_f32(0.8, 1.15)
+            let shade = sierra_rng_normal(mut rng, 0.0, 0.09)
+            let variant = sierra_rng_range_int(mut rng, 0i32, info.count.to_i32() - 1i32).to_u32()
+            let p = core.vec2f(bed.p.x + dx * cell, bed.p.y + dy * cell)
+            if p.x >= dem.min_xy.x && p.y >= dem.min_xy.y && p.x <= dem.max_xy.x && p.y <= dem.max_xy.y {
+                let n = dem.normal_at(p)
+                let yaw = std.f32.atan2(bed.flow.y, bed.flow.x) + turn
+                let hv = core.vec3f(std.f32.cos(yaw), std.f32.sin(yaw), 0.0)
+                let xv = core.v3f_norm(core.v3f_sub(hv, core.v3f_scale(n, core.v3f_dot(hv, n))))
+                let yv = core.v3f_cross(n, xv)
+                let st = core.sierra_instance_state_default(0u32)
+                let clean = core.lerp_f32(0.55, 1.0, core.smoothstep_f32(0.1, 0.7, bed.shear))
+                st.tint_scale = core.v3f_scale(core.vec3f(0.70, 0.72, 0.60), clean * core.clamp_f32(1.0 + shade, 0.7, 1.3))
+                st.nir_scale = 0.75 * clean
+                let xf = sierra_mat4f_from_basis(
+                    core.v3f_scale(xv, scale),
+                    core.v3f_scale(yv, scale),
+                    core.v3f_scale(n, scale * rise),
+                    core.vec3f(p.x, p.y, dem.elevation_at(p) - 0.008),
+                )
+                groups[(info.first + variant).to_u64()].add(xf, st)
+            }
+            k += 1i32
+        }
+        ci += 1u64
+    }
+    let pop = SierraGroundPopulation { groups: move groups, cell_m: cell, candidates: 0u64 }
+    append_ground(palette, pop, mut protos, mut insts)
+}
+
+/// Exact 1:1 port of `sierra::tile::build_hydro`:
+/// builds continuous refractive water meshes (encoding flow in `uv`, depth in
+/// `height_above_ground`, foam in `wear`), registers `SIERRA_MICRO_WATER_FLOW`
+/// materials, computes capillary bank moisture, and lays submerged river cobbles.
+pub fn build_water_mesh_1to1(
+    dem: SierraDemGrid,
+    water: SierraWaterSheet,
+    biome: SierraGroundBiome,
+    seed: core.Seed,
+    include_submerged_bed: bool,
+    mut lib: core.SierraMaterialLibrary,
+) -> SierraWaterBuildResult {
+    let res = SierraWaterBuildResult {
+        water_meshes: [],
+        body_areas_m2: [],
+        shores: [],
+        bank_moisture: [],
+        moisture_rows: 0i32,
+        moisture_cols: 0i32,
+        bed_prototypes: [],
+        bed_instances: [],
+    }
+    if water.surface.is_empty() || water.bodies.is_empty() {
+        return res
+    }
+    let sheet = compile_water_sheet(dem, water)
+    let bi: u64 = 0u64
+    while bi < water.bodies.len() {
+        let body = water.bodies[bi]
+        let area: f32 = 0.0
+        let m = mesh_water_body(dem, sheet, body, mut area, mut res.shores)
+        if !m.is_empty() {
+            let wm = water_material_1to1(lib, body)
+            let b_id = body.instance_id
+            let mat_id = lib.set_material("hydro/$b_id", mut wm)
+            m.name = "hydro_$b_id"
+            m.default_part = 4u16
+            m.default_material = mat_id
+            res.water_meshes.push(move m)
+            res.body_areas_m2.push(area)
+        }
+        bi += 1u64
+    }
+    if !res.shores.is_empty() {
+        res.bank_moisture = compute_capillary_bank_moisture(dem, sheet, res.shores.view_of())
+        res.moisture_rows = sheet.rows
+        res.moisture_cols = sheet.cols
+    }
+    if include_submerged_bed {
+        lay_submerged_cobble_bed(
+            dem,
+            water,
+            sheet,
+            biome,
+            seed.child("bed", 0u64),
+            mut lib,
+            mut res.bed_prototypes,
+            mut res.bed_instances,
+        )
+    }
+    res
+}
+
+// ============================================================================
+// 3. Road Network, Elevation Draping, Flared Junctions, Curbs, & Markings
+//    (Exact 1:1 Port of src/core/tile_roads.cpp)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum SierraRoadSurface {
+    Draped
+    Ground
+}
+
+@derive(Copy, Eq, Show)
+pub enum SierraRoadClass {
+    Primary
+    Secondary
+    Collector
+    Tertiary
+    Residential
+    Track
+    Footway
+    Driveway
+}
+
+@derive(Copy, Eq, Show)
+pub enum SierraSpanKind {
+    Bridge
+    Culvert
+    Ford
+}
+
+@derive(Copy, Show)
+pub struct SierraRoadSpan {
+    pub s0: f32
+    pub s1: f32
+    pub kind: SierraSpanKind
+}
+
+pub struct SierraRoadInput {
+    pub instance_id: u32
+    pub points_xy: Vec<core.Vec2f>
+    pub width_m: f32
+    pub road_class: SierraRoadClass
+    pub surface: SierraRoadSurface
+    pub material_id: u32
+    pub has_centerline: bool
+    pub has_curb: bool
+    pub has_sidewalk: bool
+    pub crown_camber_m: f32
+    pub spans: Vec<SierraRoadSpan>
+}
+
+pub fn SierraRoadInput.paved_collector(
+    id: u32,
+    move pts: Vec<core.Vec2f>,
+    width_m: f32,
+) -> SierraRoadInput {
+    SierraRoadInput {
+        instance_id: id,
+        points_xy: move pts,
+        width_m: width_m,
+        road_class: SierraRoadClass.Collector,
+        surface: SierraRoadSurface.Draped,
+        material_id: core.SIERRA_BUILTIN_ASPHALT_WEATHERED,
+        has_centerline: true,
+        has_curb: false,
+        has_sidewalk: false,
+        crown_camber_m: 0.025,
+        spans: [],
+    }
+}
+
+pub fn SierraRoadInput.unsealed_gravel(
+    id: u32,
+    move pts: Vec<core.Vec2f>,
+    width_m: f32,
+) -> SierraRoadInput {
+    SierraRoadInput {
+        instance_id: id,
+        points_xy: move pts,
+        width_m: width_m,
+        road_class: SierraRoadClass.Track,
+        surface: SierraRoadSurface.Draped,
+        material_id: core.SIERRA_BUILTIN_GRAVEL_ROAD,
+        has_centerline: false,
+        has_curb: false,
+        has_sidewalk: false,
+        crown_camber_m: 0.015,
+        spans: [],
+    }
+}
+
+pub struct SierraJunctionInput {
+    pub center: core.Vec2f
+    pub road_ids: Vec<u32>
+    pub outline: Vec<core.Vec2f>
+}
+
+pub struct SierraRoadNetwork {
+    pub roads: Vec<SierraRoadInput>
+    pub junctions: Vec<SierraJunctionInput>
+}
+
+pub fn SierraRoadNetwork.new() -> SierraRoadNetwork {
+    SierraRoadNetwork { roads: [], junctions: [] }
+}
+
+pub struct SierraRoadBuildResult {
+    pub road_meshes: Vec<SierraMesh>
+    pub paint_meshes: Vec<SierraMesh>
+    pub curb_meshes: Vec<SierraMesh>
+    pub crossing_meshes: Vec<SierraMesh>
+    pub road_areas_m2: Vec<f32>
+    pub junction_outlines: Vec<Vec<core.Vec2f>>
+}
+
+// 10-point cast concrete curb section matching `kCurb` in tile_roads.cpp:101
+priv const K_CURB_PROFILE: [core.Vec2f; 10] = [
+    core.Vec2f { x: -0.19,  y: -0.012 },
+    core.Vec2f { x: -0.19,  y:  0.006 },
+    core.Vec2f { x: -0.041, y:  0.002 },
+    core.Vec2f { x:  0.004, y:  0.016 },
+    core.Vec2f { x:  0.036, y:  0.05  },
+    core.Vec2f { x:  0.092, y:  0.116 },
+    core.Vec2f { x:  0.121, y:  0.13  },
+    core.Vec2f { x:  0.24,  y:  0.13  },
+    core.Vec2f { x:  0.253, y:  0.118 },
+    core.Vec2f { x:  0.253, y: -0.12  },
+]
+
+priv const K_WALK_NEAR: f32 = 1.48
+
+priv fn clip_poly_2d(poly: [core.Vec2f], dist: (core.Vec2f) -> f32) -> Vec<core.Vec2f> {
+    let result: Vec<core.Vec2f> = []
+    let n = poly.len()
+    if n == 0u64 {
+        return result
+    }
+    let a = poly[n - 1u64]
+    let da = dist(a)
+    let i: u64 = 0u64
+    while i < n {
+        let b = poly[i]
+        let db = dist(b)
+        if (da < 0.0) != (db < 0.0) {
+            let t = da / (da - db)
+            result.push(sierra_v2f_lerp(a, b, t))
+        }
+        if db >= 0.0 {
+            result.push(b)
+        }
+        a = b
+        da = db
+        i += 1u64
+    }
+    result
+}
+
+priv fn point_in_poly_2d(p: [core.Vec2f], q: core.Vec2f) -> bool {
+    let n = p.len()
+    if n < 3u64 {
+        return false
+    }
+    let inside = false
+    let i: u64 = 0u64
+    let j = n - 1u64
+    while i < n {
+        if (p[i].y > q.y) != (p[j].y > q.y) &&
+           q.x < (p[j].x - p[i].x) * (q.y - p[i].y) / (p[j].y - p[i].y) + p[i].x {
+            inside = !inside
+        }
+        j = i
+        i += 1u64
+    }
+    inside
+}
+
+priv fn signed_distance_poly_2d(p: [core.Vec2f], q: core.Vec2f) -> f32 {
+    let n = p.len()
+    if n < 3u64 {
+        return std.f32.INFINITY
+    }
+    let best = std.f32.INFINITY
+    let i: u64 = 0u64
+    let j = n - 1u64
+    while i < n {
+        let axis = core.v2f_sub(p[i], p[j])
+        let t = core.saturate_f32(core.v2f_dot(core.v2f_sub(q, p[j]), axis) / std.f32.max(1e-10, core.v2f_dot(axis, axis)))
+        let foot = core.v2f_add(p[j], core.v2f_scale(axis, t))
+        best = std.f32.min(best, core.v2f_len(core.v2f_sub(q, foot)))
+        j = i
+        i += 1u64
+    }
+    if point_in_poly_2d(p, q) { -best } else { best }
+}
+
+priv fn counterclockwise_poly(pts: [core.Vec2f]) -> Vec<core.Vec2f> {
+    let out: Vec<core.Vec2f> = Vec.with_capacity(pts.len())
+    let area: f32 = 0.0
+    let n = pts.len()
+    if n == 0u64 {
+        return out
+    }
+    let i: u64 = 0u64
+    let j = n - 1u64
+    while i < n {
+        area += sierra_v2f_cross(pts[j], pts[i])
+        out.push(pts[i])
+        j = i
+        i += 1u64
+    }
+    if area < 0.0 {
+        let lo: u64 = 0u64
+        let hi = n - 1u64
+        while lo < hi {
+            let tmp = out[lo]
+            out[lo] = out[hi]
+            out[hi] = tmp
+            lo += 1u64
+            hi -= 1u64
+        }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Tri2D {
+    pub a: core.Vec2f
+    pub b: core.Vec2f
+    pub c: core.Vec2f
+}
+
+priv fn triangulate_polygon_2d(pts: [core.Vec2f]) -> Vec<Tri2D> {
+    let p = counterclockwise_poly(pts)
+    let out: Vec<Tri2D> = []
+    while p.len() > 2u64 {
+        let n = p.len()
+        let ear = n
+        let i: u64 = 0u64
+        while i < n && ear == n {
+            let a = p[(i + n - 1u64) % n]
+            let b = p[i]
+            let c = p[(i + 1u64) % n]
+            if sierra_v2f_cross(core.v2f_sub(b, a), core.v2f_sub(c, b)) > 0.0 {
+                let clear = true
+                let k: u64 = 0u64
+                while k < n && clear {
+                    let q = p[k]
+                    if sierra_v2f_cross(core.v2f_sub(b, a), core.v2f_sub(q, a)) > 0.0 &&
+                       sierra_v2f_cross(core.v2f_sub(c, b), core.v2f_sub(q, b)) > 0.0 &&
+                       sierra_v2f_cross(core.v2f_sub(a, c), core.v2f_sub(q, c)) > 0.0 {
+                        clear = false
+                    }
+                    k += 1u64
+                }
+                if clear {
+                    ear = i
+                }
+            }
+            i += 1u64
+        }
+        if ear == n {
+            break
+        }
+        out.push(Tri2D { a: p[(ear + n - 1u64) % n], b: p[ear], c: p[(ear + 1u64) % n] })
+        let _ = p.remove(ear) catch { NotFound { .. } => core.vec2f(0.0, 0.0) }
+    }
+    out
+}
+
+priv fn subtract_poly_holes(strip: [core.Vec2f], holes: [Tri2D]) -> Vec<Vec<core.Vec2f>> {
+    let first: Vec<core.Vec2f> = Vec.with_capacity(strip.len())
+    let i: u64 = 0u64
+    while i < strip.len() {
+        first.push(strip[i])
+        i += 1u64
+    }
+    let pieces: Vec<Vec<core.Vec2f>> = [move first]
+    let hi: u64 = 0u64
+    while hi < holes.len() {
+        let hole = holes[hi]
+        let h_pts: [core.Vec2f; 3] = [hole.a, hole.b, hole.c]
+        let next: Vec<Vec<core.Vec2f>> = []
+        let pi: u64 = 0u64
+        while pi < pieces.len() {
+            let orig_len = pieces[pi].len()
+            let rest: Vec<core.Vec2f> = Vec.with_capacity(orig_len)
+            let ri: u64 = 0u64
+            while ri < orig_len {
+                rest.push(pieces[pi][ri])
+                ri += 1u64
+            }
+            let kept = next.len()
+            let k: u64 = 0u64
+            while k < 3u64 && rest.len() > 2u64 {
+                let a = h_pts[k]
+                let axis = core.v2f_sub(h_pts[(k + 1u64) % 3u64], a)
+                let beyond = clip_poly_2d(rest.view_of(), { q => sierra_v2f_cross(core.v2f_sub(q, a), axis) })
+                if beyond.len() > 2u64 {
+                    next.push(move beyond)
+                }
+                rest = clip_poly_2d(rest.view_of(), { q => sierra_v2f_cross(axis, core.v2f_sub(q, a)) })
+                k += 1u64
+            }
+            let shared: f32 = 0.0
+            let si: u64 = 2u64
+            while si < rest.len() {
+                shared += sierra_v2f_cross(core.v2f_sub(rest[si - 1u64], rest[0]), core.v2f_sub(rest[si], rest[0]))
+                si += 1u64
+            }
+            if std.f32.abs(shared) < 1e-5 {
+                while next.len() > kept {
+                    let _ = next.pop() catch { NotFound { .. } => [] }
+                }
+                let copy_p: Vec<core.Vec2f> = Vec.with_capacity(orig_len)
+                let ci: u64 = 0u64
+                while ci < orig_len {
+                    copy_p.push(pieces[pi][ci])
+                    ci += 1u64
+                }
+                next.push(move copy_p)
+            }
+            pi += 1u64
+        }
+        pieces = move next
+        hi += 1u64
+    }
+    pieces
+}
+
+priv struct TracedRoute {
+    pub path: Vec<core.Vec2f>
+    pub s: Vec<f32>
+}
+
+/// Exact 1:1 port of `sierra::tile::trace` (Hermite cubic road centerline with bounded tangents).
+pub fn trace_road_centerline(p: [core.Vec2f], width: f32, start: f32) -> (Vec<core.Vec2f>, Vec<f32>) {
+    let n = p.len()
+    if n < 2u64 {
+        let out_p: Vec<core.Vec2f> = []
+        let out_s: Vec<f32> = []
+        if n == 1u64 {
+            out_p.push(p[0])
+            out_s.push(start)
+        }
+        return (move out_p, move out_s)
+    }
+    let tangs: Vec<core.Vec2f> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if i == 0u64 {
+            tangs.push(core.v2f_sub(p[1], p[0]))
+        } else if i + 1u64 == n {
+            tangs.push(core.v2f_sub(p[i], p[i - 1u64]))
+        } else {
+            let a = core.v2f_sub(p[i], p[i - 1u64])
+            let b = core.v2f_sub(p[i + 1u64], p[i])
+            let scale = 0.5 * std.f32.min(core.v2f_len(a), core.v2f_len(b))
+            tangs.push(core.v2f_scale(core.v2f_add(sierra_v2f_unit(a), sierra_v2f_unit(b)), scale))
+        }
+        i += 1u64
+    }
+    let path: Vec<core.Vec2f> = [p[0]]
+    let s: Vec<f32> = [start]
+    let step = core.clamp_f32(width * 0.24, 0.4, 2.0)
+    let seg: u64 = 1u64
+    while seg < n {
+        let a = p[seg - 1u64]
+        let b = p[seg]
+        let ta = tangs[seg - 1u64]
+        let tb = tangs[seg]
+        let from = s[s.len() - 1u64]
+        let run = core.v2f_len(core.v2f_sub(b, a))
+        let raw_sub = std.f32.ceil(run / step).to_i32()
+        let sub = if raw_sub < 1i32 { 1i32 } else { raw_sub }
+        let j: i32 = 1i32
+        while j <= sub {
+            let u = j.to_f32() / sub.to_f32()
+            let h0 = core.v2f_add(a, core.v2f_scale(core.v2f_sub(b, a), u * u * (3.0 - 2.0 * u)))
+            let h1 = core.v2f_scale(core.v2f_sub(core.v2f_scale(ta, 1.0 - u), core.v2f_scale(tb, u)), u * (1.0 - u))
+            path.push(core.v2f_add(h0, h1))
+            s.push(from + u * run)
+            j += 1i32
+        }
+        seg += 1u64
+    }
+    (move path, move s)
+}
+
+priv fn extend_road_ends(dem: SierraDemGrid, mut line: Vec<core.Vec2f>, width: f32) {
+    let n = line.len()
+    if n < 2u64 {
+        return
+    }
+    let p0 = line[0]
+    if p0.x <= dem.min_xy.x || p0.x >= dem.max_xy.x || p0.y <= dem.min_xy.y || p0.y >= dem.max_xy.y {
+        line[0] = core.v2f_add(p0, core.v2f_scale(sierra_v2f_unit(core.v2f_sub(p0, line[1])), width))
+    }
+    let pl = line[n - 1u64]
+    if pl.x <= dem.min_xy.x || pl.x >= dem.max_xy.x || pl.y <= dem.min_xy.y || pl.y >= dem.max_xy.y {
+        line[n - 1u64] = core.v2f_add(pl, core.v2f_scale(sierra_v2f_unit(core.v2f_sub(pl, line[n - 2u64])), width))
+    }
+}
+
+priv fn add_road_stations(mut line: Vec<core.Vec2f>, mut stops: Vec<f32>) {
+    if line.len() < 2u64 || stops.is_empty() {
+        return
+    }
+    stops.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let out: Vec<core.Vec2f> = [line[0]]
+    let s: f32 = 0.0
+    let k: u64 = 0u64
+    let i: u64 = 1u64
+    while i < line.len() {
+        let a = line[i - 1u64]
+        let b = line[i]
+        let run = core.v2f_len(core.v2f_sub(b, a))
+        while k < stops.len() && stops[k] < s + run + 0.02 {
+            if stops[k] > s + 0.02 && stops[k] < s + run - 0.02 && run > 1e-6 {
+                out.push(sierra_v2f_lerp(a, b, (stops[k] - s) / run))
+            }
+            k += 1u64
+        }
+        out.push(b)
+        s += run
+        i += 1u64
+    }
+    line.clear()
+    let oi: u64 = 0u64
+    while oi < out.len() {
+        line.push(out[oi])
+        oi += 1u64
+    }
+}
+
+priv fn line_outline_crossings(line: [core.Vec2f], outline: [core.Vec2f]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let on = outline.len()
+    if line.len() < 2u64 || on < 3u64 {
+        return out
+    }
+    let s: f32 = 0.0
+    let i: u64 = 1u64
+    while i < line.len() {
+        let a = line[i - 1u64]
+        let d = core.v2f_sub(line[i], a)
+        let k: u64 = 0u64
+        let j = on - 1u64
+        while k < on {
+            let e = core.v2f_sub(outline[k], outline[j])
+            let w = sierra_v2f_cross(d, e)
+            if std.f32.abs(w) >= 1e-9 {
+                let u = sierra_v2f_cross(core.v2f_sub(outline[j], a), e) / w
+                let v = sierra_v2f_cross(core.v2f_sub(outline[j], a), d) / w
+                if u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0 {
+                    out.push(s + u * core.v2f_len(d))
+                }
+            }
+            j = k
+            k += 1u64
+        }
+        s += core.v2f_len(d)
+        i += 1u64
+    }
+    out
+}
+
+priv fn push_tile_triangle(mut m: SierraMesh, a: core.Vec3f, b: core.Vec3f, c: core.Vec3f, mat: u32, part: u16) -> bool {
+    if core.v3f_len_sq(core.v3f_cross(core.v3f_sub(b, a), core.v3f_sub(c, a))) < 1e-14 {
+        return false
+    }
+    let base = m.positions.len().to_u32()
+    m.positions.push(a)
+    m.positions.push(b)
+    m.positions.push(c)
+    m.indices.push(base)
+    m.indices.push(base + 1u32)
+    m.indices.push(base + 2u32)
+    m.face_materials.push(mat)
+    m.face_parts.push(part)
+    true
+}
+
+priv fn push_tile_quad(mut m: SierraMesh, a: core.Vec3f, b: core.Vec3f, c: core.Vec3f, d: core.Vec3f, mat: u32, part: u16) {
+    let _ = push_tile_triangle(mut m, a, b, c, mat, part)
+    let _ = push_tile_triangle(mut m, a, c, d, mat, part)
+}
+
+/// Exact 1:1 port of `sierra::tile::drape`: clips a convex 2D polygon against every
+/// overlapping DEM triangle (including cell diagonals) so draped carriageways, shoulders,
+/// and lane markings conform tightly to folded slopes without clipping or floating.
+/// Optionally applies smooth parabolic crown camber `crown_m * max(0, 1 - u^2)`!
+pub fn drape_strip_on_dem(
+    dem: SierraDemGrid,
+    mut m: SierraMesh,
+    strip: [core.Vec2f],
+    offset: f32,
+    crown_m: f32,
+    material: u32,
+    part: u16,
+    axis_a: core.Vec2f,
+    axis_b: core.Vec2f,
+    half_w: f32,
+) -> f32 {
+    if strip.len() < 3u64 || dem.rows < 2i32 || dem.cols < 2i32 {
+        return 0.0
+    }
+    let area: f64 = 0.0
+    let lo_x = dem.cols.to_f32()
+    let lo_y = dem.rows.to_f32()
+    let hi_x: f32 = 0.0
+    let hi_y: f32 = 0.0
+    let si: u64 = 0u64
+    while si < strip.len() {
+        let g = dem.grid_coord(strip[si])
+        lo_x = std.f32.min(lo_x, g.x)
+        lo_y = std.f32.min(lo_y, g.y)
+        hi_x = std.f32.max(hi_x, g.x)
+        hi_y = std.f32.max(hi_y, g.y)
+        si += 1u64
+    }
+    let lateral = if half_w > 0.0 { sierra_v2f_left(sierra_v2f_unit(core.v2f_sub(axis_b, axis_a))) } else { core.vec2f(0.0, 0.0) }
+    let y_start = if lo_y.to_i32() < 0i32 { 0i32 } else { lo_y.to_i32() }
+    let y_end = if hi_y.to_i32() > dem.rows - 2i32 { dem.rows - 2i32 } else { hi_y.to_i32() }
+    let x_start = if lo_x.to_i32() < 0i32 { 0i32 } else { lo_x.to_i32() }
+    let x_end = if hi_x.to_i32() > dem.cols - 2i32 { dem.cols - 2i32 } else { hi_x.to_i32() }
+
+    let y = y_start
+    while y <= y_end {
+        let x = x_start
+        while x <= x_end {
+            let p00 = tile_node_xy(dem.min_xy, dem.max_xy, dem.rows, dem.cols, x, y)
+            let p10 = tile_node_xy(dem.min_xy, dem.max_xy, dem.rows, dem.cols, x + 1i32, y)
+            let p01 = tile_node_xy(dem.min_xy, dem.max_xy, dem.rows, dem.cols, x, y + 1i32)
+            let p11 = tile_node_xy(dem.min_xy, dem.max_xy, dem.rows, dem.cols, x + 1i32, y + 1i32)
+            let tri_v: [core.Vec2f; 6] = [p00, p01, p10, p10, p01, p11]
+            let k: u64 = 0u64
+            while k < 6u64 {
+                let poly: Vec<core.Vec2f> = Vec.with_capacity(strip.len())
+                let pi: u64 = 0u64
+                while pi < strip.len() {
+                    poly.push(strip[pi])
+                    pi += 1u64
+                }
+                let e: u64 = 0u64
+                while e < 3u64 && !poly.is_empty() {
+                    let ea = tri_v[k + e]
+                    let eb = tri_v[k + ((e + 1u64) % 3u64)]
+                    let ed = core.v2f_sub(eb, ea)
+                    poly = clip_poly_2d(poly.view_of(), { q => sierra_v2f_cross(ed, core.v2f_sub(q, ea)) })
+                    e += 1u64
+                }
+                if poly.len() >= 3u64 {
+                    let q0 = poly[0]
+                    let u0: f32 = if half_w > 0.0 { core.v2f_dot(core.v2f_sub(q0, axis_a), lateral) / half_w } else { 0.0 }
+                    let c0 = if crown_m > 0.0 && half_w > 0.0 { crown_m * std.f32.max(0.0, 1.0 - u0 * u0) } else { 0.0 }
+                    let v0 = core.vec3f(q0.x, q0.y, dem.elevation_at(q0) + offset + c0)
+                    let uv0 = if half_w > 0.0 { core.vec2f(u0, 1.0) } else { core.vec2f(0.0, 0.0) }
+                    let j: u64 = 2u64
+                    while j < poly.len() {
+                        let q1 = poly[j - 1u64]
+                        let q2 = poly[j]
+                        let u1: f32 = if half_w > 0.0 { core.v2f_dot(core.v2f_sub(q1, axis_a), lateral) / half_w } else { 0.0 }
+                        let u2: f32 = if half_w > 0.0 { core.v2f_dot(core.v2f_sub(q2, axis_a), lateral) / half_w } else { 0.0 }
+                        let c1 = if crown_m > 0.0 && half_w > 0.0 { crown_m * std.f32.max(0.0, 1.0 - u1 * u1) } else { 0.0 }
+                        let c2 = if crown_m > 0.0 && half_w > 0.0 { crown_m * std.f32.max(0.0, 1.0 - u2 * u2) } else { 0.0 }
+                        let v1 = core.vec3f(q1.x, q1.y, dem.elevation_at(q1) + offset + c1)
+                        let v2 = core.vec3f(q2.x, q2.y, dem.elevation_at(q2) + offset + c2)
+                        let uv1 = if half_w > 0.0 { core.vec2f(u1, 1.0) } else { core.vec2f(0.0, 0.0) }
+                        let uv2 = if half_w > 0.0 { core.vec2f(u2, 1.0) } else { core.vec2f(0.0, 0.0) }
+                        area += 0.5 * std.f32.abs(sierra_v2f_cross(core.v2f_sub(q1, q0), core.v2f_sub(q2, q0))).to_f64()
+                        if push_tile_triangle(mut m, v0, v1, v2, material, part) {
+                            m.uvs.push(uv0)
+                            m.uvs.push(uv1)
+                            m.uvs.push(uv2)
+                        }
+                        j += 1u64
+                    }
+                }
+                k += 3u64
+            }
+            x += 1i32
+        }
+        y += 1i32
+    }
+    area.to_f32()
+}
+
+@derive(Copy)
+priv struct NodeArm {
+    pub dir: core.Vec2f
+    pub angle: f32
+    pub half: f32
+    pub road_id: u32
+}
+
+/// Automatically synthesize a flared junction polygon around `center` from outgoing road arms.
+priv fn build_flared_junction_outline(center: core.Vec2f, mut arms: Vec<NodeArm>) -> Vec<core.Vec2f> {
+    if arms.len() < 2u64 {
+        return []
+    }
+    arms.sort_by { a, b => if a.angle < b.angle { .Less } else if a.angle > b.angle { .Greater } else { .Equal } }
+    let max_half: f32 = 0.0
+    let i: u64 = 0u64
+    while i < arms.len() {
+        max_half = std.f32.max(max_half, arms[i].half)
+        i += 1u64
+    }
+    let flare_r = std.f32.max(2.0, max_half * 0.85)
+    let out: Vec<core.Vec2f> = []
+    let n = arms.len()
+    i = 0u64
+    while i < n {
+        let arm = arms[i]
+        let next = arms[(i + 1u64) % n]
+        let reach = max_half + flare_r
+        let side = sierra_v2f_left(arm.dir)
+        // Right corner, mouth edge to left corner, then flared fillet toward next arm's right corner
+        let p_right = core.v2f_add(core.v2f_add(center, core.v2f_scale(arm.dir, reach)), core.v2f_scale(side, -arm.half))
+        let p_left = core.v2f_add(core.v2f_add(center, core.v2f_scale(arm.dir, reach)), core.v2f_scale(side, arm.half))
+        out.push(p_right)
+        out.push(p_left)
+        let n_side = sierra_v2f_left(next.dir)
+        let n_right = core.v2f_add(core.v2f_add(center, core.v2f_scale(next.dir, reach)), core.v2f_scale(n_side, -next.half))
+        // Mid-fillet point pulled inward toward center for smooth curved junction flare
+        let mid = core.v2f_scale(core.v2f_add(p_left, n_right), 0.5)
+        let pull = sierra_v2f_lerp(mid, center, 0.28)
+        out.push(pull)
+        i += 1u64
+    }
+    counterclockwise_poly(out.view_of())
+}
+
+priv fn build_crossing_mesh(
+    dem: SierraDemGrid,
+    road: SierraRoadInput,
+    start: core.Vec2f,
+    end: core.Vec2f,
+    kind: SierraSpanKind,
+) -> SierraMesh {
+    let m = SierraMesh.with_mat(core.SIERRA_BUILTIN_CAST_CONCRETE, 13u16)
+    let diff = core.v2f_sub(end, start)
+    let run = core.v2f_len(diff)
+    if run < 0.2 {
+        return m
+    }
+    let along = sierra_v2f_unit(diff)
+    let across = sierra_v2f_left(along)
+    let half = road.width_m * 0.5
+    let z0 = dem.elevation_at(start)
+    let z1 = dem.elevation_at(end)
+    let paved = road.material_id != core.SIERRA_BUILTIN_GRAVEL_ROAD && road.material_id != core.SIERRA_BUILTIN_SIERRA_SOIL
+    let concrete = core.SIERRA_BUILTIN_CAST_CONCRETE
+    let aged = core.SIERRA_BUILTIN_WEATHERED_CONCRETE
+    let timber = core.SIERRA_BUILTIN_WEATHERED_TIMBER
+    let steel = core.SIERRA_BUILTIN_GALVANIZED_STEEL
+
+    if kind == SierraSpanKind.Bridge {
+        let edge = half + (if paved { 0.5 } else { 0.22 })
+        let slab: f32 = if paved { 0.24 } else { 0.09 }
+        let girder = core.clamp_f32(run / (if paved { 17.0 } else { 15.0 }), 0.26, 1.0)
+        // Deck slab & girders
+        let mid_xy = sierra_v2f_lerp(start, end, 0.5)
+        let mid_z = 0.5 * (z0 + z1)
+        let dz = z1 - z0
+        let x3 = core.v3f_norm(core.vec3f(along.x * run, along.y * run, dz))
+        let y3 = core.vec3f(across.x, across.y, 0.0)
+        let z3 = core.v3f_cross(x3, y3)
+        let deck_box = make_beveled_box(core.vec3f(0.5 * run, edge, 0.5 * slab), 0.015, if paved { concrete } else { timber }, 5u16)
+        append_mesh(mut m, deck_box, sierra_mat4f_from_basis(x3, y3, z3, core.vec3f(mid_xy.x, mid_xy.y, mid_z - 0.5 * slab)), 0.0)
+        // Side parapets / railings
+        let sides: [f32; 2] = [-1.0, 1.0]
+        let si: u64 = 0u64
+        while si < 2u64 {
+            let s = sides[si]
+            let rail_off = core.v2f_scale(across, s * (edge - 0.14))
+            let rail_p = core.vec3f(mid_xy.x + rail_off.x, mid_xy.y + rail_off.y, mid_z + 0.55)
+            let rail = make_beveled_box(core.vec3f(0.5 * run, 0.05, 0.05), 0.006, if paved { steel } else { timber }, 13u16)
+            append_mesh(mut m, rail, sierra_mat4f_from_basis(x3, y3, z3, rail_p), 0.0)
+            let beam_off = core.v2f_scale(across, s * (edge - 0.35))
+            let beam_p = core.vec3f(mid_xy.x + beam_off.x, mid_xy.y + beam_off.y, mid_z - slab - 0.5 * girder)
+            let beam = make_beveled_box(core.vec3f(0.5 * run - 0.3, 0.15, 0.5 * girder), 0.012, if paved { concrete } else { timber }, 13u16)
+            append_mesh(mut m, beam, sierra_mat4f_from_basis(x3, y3, z3, beam_p), 0.0)
+            si += 1u64
+        }
+    } else if kind == SierraSpanKind.Culvert {
+        // Transverse culvert barrel across the road embankment
+        let mid_xy = sierra_v2f_lerp(start, end, 0.5)
+        let bed_z = dem.elevation_at(mid_xy)
+        let r: f32 = 0.45
+        let len = road.width_m + 1.6
+        let cyl = make_hollow_cylinder(r - 0.04, r, len, 20i32, 4i32, if paved { concrete } else { steel }, 13u16)
+        let c_start = core.v2f_sub(mid_xy, core.v2f_scale(across, 0.5 * len))
+        let ax = core.vec3f(across.x, across.y, 0.0)
+        let side = core.vec3f(along.x, along.y, 0.0)
+        let up = core.vec3f(0.0, 0.0, 1.0)
+        append_mesh(mut m, cyl, sierra_mat4f_from_basis(side, up, ax, core.vec3f(c_start.x, c_start.y, bed_z - r - 0.25)), 0.0)
+        // Concrete headwalls at both ends
+        let sides: [f32; 2] = [-1.0, 1.0]
+        let si: u64 = 0u64
+        while si < 2u64 {
+            let hw_xy = core.v2f_add(mid_xy, core.v2f_scale(across, sides[si] * (0.5 * len - 0.1)))
+            let hw = make_beveled_box(core.vec3f(0.5 * run, 0.18, r + 0.35), 0.015, aged, 13u16)
+            append_mesh(mut m, hw, sierra_mat4f_from_basis(side, ax, up, core.vec3f(hw_xy.x, hw_xy.y, bed_z - 0.25)), 0.0)
+            si += 1u64
+        }
+    } else {
+        // Ford slab cast flush on bed with downstream toe
+        let edge = half + 0.35
+        let from = -0.8
+        let to = run + 0.8
+        let n_s = std.f32.ceil((to - from) / 0.4).to_i32()
+        let n_w = std.f32.ceil(2.0 * edge / 0.4).to_i32()
+        let ns = if n_s < 2i32 { 2i32 } else { n_s }
+        let nw = if n_w < 4i32 { 4i32 } else { n_w }
+        let i: i32 = 0i32
+        while i < ns {
+            let s0 = core.lerp_f32(from, to, i.to_f32() / ns.to_f32())
+            let s1 = core.lerp_f32(from, to, (i + 1i32).to_f32() / ns.to_f32())
+            let l0: f32 = if i == 0i32 { 0.004 } else { 0.05 }
+            let l1: f32 = if i + 1i32 == ns { 0.004 } else { 0.05 }
+            let j: i32 = 0i32
+            while j < nw {
+                let y0 = core.lerp_f32(-edge, edge, j.to_f32() / nw.to_f32())
+                let y1 = core.lerp_f32(-edge, edge, (j + 1i32).to_f32() / nw.to_f32())
+                let p00 = core.v2f_add(core.v2f_add(start, core.v2f_scale(along, s0)), core.v2f_scale(across, y0))
+                let p10 = core.v2f_add(core.v2f_add(start, core.v2f_scale(along, s1)), core.v2f_scale(across, y0))
+                let p11 = core.v2f_add(core.v2f_add(start, core.v2f_scale(along, s1)), core.v2f_scale(across, y1))
+                let p01 = core.v2f_add(core.v2f_add(start, core.v2f_scale(along, s0)), core.v2f_scale(across, y1))
+                push_tile_quad(
+                    mut m,
+                    core.vec3f(p00.x, p00.y, dem.elevation_at(p00) + l0),
+                    core.vec3f(p10.x, p10.y, dem.elevation_at(p10) + l1),
+                    core.vec3f(p11.x, p11.y, dem.elevation_at(p11) + l1),
+                    core.vec3f(p01.x, p01.y, dem.elevation_at(p01) + l0),
+                    aged,
+                    5u16,
+                )
+                j += 1i32
+            }
+            i += 1i32
+        }
+    }
+    finish_sierra_mesh(mut m)
+    m
+}
+
+priv fn road_is_local(rc: SierraRoadClass) -> bool {
+    rc == SierraRoadClass.Footway || rc == SierraRoadClass.Driveway
+}
+
+priv fn road_is_arterial(rc: SierraRoadClass) -> bool {
+    rc == SierraRoadClass.Primary || rc == SierraRoadClass.Secondary ||
+        rc == SierraRoadClass.Collector || rc == SierraRoadClass.Tertiary
+}
+
+@overflow(wrap)
+@inline
+priv fn node_coord_key(p: core.Vec2f) -> u64 {
+    let qx = std.f32.round(p.x * 100.0).to_i64().to_u64()
+    let qy = std.f32.round(p.y * 100.0).to_i64().to_u64()
+    (qx << 32u64) | (qy & 0xffffffffu64)
+}
+
+/// Exact 1:1 port of `sierra::tile::build_road` + `road_network` + `build_junctions`:
+/// drapes paved `AsphaltWeathered` and unsealed `GravelRoad`/`SierraSoil` networks onto
+/// the sloped DEM with crown camber, flared junctions, shoulders, swept cast curbs,
+/// sidewalks, double-yellow/white lane markings, and bridges/culverts/fords.
+pub fn build_road_meshes_1to1(
+    dem: SierraDemGrid,
+    network: SierraRoadNetwork,
+    mut lib: core.SierraMaterialLibrary,
+) -> SierraRoadBuildResult {
+    let res = SierraRoadBuildResult {
+        road_meshes: [],
+        paint_meshes: [],
+        curb_meshes: [],
+        crossing_meshes: [],
+        road_areas_m2: [],
+        junction_outlines: [],
+    }
+    if network.roads.is_empty() {
+        return res
+    }
+
+    // Ensure calibrated road paint materials exist in library
+    let yellow_mat = lib.find_by_name("road_paint")
+    if yellow_mat == 0u32 {
+        let ym = lib.get(core.SIERRA_BUILTIN_LIME_MORTAR)
+        ym.reflectance = core.SierraSpectrum12.from_rgb_and_nir(core.vec3f(0.68, 0.49, 0.08), 0.56)
+        ym.roughness = 0.72
+        yellow_mat = lib.set_material("road_paint", mut ym)
+    }
+    let white_mat = lib.find_by_name("edge_paint")
+    if white_mat == 0u32 {
+        let wm = lib.get(core.SIERRA_BUILTIN_LIME_MORTAR)
+        wm.reflectance = core.SierraSpectrum12.from_rgb_and_nir(core.vec3f(0.76, 0.75, 0.72), 0.74)
+        wm.roughness = 0.70
+        white_mat = lib.set_material("edge_paint", mut wm)
+    }
+
+    // 1. Collect shared survey nodes & build flared junction polygons
+    let node_arms: Map<u64, Vec<NodeArm>> = Map.new()
+    let node_centers: Map<u64, core.Vec2f> = Map.new()
+    let ri: u64 = 0u64
+    while ri < network.roads.len() {
+        let road = network.roads[ri]
+        let half = road.width_m * 0.5
+        if half >= 1.5 && road.points_xy.len() >= 2u64 {
+            let pi: u64 = 1u64
+            while pi < road.points_xy.len() {
+                let pa = road.points_xy[pi - 1u64]
+                let pb = road.points_xy[pi]
+                let d_ab = sierra_v2f_unit(core.v2f_sub(pb, pa))
+                let d_ba = core.vec2f(-d_ab.x, -d_ab.y)
+                let ka = node_coord_key(pa)
+                let la = node_arms.remove(ka) ?? []
+                la.push(NodeArm { dir: d_ab, angle: std.f32.atan2(d_ab.y, d_ab.x), half: half, road_id: road.instance_id })
+                node_arms.insert(ka, move la)
+                node_centers.insert(ka, pa)
+                let kb = node_coord_key(pb)
+                let lb = node_arms.remove(kb) ?? []
+                lb.push(NodeArm { dir: d_ba, angle: std.f32.atan2(d_ba.y, d_ba.x), half: half, road_id: road.instance_id })
+                node_arms.insert(kb, move lb)
+                node_centers.insert(kb, pb)
+                pi += 1u64
+            }
+        }
+        ri += 1u64
+    }
+
+    // Resolve explicit junctions + auto-flared junctions at multi-road intersections
+    let junc_outlines: Vec<Vec<core.Vec2f>> = []
+    let junc_leads: Vec<u32> = []
+    let junc_road_sets: Vec<Vec<u32>> = []
+    let ji: u64 = 0u64
+    while ji < network.junctions.len() {
+        let junc = network.junctions[ji]
+        let outline = if junc.outline.len() >= 3u64 {
+            counterclockwise_poly(junc.outline.view_of())
+        } else {
+            let key = node_coord_key(junc.center)
+            if node_arms.get_view(key) is .Some(arms_v) {
+                let copy_a: Vec<NodeArm> = Vec.with_capacity(arms_v.len())
+                let ai: u64 = 0u64
+                while ai < arms_v.len() {
+                    copy_a.push(arms_v[ai])
+                    ai += 1u64
+                }
+                build_flared_junction_outline(junc.center, mut copy_a)
+            } else {
+                []
+            }
+        }
+        if outline.len() >= 3u64 && !junc.road_ids.is_empty() {
+            let rids: Vec<u32> = Vec.with_capacity(junc.road_ids.len())
+            let k: u64 = 0u64
+            while k < junc.road_ids.len() {
+                rids.push(junc.road_ids[k])
+                k += 1u64
+            }
+            junc_leads.push(rids[0])
+            junc_road_sets.push(move rids)
+            junc_outlines.push(move outline)
+        }
+        ji += 1u64
+    }
+
+    // Auto-detect un-declared junctions where >= 2 distinct roads meet (>= 3 arms)
+    let keys = node_arms.keys_view()
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let key = keys[ki]
+        if node_arms.get_view(key) is .Some(arms_v) {
+            if arms_v.len() >= 3u64 {
+                let center = node_centers.lookup(key) ?? core.vec2f(0.0, 0.0)
+                let already = false
+                let ei: u64 = 0u64
+                while ei < junc_outlines.len() {
+                    if point_in_poly_2d(junc_outlines[ei].view_of(), center) {
+                        already = true
+                    }
+                    ei += 1u64
+                }
+                if !already {
+                    let copy_a: Vec<NodeArm> = Vec.with_capacity(arms_v.len())
+                    let rids: Vec<u32> = []
+                    let ai: u64 = 0u64
+                    while ai < arms_v.len() {
+                        let a = arms_v[ai]
+                        copy_a.push(a)
+                        let seen = false
+                        let rj: u64 = 0u64
+                        while rj < rids.len() {
+                            if rids[rj] == a.road_id { seen = true }
+                            rj += 1u64
+                        }
+                        if !seen { rids.push(a.road_id) }
+                        ai += 1u64
+                    }
+                    if rids.len() >= 2u64 {
+                        let outline = build_flared_junction_outline(center, mut copy_a)
+                        if outline.len() >= 3u64 {
+                            junc_leads.push(rids[0])
+                            junc_road_sets.push(move rids)
+                            junc_outlines.push(move outline)
+                        }
+                    }
+                }
+            }
+        }
+        ki += 1u64
+    }
+
+    // Save copies of junction outlines into result
+    let oi: u64 = 0u64
+    while oi < junc_outlines.len() {
+        let cp: Vec<core.Vec2f> = Vec.with_capacity(junc_outlines[oi].len())
+        let pi: u64 = 0u64
+        while pi < junc_outlines[oi].len() {
+            cp.push(junc_outlines[oi][pi])
+            pi += 1u64
+        }
+        res.junction_outlines.push(move cp)
+        oi += 1u64
+    }
+
+    // 2. Build each road mesh, shoulders, lane markings, curbs, sidewalks, and crossings
+    ri = 0u64
+    while ri < network.roads.len() {
+        let road = network.roads[ri]
+        if road.points_xy.len() < 2u64 || road.width_m <= 0.0 {
+            ri += 1u64
+            continue
+        }
+        let draped = road.surface == SierraRoadSurface.Draped
+        let width = road.width_m
+        let half = width * 0.5
+        let local = road_is_local(road.road_class)
+        let residential = road.road_class == SierraRoadClass.Residential
+        let unpaved = road.material_id == core.SIERRA_BUILTIN_GRAVEL_ROAD || road.material_id == core.SIERRA_BUILTIN_SIERRA_SOIL
+        let collector = !local && !residential && !unpaved && width >= 6.0 && (road.has_centerline || road_is_arterial(road.road_class))
+        let curb = road.has_curb && !unpaved && width >= 5.0
+        let margin: f32 = if residential { 0.25 } else { 0.48 }
+        let pavement: f32 = if !draped { 0.0 } else if local { 0.018 } else { 0.025 }
+        let tracks = !local || (unpaved && width >= 2.3)
+
+        let line: Vec<core.Vec2f> = Vec.with_capacity(road.points_xy.len())
+        let pi: u64 = 0u64
+        while pi < road.points_xy.len() {
+            line.push(road.points_xy[pi])
+            pi += 1u64
+        }
+        let origin = line[0]
+
+        // Collect junction holes belonging to this road
+        let holes: Vec<Tri2D> = []
+        let lead_faces: Vec<Tri2D> = []
+        let stops: Vec<f32> = []
+        let si: u64 = 0u64
+        while si < road.spans.len() {
+            stops.push(road.spans[si].s0)
+            stops.push(road.spans[si].s1)
+            si += 1u64
+        }
+        if draped {
+            let ji2: u64 = 0u64
+            while ji2 < junc_outlines.len() {
+                let involved = false
+                let rk: u64 = 0u64
+                while rk < junc_road_sets[ji2].len() {
+                    if junc_road_sets[ji2][rk] == road.instance_id { involved = true }
+                    rk += 1u64
+                }
+                if involved {
+                    let tris = triangulate_polygon_2d(junc_outlines[ji2].view_of())
+                    let xs = line_outline_crossings(road.points_xy.view_of(), junc_outlines[ji2].view_of())
+                    let xi: u64 = 0u64
+                    while xi < xs.len() {
+                        stops.push(xs[xi])
+                        xi += 1u64
+                    }
+                    let is_lead = junc_leads[ji2] == road.instance_id
+                    let ti: u64 = 0u64
+                    while ti < tris.len() {
+                        holes.push(tris[ti])
+                        if is_lead {
+                            lead_faces.push(tris[ti])
+                        }
+                        ti += 1u64
+                    }
+                }
+                ji2 += 1u64
+            }
+        }
+
+        if !stops.is_empty() {
+            add_road_stations(mut line, mut stops)
+        }
+        extend_road_ends(dem, mut line, width)
+        let start_ext = -core.v2f_len(core.v2f_sub(origin, line[0]))
+        let (path, chainage) = trace_road_centerline(line.view_of(), width, start_ext)
+
+        let n_path = path.len()
+        let carried: Vec<u8> = Vec.with_capacity(n_path)
+        let open: Vec<u8> = Vec.with_capacity(n_path)
+        let ci: u64 = 0u64
+        while ci < n_path {
+            carried.push(0u8)
+            open.push(0u8)
+            ci += 1u64
+        }
+        ci = 1u64
+        while ci < n_path {
+            let s_mid = 0.5 * (chainage[ci - 1u64] + chainage[ci])
+            let p_mid = sierra_v2f_lerp(path[ci - 1u64], path[ci], 0.5)
+            let is_car = false
+            let sp_i: u64 = 0u64
+            while sp_i < road.spans.len() {
+                let sp = road.spans[sp_i]
+                if sp.kind != SierraSpanKind.Culvert && s_mid > sp.s0 && s_mid < sp.s1 {
+                    is_car = true
+                }
+                sp_i += 1u64
+            }
+            let in_junc = false
+            let ji3: u64 = 0u64
+            while ji3 < junc_outlines.len() && !in_junc {
+                if point_in_poly_2d(junc_outlines[ji3].view_of(), p_mid) {
+                    in_junc = true
+                }
+                ji3 += 1u64
+            }
+            if is_car { carried[ci] = 1u8 }
+            if is_car || in_junc { open[ci] = 1u8 }
+            ci += 1u64
+        }
+
+        // Crossings (bridges, culverts, fords)
+        let spi: u64 = 0u64
+        while spi < road.spans.len() {
+            let sp = road.spans[spi]
+            let p_s0 = path[0]
+            let p_s1 = path[n_path - 1u64]
+            let k: u64 = 1u64
+            while k < n_path {
+                if chainage[k] >= sp.s0 && chainage[k - 1u64] <= sp.s0 {
+                    let t = core.saturate_f32((sp.s0 - chainage[k - 1u64]) / std.f32.max(1e-6, chainage[k] - chainage[k - 1u64]))
+                    p_s0 = sierra_v2f_lerp(path[k - 1u64], path[k], t)
+                }
+                if chainage[k] >= sp.s1 && chainage[k - 1u64] <= sp.s1 {
+                    let t = core.saturate_f32((sp.s1 - chainage[k - 1u64]) / std.f32.max(1e-6, chainage[k] - chainage[k - 1u64]))
+                    p_s1 = sierra_v2f_lerp(path[k - 1u64], path[k], t)
+                }
+                k += 1u64
+            }
+            let cm = build_crossing_mesh(dem, road, p_s0, p_s1, sp.kind)
+            if !cm.is_empty() {
+                res.crossing_meshes.push(move cm)
+            }
+            spi += 1u64
+        }
+
+        if !draped {
+            let area: f32 = 0.0
+            let k: u64 = 1u64
+            while k < n_path {
+                area += width * core.v2f_len(core.v2f_sub(path[k], path[k - 1u64]))
+                k += 1u64
+            }
+            res.road_areas_m2.push(area)
+            ri += 1u64
+            continue
+        }
+
+        let road_id = road.instance_id
+        let m = SierraMesh.with_mat(road.material_id, 5u16)
+        m.name = "road_$road_id"
+        let paint = SierraMesh.with_mat(white_mat, 5u16)
+        paint.name = "road_paint_$road_id"
+        let shoulder_mat = if residential { core.SIERRA_BUILTIN_CAST_CONCRETE } else { core.SIERRA_BUILTIN_GRAVEL_ROAD }
+        let road_area: f32 = 0.0
+
+        // Drape flared junction apron owned by lead road
+        let lf: u64 = 0u64
+        while lf < lead_faces.len() {
+            let tri = lead_faces[lf]
+            let f_poly: [core.Vec2f; 3] = [tri.a, tri.b, tri.c]
+            road_area += drape_strip_on_dem(
+                dem, mut m, f_poly, pavement, 0.0, road.material_id, 5u16,
+                core.vec2f(0.0, 0.0), core.vec2f(1.0, 0.0), 0.0,
+            )
+            lf += 1u64
+        }
+
+        // Precompute smooth lateral normals along path
+        let sides: Vec<core.Vec2f> = Vec.with_capacity(n_path)
+        let si_n: u64 = 0u64
+        while si_n < n_path {
+            let prev_i = if si_n == 0u64 { 0u64 } else { si_n - 1u64 }
+            let next_i = if si_n + 1u64 < n_path { si_n + 1u64 } else { n_path - 1u64 }
+            sides.push(sierra_v2f_left(sierra_v2f_unit(core.v2f_sub(path[next_i], path[prev_i]))))
+            si_n += 1u64
+        }
+
+        // Drape carriageway, shoulders, and lane markings
+        let seg_i: u64 = 1u64
+        while seg_i < n_path {
+            let a = path[seg_i - 1u64]
+            let b = path[seg_i]
+            let sa = sides[seg_i - 1u64]
+            let sb = sides[seg_i]
+            if carried[seg_i] != 0u8 {
+                road_area += width * core.v2f_len(core.v2f_sub(b, a))
+            } else {
+                let band: [core.Vec2f; 4] = [
+                    core.v2f_add(a, core.v2f_scale(sa, -half)),
+                    core.v2f_add(b, core.v2f_scale(sb, -half)),
+                    core.v2f_add(b, core.v2f_scale(sb, half)),
+                    core.v2f_add(a, core.v2f_scale(sa, half)),
+                ]
+                let track_hw: f32 = if tracks { half } else { 0.0 }
+                if holes.is_empty() {
+                    road_area += drape_strip_on_dem(dem, mut m, band, pavement, road.crown_camber_m, road.material_id, 5u16, a, b, track_hw)
+                } else {
+                    let pieces = subtract_poly_holes(band, holes.view_of())
+                    let pk: u64 = 0u64
+                    while pk < pieces.len() {
+                        road_area += drape_strip_on_dem(dem, mut m, pieces[pk].view_of(), pavement, road.crown_camber_m, road.material_id, 5u16, a, b, track_hw)
+                        pk += 1u64
+                    }
+                }
+
+                // Shoulders
+                if !local && !curb {
+                    let sh_l: [core.Vec2f; 4] = [
+                        core.v2f_add(a, core.v2f_scale(sa, -half - margin)),
+                        core.v2f_add(b, core.v2f_scale(sb, -half - margin)),
+                        core.v2f_add(b, core.v2f_scale(sb, -half)),
+                        core.v2f_add(a, core.v2f_scale(sa, -half)),
+                    ]
+                    let sh_r: [core.Vec2f; 4] = [
+                        core.v2f_add(a, core.v2f_scale(sa, half)),
+                        core.v2f_add(b, core.v2f_scale(sb, half)),
+                        core.v2f_add(b, core.v2f_scale(sb, half + margin)),
+                        core.v2f_add(a, core.v2f_scale(sa, half + margin)),
+                    ]
+                    let sh_part: u16 = if residential { 14u16 } else { 5u16 }
+                    if holes.is_empty() {
+                        let _ = drape_strip_on_dem(dem, mut m, sh_l, pavement, 0.0, shoulder_mat, sh_part, a, b, 0.0)
+                        let _ = drape_strip_on_dem(dem, mut m, sh_r, pavement, 0.0, shoulder_mat, sh_part, a, b, 0.0)
+                    } else {
+                        let pl = subtract_poly_holes(sh_l, holes.view_of())
+                        let pki: u64 = 0u64
+                        while pki < pl.len() {
+                            let _ = drape_strip_on_dem(dem, mut m, pl[pki].view_of(), pavement, 0.0, shoulder_mat, sh_part, a, b, 0.0)
+                            pki += 1u64
+                        }
+                        let pr = subtract_poly_holes(sh_r, holes.view_of())
+                        pki = 0u64
+                        while pki < pr.len() {
+                            let _ = drape_strip_on_dem(dem, mut m, pr[pki].view_of(), pavement, 0.0, shoulder_mat, sh_part, a, b, 0.0)
+                            pki += 1u64
+                        }
+                    }
+                }
+
+                // Double-yellow centerline + white edge stripes on collector/arterial roads
+                if collector && open[seg_i] == 0u8 {
+                    let s_signs: [f32; 2] = [-1.0, 1.0]
+                    let edge_off = half - (if width >= 9.5 { 1.55 } else { 0.37 })
+                    let mk: u64 = 0u64
+                    while mk < 2u64 {
+                        let sg = s_signs[mk]
+                        let yl = sg * 0.115 - 0.055
+                        let yr = sg * 0.115 + 0.055
+                        let y_strip: [core.Vec2f; 4] = [
+                            core.v2f_add(a, core.v2f_scale(sa, yl)),
+                            core.v2f_add(b, core.v2f_scale(sb, yl)),
+                            core.v2f_add(b, core.v2f_scale(sb, yr)),
+                            core.v2f_add(a, core.v2f_scale(sa, yr)),
+                        ]
+                        let _ = drape_strip_on_dem(dem, mut paint, y_strip, pavement + 0.003, road.crown_camber_m, yellow_mat, 5u16, a, b, half)
+
+                        let wl = sg * edge_off - 0.065
+                        let wr = sg * edge_off + 0.065
+                        let w_strip: [core.Vec2f; 4] = [
+                            core.v2f_add(a, core.v2f_scale(sa, wl)),
+                            core.v2f_add(b, core.v2f_scale(sb, wl)),
+                            core.v2f_add(b, core.v2f_scale(sb, wr)),
+                            core.v2f_add(a, core.v2f_scale(sa, wr)),
+                        ]
+                        let _ = drape_strip_on_dem(dem, mut paint, w_strip, pavement + 0.003, road.crown_camber_m, white_mat, 5u16, a, b, half)
+                        mk += 1u64
+                    }
+                }
+            }
+            seg_i += 1u64
+        }
+
+        // Swept cast concrete curbs and raised sidewalk slabs (exact `kCurb` profile)
+        if curb {
+            let curb_mesh = SierraMesh.with_mat(core.SIERRA_BUILTIN_CAST_CONCRETE, 14u16)
+            curb_mesh.name = "road_curb_$road_id"
+            let side_signs: [f32; 2] = [-1.0, 1.0]
+            let ssi: u64 = 0u64
+            while ssi < 2u64 {
+                let sg = side_signs[ssi]
+                let knots: Vec<SierraSweepKnot> = []
+                let k_i: u64 = 1u64
+                while k_i < n_path {
+                    if open[k_i] != 0u8 {
+                        if knots.len() >= 2u64 {
+                            if sg < 0.0 {
+                                let lo: u64 = 0u64
+                                let hi = knots.len() - 1u64
+                                while lo < hi {
+                                    let tmp = knots[lo]
+                                    knots[lo] = knots[hi]
+                                    knots[hi] = tmp
+                                    lo += 1u64
+                                    hi -= 1u64
+                                }
+                            }
+                            let so = SierraSweepOptions {
+                                up: core.vec3f(0.0, 0.0, 1.0),
+                                steps_per_span: 2i32,
+                                closed_profile: false,
+                                cap_ends: false,
+                                material: core.SIERRA_BUILTIN_CAST_CONCRETE,
+                                part: 14u16,
+                            }
+                            append_mesh(mut curb_mesh, sweep_profile(K_CURB_PROFILE, knots.view_of(), so), core.mat4f_identity(), 0.0)
+                        }
+                        knots.clear()
+                    } else {
+                        let na = core.v2f_scale(sides[k_i - 1u64], sg)
+                        let nb = core.v2f_scale(sides[k_i], sg)
+                        let pa = core.v2f_add(path[k_i - 1u64], core.v2f_scale(na, half))
+                        let pb = core.v2f_add(path[k_i], core.v2f_scale(nb, half))
+                        if knots.is_empty() {
+                            knots.push(SierraSweepKnot.new(core.vec3f(pa.x, pa.y, dem.elevation_at(pa) + 0.027)))
+                        }
+                        knots.push(SierraSweepKnot.new(core.vec3f(pb.x, pb.y, dem.elevation_at(pb) + 0.027)))
+                        if road.has_sidewalk {
+                            let begin = core.v2f_add(pa, core.v2f_scale(na, K_WALK_NEAR))
+                            let end = core.v2f_add(pb, core.v2f_scale(nb, K_WALK_NEAR))
+                            let c0 = begin
+                            let c1 = end
+                            let c2 = core.v2f_add(end, core.v2f_scale(nb, 1.24))
+                            let c3 = core.v2f_add(begin, core.v2f_scale(na, 1.24))
+                            let p0 = core.vec3f(c0.x, c0.y, dem.elevation_at(c0) + 0.076)
+                            let p1 = core.vec3f(c1.x, c1.y, dem.elevation_at(c1) + 0.076)
+                            let p2 = core.vec3f(c2.x, c2.y, dem.elevation_at(c2) + 0.076)
+                            let p3 = core.vec3f(c3.x, c3.y, dem.elevation_at(c3) + 0.076)
+                            if sg > 0.0 {
+                                push_tile_quad(mut curb_mesh, p0, p1, p2, p3, core.SIERRA_BUILTIN_CAST_CONCRETE, 14u16)
+                            } else {
+                                push_tile_quad(mut curb_mesh, p3, p2, p1, p0, core.SIERRA_BUILTIN_CAST_CONCRETE, 14u16)
+                            }
+                        }
+                    }
+                    k_i += 1u64
+                }
+                if knots.len() >= 2u64 {
+                    if sg < 0.0 {
+                        let lo: u64 = 0u64
+                        let hi = knots.len() - 1u64
+                        while lo < hi {
+                            let tmp = knots[lo]
+                            knots[lo] = knots[hi]
+                            knots[hi] = tmp
+                            lo += 1u64
+                            hi -= 1u64
+                        }
+                    }
+                    let so = SierraSweepOptions {
+                        up: core.vec3f(0.0, 0.0, 1.0),
+                        steps_per_span: 2i32,
+                        closed_profile: false,
+                        cap_ends: false,
+                        material: core.SIERRA_BUILTIN_CAST_CONCRETE,
+                        part: 14u16,
+                    }
+                    append_mesh(mut curb_mesh, sweep_profile(K_CURB_PROFILE, knots.view_of(), so), core.mat4f_identity(), 0.0)
+                }
+                ssi += 1u64
+            }
+            if !curb_mesh.is_empty() {
+                finish_sierra_mesh(mut curb_mesh)
+                res.curb_meshes.push(move curb_mesh)
+            }
+        }
+
+        finish_sierra_mesh(mut m)
+        res.road_meshes.push(move m)
+        res.road_areas_m2.push(road_area)
+        if !paint.is_empty() {
+            finish_sierra_mesh(mut paint)
+            res.paint_meshes.push(move paint)
+        }
+        ri += 1u64
+    }
+    res
+}
+
+// ============================================================================
+// 4. Tile Ground Integration: Seat Collars, Drip Lines, & Surroundings Field
+//    (Exact 1:1 Port of src/core/tile_ground.cpp)
+// ============================================================================
+
+/// Andrew's monotone chain convex hull (counterclockwise) matching `tile_ground.cpp::hull`.
+pub fn andrew_monotone_hull(pts: [core.Vec2f]) -> Vec<core.Vec2f> {
+    if pts.len() < 3u64 {
+        let out: Vec<core.Vec2f> = []
+        let i: u64 = 0u64
+        while i < pts.len() {
+            out.push(pts[i])
+            i += 1u64
+        }
+        return out
+    }
+    let sorted: Vec<core.Vec2f> = Vec.with_capacity(pts.len())
+    let i: u64 = 0u64
+    while i < pts.len() {
+        sorted.push(pts[i])
+        i += 1u64
+    }
+    sorted.sort_by { a, b =>
+        if a.x < b.x { .Less }
+        else if a.x > b.x { .Greater }
+        else if a.y < b.y { .Less }
+        else if a.y > b.y { .Greater }
+        else { .Equal }
+    }
+    let out: Vec<core.Vec2f> = []
+    let side: i32 = 0i32
+    while side < 2i32 {
+        let base = out.len()
+        let k: u64 = 0u64
+        while k < sorted.len() {
+            let q = if side == 0i32 { sorted[k] } else { sorted[sorted.len() - 1u64 - k] }
+            while out.len() >= base + 2u64 &&
+                  sierra_v2f_cross(core.v2f_sub(out[out.len() - 1u64], out[out.len() - 2u64]), core.v2f_sub(q, out[out.len() - 1u64])) <= 0.0 {
+                let _ = out.pop() catch { NotFound { .. } => core.vec2f(0.0, 0.0) }
+            }
+            out.push(q)
+            k += 1u64
+        }
+        let _ = out.pop() catch { NotFound { .. } => core.vec2f(0.0, 0.0) }
+        side += 1i32
+    }
+    out
+}
+
+pub struct SierraSeatCollar {
+    pub edge: Vec<core.Vec2f>
+    pub middle: core.Vec2f
+    pub uphill: core.Vec2f
+    pub height: f32
+    pub reach: f32
+    pub seed: f32
+}
+
+pub fn seat_collar_bank(c: SierraSeatCollar, p: core.Vec2f) -> f32 {
+    let n = c.edge.len()
+    if n < 3u64 {
+        return 0.0
+    }
+    let best = std.f32.INFINITY
+    let foot = c.middle
+    let i: u64 = 0u64
+    let j = n - 1u64
+    while i < n {
+        let d = core.v2f_sub(c.edge[i], c.edge[j])
+        let r = core.v2f_sub(p, c.edge[j])
+        let t = core.saturate_f32(core.v2f_dot(r, d) / std.f32.max(1e-10, core.v2f_dot(d, d)))
+        let cand = core.v2f_add(c.edge[j], core.v2f_scale(d, t))
+        let dist = core.v2f_len(core.v2f_sub(p, cand))
+        if dist < best {
+            best = dist
+            foot = cand
+        }
+        j = i
+        i += 1u64
+    }
+    let d_signed = if point_in_poly_2d(c.edge.view_of(), p) { -best } else { best }
+    let out_dir = if d_signed > 1e-4 {
+        core.v2f_scale(core.v2f_sub(p, foot), 1.0 / d_signed)
+    } else {
+        sierra_v2f_unit(core.v2f_sub(p, c.middle))
+    }
+    let side = core.v2f_dot(out_dir, c.uphill)
+    let waver = core.gradient_noise(core.vec3f(p.x * 1.7, p.y * 1.7, c.seed))
+    let denom = std.f32.max(1e-4, c.reach * (1.0 + 0.45 * side) * (1.0 + 0.5 * waver))
+    let x = std.f32.max(0.0, d_signed) / denom
+    if x >= 1.0 {
+        0.0
+    } else {
+        (1.0 - x) * (1.0 - x) * (0.55 + 0.75 * std.f32.max(0.0, side) + 0.35 * std.f32.min(0.0, side)) * (1.0 + 0.4 * waver)
+    }
+}
+
+pub fn seat_collar_at(c: SierraSeatCollar, p: core.Vec2f) -> f32 {
+    let share = seat_collar_bank(c, p)
+    if share <= 0.0 {
+        0.0
+    } else {
+        c.height * share + 0.016 * std.f32.min(1.0, 4.0 * share) * core.fbm(core.vec3f(p.x * 6.0, p.y * 6.0, c.seed), 3i32)
+    }
+}
+
+/// Exact 1:1 port of `tile_ground.cpp::bank_soil` collar mesh builder.
+pub fn build_seat_collars_mesh(
+    dem: SierraDemGrid,
+    collars: [SierraSeatCollar],
+    earth_mat: u32,
+) -> SierraMesh {
+    let m = SierraMesh.with_mat(earth_mat, 1u16)
+    m.name = "seat_collars"
+    let rings: [f32; 9] = [0.0, 0.12, 0.3, 0.5, 0.72, 0.98, 1.3, 1.7, 2.1]
+    let ci: u64 = 0u64
+    while ci < collars.len() {
+        let c = collars[ci]
+        let en = c.edge.len()
+        if en >= 3u64 {
+            let foot: Vec<core.Vec2f> = []
+            let away: Vec<core.Vec2f> = []
+            let i: u64 = 0u64
+            while i < en {
+                let a = c.edge[i]
+                let next = c.edge[(i + 1u64) % en]
+                let prior = c.edge[(i + en - 1u64) % en]
+                let l0 = sierra_v2f_left(sierra_v2f_unit(core.v2f_sub(a, prior)))
+                let l1 = sierra_v2f_left(sierra_v2f_unit(core.v2f_sub(next, a)))
+                let n0 = core.vec2f(-l0.x, -l0.y)
+                let n1 = core.vec2f(-l1.x, -l1.y)
+                let from = std.f32.atan2(n0.y, n0.x)
+                let swing = std.f32.atan2(sierra_v2f_cross(n0, n1), core.v2f_dot(n0, n1))
+                let raw_t = std.f32.ceil(std.f32.abs(swing) / 0.35).to_i32()
+                let turns = if raw_t < 1i32 { 1i32 } else { raw_t }
+                let k: i32 = 0i32
+                while k <= turns {
+                    let ang = from + swing * k.to_f32() / turns.to_f32()
+                    foot.push(a)
+                    away.push(core.vec2f(std.f32.cos(ang), std.f32.sin(ang)))
+                    k += 1i32
+                }
+                let steps = (core.v2f_len(core.v2f_sub(next, a)) / 0.16).to_i32()
+                let sk: i32 = 1i32
+                while sk <= steps {
+                    foot.push(sierra_v2f_lerp(a, next, sk.to_f32() / (steps + 1i32).to_f32()))
+                    away.push(n1)
+                    sk += 1i32
+                }
+                i += 1u64
+            }
+            let base = m.positions.len().to_u32()
+            let fn_cnt = foot.len().to_u32()
+            // Center + 2 inward rings + 9 outward rings
+            let put_pt = core.vec2f(core.clamp_f32(c.middle.x, dem.min_xy.x, dem.max_xy.x), core.clamp_f32(c.middle.y, dem.min_xy.y, dem.max_xy.y))
+            let up0 = seat_collar_at(c, put_pt)
+            m.positions.push(core.vec3f(put_pt.x, put_pt.y, dem.elevation_at(put_pt) + (if seat_collar_bank(c, put_pt) > 0.0 { up0 - 0.006 } else { -0.03 })))
+            m.uvs.push(put_pt)
+            let inwards: [f32; 2] = [0.5, 0.85]
+            let iw: u64 = 0u64
+            while iw < 2u64 {
+                let f_in = inwards[iw]
+                let fi: u64 = 0u64
+                while fi < foot.len() {
+                    let p = sierra_v2f_lerp(c.middle, foot[fi], f_in)
+                    p = core.vec2f(core.clamp_f32(p.x, dem.min_xy.x, dem.max_xy.x), core.clamp_f32(p.y, dem.min_xy.y, dem.max_xy.y))
+                    let up = seat_collar_at(c, p)
+                    m.positions.push(core.vec3f(p.x, p.y, dem.elevation_at(p) + (if seat_collar_bank(c, p) > 0.0 { up - 0.006 } else { -0.03 })))
+                    m.uvs.push(p)
+                    fi += 1u64
+                }
+                iw += 1u64
+            }
+            let ri: u64 = 0u64
+            while ri < 9u64 {
+                let r_mul = rings[ri] * c.reach
+                let fi: u64 = 0u64
+                while fi < foot.len() {
+                    let p = core.v2f_add(foot[fi], core.v2f_scale(away[fi], r_mul))
+                    p = core.vec2f(core.clamp_f32(p.x, dem.min_xy.x, dem.max_xy.x), core.clamp_f32(p.y, dem.min_xy.y, dem.max_xy.y))
+                    let up = seat_collar_at(c, p)
+                    m.positions.push(core.vec3f(p.x, p.y, dem.elevation_at(p) + (if seat_collar_bank(c, p) > 0.0 { up - 0.006 } else { -0.03 })))
+                    m.uvs.push(p)
+                    fi += 1u64
+                }
+                ri += 1u64
+            }
+            let fi2: u32 = 0u32
+            while fi2 < fn_cnt {
+                let i1 = base + 1u32 + fi2
+                let i2 = base + 1u32 + (fi2 + 1u32) % fn_cnt
+                let p0 = m.positions[base.to_u64()]
+                let p1 = m.positions[i1.to_u64()]
+                let p2 = m.positions[i2.to_u64()]
+                if core.v3f_cross(core.v3f_sub(p1, p0), core.v3f_sub(p2, p0)).z >= 1e-8 {
+                    m.indices.push(base)
+                    m.indices.push(i1)
+                    m.indices.push(i2)
+                    m.face_materials.push(earth_mat)
+                    m.face_parts.push(1u16)
+                }
+                fi2 += 1u32
+            }
+            let ring_i: u32 = 0u32
+            while ring_i < 10u32 {
+                let fi3: u32 = 0u32
+                while fi3 < fn_cnt {
+                    let a = base + 1u32 + ring_i * fn_cnt + fi3
+                    let d = base + 1u32 + ring_i * fn_cnt + (fi3 + 1u32) % fn_cnt
+                    let pa = m.positions[a.to_u64()]
+                    let pb = m.positions[(a + fn_cnt).to_u64()]
+                    let pc = m.positions[(d + fn_cnt).to_u64()]
+                    let pd = m.positions[d.to_u64()]
+                    if core.v3f_cross(core.v3f_sub(pb, pa), core.v3f_sub(pc, pa)).z >= 1e-8 {
+                        m.indices.push(a)
+                        m.indices.push(a + fn_cnt)
+                        m.indices.push(d + fn_cnt)
+                        m.face_materials.push(earth_mat)
+                        m.face_parts.push(1u16)
+                    }
+                    if core.v3f_cross(core.v3f_sub(pc, pa), core.v3f_sub(pd, pa)).z >= 1e-8 {
+                        m.indices.push(a)
+                        m.indices.push(d + fn_cnt)
+                        m.indices.push(d)
+                        m.face_materials.push(earth_mat)
+                        m.face_parts.push(1u16)
+                    }
+                    fi3 += 1u32
+                }
+                ring_i += 1u32
+            }
+        }
+        ci += 1u64
+    }
+    if !m.is_empty() {
+        finish_sierra_mesh(mut m)
+    }
+    m
+}
+
+/// Integrated 1:1 port of `tile_ground.cpp::lay_ground`:
+/// populates 7-stratum 3D geometric ground & understory conditioned on DEM elevation,
+/// surveyed shorelines, paved/unpaved roads, and optional mask rasters.
+pub fn lay_tile_ground_1to1(
+    dem: SierraDemGrid,
+    water: SierraWaterBuildResult,
+    roads: SierraRoadNetwork,
+    spec: SierraGroundSpec,
+    seed: core.Seed,
+    mut lib: core.SierraMaterialLibrary,
+) -> SierraAssetGeometry {
+    let bname = ground_biome_name(spec.biome)
+    let asset = SierraAssetGeometry.new("tile_ground_$bname", "terrain.ground")
+    let palette = SierraGroundPalette.build(mut lib, seed.child("palette", 0u64), spec.biome, spec.include_forbs)
+    let q = SierraGroundQueryConfig {
+        min_xy: dem.min_xy,
+        max_xy: dem.max_xy,
+        seed: seed.child("cover", 0u64),
+        detail_density: spec.detail_density,
+        max_instances: spec.max_instances,
+    }
+    let pop = populate_ground(palette, q, { xy =>
+        let s = SierraGroundSample.default_open()
+        s.z = dem.elevation_at(xy)
+        s.normal = dem.normal_at(xy)
+        let slope = core.sierra_rad_to_deg(std.f32.acos(core.clamp_f32(s.normal.z, -1.0, 1.0)))
+        s.slope_deg = slope
+        s.part = if slope >= dem.cliff_slope_deg { 2u8 } else { spec.base_part }
+        s.canopy = spec.base_canopy
+        s.understory = spec.base_understory
+        s.wear = spec.base_wear
+        s.gravel = spec.base_gravel
+        s.burn = spec.base_burn
+        s.refuse = spec.base_refuse
+
+        // Distance to nearest shoreline
+        let si: u64 = 0u64
+        while si < water.shores.len() {
+            let d = shore_segment_distance(water.shores[si], xy)
+            if d < s.water_dist {
+                s.water_dist = d
+                let fl = water.shores[si].flow
+                s.flow_dir = if core.v2f_len(fl) > 0.01 { sierra_v2f_unit(fl) } else { sierra_v2f_unit(core.v2f_sub(water.shores[si].b, water.shores[si].a)) }
+            }
+            si += 1u64
+        }
+        s.moisture = std.f32.max(spec.base_moisture, 0.8 * (1.0 - core.smoothstep_f32(0.0, 4.0, s.water_dist)))
+
+        // Distance to nearest road carriageway
+        let ri: u64 = 0u64
+        while ri < roads.roads.len() {
+            let rd = roads.roads[ri]
+            let half = rd.width_m * 0.5
+            let unp = rd.material_id == core.SIERRA_BUILTIN_GRAVEL_ROAD || rd.material_id == core.SIERRA_BUILTIN_SIERRA_SOIL
+            let pi: u64 = 1u64
+            while pi < rd.points_xy.len() {
+                let a = rd.points_xy[pi - 1u64]
+                let b = rd.points_xy[pi]
+                let ab = core.v2f_sub(b, a)
+                let t = core.saturate_f32(core.v2f_dot(core.v2f_sub(xy, a), ab) / std.f32.max(1e-10, core.v2f_dot(ab, ab)))
+                let d = core.v2f_len(core.v2f_sub(xy, core.v2f_add(a, core.v2f_scale(ab, t)))) - half
+                if !unp {
+                    s.paving_clearance = std.f32.min(s.paving_clearance, d - 0.35)
+                }
+                if d < s.road_dist {
+                    s.road_dist = d
+                    s.road_half_width = half
+                    s.road_unpaved = unp
+                    s.road_gravel = if rd.material_id == core.SIERRA_BUILTIN_GRAVEL_ROAD { 1.0 } else { 0.0 }
+                    s.road_instance_id = rd.instance_id
+                }
+                pi += 1u64
+            }
+            ri += 1u64
+        }
+        s
+    })
+    append_ground(palette, pop, mut asset.prototypes, mut asset.instances)
+    asset.bounds = compute_asset_bounds(asset)
+    asset
+}

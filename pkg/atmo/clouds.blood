@@ -1,0 +1,961 @@
+namespace atmo
+
+// ============================================================================
+// Atmosphere Sim v2 — Unified 3D Multi-Scale Heterogeneous Cloudscape
+//
+// Seamless across ground, in-flight (through-cloud LWC/visibility), and
+// 500 km LEO orbital regimes:
+//   - Pre-baked periodic 3D cumulus volume (64 x 64 x 32) density + solar
+//     transmittance + coarse 8 x 8 x 4 macro-grid majorants for DDA skipping
+//   - Deterministic Worley + FBM billow/anvil vertical shaping
+//   - 2D high-altitude wispy ice cirrus deck
+//   - 16-band Mie dual-HG silver-lining multi-octave scattering + LWIR cold
+//     cloud-top Planck thermal emission
+// ============================================================================
+
+pub const CLOUD_NX: u64 = 64
+pub const CLOUD_NY: u64 = 64
+pub const CLOUD_NZ: u64 = 32
+pub const CLOUD_MACRO_NX: u64 = 8
+pub const CLOUD_MACRO_NY: u64 = 8
+pub const CLOUD_MACRO_NZ: u64 = 4
+priv const CLOUD_BLOCK: u64 = 8
+
+// Coarse Worley grid (half resolution) for fast deterministic dome baking
+priv const WORLEY_NX: u64 = 32
+priv const WORLEY_NY: u64 = 32
+priv const WORLEY_NZ: u64 = 16
+
+// Mie water droplet & ice crystal phase parameters
+priv const WATER_G_FWD: f32 = 0.82
+priv const WATER_G_BACK: f32 = -0.32
+priv const WATER_W_FWD: f32 = 0.86
+priv const ICE_G_FWD: f32 = 0.78
+priv const ICE_G_BACK: f32 = -0.25
+priv const ICE_W_FWD: f32 = 0.90
+
+// 16-band single-scattering albedo for liquid water clouds (VIS white, SWIR absorption, LWIR blackbody)
+priv const WATER_SSA: [f32; 16] = [
+    0.9999, 0.9999, 0.9999, 0.9999, 0.9999, 0.9999,
+    0.9999, 0.9999, 0.9998, 0.9997, 0.9995, 0.9985,
+    0.9840, 0.9520, 0.6400, 0.0600,
+]
+
+// 16-band single-scattering albedo for high-altitude ice cirrus crystals
+priv const ICE_SSA: [f32; 16] = [
+    0.9999, 0.9999, 0.9999, 0.9999, 0.9999, 0.9999,
+    0.9999, 0.9999, 0.9997, 0.9995, 0.9990, 0.9970,
+    0.9550, 0.9150, 0.5800, 0.0800,
+]
+
+pub struct CloudField {
+    pub spec: AtmosphereSpec
+    pub has_cumulus: bool
+    pub has_cirrus: bool
+    pub base_z_m: f32
+    pub top_z_m: f32
+    pub thick_m: f32
+    pub tile_xy_m: f32
+    pub max_sigma: f32
+    pub cirrus_z_m: f32
+    pub cirrus_thick_m: f32
+    pub cirrus_scale_m: f32
+    pub cirrus_od: f32
+    pub cirrus_thresh: f32
+    pub earth_radius_m: f64
+    pub baked_sun_dir: core.Vec3f
+    pub cumulus_base_temp_k: f32
+    pub cumulus_top_temp_k: f32
+    pub cirrus_temp_k: f32
+    pub cumulus_base_bb: core.Spectrum16
+    pub cumulus_top_bb: core.Spectrum16
+    pub cirrus_emit_bb: core.Spectrum16
+    pub seed_w0: u64
+    pub seed_w1: u64
+    pub seed_fbm: u64
+    pub seed_c0: u64
+    pub seed_c1: u64
+    // Pre-baked 64 x 64 x 32 cumulus extinction density (1/m)
+    pub density: Vec<f32>
+    // Pre-baked 64 x 64 x 32 solar transmittance along baked_sun_dir
+    pub sun_trans: Vec<f32>
+    // Coarse 8 x 8 x 4 macro-grid max-density majorants (1/m) with 1-voxel trilinear halo
+    pub macro_max: Vec<f32>
+}
+
+@inline
+priv fn wrap_index(i: i32, n: i32) -> u64 {
+    let r = i % n
+    let w = if r < 0i32 { r + n } else { r }
+    w.to_u64()
+}
+
+@inline
+priv fn voxel_idx(x: u64, y: u64, z: u64) -> u64 {
+    (z * CLOUD_NY + y) * CLOUD_NX + x
+}
+
+@inline
+priv fn macro_idx(mx: u64, my: u64, mz: u64) -> u64 {
+    (mz * CLOUD_MACRO_NY + my) * CLOUD_MACRO_NX + mx
+}
+
+@inline
+priv fn worley_idx(x: u64, y: u64, z: u64) -> u64 {
+    (z * WORLEY_NY + y) * WORLEY_NX + x
+}
+
+priv fn sample_grid_trilinear_periodic(
+    grid: [f32],
+    nx: u64,
+    ny: u64,
+    nz: u64,
+    u: f32,
+    v: f32,
+    w: f32,
+) -> f32 {
+    let nxf = nx.to_f32()
+    let nyf = ny.to_f32()
+    let nzf = nz.to_f32()
+    let fx = u * nxf - 0.5
+    let fy = v * nyf - 0.5
+    let fz = core.clamp_f32(w * nzf - 0.5, 0.0, nzf - 1.0)
+    let ix = std.f32.floor(fx).to_i32()
+    let iy = std.f32.floor(fy).to_i32()
+    let iz = std.f32.floor(fz).to_i32()
+    let tx = fx - ix.to_f32()
+    let ty = fy - iy.to_f32()
+    let tz = fz - iz.to_f32()
+
+    let nxi = nx.to_i32()
+    let nyi = ny.to_i32()
+    let nzi = nz.to_i32()
+    let x0 = wrap_index(ix, nxi)
+    let x1 = wrap_index(ix + 1i32, nxi)
+    let y0 = wrap_index(iy, nyi)
+    let y1 = wrap_index(iy + 1i32, nyi)
+    let z0 = if iz < 0i32 { 0u64 } else if iz >= nzi { nz - 1 } else { iz.to_u64() }
+    let z1 = if z0 + 1 < nz { z0 + 1 } else { nz - 1 }
+
+    let s0 = z0 * ny
+    let s1 = z1 * ny
+    let c000 = grid[(s0 + y0) * nx + x0]
+    let c100 = grid[(s0 + y0) * nx + x1]
+    let c010 = grid[(s0 + y1) * nx + x0]
+    let c110 = grid[(s0 + y1) * nx + x1]
+    let c001 = grid[(s1 + y0) * nx + x0]
+    let c101 = grid[(s1 + y0) * nx + x1]
+    let c011 = grid[(s1 + y1) * nx + x0]
+    let c111 = grid[(s1 + y1) * nx + x1]
+
+    let x00 = core.lerp_f32(c000, c100, tx)
+    let x10 = core.lerp_f32(c010, c110, tx)
+    let x01 = core.lerp_f32(c001, c101, tx)
+    let x11 = core.lerp_f32(c011, c111, tx)
+    let y0v = core.lerp_f32(x00, x10, ty)
+    let y1v = core.lerp_f32(x01, x11, ty)
+    core.lerp_f32(y0v, y1v, tz)
+}
+
+/// Exact curved-Earth shell altitude (cancellation-free from 0 m to 600 km LEO).
+@inline
+priv fn cloud_shell_alt_exact(p: core.Vec3f, earth_r: f64) -> f64 {
+    let px = p.x.to_f64()
+    let py = p.y.to_f64()
+    let pz = p.z.to_f64()
+    let r2_xy = px * px + py * py
+    let rz = pz + earth_r
+    let r = core.safe_sqrt_f64(r2_xy + rz * rz)
+    (r2_xy + pz * pz + 2.0 * earth_r * pz) / (earth_r + r)
+}
+
+/// Fast local curved-Earth shell altitude for points inside the troposphere.
+@inline
+priv fn cloud_shell_alt_fast(p: core.Vec3f, earth_r: f64) -> f32 {
+    let r2_xy = p.x.to_f64() * p.x.to_f64() + p.y.to_f64() * p.y.to_f64()
+    p.z + (r2_xy / (2.0 * earth_r)).to_f32()
+}
+
+/// Exact double-precision intersection of 3D ray `(origin, dir)` with spherical shell at altitude `z_shell`.
+priv fn cloud_sphere_roots(o: core.Vec3d, d: core.Vec3d, earth_r: f64, z_shell: f64) -> (bool, f64, f64) {
+    let b = d.x * o.x + d.y * o.y + d.z * (o.z + earth_r)
+    let c = o.x * o.x + o.y * o.y + (o.z - z_shell) * (2.0 * earth_r + o.z + z_shell)
+    let disc = b * b - c
+    if disc <= 0.0 {
+        return (false, 0.0, 0.0)
+    }
+    let sd = std.f64.sqrt(disc)
+    let q = if b >= 0.0 { -b - sd } else { -b + sd }
+    let a0 = if std.f64.abs(q) > 1e-12 { c / q } else { -b - sd }
+    let a1 = q
+    if a0 <= a1 {
+        (true, a0, a1)
+    } else {
+        (true, a1, a0)
+    }
+}
+
+/// Intersect ray `(origin, dir)` on `[0, max_d]` with spherical shell `[lo_z, hi_z]`.
+priv fn cloud_shell_span(
+    origin: core.Vec3f,
+    dir: core.Vec3f,
+    earth_r: f64,
+    lo_z: f32,
+    hi_z: f32,
+    max_d: f32,
+) -> (bool, f32, f32) {
+    if max_d <= 1e-3 {
+        return (false, 0.0, 0.0)
+    }
+    let o = core.v3f_to_d(origin)
+    let d = core.v3f_to_d(dir)
+    let z_o = cloud_shell_alt_exact(origin, earth_r)
+    let lo = lo_z.to_f64()
+    let hi = hi_z.to_f64()
+
+    let (hit_hi, hi0, hi1) = cloud_sphere_roots(o, d, earth_r, hi)
+    if !hit_hi || hi1 <= 0.0 {
+        return (false, 0.0, 0.0)
+    }
+
+    let a: f64 = 0.0
+    let b: f64 = hi1
+    if z_o < lo {
+        // Below cloud deck: reject rays blocked by Earth before rising to `lo`
+        let (hit_g, g0, _g1) = cloud_sphere_roots(o, d, earth_r, -50.0)
+        if z_o >= -10.0 && hit_g && g0 > 0.0 {
+            return (false, 0.0, 0.0)
+        }
+        let (hit_lo, _lo0, lo1) = cloud_sphere_roots(o, d, earth_r, lo)
+        if !hit_lo || lo1 <= 0.0 {
+            return (false, 0.0, 0.0)
+        }
+        a = lo1
+        b = hi1
+    } else if z_o > hi {
+        // Above cloud deck (aircraft or 500 km LEO orbital camera)
+        a = std.f64.max(0.0, hi0)
+        let (hit_lo, lo0, _lo1) = cloud_sphere_roots(o, d, earth_r, lo)
+        if hit_lo && lo0 > a {
+            b = lo0
+        } else {
+            b = hi1
+        }
+    } else {
+        // Inside cloud deck (in-flight camera!)
+        a = 0.0
+        b = hi1
+        let (hit_lo, lo0, _lo1) = cloud_sphere_roots(o, d, earth_r, lo)
+        if hit_lo && lo0 > 0.0 {
+            b = std.f64.min(b, lo0)
+        }
+    }
+
+    let max_span: f64 = 95000.0
+    let end = std.f64.min(max_d.to_f64(), std.f64.min(b, a + max_span))
+    if end <= a + 1e-3 {
+        return (false, 0.0, 0.0)
+    }
+    (true, a.to_f32(), end.to_f32())
+}
+
+/// Analytic attenuation + path-length factor for constant extinction `beta` over distance `ds`.
+@inline
+priv fn cloud_path_len(beta: f32, ds: f32) -> (f32, f32) {
+    let tau = beta * ds
+    if tau < 1e-3 {
+        let f = 1.0 - 0.5 * tau
+        return (1.0 - tau * f, ds * f)
+    }
+    let tr = std.f32.exp(-tau)
+    (tr, (1.0 - tr) / beta)
+}
+
+/// Build a deterministic 3D multi-scale volumetric cloudscape (64x64x32 cumulus + 8x8x4 macro-grid + 2D cirrus).
+pub fn CloudField.build(spec: AtmosphereSpec, sun_dir_in: core.Vec3f) -> CloudField {
+    let sun_dir = core.v3f_norm(sun_dir_in)
+    let earth_r = core.EARTH_RADIUS_MEAN_M + spec.site_elevation_m.to_f64()
+    let has_cumulus = spec.cumulus_coverage > 0.0 && spec.cumulus_od > 0.0
+    let has_cirrus = spec.cirrus_coverage > 0.0 && spec.cirrus_od > 0.0
+
+    let base_z = if spec.cumulus_altitude_m > 0.0 { spec.cumulus_altitude_m } else { 1600.0 }
+    let thick = if spec.cumulus_thickness_m > 0.0 { spec.cumulus_thickness_m } else { 900.0 }
+    let top_z = base_z + thick
+    let scale = std.f32.max(120.0, spec.cumulus_scale_m)
+    let tile_xy = std.f32.max(2400.0, scale * 16.0)
+    let max_sigma = if has_cumulus { (spec.cumulus_od / std.f32.max(100.0, thick)) * 2.2 } else { 0.0 }
+
+    let cirrus_z = if spec.cirrus_altitude_m > 1000.0 { spec.cirrus_altitude_m } else { 10500.0 }
+    let cirrus_thick: f32 = 600.0
+    let cirrus_scale = std.f32.max(900.0, spec.cirrus_scale_m * 1.6)
+    let cirrus_thresh = 1.0 - core.clamp_f32(spec.cirrus_coverage, 0.0, 0.96)
+
+    // Physical cloud-base, cloud-top, and cirrus thermal temperatures from USSA76 for LWIR imaging
+    let cum_base_msl = spec.site_elevation_m.to_f64() + base_z.to_f64()
+    let cum_top_msl = spec.site_elevation_m.to_f64() + top_z.to_f64()
+    let cir_msl = spec.site_elevation_m.to_f64() + cirrus_z.to_f64()
+    let cum_base_temp_k = temperature_k(cum_base_msl).to_f32()
+    let cum_top_temp_k = temperature_k(cum_top_msl).to_f32()
+    let cir_temp_k = temperature_k(cir_msl).to_f32()
+    let cum_base_bb = core.blackbody_spectrum(cum_base_temp_k, 1.0)
+    let cum_top_bb = core.blackbody_spectrum(cum_top_temp_k, 1.0)
+    let cir_bb = core.blackbody_spectrum(cir_temp_k, 1.0)
+
+    let root = core.Seed.from_u64(spec.cloud_seed)
+    let seed_w0 = root.child("cumulus_worley0", 0u64).val
+    let seed_w1 = root.child("cumulus_worley1", 1u64).val
+    let seed_fbm = root.child("cumulus_fbm", 2u64).val
+    let seed_c0 = root.child("cirrus_warp", 3u64).val
+    let seed_c1 = root.child("cirrus_fiber", 4u64).val
+
+    let n_vox = CLOUD_NX * CLOUD_NY * CLOUD_NZ
+    let n_mac = CLOUD_MACRO_NX * CLOUD_MACRO_NY * CLOUD_MACRO_NZ
+    let density: Vec<f32> = Vec.with_capacity(if has_cumulus { n_vox } else { 0 })
+    let sun_trans: Vec<f32> = Vec.with_capacity(if has_cumulus { n_vox } else { 0 })
+    let macro_max: Vec<f32> = Vec.with_capacity(if has_cumulus { n_mac } else { 0 })
+
+    if has_cumulus {
+        // Step 1: Pre-bake band-limited periodic 3D Worley billow domes at 32x32x16
+        let n_w = WORLEY_NX * WORLEY_NY * WORLEY_NZ
+        let worley_grid: Vec<f32> = Vec.with_capacity(n_w)
+        let wz: u64 = 0
+        while wz < WORLEY_NZ {
+            let fwz = (wz.to_f32() + 0.5) / WORLEY_NZ.to_f32()
+            let wy: u64 = 0
+            while wy < WORLEY_NY {
+                let fwy = (wy.to_f32() + 0.5) / WORLEY_NY.to_f32()
+                let wx: u64 = 0
+                while wx < WORLEY_NX {
+                    let fwx = (wx.to_f32() + 0.5) / WORLEY_NX.to_f32()
+                    let w0 = core.worley3_periodic_f32(fwx * 4.0, fwy * 4.0, fwz * 2.0, 4i32, seed_w0)
+                    let w1 = core.worley3_periodic_f32(fwx * 8.0, fwy * 8.0, fwz * 4.0, 8i32, seed_w1)
+                    worley_grid.push(0.68 * w0 + 0.32 * w1)
+                    wx += 1
+                }
+                wy += 1
+            }
+            wz += 1
+        }
+
+        // Step 2: Bake full 64x64x32 density volume with flat-bottom + turret + anvil shaping
+        let cov = core.clamp_f32(spec.cumulus_coverage, 0.02, 0.99)
+        let thresh = core.lerp_f32(0.72, 0.16, std.f32.pow(cov, 0.78))
+        let anvil_strength = core.smoothstep_f32(1100.0, 1800.0, thick) * 0.24
+        let w_view = worley_grid.view_of()
+
+        let z: u64 = 0
+        while z < CLOUD_NZ {
+            let h = (z.to_f32() + 0.5) / CLOUD_NZ.to_f32()
+            // Flat lifting-condensation-level base + rounded cumulus billow top
+            let base_env = core.smoothstep_f32(0.0, 0.12, h)
+            let top_env = 1.0 - core.smoothstep_f32(0.56, 1.0, h)
+            let anvil_cap = anvil_strength * core.smoothstep_f32(0.72, 0.86, h) * (1.0 - core.smoothstep_f32(0.90, 1.0, h))
+            let vert_env = core.saturate_f32(base_env * top_env + anvil_cap)
+            // Adiabatic liquid-water-content vertical profile (denser mid/upper core)
+            let lwc_prof = core.lerp_f32(0.45, 1.15, core.smoothstep_f32(0.05, 0.55, h))
+
+            let y: u64 = 0
+            while y < CLOUD_NY {
+                let v = (y.to_f32() + 0.5) / CLOUD_NY.to_f32()
+                let x: u64 = 0
+                while x < CLOUD_NX {
+                    let u = (x.to_f32() + 0.5) / CLOUD_NX.to_f32()
+                    let dome = sample_grid_trilinear_periodic(w_view, WORLEY_NX, WORLEY_NY, WORLEY_NZ, u, v, h)
+                    // Periodic 3D FBM erosion via seamless domain coordinates (sin/cos wrap)
+                    let ang_x = u * core.TAU_F32
+                    let ang_y = v * core.TAU_F32
+                    let fbm_base = core.fbm3_f32(
+                        std.f32.cos(ang_x) * 1.4 + 2.5,
+                        std.f32.sin(ang_x) * 1.4 + std.f32.cos(ang_y) * 1.4 + 2.5,
+                        std.f32.sin(ang_y) * 1.4 + h * 3.0,
+                        2u32,
+                        seed_fbm,
+                    )
+                    // Combine billow domes with turbulent wispy erosion
+                    let shape = 0.62 * dome + 0.38 * fbm_base
+                    let raw = (shape * (0.45 + 0.55 * vert_env) - thresh) / std.f32.max(0.08, 1.0 - thresh)
+                    let d = core.saturate_f32(raw) * vert_env
+                    // Soft wispy fringes + solid cauliflower interior
+                    let d_soft = d * core.lerp_f32(0.28, 1.0, d) * lwc_prof
+                    density.push(max_sigma * core.saturate_f32(d_soft))
+                    x += 1
+                }
+                y += 1
+            }
+            z += 1
+        }
+
+        // Step 3: Build 8x8x4 macro-grid max-density majorants (with 1-voxel halo for trilinear safety)
+        let mz: u64 = 0
+        while mz < CLOUD_MACRO_NZ {
+            let my: u64 = 0
+            while my < CLOUD_MACRO_NY {
+                let mx: u64 = 0
+                while mx < CLOUD_MACRO_NX {
+                    let mval: f32 = 0.0
+                    let z_lo = if mz * CLOUD_BLOCK > 0 { mz * CLOUD_BLOCK - 1 } else { 0 }
+                    let z_hi = if (mz + 1) * CLOUD_BLOCK < CLOUD_NZ { (mz + 1) * CLOUD_BLOCK } else { CLOUD_NZ - 1 }
+                    let kz = z_lo
+                    while kz <= z_hi {
+                        let dy: i32 = -1i32
+                        while dy <= 8i32 {
+                            let ky = wrap_index((my * CLOUD_BLOCK).to_i32() + dy, CLOUD_NY.to_i32())
+                            let dx: i32 = -1i32
+                            while dx <= 8i32 {
+                                let kx = wrap_index((mx * CLOUD_BLOCK).to_i32() + dx, CLOUD_NX.to_i32())
+                                let v_d = density[voxel_idx(kx, ky, kz)]
+                                if v_d > mval {
+                                    mval = v_d
+                                }
+                                dx += 1i32
+                            }
+                            dy += 1i32
+                        }
+                        kz += 1
+                    }
+                    macro_max.push(mval)
+                    mx += 1
+                }
+                my += 1
+            }
+            mz += 1
+        }
+
+        // Step 4: Pre-bake 64x64x32 solar transmittance along baked_sun_dir
+        let s_z = std.f32.max(0.06, sun_dir.z)
+        let s_dx = sun_dir.x / s_z
+        let s_dy = sun_dir.y / s_z
+        let d_view = density.view_of()
+        let inv_tile = 1.0 / tile_xy
+        let sz: u64 = 0
+        while sz < CLOUD_NZ {
+            let z_frac = sz.to_f32() / CLOUD_NZ.to_f32()
+            let z_rem = (1.0 - z_frac) * thick
+            let path_len = z_rem / s_z
+            let n_steps: u64 = 8
+            let ds = path_len / n_steps.to_f32()
+            let sy: u64 = 0
+            while sy < CLOUD_NY {
+                let v0 = (sy.to_f32() + 0.5) / CLOUD_NY.to_f32()
+                let sx: u64 = 0
+                while sx < CLOUD_NX {
+                    let u0 = (sx.to_f32() + 0.5) / CLOUD_NX.to_f32()
+                    let tau: f32 = 0.0
+                    let st: u64 = 0
+                    while st < n_steps {
+                        let frac = (st.to_f32() + 0.5) / n_steps.to_f32()
+                        let dz = z_rem * frac
+                        let u = u0 + (s_dx * dz) * inv_tile
+                        let v = v0 + (s_dy * dz) * inv_tile
+                        let w = z_frac + (1.0 - z_frac) * frac
+                        tau += sample_grid_trilinear_periodic(d_view, CLOUD_NX, CLOUD_NY, CLOUD_NZ, u, v, w) * ds
+                        if tau > 12.0 {
+                            st = n_steps
+                        } else {
+                            st += 1
+                        }
+                    }
+                    let tr = if tau >= 12.0 { 0.0 } else { std.f32.exp(-tau) }
+                    sun_trans.push(tr)
+                    sx += 1
+                }
+                sy += 1
+            }
+            sz += 1
+        }
+    }
+
+    CloudField {
+        spec: spec,
+        has_cumulus: has_cumulus,
+        has_cirrus: has_cirrus,
+        base_z_m: base_z,
+        top_z_m: top_z,
+        thick_m: thick,
+        tile_xy_m: tile_xy,
+        max_sigma: max_sigma,
+        cirrus_z_m: cirrus_z,
+        cirrus_thick_m: cirrus_thick,
+        cirrus_scale_m: cirrus_scale,
+        cirrus_od: spec.cirrus_od,
+        cirrus_thresh: cirrus_thresh,
+        earth_radius_m: earth_r,
+        baked_sun_dir: sun_dir,
+        cumulus_base_temp_k: cum_base_temp_k,
+        cumulus_top_temp_k: cum_top_temp_k,
+        cirrus_temp_k: cir_temp_k,
+        cumulus_base_bb: cum_base_bb,
+        cumulus_top_bb: cum_top_bb,
+        cirrus_emit_bb: cir_bb,
+        seed_w0: seed_w0,
+        seed_w1: seed_w1,
+        seed_fbm: seed_fbm,
+        seed_c0: seed_c0,
+        seed_c1: seed_c1,
+        density: density,
+        sun_trans: sun_trans,
+        macro_max: macro_max,
+    }
+}
+
+/// Evaluate 2D wispy high-altitude ice cirrus vertical optical depth at world `(x, y)` at `time_s`.
+pub fn CloudField.cirrus_column_od(c: CloudField, x: f32, y: f32, time_s: f32) -> f32 {
+    if !c.has_cirrus {
+        return 0.0
+    }
+    let ax = x - c.spec.cloud_wind_x_mps * 1.35 * time_s
+    let ay = y - c.spec.cloud_wind_y_mps * 1.35 * time_s
+    let inv_s = 1.0 / c.cirrus_scale_m
+    // Large-scale jet-stream sweep warp
+    let warp_x = core.fbm2_f32(ax * inv_s * 0.22, ay * inv_s * 0.22, 2u32, c.seed_c0) - 0.5
+    let warp_y = core.fbm2_f32(ax * inv_s * 0.22 + 7.3, ay * inv_s * 0.22 - 4.1, 2u32, c.seed_c0 + 97u64) - 0.5
+    let wx = ax + warp_x * c.cirrus_scale_m * 1.8
+    let wy = ay + warp_y * c.cirrus_scale_m * 1.8
+    // Stretched mare's-tail filaments aligned along wind axis
+    let patch_n = core.fbm2_f32(wx * inv_s * 0.35, wy * inv_s * 0.50, 3u32, c.seed_c1)
+    let env = core.smoothstep_f32(c.cirrus_thresh, c.cirrus_thresh + 0.34, patch_n)
+    if env <= 1e-4 {
+        return 0.0
+    }
+    let fib = core.fbm2_f32(wx * inv_s * 0.65, wy * inv_s * 1.85, 3u32, c.seed_c1 + 31u64)
+    let wisps = core.smoothstep_f32(0.28, 0.82, fib)
+    c.cirrus_od * 1.2 * env * wisps * core.safe_sqrt_f32(wisps)
+}
+
+/// Sample cumulus extinction density (1/m) at local ENU position `pos_enu` and `time_s`.
+priv fn sample_cumulus_density(c: CloudField, pos_enu: core.Vec3f, time_s: f32) -> f32 {
+    if !c.has_cumulus || c.density.is_empty() {
+        return 0.0
+    }
+    let z_shell = cloud_shell_alt_fast(pos_enu, c.earth_radius_m)
+    if z_shell <= c.base_z_m || z_shell >= c.top_z_m {
+        return 0.0
+    }
+    let w = (z_shell - c.base_z_m) / c.thick_m
+    let u = (pos_enu.x - c.spec.cloud_wind_x_mps * time_s) / c.tile_xy_m
+    let v = (pos_enu.y - c.spec.cloud_wind_y_mps * time_s) / c.tile_xy_m
+    sample_grid_trilinear_periodic(c.density.view_of(), CLOUD_NX, CLOUD_NY, CLOUD_NZ, u, v, w)
+}
+
+/// Evaluate total volumetric cloud extinction density (1/m) at any 3D ENU point and time.
+/// Used directly by flight-sim visibility, icing, and Pitot/LWC coupling when flying through clouds.
+pub fn CloudField.density_at(c: CloudField, pos_enu: core.Vec3f, time_s: f32) -> f32 {
+    let sig = sample_cumulus_density(c, pos_enu, time_s)
+    if c.has_cirrus {
+        let z_shell = cloud_shell_alt_fast(pos_enu, c.earth_radius_m)
+        let dz = std.f32.abs(z_shell - c.cirrus_z_m)
+        let half_t = 0.5 * c.cirrus_thick_m
+        if dz < half_t {
+            let tri = 1.0 - dz / half_t
+            let col_od = c.cirrus_column_od(pos_enu.x, pos_enu.y, time_s)
+            sig += (col_od / half_t) * tri
+        }
+    }
+    sig
+}
+
+/// Macro-grid majorant lookup at periodic macro cell `(ix, iy)` and altitude range `[z_lo, z_hi]`.
+@inline
+priv fn macro_cell_majorant(c: CloudField, ix: i32, iy: i32, z_a: f32, z_b: f32) -> f32 {
+    let z_min = std.f32.min(z_a, z_b)
+    let z_max = std.f32.max(z_a, z_b)
+    if z_max <= c.base_z_m || z_min >= c.top_z_m {
+        return 0.0
+    }
+    let mx = wrap_index(ix, CLOUD_MACRO_NX.to_i32())
+    let my = wrap_index(iy, CLOUD_MACRO_NY.to_i32())
+    let nzf = CLOUD_MACRO_NZ.to_f32()
+    let nzi = CLOUD_MACRO_NZ.to_i32()
+    let lo_i = std.f32.floor(core.saturate_f32((z_min - c.base_z_m) / c.thick_m) * nzf).to_i32()
+    let hi_i = std.f32.floor(core.saturate_f32((z_max - c.base_z_m) / c.thick_m) * nzf).to_i32()
+    let mz_lo = if lo_i < 0i32 { 0u64 } else if lo_i >= nzi { CLOUD_MACRO_NZ - 1 } else { lo_i.to_u64() }
+    let mz_hi = if hi_i < 0i32 { 0u64 } else if hi_i >= nzi { CLOUD_MACRO_NZ - 1 } else { hi_i.to_u64() }
+    let maj: f32 = 0.0
+    let mz = mz_lo
+    while mz <= mz_hi {
+        let v = c.macro_max[macro_idx(mx, my, mz)]
+        if v > maj {
+            maj = v
+        }
+        mz += 1
+    }
+    maj
+}
+
+/// Deterministic 3D Amanatides-Woo macro-grid DDA transmittance along an arbitrary ray through cumulus.
+priv fn cumulus_transmittance_dda(
+    c: CloudField,
+    origin: core.Vec3f,
+    dir: core.Vec3f,
+    max_d: f32,
+    time_s: f32,
+) -> f32 {
+    if !c.has_cumulus || c.density.is_empty() {
+        return 1.0
+    }
+    let (hit, t0, t1) = cloud_shell_span(origin, dir, c.earth_radius_m, c.base_z_m, c.top_z_m, max_d)
+    if !hit {
+        return 1.0
+    }
+
+    let cell_x = c.tile_xy_m / CLOUD_MACRO_NX.to_f32()
+    let cell_y = c.tile_xy_m / CLOUD_MACRO_NY.to_f32()
+    let cell_z = c.thick_m / CLOUD_MACRO_NZ.to_f32()
+    let wx_off = c.spec.cloud_wind_x_mps * time_s
+    let wy_off = c.spec.cloud_wind_y_mps * time_s
+
+    let p0 = core.v3f_add(origin, core.v3f_scale(dir, t0))
+    let gx0 = (p0.x - wx_off) / cell_x
+    let gy0 = (p0.y - wy_off) / cell_y
+    let gz0 = (cloud_shell_alt_fast(p0, c.earth_radius_m) - c.base_z_m) / cell_z
+    let ix = std.f32.floor(gx0).to_i32()
+    let iy = std.f32.floor(gy0).to_i32()
+    let iz = std.f32.floor(gz0).to_i32()
+
+    let step_x: i32 = if dir.x > 1e-7 { 1i32 } else if dir.x < -1e-7 { -1i32 } else { 0i32 }
+    let step_y: i32 = if dir.y > 1e-7 { 1i32 } else if dir.y < -1e-7 { -1i32 } else { 0i32 }
+    let step_z: i32 = if dir.z > 1e-7 { 1i32 } else if dir.z < -1e-7 { -1i32 } else { 0i32 }
+
+    let t_dx: f32 = if step_x != 0i32 { std.f32.abs(cell_x / dir.x) } else { 1e30 }
+    let t_dy: f32 = if step_y != 0i32 { std.f32.abs(cell_y / dir.y) } else { 1e30 }
+    let t_dz: f32 = if step_z != 0i32 { std.f32.abs(cell_z / dir.z) } else { 1e30 }
+
+    let next_x = (ix + if step_x > 0i32 { 1i32 } else { 0i32 }).to_f32() * cell_x + wx_off
+    let next_y = (iy + if step_y > 0i32 { 1i32 } else { 0i32 }).to_f32() * cell_y + wy_off
+    let next_z = (iz + if step_z > 0i32 { 1i32 } else { 0i32 }).to_f32() * cell_z + c.base_z_m
+
+    let t_mx: f32 = if step_x != 0i32 { std.f32.max(t0, t0 + (next_x - p0.x) / dir.x) } else { 1e30 }
+    let t_my: f32 = if step_y != 0i32 { std.f32.max(t0, t0 + (next_y - p0.y) / dir.y) } else { 1e30 }
+    let t_mz: f32 = if step_z != 0i32 { std.f32.max(t0, t0 + (next_z - cloud_shell_alt_fast(p0, c.earth_radius_m)) / dir.z) } else { 1e30 }
+
+    let fine_step = core.clamp_f32(std.f32.min(cell_x, cell_z) * 0.16, 18.0, 70.0)
+    let tau: f32 = 0.0
+    let t_cur = t0
+    let iter: u32 = 0
+    while t_cur < t1 && iter < 160u32 {
+        let t_next = std.f32.min(t1, std.f32.min(t_mx, std.f32.min(t_my, t_mz)))
+        if t_next > t_cur + 1e-4 {
+            let za = cloud_shell_alt_fast(core.v3f_add(origin, core.v3f_scale(dir, t_cur)), c.earth_radius_m)
+            let zb = cloud_shell_alt_fast(core.v3f_add(origin, core.v3f_scale(dir, t_next)), c.earth_radius_m)
+            let maj = macro_cell_majorant(c, ix, iy, za, zb)
+            if maj > 1e-6 {
+                let seg = t_next - t_cur
+                let n_steps = std.f32.max(1.0, std.f32.ceil(seg / fine_step)).to_u32()
+                let ds = seg / n_steps.to_f32()
+                let s: u32 = 0
+                while s < n_steps {
+                    let pm = core.v3f_add(origin, core.v3f_scale(dir, t_cur + (s.to_f32() + 0.5) * ds))
+                    tau += sample_cumulus_density(c, pm, time_s) * ds
+                    if tau > 12.0 {
+                        return 0.0
+                    }
+                    s += 1u32
+                }
+            }
+        }
+        t_cur = t_next
+        if t_mx <= t_my && t_mx <= t_mz {
+            ix += step_x
+            t_mx += t_dx
+        } else if t_my <= t_mz {
+            iy += step_y
+            t_my += t_dy
+        } else {
+            iz += step_z
+            t_mz += t_dz
+        }
+        iter += 1u32
+    }
+    std.f32.exp(-tau)
+}
+
+/// Cirrus slant transmittance along ray `(origin, dir)` on `[0, max_d]`.
+priv fn cirrus_transmittance_ray(
+    c: CloudField,
+    origin: core.Vec3f,
+    dir: core.Vec3f,
+    max_d: f32,
+    time_s: f32,
+) -> f32 {
+    if !c.has_cirrus {
+        return 1.0
+    }
+    let lo = c.cirrus_z_m - 0.5 * c.cirrus_thick_m
+    let hi = c.cirrus_z_m + 0.5 * c.cirrus_thick_m
+    let (hit, t0, t1) = cloud_shell_span(origin, dir, c.earth_radius_m, lo, hi, max_d)
+    if !hit {
+        return 1.0
+    }
+    let pm = core.v3f_add(origin, core.v3f_scale(dir, 0.5 * (t0 + t1)))
+    let col_od = c.cirrus_column_od(pm.x, pm.y, time_s)
+    if col_od <= 1e-6 {
+        return 1.0
+    }
+    let path_dz = std.f32.abs(
+        cloud_shell_alt_fast(core.v3f_add(origin, core.v3f_scale(dir, t1)), c.earth_radius_m) -
+        cloud_shell_alt_fast(core.v3f_add(origin, core.v3f_scale(dir, t0)), c.earth_radius_m),
+    )
+    let span = std.f32.max(1e-3, t1 - t0)
+    let cos_eff = path_dz / span
+    let airmass = if cos_eff > 0.06 {
+        std.f32.min(12.0, (path_dz / c.cirrus_thick_m) / cos_eff)
+    } else {
+        std.f32.min(12.0, span / c.cirrus_thick_m)
+    }
+    std.f32.exp(-col_od * std.f32.max(0.0, airmass))
+}
+
+/// Evaluate combined 3D cumulus + cirrus solar transmittance from `pos_enu` toward `sun_dir` at `time_s`.
+/// Casts crisp 3D cloud shadows onto terrain, forests, cities, and ocean from both ground and orbit!
+pub fn CloudField.sun_transmittance(c: CloudField, pos_enu: core.Vec3f, sun_dir_in: core.Vec3f, time_s: f32) -> f32 {
+    let sun_dir = core.v3f_norm(sun_dir_in)
+    if sun_dir.z <= -0.05 {
+        return 1.0
+    }
+    let tr: f32 = 1.0
+    if c.has_cumulus && !c.sun_trans.is_empty() {
+        let z_shell = cloud_shell_alt_fast(pos_enu, c.earth_radius_m)
+        if z_shell < c.top_z_m {
+            let align = core.v3f_dot(sun_dir, c.baked_sun_dir)
+            if align > 0.995 && sun_dir.z > 0.05 {
+                // Fast O(1) lookup from pre-baked 64x64x32 solar transmittance volume
+                let p_entry = if z_shell < c.base_z_m {
+                    let dt = (c.base_z_m - z_shell) / sun_dir.z
+                    core.v3f_add(pos_enu, core.v3f_scale(sun_dir, dt))
+                } else {
+                    pos_enu
+                }
+                let u = (p_entry.x - c.spec.cloud_wind_x_mps * time_s) / c.tile_xy_m
+                let v = (p_entry.y - c.spec.cloud_wind_y_mps * time_s) / c.tile_xy_m
+                let w = if z_shell <= c.base_z_m { 0.0 } else { core.saturate_f32((z_shell - c.base_z_m) / c.thick_m) }
+                tr *= sample_grid_trilinear_periodic(c.sun_trans.view_of(), CLOUD_NX, CLOUD_NY, CLOUD_NZ, u, v, w)
+            } else {
+                tr *= cumulus_transmittance_dda(c, pos_enu, sun_dir, 60000.0, time_s)
+            }
+        }
+    }
+    if tr > 1e-5 && c.has_cirrus {
+        tr *= cirrus_transmittance_ray(c, pos_enu, sun_dir, 95000.0, time_s)
+    }
+    core.saturate_f32(tr)
+}
+
+/// Multi-octave dual-HG phase + powder multiple-scattering solar response for liquid water clouds.
+priv fn cumulus_multi_scatter_gain(tr_sun: f32, mu: f32, h_norm: f32) -> f32 {
+    // Convert transmittance back to effective solar optical depth
+    let tau_sun = if tr_sun <= 1e-5 { 11.5 } else { -std.f32.ln(core.clamp_f32(tr_sun, 1e-5, 1.0)) }
+    // 4-octave Wrenninge/Oz energy-conserving multi-scattering ladder
+    let sum: f32 = 0.0
+    let a: f32 = 1.0
+    let b: f32 = 1.0
+    let c_e: f32 = 1.0
+    for oct in 0..4 {
+        let ph = if oct == 0 {
+            phase_dual_hg(WATER_G_FWD, WATER_G_BACK, WATER_W_FWD, mu)
+        } else {
+            phase_dual_hg(WATER_G_FWD * c_e, WATER_G_BACK * c_e, WATER_W_FWD, mu)
+        }
+        let atten = std.f32.exp(-tau_sun * a)
+        sum += b * atten * ph
+        a *= 0.52
+        b *= 0.55
+        c_e *= 0.52
+    }
+    // Subtle beer-powder crevice darkening on backlit/side edges, brightest on high turrets
+    let powder = 1.0 - 0.35 * std.f32.exp(-2.0 * tau_sun) * (1.0 - 0.5 * (mu + 1.0))
+    let height_boost = core.lerp_f32(0.85, 1.12, h_norm)
+    sum * powder * height_boost
+}
+
+/// March a ray segment through the cumulus deck via 3D 8x8x4 macro-grid DDA + stratified ratio steps.
+priv fn march_cumulus_layer(
+    c: CloudField,
+    origin: core.Vec3f,
+    dir: core.Vec3f,
+    dist_m: f32,
+    sun_dir: core.Vec3f,
+    sun_rad: core.Spectrum16,
+    sky_rad: core.Spectrum16,
+    time_s: f32,
+    mut rng: core.Rng,
+) -> (core.Spectrum16, core.Spectrum16) {
+    let tr = core.spec16_splat(1.0)
+    let rad = core.spec16_zero()
+    if !c.has_cumulus || c.density.is_empty() {
+        return (tr, rad)
+    }
+    let (hit, t0, t1) = cloud_shell_span(origin, dir, c.earth_radius_m, c.base_z_m, c.top_z_m, dist_m)
+    if !hit {
+        return (tr, rad)
+    }
+
+    let mu = core.clamp_f32(core.v3f_dot(dir, sun_dir), -1.0, 1.0)
+    let sun_vis = core.smoothstep_f32(-0.04, 0.04, sun_dir.z)
+    let cell_x = c.tile_xy_m / CLOUD_MACRO_NX.to_f32()
+    let cell_y = c.tile_xy_m / CLOUD_MACRO_NY.to_f32()
+    let cell_z = c.thick_m / CLOUD_MACRO_NZ.to_f32()
+    let wx_off = c.spec.cloud_wind_x_mps * time_s
+    let wy_off = c.spec.cloud_wind_y_mps * time_s
+
+    let p0 = core.v3f_add(origin, core.v3f_scale(dir, t0))
+    let ix = std.f32.floor((p0.x - wx_off) / cell_x).to_i32()
+    let iy = std.f32.floor((p0.y - wy_off) / cell_y).to_i32()
+    let z0 = cloud_shell_alt_fast(p0, c.earth_radius_m)
+    let iz = std.f32.floor((z0 - c.base_z_m) / cell_z).to_i32()
+
+    let step_x: i32 = if dir.x > 1e-7 { 1i32 } else if dir.x < -1e-7 { -1i32 } else { 0i32 }
+    let step_y: i32 = if dir.y > 1e-7 { 1i32 } else if dir.y < -1e-7 { -1i32 } else { 0i32 }
+    let step_z: i32 = if dir.z > 1e-7 { 1i32 } else if dir.z < -1e-7 { -1i32 } else { 0i32 }
+
+    let t_dx: f32 = if step_x != 0i32 { std.f32.abs(cell_x / dir.x) } else { 1e30 }
+    let t_dy: f32 = if step_y != 0i32 { std.f32.abs(cell_y / dir.y) } else { 1e30 }
+    let t_dz: f32 = if step_z != 0i32 { std.f32.abs(cell_z / dir.z) } else { 1e30 }
+
+    let next_x = (ix + if step_x > 0i32 { 1i32 } else { 0i32 }).to_f32() * cell_x + wx_off
+    let next_y = (iy + if step_y > 0i32 { 1i32 } else { 0i32 }).to_f32() * cell_y + wy_off
+    let next_z = (iz + if step_z > 0i32 { 1i32 } else { 0i32 }).to_f32() * cell_z + c.base_z_m
+
+    let t_mx: f32 = if step_x != 0i32 { std.f32.max(t0, t0 + (next_x - p0.x) / dir.x) } else { 1e30 }
+    let t_my: f32 = if step_y != 0i32 { std.f32.max(t0, t0 + (next_y - p0.y) / dir.y) } else { 1e30 }
+    let t_mz: f32 = if step_z != 0i32 { std.f32.max(t0, t0 + (next_z - z0) / dir.z) } else { 1e30 }
+
+    let base_step = core.clamp_f32(std.f32.min(cell_x, cell_z) * 0.14, 18.0, 65.0)
+    let jitter = rng.next_f32()
+
+    let t_cur = t0
+    let iter: u32 = 0
+    while t_cur < t1 && iter < 160u32 {
+        let t_next = std.f32.min(t1, std.f32.min(t_mx, std.f32.min(t_my, t_mz)))
+        if t_next > t_cur + 1e-4 {
+            let za = cloud_shell_alt_fast(core.v3f_add(origin, core.v3f_scale(dir, t_cur)), c.earth_radius_m)
+            let zb = cloud_shell_alt_fast(core.v3f_add(origin, core.v3f_scale(dir, t_next)), c.earth_radius_m)
+            let maj = macro_cell_majorant(c, ix, iy, za, zb)
+            if maj > 1e-6 {
+                let seg = t_next - t_cur
+                let n_steps = std.f32.max(1.0, std.f32.ceil(seg / base_step)).to_u32()
+                let ds = seg / n_steps.to_f32()
+                let s: u32 = 0
+                while s < n_steps {
+                    let t_s = t_cur + (s.to_f32() + jitter) * ds
+                    let p = core.v3f_add(origin, core.v3f_scale(dir, t_s))
+                    let sig = sample_cumulus_density(c, p, time_s)
+                    if sig > 1e-6 {
+                        let z_shell = cloud_shell_alt_fast(p, c.earth_radius_m)
+                        let h_norm = core.saturate_f32((z_shell - c.base_z_m) / c.thick_m)
+                        let tr_sun = if sun_vis > 0.0 {
+                            c.sun_transmittance(p, sun_dir, time_s)
+                        } else {
+                            0.0
+                        }
+                        let sun_gain = sun_vis * cumulus_multi_scatter_gain(tr_sun, mu, h_norm)
+                        // Ambient sky dome fill (brighter at cloud top, gentle ground bounce at underside)
+                        let amb_w = core.lerp_f32(0.32, 0.88, h_norm) * (1.0 / (4.0 * core.PI_F32)) * 3.2
+                        let (step_tr, plen) = cloud_path_len(sig, ds)
+                        for b in 0..16 {
+                            let ssa = WATER_SSA[b]
+                            let scat_src = ssa * (sun_rad.b[b] * sun_gain + sky_rad.b[b] * amb_w)
+                            // Kirchhoff thermal emission: vertical lapse-rate gradient (warm base -> cold top)
+                            let bb_loc = core.lerp_f32(c.cumulus_base_bb.b[b], c.cumulus_top_bb.b[b], h_norm)
+                            let therm_src = (1.0 - ssa) * bb_loc
+                            rad.b[b] += tr.b[b] * plen * sig * (scat_src + therm_src)
+                            tr.b[b] *= step_tr
+                        }
+                        if core.spec16_max(tr) < 1e-3 {
+                            return (tr, rad)
+                        }
+                    }
+                    jitter += 0.61803399
+                    if jitter >= 1.0 {
+                        jitter -= 1.0
+                    }
+                    s += 1u32
+                }
+            }
+        }
+        t_cur = t_next
+        if t_mx <= t_my && t_mx <= t_mz {
+            ix += step_x
+            t_mx += t_dx
+        } else if t_my <= t_mz {
+            iy += step_y
+            t_my += t_dy
+        } else {
+            iz += step_z
+            t_mz += t_dz
+        }
+        iter += 1u32
+    }
+    (tr, rad)
+}
+
+/// Evaluate single-layer high-altitude ice cirrus transmittance & 16-band scattered + LWIR radiance.
+priv fn march_cirrus_layer(
+    c: CloudField,
+    origin: core.Vec3f,
+    dir: core.Vec3f,
+    dist_m: f32,
+    sun_dir: core.Vec3f,
+    sun_rad: core.Spectrum16,
+    sky_rad: core.Spectrum16,
+    time_s: f32,
+) -> (core.Spectrum16, core.Spectrum16) {
+    let tr = core.spec16_splat(1.0)
+    let rad = core.spec16_zero()
+    if !c.has_cirrus {
+        return (tr, rad)
+    }
+    let cir_tr = cirrus_transmittance_ray(c, origin, dir, dist_m, time_s)
+    if cir_tr >= 0.99999 {
+        return (tr, rad)
+    }
+    let mu = core.clamp_f32(core.v3f_dot(dir, sun_dir), -1.0, 1.0)
+    let ph = phase_dual_hg(ICE_G_FWD, ICE_G_BACK, ICE_W_FWD, mu)
+    let sun_vis = core.smoothstep_f32(-0.06, 0.02, sun_dir.z)
+    let opacity = 1.0 - cir_tr
+    for b in 0..16 {
+        let ssa = ICE_SSA[b]
+        let scat = ssa * (sun_rad.b[b] * sun_vis * ph + sky_rad.b[b] * 0.22)
+        let therm = (1.0 - ssa) * c.cirrus_emit_bb.b[b]
+        rad.b[b] = opacity * (scat + therm)
+        tr.b[b] = cir_tr
+    }
+    (tr, rad)
+}
+
+/// March any finite or long ray segment through the unified 3D cumulus + cirrus cloudscape.
+/// Returns `(cloud_transmittance_16, cloud_inscatter_and_thermal_16)` with proper front-to-back
+/// ordering for ground, in-flight, and 500 km LEO orbital viewpoints!
+pub fn CloudField.march_segment(
+    c: CloudField,
+    origin_enu: core.Vec3f,
+    dir_in: core.Vec3f,
+    dist_m: f32,
+    sun_dir_in: core.Vec3f,
+    sun_rad: core.Spectrum16,
+    sky_rad: core.Spectrum16,
+    time_s: f32,
+    mut rng: core.Rng,
+) -> (core.Spectrum16, core.Spectrum16) {
+    if dist_m <= 1e-3 || (!c.has_cumulus && !c.has_cirrus) {
+        return (core.spec16_splat(1.0), core.spec16_zero())
+    }
+    let dir = core.v3f_norm(dir_in)
+    let sun_dir = core.v3f_norm(sun_dir_in)
+
+    let (cum_tr, cum_rad) = march_cumulus_layer(c, origin_enu, dir, dist_m, sun_dir, sun_rad, sky_rad, time_s, mut rng)
+    let (cir_tr, cir_rad) = march_cirrus_layer(c, origin_enu, dir, dist_m, sun_dir, sun_rad, sky_rad, time_s)
+
+    let z_cam = cloud_shell_alt_exact(origin_enu, c.earth_radius_m)
+    let cirrus_first = z_cam > c.cirrus_z_m.to_f64() || (z_cam > c.top_z_m.to_f64() && dir.z >= 0.0)
+    if cirrus_first {
+        // Looking down from orbit / high flight: cirrus is closer than cumulus
+        let out_tr = core.spec16_mul(cir_tr, cum_tr)
+        let out_rad = core.spec16_add(cir_rad, core.spec16_mul(cir_tr, cum_rad))
+        (out_tr, out_rad)
+    } else {
+        // Looking up from ground / low flight: cumulus is closer than cirrus
+        let out_tr = core.spec16_mul(cum_tr, cir_tr)
+        let out_rad = core.spec16_add(cum_rad, core.spec16_mul(cum_tr, cir_rad))
+        (out_tr, out_rad)
+    }
+}

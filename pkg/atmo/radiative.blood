@@ -1,0 +1,1115 @@
+namespace atmo
+
+// ============================================================================
+// Atmosphere Sim v2 — Curved Spherical-Shell Multi-Scattering Radiative Transfer
+// (0 m AGL .. 100 km TOA .. 600 km LEO)
+//
+// Features:
+//   - Cancellation-free spherical ray-shell intersection for ground, flight,
+//     orbital nadir/oblique, orbital limb, twilight, and Earth umbra/penumbra
+//   - Precomputed 16-band Solar Transmittance LUT T_sun(alt, mu_sun)
+//   - Precomputed 16-band Hillaire/Bruneton Multiple-Scattering LUT Psi_ms(alt, mu_sun)
+//   - Kirchhoff Planck Thermal Path Emission in MWIR (4.0 um) & LWIR (10.5 um)
+//   - Zero-allocation hot evaluation (`sky_radiance`, `aerial_perspective`, `sample_air`)
+//   - Compact GPU LUT export (`export_lut_f32`) for CUDA GPU parity
+// ============================================================================
+
+pub const NUM_SHELLS: u64 = 48
+pub const NUM_NODES: u64 = 49
+pub const T_SUN_MU_COUNT: u64 = 65
+pub const MS_MU_COUNT: u64 = 33
+
+priv const MS_NEG_SLOTS: u64 = 10
+priv const MS_RINGS: u64 = 12
+priv const MS_AZIMUTHS: u64 = 12
+// Solar angular half-radius (~0.2666 deg = 0.004653 rad) for Earth shadow penumbra
+priv const SUN_HALF_ANGLE_RAD: f64 = 0.004653
+
+@derive(Copy, Show)
+pub struct ShellMedium {
+    pub ext: core.Spectrum16
+    pub ray: core.Spectrum16
+    pub aer: core.Spectrum16
+    pub lof: core.Spectrum16
+    pub abs: core.Spectrum16
+    pub emit: core.Spectrum16
+    pub temp_k: f32
+    pub pressure_pa: f32
+    pub density_kg_m3: f32
+}
+
+pub struct AtmosphereTable {
+    pub spec: AtmosphereSpec
+    pub sun_dir: core.Vec3f
+    pub earth_radius_m: f64
+    pub top_z_m: f64
+    pub alt_nodes: Vec<f32>
+    pub horizon_cos: Vec<f32>
+    pub shells: Vec<ShellMedium>
+    // Flattened 2D LUT [node * T_SUN_MU_COUNT + mu_idx]
+    pub t_sun_lut: Vec<core.Spectrum16>
+    // Flattened 2D LUT [node * MS_MU_COUNT + mu_idx]
+    pub psi_ms_lut: Vec<core.Spectrum16>
+}
+
+/// Cancellation-free intersection of a radial ray starting at radius `r` with direction cosine `mu`
+/// against a concentric sphere of radius `r_shell`.
+/// Returns `(hit, t_near, t_far)` with `t_near <= t_far`.
+pub fn ray_sphere_intersect(r: f64, mu: f64, r_shell: f64) -> (bool, f64, f64) {
+    let mc = core.clamp_f64(mu, -1.0, 1.0)
+    let b = r * mc
+    let c = (r - r_shell) * (r + r_shell)
+    let disc = b * b - c
+    if disc < 0.0 {
+        return (false, 0.0, 0.0)
+    }
+    let sd = std.f64.sqrt(disc)
+    let q = if b >= 0.0 { -b - sd } else { -b + sd }
+    let t0 = if std.f64.abs(q) > 1e-12 { c / q } else { -b - sd }
+    let t1 = q
+    if t0 <= t1 {
+        (true, t0, t1)
+    } else {
+        (true, t1, t0)
+    }
+}
+
+/// Horizon cosine `mu_horizon(z) = -sqrt(z*(2*R + z)) / (R + z)` at altitude `z >= 0` above `r_ground`.
+@inline
+pub fn horizon_cosine(z_m: f64, r_ground: f64) -> f64 {
+    let z = std.f64.max(0.0, z_m)
+    let r = r_ground + z
+    -core.safe_sqrt_f64(z * (2.0 * r_ground + z)) / r
+}
+
+/// Analytic attenuation and effective path length `(trans, path_len)` for constant extinction `beta` over `ds`.
+@inline
+priv fn shell_path_len(beta: f32, ds: f32) -> (f32, f32) {
+    let tau = beta * ds
+    if tau < 1e-3 {
+        let f = 1.0 - 0.5 * tau
+        return (1.0 - tau * f, ds * f)
+    }
+    let tr = std.f32.exp(-tau)
+    (tr, (1.0 - tr) / beta)
+}
+
+@inline
+priv fn solar_toa_spectrum() -> core.Spectrum16 {
+    core.Spectrum16 { b: core.SOLAR_IRRADIANCE_TOA }
+}
+
+/// Compute spectral single-scattering albedo with optional wavelength slope around 550 nm.
+priv fn spectral_ssa(w_550: f32, slope: f32, nm: f32) -> f32 {
+    let w = core.clamp_f32(w_550, 0.0, 1.0)
+    if w <= 1e-5 || w >= 0.99999 || std.f32.abs(slope) <= 1e-6 {
+        return w
+    }
+    let exponent = -0.55 * slope / (w * (1.0 - w))
+    w / (w + (1.0 - w) * std.f32.pow(nm / 550.0, exponent))
+}
+
+/// Compute exact vertical-integral shell-averaged 16-band optical & thermal properties over `[a, b]` AGL.
+priv fn build_shell_medium(
+    spec: AtmosphereSpec,
+    a: f64,
+    b: f64,
+    ray_col: core.Spectrum16,
+    o3_col: core.Spectrum16,
+    h2o_col: core.Spectrum16,
+    mix_col: core.Spectrum16,
+) -> ShellMedium {
+    let h_site = spec.site_elevation_m.to_f64()
+    let dz = std.f64.max(1e-3, b - a)
+    let inv_dz = 1.0 / dz
+    let z_mid_msl = h_site + 0.5 * (a + b)
+
+    let dr = std.f64.max(0.0, pressure_ratio(h_site + a) - pressure_ratio(h_site + b))
+    let o3_frac = std.f64.max(0.0, gaussian_column_frac(h_site + a, h_site + b, 24000.0, 6370.0))
+    let h2o_frac = std.f64.max(0.0, std.f64.exp(-a / 2100.0) - std.f64.exp(-b / 2100.0))
+
+    let cap = std.f64.max(50.0, spec.pbl_height_m.to_f64())
+    let pbl_frac = std.f64.max(0.0, (capped_pbl_integral(b, cap, cap * 0.12) - capped_pbl_integral(a, cap, cap * 0.12)) / cap)
+    let tropo_h = std.f64.max(200.0, spec.tropo_scale_height_m.to_f64())
+    let tropo_frac = std.f64.max(0.0, std.f64.exp(-a / tropo_h) - std.f64.exp(-b / tropo_h))
+    let strato_frac = std.f64.max(0.0, gaussian_column_frac(h_site + a, h_site + b, 20000.0, 3200.0))
+    let aer_550_col = pbl_frac * spec.pbl_aod_550.to_f64()
+        + tropo_frac * spec.tropo_aod_550.to_f64()
+        + strato_frac * spec.strato_aod_550.to_f64()
+
+    let half_lof = 0.5 * std.f64.max(50.0, spec.lofted_thickness_m.to_f64())
+    let lof_lo = std.f64.max(0.0, spec.lofted_altitude_m.to_f64() - half_lof)
+    let lof_hi = spec.lofted_altitude_m.to_f64() + half_lof
+    let lof_overlap = std.f64.max(0.0, std.f64.min(b, lof_hi) - std.f64.max(a, lof_lo))
+    let lof_550_col = (lof_overlap / std.f64.max(1.0, lof_hi - lof_lo)) * spec.lofted_aod_550.to_f64()
+
+    let tk = temperature_k(z_mid_msl)
+    let pk = pressure_pa(z_mid_msl)
+    let rhok = density_kg_m3(z_mid_msl)
+
+    let ext = core.spec16_zero()
+    let ray = core.spec16_zero()
+    let aer = core.spec16_zero()
+    let lof = core.spec16_zero()
+    let abs = core.spec16_zero()
+    let emit = core.spec16_zero()
+
+    for i in 0..16 {
+        let nm = core.WAVELENGTHS_NM[i]
+        let tau_r = dr * ray_col.b[i].to_f64()
+        let tau_gas = o3_frac * o3_col.b[i].to_f64()
+            + h2o_frac * h2o_col.b[i].to_f64()
+            + dr * mix_col.b[i].to_f64()
+        let ang_bg = std.f64.pow((nm / 550.0).to_f64(), -spec.angstrom_alpha.to_f64())
+        let ang_lf = std.f64.pow((nm / 550.0).to_f64(), -spec.lofted_angstrom.to_f64())
+        let tau_aer = aer_550_col * ang_bg
+        let tau_lof = lof_550_col * ang_lf
+
+        let ssa_bg = spectral_ssa(spec.ssa_550, spec.ssa_spectral_slope, nm).to_f64()
+        let ssa_lf = spectral_ssa(spec.lofted_ssa_550, spec.ssa_spectral_slope, nm).to_f64()
+
+        let sig_r = tau_r * inv_dz
+        let sig_a_s = ssa_bg * tau_aer * inv_dz
+        let sig_l_s = ssa_lf * tau_lof * inv_dz
+        let sig_abs = (tau_gas + (1.0 - ssa_bg) * tau_aer + (1.0 - ssa_lf) * tau_lof) * inv_dz
+        let sig_ext = sig_r + sig_a_s + sig_l_s + sig_abs
+
+        ext.b[i] = sig_ext.to_f32()
+        ray.b[i] = sig_r.to_f32()
+        aer.b[i] = sig_a_s.to_f32()
+        lof.b[i] = sig_l_s.to_f32()
+        abs.b[i] = sig_abs.to_f32()
+        // Kirchhoff's law thermal emission density sigma_abs * B(lambda, T) in W/(m^3 sr um)
+        let bb = core.planck_radiance_nm(nm.to_f64(), tk)
+        emit.b[i] = (sig_abs * bb).to_f32()
+    }
+
+    ShellMedium {
+        ext: ext,
+        ray: ray,
+        aer: aer,
+        lof: lof,
+        abs: abs,
+        emit: emit,
+        temp_k: tk.to_f32(),
+        pressure_pa: pk.to_f32(),
+        density_kg_m3: rhok.to_f32(),
+    }
+}
+
+/// Find shell index `k in 0..(NUM_SHELLS-1)` and interpolation fraction `f in [0, 1]` for altitude `z >= 0`.
+priv fn find_altitude_cell(alt_nodes: [f32], z: f32) -> (u64, f32) {
+    let last = NUM_NODES - 1
+    if z <= alt_nodes[0] {
+        return (0u64, 0.0)
+    }
+    if z >= alt_nodes[last] {
+        return (NUM_SHELLS - 1, 1.0)
+    }
+    let lo: u64 = 0
+    let hi: u64 = last
+    while lo + 1 < hi {
+        let mid = (lo + hi) >> 1u64
+        if alt_nodes[mid] <= z {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let z0 = alt_nodes[lo]
+    let z1 = alt_nodes[lo + 1]
+    let f = core.saturate_f32((z - z0) / std.f32.max(1e-4, z1 - z0))
+    (lo, f)
+}
+
+/// Sample solar transmittance LUT at a single grid node `node_idx` for solar cosine `mu`.
+/// Includes smooth Earth-limb penumbra over the finite solar disk diameter.
+priv fn sample_node_t_sun(
+    t_sun_lut: [core.Spectrum16],
+    horizon_cos: [f32],
+    node_idx: u64,
+    mu: f32,
+) -> core.Spectrum16 {
+    let h = horizon_cos[node_idx]
+    let sin_h = core.safe_sqrt_f32(std.f32.max(1e-6, 1.0 - h * h))
+    let margin = (SUN_HALF_ANGLE_RAD.to_f32()) * sin_h
+    if mu <= h - margin {
+        return core.spec16_zero()
+    }
+    let base = node_idx * T_SUN_MU_COUNT
+    if mu <= h + margin {
+        // Smooth penumbra transition across the Earth's geometric horizon
+        let pen = core.smoothstep_f32(h - margin, h + margin, mu)
+        return core.spec16_scale(t_sun_lut[base], pen)
+    }
+    let u = core.safe_sqrt_f32(core.saturate_f32((mu - h) / std.f32.max(1e-5, 1.0 - h)))
+    let pos = u * (T_SUN_MU_COUNT - 1).to_f32()
+    let j = std.f32.floor(pos).to_u64()
+    let last_j = T_SUN_MU_COUNT - 1
+    if j >= last_j {
+        return t_sun_lut[base + last_j]
+    }
+    let frac = pos - j.to_f32()
+    core.spec16_lerp(t_sun_lut[base + j], t_sun_lut[base + j + 1], frac)
+}
+
+/// Map multiple-scattering LUT index `j in 0..32` to solar cosine `mu_sun in [-0.25, 1.0]`.
+priv fn ms_index_to_mu(j: u64) -> f32 {
+    if j < MS_NEG_SLOTS {
+        let u = (MS_NEG_SLOTS - j).to_f32() / MS_NEG_SLOTS.to_f32()
+        return -0.25 * u * u
+    }
+    let u = (j - MS_NEG_SLOTS).to_f32() / (MS_MU_COUNT - 1 - MS_NEG_SLOTS).to_f32()
+    u * u
+}
+
+/// Sample multiple-scattering source LUT at node `node_idx` for solar cosine `mu`.
+priv fn sample_node_psi_ms(psi_ms_lut: [core.Spectrum16], node_idx: u64, mu: f32) -> core.Spectrum16 {
+    if mu <= -0.25 {
+        return core.spec16_zero()
+    }
+    let u = if mu < 0.0 {
+        MS_NEG_SLOTS.to_f32() - (MS_NEG_SLOTS.to_f32() * 2.0) * core.safe_sqrt_f32(-mu)
+    } else {
+        MS_NEG_SLOTS.to_f32() + (MS_MU_COUNT - 1 - MS_NEG_SLOTS).to_f32() * core.safe_sqrt_f32(core.saturate_f32(mu))
+    }
+    let pos = core.clamp_f32(u, 0.0, (MS_MU_COUNT - 1).to_f32())
+    let j = std.f32.floor(pos).to_u64()
+    let last_j = MS_MU_COUNT - 1
+    let base = node_idx * MS_MU_COUNT
+    if j >= last_j {
+        return psi_ms_lut[base + last_j]
+    }
+    let frac = pos - j.to_f32()
+    core.spec16_lerp(psi_ms_lut[base + j], psi_ms_lut[base + j + 1], frac)
+}
+
+/// Exact spherical-shell column optical depth from node `start_node` in direction cosine `mu` to TOA.
+priv fn march_optical_depth_to_toa(
+    alt_nodes: [f32],
+    horizon_cos: [f32],
+    shells: [ShellMedium],
+    r_ground: f64,
+    start_node: u64,
+    mu: f64,
+) -> core.Spectrum16 {
+    let r = r_ground + alt_nodes[start_node].to_f64()
+    let x = r * mu
+    let r_tan = r * core.safe_sqrt_f64(std.f64.max(0.0, (1.0 - mu) * (1.0 + mu)))
+    let depth = core.spec16_zero()
+    let j = start_node
+
+    // Descend toward tangent point if ray points downward without hitting ground
+    while x < 0.0 && j > 0 {
+        let lower = r_ground + alt_nodes[j - 1].to_f64()
+        let disc = (lower - r_tan) * (lower + r_tan)
+        if j == 1 && mu >= horizon_cos[start_node].to_f64() - 1e-9 {
+            // Tangent point lies inside bottom shell
+            let ds = (-2.0 * x).to_f32()
+            let sh = shells[0]
+            for b in 0..16 {
+                depth.b[b] += ds * sh.ext.b[b]
+            }
+            x = -x
+            break
+        }
+        if disc <= 0.0 {
+            let ds = (-2.0 * x).to_f32()
+            let sh = shells[j - 1]
+            for b in 0..16 {
+                depth.b[b] += ds * sh.ext.b[b]
+            }
+            x = -x
+            break
+        }
+        let y = -std.f64.sqrt(disc)
+        j -= 1
+        let ds = (y - x).to_f32()
+        let sh = shells[j]
+        for b in 0..16 {
+            depth.b[b] += ds * sh.ext.b[b]
+        }
+        x = y
+    }
+
+    // Ascend outward to TOA
+    while j < NUM_SHELLS {
+        let upper = r_ground + alt_nodes[j + 1].to_f64()
+        let disc = std.f64.max(0.0, (upper - r_tan) * (upper + r_tan))
+        let y = std.f64.sqrt(disc)
+        let ds = std.f64.max(0.0, y - x).to_f32()
+        let sh = shells[j]
+        for b in 0..16 {
+            depth.b[b] += ds * sh.ext.b[b]
+        }
+        x = y
+        j += 1
+    }
+    depth
+}
+
+/// Compute one Hillaire (2020) / Bruneton spherical multiple-scattering entry `Psi_ms(node_i, mu_j)`.
+priv fn compute_ms_entry(
+    spec: AtmosphereSpec,
+    alt_nodes: [f32],
+    horizon_cos: [f32],
+    shells: [ShellMedium],
+    t_sun_lut: [core.Spectrum16],
+    r_ground: f64,
+    node_i: u64,
+    mu_s: f32,
+) -> core.Spectrum16 {
+    let solar_toa = solar_toa_spectrum()
+    let second = core.spec16_zero()
+    let retained = core.spec16_zero()
+    let r0 = r_ground + alt_nodes[node_i].to_f64()
+    let mu_s64 = mu_s.to_f64()
+
+    let a: u64 = 0
+    while a < MS_RINGS {
+        let mu = (2.0 * a.to_f32() + 1.0) / MS_RINGS.to_f32() - 1.0
+        let mu64 = mu.to_f64()
+        let radial = core.safe_sqrt_f32(std.f32.max(0.0, (1.0 - mu * mu) * (1.0 - mu_s * mu_s)))
+
+        // Azimuthally averaged phase functions along this ring
+        let ph_r: f32 = 0.0
+        let ph_a: f32 = 0.0
+        let ph_l: f32 = 0.0
+        let k: u64 = 0
+        while k < MS_AZIMUTHS {
+            let phi = core.TAU_F32 * (k.to_f32() + 0.5) / MS_AZIMUTHS.to_f32()
+            let cos_sc = mu * mu_s + radial * std.f32.cos(phi)
+            ph_r += phase_rayleigh(cos_sc)
+            ph_a += phase_dual_hg(spec.g_forward, spec.g_back, spec.forward_weight, cos_sc)
+            ph_l += phase_dual_hg(spec.lofted_g_forward, spec.g_back, spec.forward_weight, cos_sc)
+            k += 1
+        }
+        let inv_az = 1.0 / MS_AZIMUTHS.to_f32()
+        ph_r *= inv_az
+        ph_a *= inv_az
+        ph_l *= inv_az
+
+        let throughput = core.spec16_splat(1.0)
+        let x = r0 * mu64
+        let begin_x = x
+        let r_tan = r0 * core.safe_sqrt_f64(std.f64.max(0.0, (1.0 - mu64) * (1.0 + mu64)))
+        let j = node_i
+        let hit_ground = false
+        let ground_dist: f64 = 0.0
+
+        // Downward portion of spherical chord
+        while x < 0.0 && j > 0 {
+            let lower = r_ground + alt_nodes[j - 1].to_f64()
+            let disc = (lower - r_tan) * (lower + r_tan)
+            let is_tangent = disc <= 0.0 || (j == 1 && mu64 >= horizon_cos[node_i].to_f64() - 1e-9)
+            if is_tangent {
+                let sh_idx = j - 1
+                let ds = (-2.0 * x).to_f32()
+                let mid_d = -begin_x
+                let z_mid = 0.5 * (alt_nodes[sh_idx].to_f64() + alt_nodes[sh_idx + 1].to_f64())
+                let local_mu = (mu_s64 * (r0 + mid_d * mu64) / (r_ground + z_mid)).to_f32()
+                let t0 = sample_node_t_sun(t_sun_lut, horizon_cos, sh_idx, local_mu)
+                let t1 = sample_node_t_sun(t_sun_lut, horizon_cos, sh_idx + 1, local_mu)
+                let sh = shells[sh_idx]
+                for b in 0..16 {
+                    let (tr_s, plen) = shell_path_len(sh.ext.b[b], ds)
+                    let w = throughput.b[b] * plen
+                    let e_sun = solar_toa.b[b] * 0.5 * (t0.b[b] + t1.b[b])
+                    let rs = sh.ray.b[b]
+                    let as_v = sh.aer.b[b]
+                    let ls = sh.lof.b[b]
+                    second.b[b] += w * e_sun * (rs * ph_r + as_v * ph_a + ls * ph_l)
+                    retained.b[b] += w * (rs + as_v + ls)
+                    throughput.b[b] *= tr_s
+                }
+                x = -x
+                break
+            }
+            let y = -std.f64.sqrt(disc)
+            j -= 1
+            let ds = (y - x).to_f32()
+            let mid_d = 0.5 * (x + y) - begin_x
+            let z_mid = 0.5 * (alt_nodes[j].to_f64() + alt_nodes[j + 1].to_f64())
+            let local_mu = (mu_s64 * (r0 + mid_d * mu64) / (r_ground + z_mid)).to_f32()
+            let t0 = sample_node_t_sun(t_sun_lut, horizon_cos, j, local_mu)
+            let t1 = sample_node_t_sun(t_sun_lut, horizon_cos, j + 1, local_mu)
+            let sh = shells[j]
+            for b in 0..16 {
+                let (tr_s, plen) = shell_path_len(sh.ext.b[b], ds)
+                let w = throughput.b[b] * plen
+                let e_sun = solar_toa.b[b] * 0.5 * (t0.b[b] + t1.b[b])
+                let rs = sh.ray.b[b]
+                let as_v = sh.aer.b[b]
+                let ls = sh.lof.b[b]
+                second.b[b] += w * e_sun * (rs * ph_r + as_v * ph_a + ls * ph_l)
+                retained.b[b] += w * (rs + as_v + ls)
+                throughput.b[b] *= tr_s
+            }
+            x = y
+        }
+
+        if x < 0.0 {
+            hit_ground = true
+            ground_dist = x - begin_x
+        } else {
+            // Upward portion of spherical chord to TOA
+            while j < NUM_SHELLS {
+                let upper = r_ground + alt_nodes[j + 1].to_f64()
+                let disc = std.f64.max(0.0, (upper - r_tan) * (upper + r_tan))
+                let y = std.f64.sqrt(disc)
+                let ds = std.f64.max(0.0, y - x).to_f32()
+                let mid_d = 0.5 * (x + y) - begin_x
+                let z_mid = 0.5 * (alt_nodes[j].to_f64() + alt_nodes[j + 1].to_f64())
+                let local_mu = (mu_s64 * (r0 + mid_d * mu64) / (r_ground + z_mid)).to_f32()
+                let t0 = sample_node_t_sun(t_sun_lut, horizon_cos, j, local_mu)
+                let t1 = sample_node_t_sun(t_sun_lut, horizon_cos, j + 1, local_mu)
+                let sh = shells[j]
+                for b in 0..16 {
+                    let (tr_s, plen) = shell_path_len(sh.ext.b[b], ds)
+                    let w = throughput.b[b] * plen
+                    let e_sun = solar_toa.b[b] * 0.5 * (t0.b[b] + t1.b[b])
+                    let rs = sh.ray.b[b]
+                    let as_v = sh.aer.b[b]
+                    let ls = sh.lof.b[b]
+                    second.b[b] += w * e_sun * (rs * ph_r + as_v * ph_a + ls * ph_l)
+                    retained.b[b] += w * (rs + as_v + ls)
+                    throughput.b[b] *= tr_s
+                }
+                x = y
+                j += 1
+            }
+        }
+
+        if hit_ground {
+            let cos_s_g = std.f32.max(0.0, (mu_s64 * (r0 + ground_dist * mu64) / r_ground).to_f32())
+            let t_g = sample_node_t_sun(t_sun_lut, horizon_cos, 0u64, cos_s_g)
+            let inv_pi = 1.0 / core.PI_F32
+            for b in 0..16 {
+                let w = throughput.b[b] * spec.surface_albedo.b[b]
+                second.b[b] += w * solar_toa.b[b] * t_g.b[b] * cos_s_g * inv_pi
+                retained.b[b] += w
+            }
+        }
+        a += 1
+    }
+
+    // Sum infinite geometric series Psi_ms = L_2 / (1 - f_ms) across all 16 bands
+    let out = core.spec16_zero()
+    let rings_f = MS_RINGS.to_f32()
+    for b in 0..16 {
+        let denom = std.f32.max(0.01 * rings_f, rings_f - retained.b[b])
+        out.b[b] = second.b[b] / denom
+    }
+    out
+}
+
+/// Build the complete precomputed spherical-shell radiative transfer tables for `spec` and `sun_dir`.
+pub fn AtmosphereTable.build(spec: AtmosphereSpec, sun_dir_in: core.Vec3f) -> AtmosphereTable {
+    let sun_dir = core.v3f_norm(sun_dir_in)
+    let r_ground = core.EARTH_RADIUS_MEAN_M + spec.site_elevation_m.to_f64()
+    let top_z = std.f64.max(20000.0, ATMO_TOP_MSL_M - spec.site_elevation_m.to_f64())
+
+    // Stretched altitude nodes (u^2.5 concentrates resolution in fog/PBL/troposphere while spanning 100 km TOA)
+    let alt_nodes: Vec<f32> = Vec.with_capacity(NUM_NODES)
+    let horizon_cos: Vec<f32> = Vec.with_capacity(NUM_NODES)
+    let i: u64 = 0
+    while i < NUM_NODES {
+        let u = i.to_f64() / NUM_SHELLS.to_f64()
+        let z = if i == 0 {
+            0.0
+        } else if i == NUM_SHELLS {
+            top_z
+        } else {
+            top_z * u * u * std.f64.sqrt(u)
+        }
+        alt_nodes.push(z.to_f32())
+        horizon_cos.push(horizon_cosine(z, r_ground).to_f32())
+        i += 1
+    }
+
+    let ray_col = rayleigh_column_spectrum()
+    let o3_col = ozone_column_spectrum(spec.ozone_du)
+    let h2o_col = water_vapor_column_spectrum(spec.pwv_g_cm2)
+    let mix_col = well_mixed_gas_column_spectrum(spec.co2_ppm)
+
+    let shells: Vec<ShellMedium> = Vec.with_capacity(NUM_SHELLS)
+    let s: u64 = 0
+    while s < NUM_SHELLS {
+        let a = alt_nodes[s].to_f64()
+        let b = alt_nodes[s + 1].to_f64()
+        shells.push(build_shell_medium(spec, a, b, ray_col, o3_col, h2o_col, mix_col))
+        s += 1
+    }
+
+    // Precompute 2D Solar Transmittance LUT T_sun(node, mu_sun)
+    let t_sun_lut: Vec<core.Spectrum16> = Vec.with_capacity(NUM_NODES * T_SUN_MU_COUNT)
+    let an_view = alt_nodes.view_of()
+    let hc_view = horizon_cos.view_of()
+    let sh_view = shells.view_of()
+
+    let ni: u64 = 0
+    while ni < NUM_NODES {
+        let h_i = horizon_cos[ni].to_f64()
+        let mj: u64 = 0
+        while mj < T_SUN_MU_COUNT {
+            let u = mj.to_f64() / (T_SUN_MU_COUNT - 1).to_f64()
+            let mu = h_i + (1.0 - h_i) * u * u
+            let depth = march_optical_depth_to_toa(an_view, hc_view, sh_view, r_ground, ni, mu)
+            let tr = core.spec16_zero()
+            for b in 0..16 {
+                tr.b[b] = std.f32.exp(-depth.b[b])
+            }
+            t_sun_lut.push(tr)
+            mj += 1
+        }
+        ni += 1
+    }
+
+    // Precompute 2D Multiple-Scattering Source LUT Psi_ms(node, mu_sun)
+    let psi_ms_lut: Vec<core.Spectrum16> = Vec.with_capacity(NUM_NODES * MS_MU_COUNT)
+    let ts_view = t_sun_lut.view_of()
+    let mi: u64 = 0
+    while mi < NUM_NODES {
+        let sj: u64 = 0
+        while sj < MS_MU_COUNT {
+            let mu_s = ms_index_to_mu(sj)
+            psi_ms_lut.push(compute_ms_entry(spec, an_view, hc_view, sh_view, ts_view, r_ground, mi, mu_s))
+            sj += 1
+        }
+        mi += 1
+    }
+
+    AtmosphereTable {
+        spec: spec,
+        sun_dir: sun_dir,
+        earth_radius_m: r_ground,
+        top_z_m: top_z,
+        alt_nodes: alt_nodes,
+        horizon_cos: horizon_cos,
+        shells: shells,
+        t_sun_lut: t_sun_lut,
+        psi_ms_lut: psi_ms_lut,
+    }
+}
+
+/// Update the active sun direction in O(1) without rebuilding the precomputed LUTs
+/// (`T_sun` and `Psi_ms` already span all solar elevation angles from twilight to zenith!).
+pub fn AtmosphereTable.set_sun_dir(mut tbl: AtmosphereTable, sun_dir_in: core.Vec3f) {
+    tbl.sun_dir = core.v3f_norm(sun_dir_in)
+}
+
+/// Evaluate 16-band solar transmittance from altitude `alt_m` AGL in solar direction cosine `mu_sun`.
+/// Works continuously from 0 m AGL to 600 km+ LEO (handling orbital limb grazing & Earth umbra/penumbra).
+pub fn AtmosphereTable.sun_transmittance(tbl: AtmosphereTable, alt_m: f32, mu_sun: f32) -> core.Spectrum16 {
+    let z = std.f32.max(0.0, alt_m).to_f64()
+    let mu = core.clamp_f32(mu_sun, -1.0, 1.0)
+    let an_view = tbl.alt_nodes.view_of()
+    let hc_view = tbl.horizon_cos.view_of()
+    let ts_view = tbl.t_sun_lut.view_of()
+
+    if z >= tbl.top_z_m {
+        // Above TOA (space / LEO): unattenuated unless ray enters atmosphere limb or Earth shadow!
+        if mu >= 0.0 {
+            return core.spec16_splat(1.0)
+        }
+        let r = tbl.earth_radius_m + z
+        let mu64 = mu.to_f64()
+        let h_orb = horizon_cosine(z, tbl.earth_radius_m)
+        let sin_h = core.safe_sqrt_f64(std.f64.max(1e-8, 1.0 - h_orb * h_orb))
+        let margin = SUN_HALF_ANGLE_RAD * sin_h
+        if mu64 <= h_orb - margin {
+            return core.spec16_zero()
+        }
+        let r_tan = r * core.safe_sqrt_f64(std.f64.max(0.0, (1.0 - mu64) * (1.0 + mu64)))
+        let z_tan = r_tan - tbl.earth_radius_m
+        if z_tan >= tbl.top_z_m {
+            return core.spec16_splat(1.0)
+        }
+        // Chord passes through atmosphere limb symmetrically around tangent altitude z_tan: T = T_half(z_tan, 0)^2
+        let z_clamped = std.f64.max(0.0, z_tan).to_f32()
+        let (k, f) = find_altitude_cell(an_view, z_clamped)
+        let t0 = sample_node_t_sun(ts_view, hc_view, k, 0.0)
+        let t1 = sample_node_t_sun(ts_view, hc_view, k + 1, 0.0)
+        let t_half = core.spec16_lerp(t0, t1, f)
+        let t_chord = core.spec16_mul(t_half, t_half)
+        if mu64 < h_orb + margin {
+            let pen = core.smoothstep_f32((h_orb - margin).to_f32(), (h_orb + margin).to_f32(), mu)
+            return core.spec16_scale(t_chord, pen)
+        }
+        return t_chord
+    }
+
+    let (k, f) = find_altitude_cell(an_view, z.to_f32())
+    let t0 = sample_node_t_sun(ts_view, hc_view, k, mu)
+    let t1 = sample_node_t_sun(ts_view, hc_view, k + 1, mu)
+    core.spec16_lerp(t0, t1, f)
+}
+
+/// Evaluate 16-band multiple-scattering source `Psi_ms` at altitude `alt_m` AGL and solar cosine `mu_sun`.
+pub fn AtmosphereTable.multiple_scattering(tbl: AtmosphereTable, alt_m: f32, mu_sun: f32) -> core.Spectrum16 {
+    let z = core.clamp_f32(alt_m, 0.0, tbl.top_z_m.to_f32())
+    let (k, f) = find_altitude_cell(tbl.alt_nodes.view_of(), z)
+    let pm_view = tbl.psi_ms_lut.view_of()
+    let m0 = sample_node_psi_ms(pm_view, k, mu_sun)
+    let m1 = sample_node_psi_ms(pm_view, k + 1, mu_sun)
+    core.spec16_lerp(m0, m1, f)
+}
+
+/// Evaluate 16-band direct solar irradiance/radiance at altitude `alt_m` AGL (0 m .. 600 km LEO).
+pub fn AtmosphereTable.direct_sun_radiance(tbl: AtmosphereTable, alt_m: f32) -> core.Spectrum16 {
+    let tr = tbl.sun_transmittance(alt_m, tbl.sun_dir.z)
+    let toa = solar_toa_spectrum()
+    core.spec16_scale(core.spec16_mul(toa, tr), tbl.spec.sun_scale)
+}
+
+/// Ground fog extinction coefficient (1/m) at altitude `z >= 0`.
+@inline
+priv fn fog_extinction_at_z(spec: AtmosphereSpec, z: f32) -> f32 {
+    if spec.fog_extinction_550 <= 0.0 || z >= spec.fog_top_z_m {
+        return 0.0
+    }
+    let h = std.f32.max(0.5, spec.fog_falloff_m)
+    let cut = std.f32.exp(-spec.fog_top_z_m / h)
+    let rho = (std.f32.exp(-std.f32.max(0.0, z) / h) - cut) / std.f32.max(1e-5, 1.0 - cut)
+    spec.fog_extinction_550 * core.saturate_f32(rho)
+}
+
+/// Integrate one shell segment `[t_a, t_b]` into `(transmittance, inscatter_plus_thermal)`.
+priv fn integrate_shell_segment(
+    tbl: AtmosphereTable,
+    shell_idx: u64,
+    t_a: f64,
+    t_b: f64,
+    r0: f64,
+    mu_v: f64,
+    cos_phase: f64,
+    ph_r: f32,
+    ph_a: f32,
+    ph_l: f32,
+    ph_fog: f32,
+    mut trans: core.Spectrum16,
+    mut path_rad: core.Spectrum16,
+) {
+    let total_ds = t_b - t_a
+    if total_ds <= 1e-4 {
+        return
+    }
+    // Subdivide very long limb chords (> 35 km) so local solar zenith tracks Earth's curvature smoothly
+    let n_sub: u64 = if total_ds > 140000.0 {
+        4
+    } else if total_ds > 70000.0 {
+        3
+    } else if total_ds > 35000.0 {
+        2
+    } else {
+        1
+    }
+    let sub_ds = total_ds / n_sub.to_f64()
+    let sh = tbl.shells[shell_idx]
+    let z_lo = tbl.alt_nodes[shell_idx]
+    let z_hi = tbl.alt_nodes[shell_idx + 1]
+    let z_span = std.f32.max(1e-3, z_hi - z_lo)
+    let has_fog = tbl.spec.fog_extinction_550 > 0.0 && z_lo < tbl.spec.fog_top_z_m
+    let solar_toa = solar_toa_spectrum()
+    let sky_sc = tbl.spec.sky_scale
+    let sun_sc = tbl.spec.sun_scale
+    let sun_z64 = tbl.sun_dir.z.to_f64()
+    let ts_view = tbl.t_sun_lut.view_of()
+    let hc_view = tbl.horizon_cos.view_of()
+    let pm_view = tbl.psi_ms_lut.view_of()
+
+    let si: u64 = 0
+    let r_tan = r0 * core.safe_sqrt_f64(std.f64.max(0.0, (1.0 - mu_v) * (1.0 + mu_v)))
+    while si < n_sub {
+        let t_mid = t_a + (si.to_f64() + 0.5) * sub_ds
+        // Exact cancellation-free radius at t_mid via hypot(r_tan, s_mid)
+        let s_mid = r0 * mu_v + t_mid
+        let r_mid = std.f64.hypot(r_tan, s_mid)
+        let z_mid = core.clamp_f32((r_mid - tbl.earth_radius_m).to_f32(), z_lo, z_hi)
+        let frac = core.saturate_f32((z_mid - z_lo) / z_span)
+        // Exact 3D spherical local solar zenith cosine at ray point P(t_mid)
+        let mu_sun_loc = core.clamp_f32(((r0 * sun_z64 + t_mid * cos_phase) / r_mid).to_f32(), -1.0, 1.0)
+
+        let t0 = sample_node_t_sun(ts_view, hc_view, shell_idx, mu_sun_loc)
+        let t1 = sample_node_t_sun(ts_view, hc_view, shell_idx + 1, mu_sun_loc)
+        let m0 = sample_node_psi_ms(pm_view, shell_idx, mu_sun_loc)
+        let m1 = sample_node_psi_ms(pm_view, shell_idx + 1, mu_sun_loc)
+
+        let fog_ext = if has_fog { fog_extinction_at_z(tbl.spec, z_mid) } else { 0.0 }
+        let ds_f = sub_ds.to_f32()
+
+        for b in 0..16 {
+            let ext_b = sh.ext.b[b] + fog_ext
+            let (step_tr, plen) = shell_path_len(ext_b, ds_f)
+            let w = trans.b[b] * plen
+
+            let t_sun_b = core.lerp_f32(t0.b[b], t1.b[b], frac)
+            let psi_b = core.lerp_f32(m0.b[b], m1.b[b], frac)
+            let e_sun = solar_toa.b[b] * t_sun_b * sun_sc
+
+            let rs = sh.ray.b[b]
+            let as_v = sh.aer.b[b]
+            let ls = sh.lof.b[b]
+            let single = e_sun * (rs * ph_r + as_v * ph_a + ls * ph_l + fog_ext * ph_fog)
+            let multi = psi_b * sun_sc * (rs + as_v + ls + fog_ext)
+            let thermal = sh.emit.b[b]
+
+            path_rad.b[b] += w * ((single + multi) * sky_sc + thermal)
+            trans.b[b] *= step_tr
+        }
+        si += 1
+    }
+}
+
+/// Core zero-allocation curved spherical-shell radiative transfer march over `[t_enter, t_exit]`.
+priv fn march_spherical_shells(
+    tbl: AtmosphereTable,
+    r0: f64,
+    mu_v: f64,
+    cos_phase: f64,
+    t_enter: f64,
+    t_exit: f64,
+) -> (core.Spectrum16, core.Spectrum16) {
+    let trans = core.spec16_splat(1.0)
+    let path_rad = core.spec16_zero()
+    if t_exit <= t_enter + 1e-4 {
+        return (trans, path_rad)
+    }
+
+    let cos_p32 = core.clamp_f32(cos_phase.to_f32(), -1.0, 1.0)
+    let ph_r = phase_rayleigh(cos_p32)
+    let ph_a = phase_dual_hg(tbl.spec.g_forward, tbl.spec.g_back, tbl.spec.forward_weight, cos_p32)
+    let ph_l = phase_dual_hg(tbl.spec.lofted_g_forward, tbl.spec.g_back, tbl.spec.forward_weight, cos_p32)
+    let ph_fog = phase_hg(tbl.spec.fog_g_forward, cos_p32)
+
+    let x_closest = r0 * mu_v
+    let r_tan = r0 * core.safe_sqrt_f64(std.f64.max(0.0, (1.0 - mu_v) * (1.0 + mu_v)))
+    let an_view = tbl.alt_nodes.view_of()
+
+    // Determine starting shell index at t_enter (nudged slightly inward to resolve boundary ties)
+    let t_probe = std.f64.min(t_exit, t_enter + std.f64.min(1.0, 0.01 * (t_exit - t_enter)))
+    let r_probe = core.safe_sqrt_f64(r0 * r0 + 2.0 * r0 * mu_v * t_probe + t_probe * t_probe)
+    let z_probe = core.clamp_f32((r_probe - tbl.earth_radius_m).to_f32(), 0.0, tbl.top_z_m.to_f32())
+    let (shell_k, _f) = find_altitude_cell(an_view, z_probe)
+
+    let t_cur = t_enter
+    let k = shell_k
+    let iter: u32 = 0
+    while t_cur < t_exit - 1e-3 && iter < 128u32 {
+        let s_cur = x_closest + t_cur
+        if s_cur < -1e-6 {
+            // Ray is descending toward Earth center
+            let r_lo = tbl.earth_radius_m + tbl.alt_nodes[k].to_f64()
+            let disc_lo = (r_lo - r_tan) * (r_lo + r_tan)
+            if disc_lo > 0.0 {
+                let s_next = -std.f64.sqrt(disc_lo)
+                let t_bound = s_next - x_closest
+                let t_next = std.f64.min(t_exit, std.f64.max(t_cur, t_bound))
+                integrate_shell_segment(
+                    tbl, k, t_cur, t_next, r0, mu_v, cos_phase,
+                    ph_r, ph_a, ph_l, ph_fog, mut trans, mut path_rad,
+                )
+                t_cur = t_next
+                if t_cur >= t_exit - 1e-3 {
+                    break
+                }
+                if k == 0 {
+                    // Hit ground sphere
+                    break
+                }
+                k -= 1
+            } else {
+                // Tangent turning point lies inside shell k: split into descent & ascent halves!
+                let t_tan = -x_closest
+                if t_tan > t_cur + 1e-4 {
+                    let t_mid_end = std.f64.min(t_exit, t_tan)
+                    integrate_shell_segment(
+                        tbl, k, t_cur, t_mid_end, r0, mu_v, cos_phase,
+                        ph_r, ph_a, ph_l, ph_fog, mut trans, mut path_rad,
+                    )
+                    t_cur = t_mid_end
+                }
+                if t_cur >= t_exit - 1e-3 {
+                    break
+                }
+                let r_hi = tbl.earth_radius_m + tbl.alt_nodes[k + 1].to_f64()
+                let disc_hi = std.f64.max(0.0, (r_hi - r_tan) * (r_hi + r_tan))
+                let s_up = std.f64.sqrt(disc_hi)
+                let t_bound = s_up - x_closest
+                let t_next = std.f64.min(t_exit, std.f64.max(t_cur, t_bound))
+                integrate_shell_segment(
+                    tbl, k, t_cur, t_next, r0, mu_v, cos_phase,
+                    ph_r, ph_a, ph_l, ph_fog, mut trans, mut path_rad,
+                )
+                t_cur = t_next
+                if k + 1 >= NUM_SHELLS {
+                    break
+                }
+                k += 1
+            }
+        } else {
+            // Ray is ascending outward toward TOA
+            let r_hi = tbl.earth_radius_m + tbl.alt_nodes[k + 1].to_f64()
+            let disc_hi = std.f64.max(0.0, (r_hi - r_tan) * (r_hi + r_tan))
+            let s_up = std.f64.sqrt(disc_hi)
+            let t_bound = s_up - x_closest
+            let t_next = std.f64.min(t_exit, std.f64.max(t_cur, t_bound))
+            integrate_shell_segment(
+                tbl, k, t_cur, t_next, r0, mu_v, cos_phase,
+                ph_r, ph_a, ph_l, ph_fog, mut trans, mut path_rad,
+            )
+            t_cur = t_next
+            if k + 1 >= NUM_SHELLS {
+                break
+            }
+            k += 1
+        }
+        iter += 1u32
+    }
+    (trans, path_rad)
+}
+
+/// Evaluate 16-band sky / orbital limb radiance (W / (m^2 * sr * um)) continuously from
+/// 0 m AGL, 10 km flight cockpit, and 500-600 km LEO looking across the curved blue limb into black space!
+/// Zero heap allocations (`@budget(max_heap_allocs: 0)` safe).
+pub fn AtmosphereTable.sky_radiance(tbl: AtmosphereTable, cam_alt_m: f32, view_dir_in: core.Vec3f) -> core.Spectrum16 {
+    let view_dir = core.v3f_norm(view_dir_in)
+    let z_cam = std.f32.max(0.0, cam_alt_m).to_f64()
+    let r0 = tbl.earth_radius_m + z_cam
+    let r_toa = tbl.earth_radius_m + tbl.top_z_m
+    let mu_v = core.clamp_f64(view_dir.z.to_f64(), -1.0, 1.0)
+    let cos_phase = core.clamp_f64(core.v3f_dot(view_dir, tbl.sun_dir).to_f64(), -1.0, 1.0)
+
+    let (hit_toa, t_toa0, t_toa1) = ray_sphere_intersect(r0, mu_v, r_toa)
+    if !hit_toa || t_toa1 <= 0.0 {
+        // Looking into deep space above TOA: pure blackness
+        return core.spec16_zero()
+    }
+
+    let t_enter = std.f64.max(0.0, t_toa0)
+    let t_exit = t_toa1
+
+    // Truncate at Earth surface if ray intersects the planet
+    if mu_v < 0.0 {
+        if z_cam <= 1e-3 {
+            return core.spec16_zero()
+        }
+        let (hit_g, t_g0, _t_g1) = ray_sphere_intersect(r0, mu_v, tbl.earth_radius_m)
+        if hit_g && t_g0 > 0.0 && t_g0 < t_exit {
+            t_exit = t_g0
+        }
+    }
+
+    let (_trans, rad) = march_spherical_shells(tbl, r0, mu_v, cos_phase, t_enter, t_exit)
+    rad
+}
+
+/// Evaluate 16-band `(transmittance, inscatter_plus_thermal_path)` along ANY finite ray segment
+/// from `cam_alt_m` along `view_dir` over distance `dist_m` to a target at `hit_alt_m` —
+/// including 500 km LEO orbital nadir/oblique paths down to a 1 m ground target!
+/// Zero heap allocations (`@budget(max_heap_allocs: 0)` safe).
+pub fn AtmosphereTable.aerial_perspective(
+    tbl: AtmosphereTable,
+    cam_alt_m: f32,
+    hit_alt_m: f32,
+    view_dir_in: core.Vec3f,
+    dist_m: f32,
+) -> (core.Spectrum16, core.Spectrum16) {
+    if dist_m <= 1e-4 {
+        return (core.spec16_splat(1.0), core.spec16_zero())
+    }
+    let view_dir = core.v3f_norm(view_dir_in)
+    let z_cam = std.f32.max(0.0, cam_alt_m).to_f64()
+    let z_hit = std.f32.max(0.0, hit_alt_m).to_f64()
+    let r0 = tbl.earth_radius_m + z_cam
+    let r_toa = tbl.earth_radius_m + tbl.top_z_m
+    let mu_v = core.clamp_f64(view_dir.z.to_f64(), -1.0, 1.0)
+    let cos_phase = core.clamp_f64(core.v3f_dot(view_dir, tbl.sun_dir).to_f64(), -1.0, 1.0)
+
+    let (hit_toa, t_toa0, t_toa1) = ray_sphere_intersect(r0, mu_v, r_toa)
+    if !hit_toa || t_toa1 <= 0.0 {
+        // Segment stays completely in vacuum space above TOA
+        return (core.spec16_splat(1.0), core.spec16_zero())
+    }
+
+    let t_enter = std.f64.max(0.0, t_toa0)
+    let seg_end = dist_m.to_f64()
+
+    // For orbital downward rays from flat-ENU callers, extend gracefully to hit_alt_m shell
+    // so curved-Earth drop never skips the bottom PBL layer
+    if z_cam > tbl.top_z_m && z_hit < tbl.top_z_m && mu_v < -0.05 {
+        let r_hit = tbl.earth_radius_m + z_hit
+        let (hit_s, t_s0, _t_s1) = ray_sphere_intersect(r0, mu_v, r_hit)
+        if hit_s && t_s0 > t_enter {
+            seg_end = t_s0
+        }
+    }
+
+    let t_exit = std.f64.min(t_toa1, seg_end)
+    if t_exit <= t_enter + 1e-4 {
+        return (core.spec16_splat(1.0), core.spec16_zero())
+    }
+
+    if mu_v < 0.0 {
+        let r_floor = tbl.earth_radius_m + std.f64.min(z_cam, z_hit)
+        let (hit_g, t_g0, _t_g1) = ray_sphere_intersect(r0, mu_v, r_floor)
+        if hit_g && t_g0 > t_enter && t_g0 < t_exit {
+            t_exit = t_g0
+        }
+    }
+
+    march_spherical_shells(tbl, r0, mu_v, cos_phase, t_enter, t_exit)
+}
+
+/// Sample coupled atmospheric air state `(wind, density, pressure, temperature, cloud_lwc_g_m3, visibility_m)`
+/// at any 3D local ENU position and simulation time for 6-DoF flight & orbital drag coupling.
+/// Zero heap allocations (`@budget(max_heap_allocs: 0)` safe).
+pub fn AtmosphereTable.sample_air(
+    tbl: AtmosphereTable,
+    pos_enu: core.Vec3f,
+    clouds: CloudField,
+    base_wind: core.Vec3f,
+    time_s: f32,
+) -> core.AirSample {
+    let z_agl = pos_enu.z
+    let alt_msl = tbl.spec.site_elevation_m.to_f64() + z_agl.to_f64()
+    let tk = temperature_k(alt_msl).to_f32()
+    let pk = pressure_pa(alt_msl).to_f32()
+    let rhok = density_kg_m3(alt_msl).to_f32()
+
+    // Altitude-sheared wind profile + deterministic 3D FBM turbulent gusts
+    let z_pos = std.f32.max(0.0, z_agl)
+    let pbl_shear = core.lerp_f32(0.55, 1.0, core.smoothstep_f32(0.0, 120.0, z_pos))
+    let jet_boost = 1.0 + 0.65 * core.smoothstep_f32(4000.0, 11000.0, z_pos) * (1.0 - core.smoothstep_f32(14000.0, 26000.0, z_pos))
+    let space_fade = 1.0 - core.smoothstep_f32(55000.0, 95000.0, z_pos)
+    let wind_mult = pbl_shear * jet_boost * space_fade
+
+    let gust_x = (core.fbm3_f32(
+        (pos_enu.x - base_wind.x * time_s) * 0.004,
+        (pos_enu.y - base_wind.y * time_s) * 0.004,
+        z_pos * 0.008 + time_s * 0.05,
+        2u32,
+        tbl.spec.cloud_seed ^ 0x1a2b3c4d5e6f7788u64,
+    ) - 0.5) * 3.0 * space_fade
+    let gust_y = (core.fbm3_f32(
+        (pos_enu.x - base_wind.x * time_s) * 0.004 + 17.3,
+        (pos_enu.y - base_wind.y * time_s) * 0.004 - 11.9,
+        z_pos * 0.008 + time_s * 0.05,
+        2u32,
+        tbl.spec.cloud_seed ^ 0x9988776655443322u64,
+    ) - 0.5) * 3.0 * space_fade
+    let gust_z = (core.fbm3_f32(
+        (pos_enu.x - base_wind.x * time_s) * 0.005 - 5.1,
+        (pos_enu.y - base_wind.y * time_s) * 0.005 + 8.7,
+        z_pos * 0.010 + time_s * 0.06,
+        2u32,
+        tbl.spec.cloud_seed ^ 0x55aa55aa11223344u64,
+    ) - 0.5) * 1.4 * space_fade
+
+    // Volumetric cloud extinction -> liquid water content (g/m^3) & Koschmieder visibility (m)
+    let cloud_ext = clouds.density_at(pos_enu, time_s)
+    // Standard microphysics (r_eff ~ 10 um): LWC [g/m^3] = (2/3) * r_eff[um] * sigma[1/m] ~ 6.67 * sigma
+    let cloud_lwc = core.clamp_f32(cloud_ext * 6.6667, 0.0, 3.5)
+
+    // Clear-air + fog 560 nm extinction (band 4) for meteorological visibility
+    let clear_ext_560: f32 = if z_pos < tbl.top_z_m.to_f32() {
+        let (k, _f) = find_altitude_cell(tbl.alt_nodes.view_of(), z_pos)
+        tbl.shells[k].ext.b[4]
+    } else {
+        0.0
+    }
+    let fog_ext = fog_extinction_at_z(tbl.spec, z_pos)
+    let total_vis_ext = clear_ext_560 + fog_ext + cloud_ext
+    // Koschmieder contrast threshold ln(50) ~ 3.912
+    let vis_m = if total_vis_ext <= 1e-6 {
+        200000.0
+    } else {
+        core.clamp_f32(3.912 / total_vis_ext, 15.0, 200000.0)
+    }
+
+    core.AirSample {
+        wind_x: base_wind.x * wind_mult + gust_x,
+        wind_y: base_wind.y * wind_mult + gust_y,
+        wind_z: base_wind.z * wind_mult + gust_z,
+        density_kg_m3: rhok,
+        pressure_pa: pk,
+        temperature_k: tk,
+        cloud_lwc_g_m3: cloud_lwc,
+        visibility_m: vis_m,
+    }
+}
+
+/// Export a compact, self-describing flat `Vec<f32>` LUT buffer (~314 KB) for CUDA / GPU sampling
+/// so the CUDA GPU backend evaluates the exact same spherical-shell 16-band atmosphere tables.
+///
+/// Flat layout:
+///   [0..16)   Header: version(2.0), num_nodes(49), t_sun_mu(65), ms_mu(33), earth_radius_m,
+///             site_elevation_m, top_z_m, sun_x, sun_y, sun_z, sky_scale, sun_scale,
+///             pbl_aod_550, fog_ext_550, fog_top_z_m, fog_falloff_m
+///   next 49   `alt_nodes[49]`
+///   next 49*65*16  `t_sun_lut`
+///   next 49*33*16  `psi_ms_lut`
+///   next 48*16     `shell_emit` (thermal path emission)
+///   next 48*16     `shell_ext`  (total extinction)
+pub fn AtmosphereTable.export_lut_f32(tbl: AtmosphereTable) -> Vec<f32> {
+    let total = 16 + NUM_NODES + NUM_NODES * T_SUN_MU_COUNT * 16 + NUM_NODES * MS_MU_COUNT * 16 + NUM_SHELLS * 32
+    let out: Vec<f32> = Vec.with_capacity(total)
+
+    // 16-float metadata header
+    out.push(2.0)
+    out.push(NUM_NODES.to_f32())
+    out.push(T_SUN_MU_COUNT.to_f32())
+    out.push(MS_MU_COUNT.to_f32())
+    out.push(tbl.earth_radius_m.to_f32())
+    out.push(tbl.spec.site_elevation_m)
+    out.push(tbl.top_z_m.to_f32())
+    out.push(tbl.sun_dir.x)
+    out.push(tbl.sun_dir.y)
+    out.push(tbl.sun_dir.z)
+    out.push(tbl.spec.sky_scale)
+    out.push(tbl.spec.sun_scale)
+    out.push(tbl.spec.pbl_aod_550)
+    out.push(tbl.spec.fog_extinction_550)
+    out.push(tbl.spec.fog_top_z_m)
+    out.push(tbl.spec.fog_falloff_m)
+
+    for i in 0..NUM_NODES {
+        out.push(tbl.alt_nodes[i])
+    }
+    let n_ts = tbl.t_sun_lut.len()
+    let idx: u64 = 0
+    while idx < n_ts {
+        let sp = tbl.t_sun_lut[idx]
+        for b in 0..16 {
+            out.push(sp.b[b])
+        }
+        idx += 1
+    }
+    let n_ms = tbl.psi_ms_lut.len()
+    let midx: u64 = 0
+    while midx < n_ms {
+        let sp = tbl.psi_ms_lut[midx]
+        for b in 0..16 {
+            out.push(sp.b[b])
+        }
+        midx += 1
+    }
+    for s in 0..NUM_SHELLS {
+        let sh = tbl.shells[s]
+        for b in 0..16 {
+            out.push(sh.emit.b[b])
+        }
+    }
+    for s in 0..NUM_SHELLS {
+        let sh = tbl.shells[s]
+        for b in 0..16 {
+            out.push(sh.ext.b[b])
+        }
+    }
+    out
+}
+
+/// Standalone alias for GPU LUT export.
+pub fn export_lut_f32(tbl: AtmosphereTable) -> Vec<f32> {
+    tbl.export_lut_f32()
+}

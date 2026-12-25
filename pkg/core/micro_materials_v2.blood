@@ -1,0 +1,1002 @@
+namespace core
+
+// ============================================================================
+// Vehicle paint, road dust, emissive fixtures & biological foliage variation
+//
+// Twin of `cuda/sierra_micro_materials_v2.cuh`; the two agree to float rounding
+// because both follow the same rules:
+//   - periodic phases are u32 turns (2^32 = one cycle) advanced by integer
+//     frequency words per 1/65536 s tick: exact for hours of simulated time,
+//     where float seconds would lose the sub-frame phase within minutes;
+//   - transcendental functions are the polynomials below, never `std.f32`;
+//   - noise coordinates are one product, so nothing can move a lookup.
+//
+// `Vec4f` colours are linear sRGB in xyz and 850 nm NIR in w.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Shared deterministic kernels
+// ----------------------------------------------------------------------------
+
+pub const MM_TICKS_PER_SECOND: f64 = 65536.0
+/// Radians to u32 turns: 2^32 / (2 pi).
+pub const MM_RAD_TO_TURNS: f32 = 683565275.6
+priv const MM_TURN_TO_RAD: f32 = 1.4629180792671596e-9
+priv const MM_GOLDEN: u32 = 0x9e3779b9u32
+
+pub fn mm_tick_from_seconds(t: f64) -> u32 {
+    std.f64.floor(t * MM_TICKS_PER_SECOND).to_i64().to_u32()
+}
+
+@inline
+priv fn mm_sin_poly(x: f32) -> f32 {
+    let z = x * x
+    x + x * z * (-1.6666654611e-1 + z * (8.3321608736e-3 + z * -1.9515295891e-4))
+}
+
+@inline
+priv fn mm_cos_poly(x: f32) -> f32 {
+    let z = x * x
+    1.0 - 0.5 * z + z * z * (4.166664568298827e-2 + z * (-1.388731625493765e-3 + z * 2.443315711809948e-5))
+}
+
+/// Sine of a u32 phase. Quadrant folding is integer arithmetic, so it never drifts
+/// with elapsed time.
+@overflow(wrap)
+@inline
+pub fn mm_sin_turns(phase: u32) -> f32 {
+    let q = (phase + 0x20000000u32) >> 30u32
+    let x = (phase - (q << 30u32)).to_i32().to_f32() * MM_TURN_TO_RAD
+    let s = if (q & 1u32) != 0u32 { mm_cos_poly(x) } else { mm_sin_poly(x) }
+    if (q & 2u32) != 0u32 { -s } else { s }
+}
+
+@overflow(wrap)
+@inline
+pub fn mm_cos_turns(phase: u32) -> f32 {
+    mm_sin_turns(phase + 0x40000000u32)
+}
+
+/// Sine for x in [0, pi/2].
+@inline
+pub fn mm_sin_quarter(x: f32) -> f32 {
+    if x <= 0.78539816 { mm_sin_poly(x) } else { mm_cos_poly(1.57079633 - x) }
+}
+
+/// Arcsine for x in [0, 1].
+pub fn mm_asin_unit(x: f32) -> f32 {
+    let hi = x > 0.5
+    let z = if hi { 0.5 * (1.0 - x) } else { x * x }
+    let s = if hi { safe_sqrt_f32(z) } else { x }
+    let p = s + s * z * (1.6666752422e-1 + z * (7.4953002686e-2 + z * (4.5470025998e-2 +
+        z * (2.4181311049e-2 + z * 4.2163199048e-2))))
+    if hi { 1.57079633 - 2.0 * p } else { p }
+}
+
+/// exp(-x) for x >= 0.
+@inline
+pub fn mm_exp_neg(x: f32) -> f32 {
+    let a = clamp_f32(x, 0.0, 80.0)
+    let n = std.f32.floor(a * 1.44269504 + 0.5)
+    let r = (n * 0.693359375 - a) + n * -2.12194440e-4
+    let p = 1.0 + r + r * r * (0.5 + r * (1.6666665459e-1 + r * (4.1665795894e-2 +
+        r * (8.3334519073e-3 + r * 1.3981999507e-3))))
+    p * std.f32.from_bits((127u32 - n.to_u32()) << 23u32)
+}
+
+/// Natural logarithm for x > 0.
+pub fn mm_ln_pos(x: f32) -> f32 {
+    let b = x.to_bits()
+    let e = ((b >> 23u32).to_i32() - 126i32).to_f32()
+    let m = std.f32.from_bits((b & 0x007fffffu32) | 0x3f000000u32)
+    if m < 0.70710678 {
+        e -= 1.0
+        m += m
+    }
+    let r = m - 1.0
+    let z = r * r
+    let p = r * (3.3333331174e-1 + r * (-2.4999993993e-1 + r * (2.0000714765e-1 +
+        r * (-1.6668057665e-1 + r * (1.4249322787e-1 + r * (-1.2420140846e-1 +
+        r * (1.1676998740e-1 + r * (-1.1514610310e-1 + r * 7.0376836292e-2))))))))
+    (r + z * (p - 0.5) + e * -2.12194440e-4) + e * 0.693359375
+}
+
+@inline
+pub fn mm_exp_neg4(v: Vec4f) -> Vec4f {
+    Vec4f { x: mm_exp_neg(v.x), y: mm_exp_neg(v.y), z: mm_exp_neg(v.z), w: mm_exp_neg(v.w) }
+}
+
+@inline
+pub fn mm_add4(a: Vec4f, b: Vec4f) -> Vec4f {
+    Vec4f { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z, w: a.w + b.w }
+}
+
+@inline
+pub fn mm_mul4(a: Vec4f, b: Vec4f) -> Vec4f {
+    Vec4f { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z, w: a.w * b.w }
+}
+
+@inline
+pub fn mm_scale4(a: Vec4f, s: f32) -> Vec4f {
+    Vec4f { x: a.x * s, y: a.y * s, z: a.z * s, w: a.w * s }
+}
+
+@inline
+pub fn mm_lerp4(a: Vec4f, b: Vec4f, t: f32) -> Vec4f {
+    Vec4f { x: lerp_f32(a.x, b.x, t), y: lerp_f32(a.y, b.y, t), z: lerp_f32(a.z, b.z, t), w: lerp_f32(a.w, b.w, t) }
+}
+
+@inline
+priv fn mm_saturate4(a: Vec4f) -> Vec4f {
+    Vec4f { x: saturate_f32(a.x), y: saturate_f32(a.y), z: saturate_f32(a.z), w: saturate_f32(a.w) }
+}
+
+@inline
+pub fn mm_rgb(v: Vec4f) -> Vec3f {
+    Vec3f { x: v.x, y: v.y, z: v.z }
+}
+
+@inline
+pub fn mm_rgb_nir(rgb: Vec3f, nir: f32) -> Vec4f {
+    Vec4f { x: rgb.x, y: rgb.y, z: rgb.z, w: nir }
+}
+
+/// Avalanche hash shared with the lattice noise.
+@overflow(wrap)
+@inline
+pub fn mm_hash(x_in: u32) -> u32 {
+    let x = ((x_in >> 16u32) ^ x_in) * 0x45d9f3bu32
+    x = ((x >> 16u32) ^ x) * 0x45d9f3bu32
+    (x >> 16u32) ^ x
+}
+
+/// Next hash in the chain that decorrelates several draws from one cell.
+@overflow(wrap)
+@inline
+pub fn mm_hash_next(h: u32) -> u32 {
+    mm_hash(h + MM_GOLDEN)
+}
+
+@overflow(wrap)
+@inline
+pub fn mm_hash_combine(a: u32, b: u32) -> u32 {
+    mm_hash(a ^ (b * MM_GOLDEN + 0x7f4a7c15u32 + (a << 6u32) + (a >> 2u32)))
+}
+
+@inline
+pub fn mm_hash_unit(h: u32) -> f32 {
+    (h >> 8u32).to_f32() * 5.9604644775390625e-8
+}
+
+@overflow(wrap)
+@inline
+pub fn mm_cell_hash(x: i32, y: i32, z: i32, seed: u32) -> u32 {
+    let l = x.to_u32() * 0x8da6b343u32 + y.to_u32() * 0xd8163841u32 + z.to_u32() * 0xcb1ab31fu32 + 0x976ab375u32
+    mm_hash(l ^ seed)
+}
+
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct VoronoiCell {
+    pub id: u32
+    /// Distance to the nearest site, in cells.
+    pub d1: f32
+    pub d2: f32
+}
+
+pub fn mm_voronoi3(p: Vec3f, seed: u32) -> VoronoiCell {
+    let bx = std.f32.floor(p.x)
+    let by = std.f32.floor(p.y)
+    let bz = std.f32.floor(p.z)
+    let cx = bx.to_i32()
+    let cy = by.to_i32()
+    let cz = bz.to_i32()
+    let fx = p.x - bx
+    let fy = p.y - by
+    let fz = p.z - bz
+    let first: f32 = 16.0
+    let second: f32 = 16.0
+    let id: u32 = 0u32
+    for z in -1i32..=1i32 {
+        for y in -1i32..=1i32 {
+            for x in -1i32..=1i32 {
+                let h = mm_cell_hash(cx + x, cy + y, cz + z, seed)
+                let dx = x.to_f32() + ((h & 1023u32).to_f32() + 0.5) * 0.0009765625 - fx
+                let dy = y.to_f32() + (((h >> 10u32) & 1023u32).to_f32() + 0.5) * 0.0009765625 - fy
+                let dz = z.to_f32() + ((h >> 22u32).to_f32() + 0.5) * 0.0009765625 - fz
+                let d = dx * dx + dy * dy + dz * dz
+                if d < first {
+                    second = first
+                    first = d
+                    id = h
+                } else {
+                    second = std.f32.min(second, d)
+                }
+            }
+        }
+    }
+    VoronoiCell { id: id, d1: std.f32.sqrt(first), d2: std.f32.sqrt(second) }
+}
+
+pub fn mm_voronoi2(x: f32, y: f32, seed: u32) -> VoronoiCell {
+    let bx = std.f32.floor(x)
+    let by = std.f32.floor(y)
+    let cx = bx.to_i32()
+    let cy = by.to_i32()
+    let fx = x - bx
+    let fy = y - by
+    let first: f32 = 16.0
+    let second: f32 = 16.0
+    let id: u32 = 0u32
+    for j in -1i32..=1i32 {
+        for i in -1i32..=1i32 {
+            let h = mm_cell_hash(cx + i, cy + j, 0i32, seed)
+            let dx = i.to_f32() + (h & 65535u32).to_f32() * 1.52587890625e-5 - fx
+            let dy = j.to_f32() + (h >> 16u32).to_f32() * 1.52587890625e-5 - fy
+            let d = dx * dx + dy * dy
+            if d < first {
+                second = first
+                first = d
+                id = h
+            } else {
+                second = std.f32.min(second, d)
+            }
+        }
+    }
+    VoronoiCell { id: id, d1: std.f32.sqrt(first), d2: std.f32.sqrt(second) }
+}
+
+// ----------------------------------------------------------------------------
+// Metallic-flake clearcoat paint with road dust
+// ----------------------------------------------------------------------------
+
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct ClearcoatPaint {
+    pub base_color: Vec4f
+    /// Colour the flakes turn to at grazing angles.
+    pub flop_color: Vec4f
+    /// Flake lobe share; the rest is pigment diffuse.
+    pub metallic: f32
+    pub flake_roughness: f32
+    /// Flakes per metre.
+    pub flake_scale: f32
+    pub flake_density: f32
+    /// Tangent of the largest flake tilt.
+    pub flake_tilt: f32
+    pub coat_ior: f32
+    /// 0.03-0.08 for sound clearcoat.
+    pub coat_roughness: f32
+    pub coat_weight: f32
+    pub orange_peel_slope: f32
+    /// Ripples per metre.
+    pub orange_peel_scale: f32
+    pub seed: u32
+    pub pad: u32
+}
+
+/// Vehicle frame: +x forward, +z up, origin on the ground under the body centre.
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct VehicleGrime {
+    pub amount: f32
+    /// 0 dry dust, 1 fresh wheel spray.
+    pub mud: f32
+    pub wheelbase_m: f32
+    pub wheel_radius_m: f32
+    pub rear_x_m: f32
+    pub seed: u32
+}
+
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct GrimeSample {
+    pub weight: f32
+    pub roughness: f32
+    pub albedo: Vec4f
+}
+
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct PaintPoint {
+    pub n_coat: Vec3f
+    pub n_flake: Vec3f
+    pub base: Vec4f
+    pub flop: Vec4f
+    pub dust_albedo: Vec4f
+    pub metallic: f32
+    pub flake_alpha: f32
+    pub coat_alpha: f32
+    pub coat_f0: f32
+    pub coat_weight: f32
+    pub dust_weight: f32
+    pub dust_alpha: f32
+}
+
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct PaintEval {
+    /// f * cos(theta_l).
+    pub value: Vec4f
+    pub pdf: f32
+}
+
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct PaintScatter {
+    pub dir: Vec3f
+    /// f * cos / pdf.
+    pub weight: Vec4f
+    pub pdf: f32
+}
+
+pub fn paint_metallic(base: Vec4f, seed: u32) -> ClearcoatPaint {
+    ClearcoatPaint {
+        base_color: base,
+        flop_color: Vec4f { x: base.x * 0.42, y: base.y * 0.44, z: base.z * 0.52, w: base.w * 0.6 },
+        metallic: 0.72,
+        flake_roughness: 0.42,
+        flake_scale: 1400.0,
+        flake_density: 0.62,
+        flake_tilt: 0.22,
+        coat_ior: 1.5,
+        coat_roughness: 0.045,
+        coat_weight: 1.0,
+        orange_peel_slope: 0.006,
+        orange_peel_scale: 180.0,
+        seed: seed,
+        pad: 0u32,
+    }
+}
+
+pub fn paint_pearlescent(base: Vec4f, flop: Vec4f, seed: u32) -> ClearcoatPaint {
+    ClearcoatPaint {
+        flop_color: flop,
+        metallic: 0.38,
+        flake_roughness: 0.36,
+        flake_density: 0.45,
+        flake_tilt: 0.14,
+        coat_roughness: 0.035,
+        ..paint_metallic(base, seed)
+    }
+}
+
+pub fn grime_road_car(amount: f32, mud: f32, seed: u32) -> VehicleGrime {
+    VehicleGrime {
+        amount: amount,
+        mud: mud,
+        wheelbase_m: 2.75,
+        wheel_radius_m: 0.33,
+        rear_x_m: -2.25,
+        seed: seed,
+    }
+}
+
+pub fn grime_sample(g: VehicleGrime, p: Vec3f) -> GrimeSample {
+    let n1 = gradient_noise(v3f_scale(p, 5.0))
+    let n2 = gradient_noise(v3f_scale(p, 31.0))
+    let h = mm_hash_combine(g.seed, 0x67u32)
+
+    // The dust line wanders a few centimetres and is gone by 0.55 m. `packed` is the
+    // same ramp filled out for where spray and wake keep depositing.
+    let low = 1.0 - smoothstep_f32(0.08, 0.50 + 0.05 * n1, p.z)
+    let packed = low * (2.0 - low)
+
+    let half = 0.5 * g.wheelbase_m
+    let dxf = p.x - half
+    let dxr = p.x + half
+    let dz = p.z - g.wheel_radius_m
+    let rf = std.f32.sqrt(dxf * dxf + dz * dz)
+    let rr = std.f32.sqrt(dxr * dxr + dz * dz)
+    let reach = 1.0 + 0.25 * n1
+    let arch_f = 1.0 - smoothstep_f32(g.wheel_radius_m, g.wheel_radius_m + 0.22 * reach, rf)
+    let arch_r = 1.0 - smoothstep_f32(g.wheel_radius_m, g.wheel_radius_m + 0.30 * reach, rr)
+    let arch = std.f32.max(arch_f, arch_r)
+
+    let tail = 1.0 - smoothstep_f32(g.rear_x_m + 0.05, g.rear_x_m + 0.45, p.x)
+    let heavy = std.f32.max(arch, 0.8 * tail)
+    let body = 0.62 * low + 0.38 * packed * heavy
+
+    let c = mm_voronoi3(v3f_scale(p, 42.0), h)
+    let drop_r = 0.12 + 0.30 * mm_hash_unit(mm_hash(c.id))
+    let splat = g.mud * packed * (0.35 + 0.65 * heavy) * (1.0 - smoothstep_f32(drop_r * 0.7, drop_r, c.d1))
+
+    let film = g.amount * body * (0.82 + 0.36 * n1 + 0.22 * n2)
+    GrimeSample {
+        weight: clamp_f32(std.f32.max(film, splat * std.f32.min(1.0, g.amount * 1.4)), 0.0, 0.96),
+        roughness: clamp_f32(0.90 - 0.13 * splat + 0.05 * n2, 0.75, 0.92),
+        albedo: mm_lerp4(
+            Vec4f { x: 0.262, y: 0.216, z: 0.162, w: 0.345 },
+            Vec4f { x: 0.118, y: 0.089, z: 0.061, w: 0.190 },
+            std.f32.max(splat, 0.35 * g.mud),
+        ),
+    }
+}
+
+/// Resolve the paint stack at body point `p` with geometric normal `n`.
+///
+/// `footprint_m` is the pixel's width on the panel. Flakes and orange peel that no
+/// longer resolve become roughness, so distant paint neither aliases nor turns
+/// into a perfect mirror.
+@overflow(wrap)
+pub fn paint_point(paint: ClearcoatPaint, grime: VehicleGrime, p: Vec3f, n: Vec3f, footprint_m: f32) -> PaintPoint {
+    let b = SierraBasis.from_normal(n)
+    let flake_vis = 1.0 - smoothstep_f32(0.35, 2.0, footprint_m * paint.flake_scale)
+    let peel_vis = 1.0 - smoothstep_f32(0.25, 1.0, footprint_m * paint.orange_peel_scale)
+
+    let c = mm_voronoi3(v3f_scale(p, paint.flake_scale), paint.seed)
+    let h1 = mm_hash_next(c.id)
+    let h2 = mm_hash_next(h1)
+    let h3 = mm_hash_next(h2)
+    let h4 = mm_hash_next(h3)
+    let present: f32 = if mm_hash_unit(h1) < paint.flake_density { 1.0 } else { 0.0 }
+    let cover = present * (1.0 - smoothstep_f32(0.42, 0.56, c.d1)) * flake_vis
+    let tx = (mm_hash_unit(h2) + mm_hash_unit(h3) - 1.0) * paint.flake_tilt * cover
+    let ty = (mm_hash_unit(h3 ^ 0x5bd1e995u32) + mm_hash_unit(h4) - 1.0) * paint.flake_tilt * cover
+    let gain = 1.0 + (0.55 * mm_hash_unit(h4 ^ 0x5bd1e995u32) - 0.20) * cover
+
+    let q = v3f_scale(p, paint.orange_peel_scale)
+    let ox = gradient_noise(q) * paint.orange_peel_slope * peel_vis
+    let oy = gradient_noise(Vec3f { x: q.y, y: q.z, z: q.x }) * paint.orange_peel_slope * peel_vis
+
+    // Unresolved slopes widen the lobe: alpha^2 = alpha0^2 + 2 * variance, where a
+    // flake tilt has variance tilt^2 / 6 per axis.
+    let fa = paint.flake_roughness * paint.flake_roughness
+    let ft = paint.flake_tilt * paint.flake_tilt * paint.flake_density * (1.0 - flake_vis) * 0.33333333
+    let ca = paint.coat_roughness * paint.coat_roughness
+    let ct = paint.orange_peel_slope * paint.orange_peel_slope * (1.0 - peel_vis) * 0.16
+    let f = (paint.coat_ior - 1.0) / (paint.coat_ior + 1.0)
+    let g = grime_sample(grime, p)
+
+    PaintPoint {
+        n_coat: v3f_norm(v3f_add(v3f_add(n, v3f_scale(b.tangent, ox)), v3f_scale(b.bitangent, oy))),
+        n_flake: v3f_norm(v3f_add(v3f_add(n, v3f_scale(b.tangent, tx)), v3f_scale(b.bitangent, ty))),
+        base: mm_saturate4(mm_scale4(paint.base_color, gain)),
+        flop: mm_saturate4(mm_scale4(paint.flop_color, gain)),
+        dust_albedo: g.albedo,
+        metallic: saturate_f32(paint.metallic),
+        flake_alpha: clamp_f32(std.f32.sqrt(fa * fa + ft), 0.02, 1.0),
+        coat_alpha: clamp_f32(std.f32.sqrt(ca * ca + ct), 0.001, 1.0),
+        coat_f0: f * f,
+        coat_weight: saturate_f32(paint.coat_weight),
+        dust_weight: g.weight,
+        dust_alpha: g.roughness * g.roughness,
+    }
+}
+
+@inline
+priv fn mm_schlick_weight(c: f32) -> f32 {
+    let m = 1.0 - saturate_f32(c)
+    let m2 = m * m
+    m2 * m2 * m
+}
+
+@derive(Copy)
+priv struct GgxTerm {
+    // D * G2 / (4 cos_v): the lobe times cos_l, without Fresnel.
+    pub value: f32
+    // Visible-normal sampling density.
+    pub pdf: f32
+}
+
+// |n x h|^2 replaces 1 - (n.h)^2: at alpha = 0.001 the subtraction would leave no
+// significant bits exactly where the highlight peaks.
+@inline
+priv fn ggx_term(n: Vec3f, v: Vec3f, l: Vec3f, h: Vec3f, alpha: f32) -> GgxTerm {
+    let nv = v3f_dot(n, v)
+    let nl = v3f_dot(n, l)
+    if nv <= 0.0 || nl <= 0.0 {
+        return GgxTerm { value: 0.0, pdf: 0.0 }
+    }
+    let a2 = alpha * alpha
+    let c = v3f_dot(n, h)
+    let s2 = v3f_len_sq(v3f_cross(n, h))
+    let e = c * c * a2 + s2
+    let d = SIERRA_INV_PI * a2 / (e * e)
+    let gv = 2.0 * nv / (nv + std.f32.sqrt(a2 + (1.0 - a2) * nv * nv))
+    let gl = 2.0 * nl / (nl + std.f32.sqrt(a2 + (1.0 - a2) * nl * nl))
+    let pdf = d * gv / (4.0 * nv)
+    GgxTerm { value: pdf * gl, pdf: pdf }
+}
+
+// Selection probabilities of the sampled lobes.
+@derive(Copy)
+priv struct PaintLobes {
+    pub coat: f32
+    pub flake: f32
+    pub dust: f32
+    pub diffuse: f32
+}
+
+@inline
+priv fn paint_lobes(pt: PaintPoint) -> PaintLobes {
+    let clean = 1.0 - pt.dust_weight
+    let coat = clean * 0.25 * pt.coat_weight
+    let flake = (clean - coat) * pt.metallic * 0.85
+    let dust = pt.dust_weight * 0.10
+    PaintLobes { coat: coat, flake: flake, dust: dust, diffuse: 1.0 - coat - flake - dust }
+}
+
+/// Evaluate the stack for unit view `v` and light `l`, both leaving the surface.
+///
+/// The coat transmits (1 - F(v)) (1 - F(l)), which keeps the stack reciprocal and at
+/// most unit albedo. Dust replaces the whole stack by area.
+pub fn paint_eval(pt: PaintPoint, v: Vec3f, l: Vec3f) -> PaintEval {
+    let nv = v3f_dot(pt.n_coat, v)
+    let nl = v3f_dot(pt.n_coat, l)
+    if nv <= 0.0 || nl <= 0.0 {
+        return PaintEval { value: Vec4f { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }, pdf: 0.0 }
+    }
+    let h = v3f_norm(v3f_add(v, l))
+    let vh = v3f_dot(v, h)
+    let fh = mm_schlick_weight(vh)
+    let p = paint_lobes(pt)
+    let clean = 1.0 - pt.dust_weight
+    let cos_pdf = nl * SIERRA_INV_PI
+
+    let coat = ggx_term(pt.n_coat, v, l, h, pt.coat_alpha)
+    let coat_value = pt.coat_weight * (pt.coat_f0 + (1.0 - pt.coat_f0) * fh) * coat.value
+    let tv = 1.0 - pt.coat_weight * (pt.coat_f0 + (1.0 - pt.coat_f0) * mm_schlick_weight(nv))
+    let tl = 1.0 - pt.coat_weight * (pt.coat_f0 + (1.0 - pt.coat_f0) * mm_schlick_weight(nl))
+    let t = tv * tl
+
+    let graze = 1.0 - 0.5 * (nv + nl)
+    let color = mm_lerp4(pt.base, pt.flop, saturate_f32(graze * graze * 1.6))
+    let flake = ggx_term(pt.n_flake, v, l, h, pt.flake_alpha)
+    let metal_f = mm_lerp4(color, Vec4f { x: 1.0, y: 1.0, z: 1.0, w: 1.0 }, fh)
+    let under = mm_add4(
+        mm_scale4(metal_f, pt.metallic * flake.value),
+        mm_scale4(color, (1.0 - pt.metallic) * cos_pdf),
+    )
+
+    let dust = ggx_term(pt.n_coat, v, l, h, pt.dust_alpha)
+    let dv = 1.0 - (0.04 + 0.96 * mm_schlick_weight(nv))
+    let dl = 1.0 - (0.04 + 0.96 * mm_schlick_weight(nl))
+    let dust_spec = (0.04 + 0.96 * fh) * dust.value
+
+    let white = clean * coat_value + pt.dust_weight * dust_spec
+    let value = mm_add4(
+        mm_add4(mm_scale4(under, clean * t), mm_scale4(pt.dust_albedo, pt.dust_weight * dv * dl * cos_pdf)),
+        Vec4f { x: white, y: white, z: white, w: white },
+    )
+    let pdf = p.coat * coat.pdf + p.flake * flake.pdf + p.dust * dust.pdf + p.diffuse * cos_pdf
+    PaintEval { value: value, pdf: pdf }
+}
+
+// Visible GGX normal by spherical-cap sampling (Dupuy & Benyoub 2023).
+priv fn ggx_visible_normal(n: Vec3f, v: Vec3f, alpha: f32, u1: f32, u2: f32) -> Vec3f {
+    let b = SierraBasis.from_normal(n)
+    let w = b.to_local(v)
+    let ws = v3f_norm(Vec3f { x: w.x * alpha, y: w.y * alpha, z: w.z })
+    let phi = (u1 * 4294967296.0).to_u32()
+    let z = (1.0 - u2) * (1.0 + ws.z) - ws.z
+    let s = std.f32.sqrt(saturate_f32(1.0 - z * z))
+    let c = v3f_add(Vec3f { x: s * mm_cos_turns(phi), y: s * mm_sin_turns(phi), z: z }, ws)
+    b.to_world(v3f_norm(Vec3f { x: c.x * alpha, y: c.y * alpha, z: std.f32.max(0.0, c.z) }))
+}
+
+/// Importance-sample the stack with `u` in [0, 1)^3. A zero pdf marks a rejected
+/// direction.
+pub fn paint_sample(pt: PaintPoint, v: Vec3f, u: Vec3f) -> PaintScatter {
+    let p = paint_lobes(pt)
+    let l = vec3f_zero()
+    if u.x < p.coat + p.flake + p.dust {
+        let is_coat = u.x < p.coat
+        let is_flake = !is_coat && u.x < p.coat + p.flake
+        let n = if is_flake { pt.n_flake } else { pt.n_coat }
+        let a = if is_coat { pt.coat_alpha } else if is_flake { pt.flake_alpha } else { pt.dust_alpha }
+        let h = ggx_visible_normal(n, v, a, u.y, u.z)
+        l = v3f_sub(v3f_scale(h, 2.0 * v3f_dot(v, h)), v)
+    } else {
+        let b = SierraBasis.from_normal(pt.n_coat)
+        let phi = (u.y * 4294967296.0).to_u32()
+        let r = std.f32.sqrt(u.z)
+        l = b.to_world(Vec3f { x: r * mm_cos_turns(phi), y: r * mm_sin_turns(phi), z: std.f32.sqrt(1.0 - u.z) })
+    }
+    let e = paint_eval(pt, v, l)
+    if e.pdf <= 0.0 {
+        return PaintScatter { dir: l, weight: Vec4f { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }, pdf: 0.0 }
+    }
+    PaintScatter { dir: l, weight: mm_scale4(e.value, 1.0 / e.pdf), pdf: e.pdf }
+}
+
+/// Collapse the stack onto the renderer's single-coat surface record.
+pub fn paint_to_surface(pt: PaintPoint, s: SierraEvaluatedSurface) -> SierraEvaluatedSurface {
+    let w = pt.dust_weight
+    let c = mm_lerp4(pt.base, pt.dust_albedo, w)
+    SierraEvaluatedSurface {
+        albedo: mm_rgb(c),
+        nir_reflectance: c.w,
+        transmittance: vec3f_zero(),
+        nir_transmittance: 0.0,
+        metallic: pt.metallic * (1.0 - w),
+        roughness: lerp_f32(std.f32.sqrt(pt.flake_alpha), std.f32.sqrt(pt.dust_alpha), w),
+        coat_weight: pt.coat_weight * (1.0 - w),
+        coat_roughness: lerp_f32(std.f32.sqrt(pt.coat_alpha), std.f32.sqrt(pt.dust_alpha), w),
+        bump_normal: pt.n_coat,
+        mat_class: SIERRA_MAT_CLASS_OPAQUE_DIELECTRIC,
+        ..s
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Emissive fixtures
+// ----------------------------------------------------------------------------
+
+/// Unit-luminance linear sRGB of a blackbody (Kim et al. 2002 locus fit), 1667-25000 K.
+pub fn cct_to_linear_rgb(kelvin: f32) -> Vec3f {
+    let t = clamp_f32(kelvin, 1667.0, 25000.0)
+    let i = 1000.0 / t
+    let x = if t < 4000.0 {
+        0.179910 + i * (0.8776956 + i * (-0.2343589 + i * -0.2661239))
+    } else {
+        0.240390 + i * (0.2226347 + i * (2.1070379 + i * -3.0258469))
+    }
+    let y = if t < 2222.0 {
+        -0.20219683 + x * (2.18555832 + x * (-1.34811020 + x * -1.1063814))
+    } else if t < 4000.0 {
+        -0.16748867 + x * (2.09137015 + x * (-1.37418593 + x * -0.9549476))
+    } else {
+        -0.37001483 + x * (3.75112997 + x * (-5.87338670 + x * 3.0817580))
+    }
+    let cx = x / y
+    let cz = (1.0 - x - y) / y
+    let rgb = Vec3f {
+        x: std.f32.max(0.0, 3.2404542 * cx - 1.5371385 - 0.4985314 * cz),
+        y: std.f32.max(0.0, -0.9692660 * cx + 1.8760108 + 0.0415560 * cz),
+        z: std.f32.max(0.0, 0.0556434 * cx - 0.2040259 + 1.0572252 * cz),
+    }
+    v3f_scale(rgb, 1.0 / sierra_luminance(rgb))
+}
+
+pub const FIXTURE_HEADLIGHT_LED: u32 = 0
+pub const FIXTURE_HEADLIGHT_HALOGEN: u32 = 1
+pub const FIXTURE_TAILLIGHT: u32 = 2
+pub const FIXTURE_BRAKE_LIGHT: u32 = 3
+pub const FIXTURE_TURN_SIGNAL: u32 = 4
+pub const FIXTURE_POLICE_LIGHTBAR: u32 = 5
+pub const FIXTURE_STREETLAMP_HPS: u32 = 6
+pub const FIXTURE_STREETLAMP_LED: u32 = 7
+
+// Low beam: a hot spot 1.2 degrees below the horizon, a wide foreground lobe and a
+// sharp cutoff above. h and v are tangents off the optical axis.
+priv fn low_beam(h: f32, v: f32) -> f32 {
+    let a = h * 8.5
+    let b = (v + 0.021) * 26.0
+    let c = h * 2.3
+    let d = (v + 0.050) * 10.0
+    let lobe = 0.78 * mm_exp_neg(a * a + b * b) + 0.22 * mm_exp_neg(c * c + d * d)
+    lobe * (1.0 - 0.985 * smoothstep_f32(-0.008, 0.014, v))
+}
+
+// Batwing road distribution over c = cos(angle from nadir), peak near 62 degrees.
+priv fn street_distribution(c: f32, cut_lo: f32, cut_hi: f32) -> f32 {
+    let w = c - 0.47
+    let wing = std.f32.max(0.0, 1.0 - w * w * 3.5714286)
+    (0.55 + 0.45 * wing) * smoothstep_f32(cut_lo, cut_hi, c)
+}
+
+/// Lightbar output as (red, blue) in [0, 1]: red on the left half, blue on the right,
+/// three pulses each, neighbouring segments out of step.
+@overflow(wrap)
+pub fn lightbar_state(tick: u32, segment: u32, instance_id: u32) -> Vec2f {
+    let t = (tick >> 6u32) + (mm_hash(instance_id) & 1023u32) + (segment & 1u32) * 64u32
+    let c = t % 768u32
+    let right = (segment & 7u32) >= 4u32
+    let on = (c < 384u32) != right && ((c >> 6u32) & 1u32) == 0u32
+    let level: f32 = if on { 1.0 } else { 0.0 }
+    if right { Vec2f { x: 0.0, y: level } } else { Vec2f { x: level, y: 0.0 } }
+}
+
+/// Luminous intensity in candela, as linear RGB plus NIR in the renderer's
+/// D65-relative scale.
+///
+/// Fixture frame: +x along the optical axis, +z up; street lamps aim down -z. NIR is
+/// a blackbody ratio for halogen and the 819 nm sodium doublet for HPS; white LEDs
+/// emit none.
+@overflow(wrap)
+pub fn fixture_intensity(kind: u32, dir: Vec3f, tick: u32, segment: u32, instance_id: u32) -> Vec4f {
+    let dark = Vec4f { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+    // The lumen divisors 5.0961862 and 4.6024811 are 2 pi times the integral of each
+    // distribution: 9500 lm semi-cutoff HPS and 9000 lm full-cutoff LED.
+    if kind == FIXTURE_STREETLAMP_HPS {
+        let cd = 1864.139 * street_distribution(-dir.z, -0.02, 0.17)
+        return mm_scale4(mm_rgb_nir(cct_to_linear_rgb(2100.0), 0.40), cd)
+    }
+    if kind == FIXTURE_STREETLAMP_LED {
+        let cd = 1955.467 * street_distribution(-dir.z, 0.0872, 0.2588)
+        return mm_scale4(mm_rgb_nir(cct_to_linear_rgb(4000.0), 0.0), cd)
+    }
+    if dir.x <= 1e-3 {
+        return dark
+    }
+    let h = dir.y / dir.x
+    let v = dir.z / dir.x
+    if kind == FIXTURE_HEADLIGHT_LED {
+        return mm_scale4(mm_rgb_nir(cct_to_linear_rgb(5500.0), 0.0), 28000.0 * low_beam(h, v))
+    }
+    if kind == FIXTURE_HEADLIGHT_HALOGEN {
+        return mm_scale4(mm_rgb_nir(cct_to_linear_rgb(3200.0), 3.76), 18000.0 * low_beam(h, v))
+    }
+
+    let a = h * 1.55
+    let b = v * 3.0
+    let lens = mm_exp_neg(a * a + b * b)
+    // Unit-luminance sRGB of 630 nm, 590 nm and 465 nm LEDs after gamut clipping.
+    let red = Vec4f { x: 4.7036689, y: 0.0, z: 0.0, w: 0.0 }
+    let amber = Vec4f { x: 2.8290000, y: 0.5572000, z: 0.0, w: 0.0 }
+    let blue = Vec4f { x: 0.0, y: 0.0, z: 13.8504155, w: 0.0 }
+    if kind == FIXTURE_TAILLIGHT {
+        return mm_scale4(red, 8.0 * lens)
+    }
+    if kind == FIXTURE_BRAKE_LIGHT {
+        return mm_scale4(red, 120.0 * lens)
+    }
+    if kind == FIXTURE_TURN_SIGNAL {
+        // 90 flashes per minute, half duty.
+        let on = ((tick * 98304u32 + mm_hash(instance_id)) >> 31u32) == 0u32
+        return if on { mm_scale4(amber, 320.0 * lens) } else { dark }
+    }
+    if kind == FIXTURE_POLICE_LIGHTBAR {
+        let s = lightbar_state(tick, segment, instance_id)
+        return mm_add4(mm_scale4(red, 900.0 * lens * s.x), mm_scale4(blue, 420.0 * lens * s.y))
+    }
+    dark
+}
+
+/// Stiles-Holladay veiling luminance (cd/m^2) of a source seen `cos_to_source` off the
+/// view ray, held constant inside 0.25 degrees.
+pub fn lens_bloom(intensity_cd: Vec4f, distance_m: f32, cos_to_source: f32) -> Vec4f {
+    if cos_to_source <= 0.0 {
+        return Vec4f { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+    }
+    let d2 = std.f32.max(0.01, distance_m * distance_m)
+    let theta2 = std.f32.max(0.0625, 2.0 * std.f32.max(0.0, 1.0 - cos_to_source) * 3282.80635)
+    mm_scale4(intensity_cd, 10.0 / (d2 * theta2))
+}
+
+/// Luminance (cd/m^2) of the lit room behind a window, by analytic box intersection.
+///
+/// `uv_m` is metres across the facade and `dir` the view ray in the facade frame
+/// (x right, y up, z inward). Each `room_m` cell is one room, lit with probability
+/// `lit_fraction`.
+@overflow(wrap)
+pub fn window_interior(
+    uv_m: Vec2f,
+    dir: Vec3f,
+    room_m: Vec2f,
+    depth_m: f32,
+    lit_fraction: f32,
+    seed: u32,
+) -> Vec4f {
+    let cx = std.f32.floor(uv_m.x / room_m.x)
+    let cy = std.f32.floor(uv_m.y / room_m.y)
+    let h = mm_cell_hash(cx.to_i32(), cy.to_i32(), 0i32, seed)
+    if mm_hash_unit(h) >= lit_fraction || dir.z <= 1e-4 {
+        return Vec4f { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+    }
+    let h1 = mm_hash_next(h)
+    let h2 = mm_hash_next(h1)
+    let h3 = mm_hash_next(h2)
+    let px = uv_m.x - cx * room_m.x
+    let py = uv_m.y - cy * room_m.y
+
+    let tz = depth_m / dir.z
+    let tx: f32 = if std.f32.abs(dir.x) > 1e-6 {
+        ((if dir.x > 0.0 { room_m.x } else { 0.0 }) - px) / dir.x
+    } else {
+        1e9
+    }
+    let ty: f32 = if std.f32.abs(dir.y) > 1e-6 {
+        ((if dir.y > 0.0 { room_m.y } else { 0.0 }) - py) / dir.y
+    } else {
+        1e9
+    }
+    let t = std.f32.min(tz, std.f32.min(tx, ty))
+
+    // A furniture card at mid-depth gives nearer parallax than the back wall.
+    let tm = 0.62 * depth_m / dir.z
+    let fx = px + dir.x * tm
+    let fy = py + dir.y * tm
+    let left = room_m.x * 0.7 * mm_hash_unit(h1)
+    let top = 0.45 + 0.75 * mm_hash_unit(h2)
+    let furniture = tm < t && fx > left && fx < left + 0.45 * room_m.x && fy < top
+    if furniture {
+        t = tm
+    }
+
+    let hit = Vec3f { x: px + dir.x * t, y: py + dir.y * t, z: dir.z * t }
+    let wall = mm_lerp4(
+        Vec4f { x: 0.62, y: 0.55, z: 0.45, w: 0.60 },
+        Vec4f { x: 0.50, y: 0.54, z: 0.55, w: 0.56 },
+        mm_hash_unit(h3),
+    )
+    let ny: f32 = 0.0
+    let albedo: f32 = 1.0
+    if furniture {
+        albedo = 0.22
+    } else if t == ty {
+        ny = if dir.y > 0.0 { -1.0 } else { 1.0 }
+        albedo = if dir.y > 0.0 { 1.25 } else { 0.42 }
+    }
+
+    // One ceiling luminaire plus the room's own interreflection.
+    let lamp = Vec3f { x: 0.5 * room_m.x - hit.x, y: room_m.y - 0.25 - hit.y, z: 0.5 * depth_m - hit.z }
+    let r2 = std.f32.max(0.12, v3f_len_sq(lamp))
+    let facing = if ny != 0.0 { std.f32.max(0.0, ny * lamp.y) / std.f32.sqrt(r2) } else { 0.55 }
+    let lumens = 900.0 + 1400.0 * mm_hash_unit(h1 ^ 0x5bd1e995u32)
+    let lux = lumens * 0.0795774715 * facing / r2 + lumens * 0.010
+    let cct = 2700.0 + 500.0 * mm_hash_unit(h2 ^ 0x5bd1e995u32)
+    mm_mul4(mm_scale4(mm_rgb_nir(cct_to_linear_rgb(cct), 0.0), lux * SIERRA_INV_PI * albedo), wall)
+}
+
+// ----------------------------------------------------------------------------
+// Biological foliage variation
+// ----------------------------------------------------------------------------
+
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct LeafSite {
+    pub instance_id: u32
+    pub branch_id: u32
+    /// Tree-local metres.
+    pub leaf_pos: Vec3f
+    /// 0 crown base, 1 crown top.
+    pub crown_up: f32
+    /// -1 north side, 1 south side.
+    pub south: f32
+    /// 0 midrib or needle base, 1 margin or tip.
+    pub edge: f32
+}
+
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct LeafClimate {
+    /// 0 midsummer, 0.35 first autumn tips, 1 leaf fall.
+    pub season: f32
+    pub dust: f32
+    pub moisture: f32
+}
+
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct LeafOptics {
+    pub reflectance: Vec4f
+    pub transmittance: Vec4f
+    pub roughness: f32
+    pub coat_weight: f32
+    pub coat_roughness: f32
+    /// Living chlorophyll, ug / cm^2.
+    pub chlorophyll: f32
+    pub senescence: f32
+    pub dust: f32
+}
+
+/// Optics of one leaf from the (instance, branch, leaf) hash hierarchy.
+///
+/// Pigment load sets a Beer-Lambert single-scattering survival per band, which
+/// mesophyll structure splits into reflection and transmission.
+@overflow(wrap)
+pub fn leaf_optics(s: LeafSite, c: LeafClimate) -> LeafOptics {
+    let ht = mm_hash(s.instance_id ^ 0x1eafu32)
+    let hb = mm_hash_combine(ht, s.branch_id)
+    let hl = mm_cell_hash(
+        std.f32.floor(s.leaf_pos.x * 64.0).to_i32(),
+        std.f32.floor(s.leaf_pos.y * 64.0).to_i32(),
+        std.f32.floor(s.leaf_pos.z * 64.0).to_i32(),
+        hb,
+    )
+    let ut = mm_hash_unit(ht) - 0.5
+    let ub = mm_hash_unit(hb) - 0.5
+    let ul = mm_hash_unit(hl) - 0.5
+    let patch = gradient_noise(v3f_scale(s.leaf_pos, 0.75))
+    let up = saturate_f32(s.crown_up)
+    let south = 0.5 + 0.5 * clamp_f32(s.south, -1.0, 1.0)
+
+    let drive = 0.42 * up + 0.26 * south + 0.20 * (ub + 0.5) + 0.12 * (ul + 0.5) + 0.10 * patch
+    let onset = 1.25 - 1.35 * c.season
+    let turn = smoothstep_f32(onset, onset + 0.45, drive + 0.25 * ut)
+    let sen = saturate_f32(turn * (0.55 + 0.90 * saturate_f32(s.edge)))
+
+    let cab = clamp_f32(44.0 + 16.0 * ut + 12.0 * ub + 8.0 * ul + 9.0 * patch - 6.0 * up * south, 12.0, 75.0)
+    let live = cab * (1.0 - 0.94 * sen)
+    let car = 9.0 - 3.0 * sen
+    let brown = sen * sen * (0.35 + 0.5 * (ul + 0.5))
+    let wet = saturate_f32(c.moisture)
+
+    let keep = mm_exp_neg4(Vec4f {
+        x: live * 0.058 + brown * 0.35,
+        y: live * 0.033 + car * 0.012 + brown * 0.90,
+        z: live * 0.075 + car * 0.200 + brown * 1.60,
+        w: live * 0.0002 + brown * 0.12 + wet * 0.05,
+    })
+    let nir_share = 0.36 + 0.0025 * live
+    let refl = Vec4f {
+        x: 0.028 + 0.46 * keep.x,
+        y: 0.028 + 0.46 * keep.y,
+        z: 0.028 + 0.46 * keep.z,
+        w: 0.028 + nir_share * keep.w,
+    }
+    let trans = Vec4f { x: 0.42 * keep.x, y: 0.42 * keep.y, z: 0.42 * keep.z, w: (0.90 - nir_share) * keep.w }
+
+    let coat = saturate_f32(c.dust) * (0.55 + 0.45 * up) * (0.7 + 0.6 * (ul + 0.5))
+    let film = std.f32.min(0.55, 0.42 * coat)
+    LeafOptics {
+        reflectance: mm_lerp4(refl, Vec4f { x: 0.285, y: 0.235, z: 0.172, w: 0.360 }, film),
+        transmittance: mm_scale4(trans, 1.0 - film),
+        roughness: clamp_f32(0.46 - 0.24 * wet + 0.42 * film + 0.12 * sen, 0.18, 0.92),
+        coat_weight: (0.35 + 0.45 * wet) * (1.0 - 1.6 * film) * (1.0 - 0.5 * sen),
+        coat_roughness: clamp_f32(0.30 - 0.20 * wet + 0.60 * film, 0.08, 0.80),
+        chlorophyll: live,
+        senescence: sen,
+        dust: film,
+    }
+}
+
+pub fn leaf_to_surface(o: LeafOptics, s: SierraEvaluatedSurface) -> SierraEvaluatedSurface {
+    SierraEvaluatedSurface {
+        albedo: mm_rgb(o.reflectance),
+        nir_reflectance: o.reflectance.w,
+        transmittance: mm_rgb(o.transmittance),
+        nir_transmittance: o.transmittance.w,
+        roughness: o.roughness,
+        coat_weight: o.coat_weight,
+        coat_roughness: o.coat_roughness,
+        metallic: 0.0,
+        mat_class: SIERRA_MAT_CLASS_THIN_FOLIAGE,
+        ..s
+    }
+}
+
+/// Direct sun reaching the ground through a crown, relative to open sky.
+///
+/// Every gap projects a pinhole image of the sun, 1/107 of the crown height across.
+/// The mean over the ground is the Beer-Lambert gap fraction exp(-0.5 LAI / mu); the
+/// shade between flecks carries light transmitted by the leaves. `sway_m` moves the
+/// pattern with the canopy.
+pub fn canopy_sunfleck(
+    ground_m: Vec2f,
+    sway_m: Vec2f,
+    crown_height_m: f32,
+    lai: f32,
+    sun_mu: f32,
+    leaf_transmittance: Vec4f,
+    seed: u32,
+) -> Vec4f {
+    let mu = clamp_f32(sun_mu, 0.1, 1.0)
+    let tau = 0.5 * std.f32.max(0.0, lai) / mu
+    let gap = clamp_f32(mm_exp_neg(tau), 0.004, 0.90)
+    let r = std.f32.max(0.015, crown_height_m * 0.0093 / mu * 0.9)
+
+    // Two discs per cell of kernel area 0.4 pi r^2, with the cell sized to leave
+    // 1 - gap uncovered. The cubic is the measured difference between two stratified
+    // discs per cell and the Poisson law 1 - exp(-density).
+    let want = -mm_ln_pos(1.0 - gap)
+    let density = want * (1.0 + want * (-0.1555913 + want * 0.0266084))
+    let inv_cell = std.f32.sqrt(density / (2.0 * 1.2566371)) / r
+    let x = (ground_m.x - sway_m.x) * inv_cell
+    let y = (ground_m.y - sway_m.y) * inv_cell
+    let bx = std.f32.floor(x)
+    let by = std.f32.floor(y)
+    let fx = x - bx
+    let fy = y - by
+    let inv_r2 = 1.0 / (r * r * inv_cell * inv_cell)
+    let shade: f32 = 1.0
+    for j in -1i32..=1i32 {
+        for i in -1i32..=1i32 {
+            for k in 0i32..2i32 {
+                let h = mm_cell_hash(bx.to_i32() + i, by.to_i32() + j, k, seed)
+                let dx = i.to_f32() + (h & 65535u32).to_f32() * 1.52587890625e-5 - fx
+                let dy = j.to_f32() + (h >> 16u32).to_f32() * 1.52587890625e-5 - fy
+                let q = 1.0 - (dx * dx + dy * dy) * inv_r2
+                if q > 0.0 {
+                    shade *= 1.0 - q * std.f32.sqrt(q)
+                }
+            }
+        }
+    }
+    let fleck = 1.0 - shade
+    let layers = 0.5 * mm_exp_neg(0.35 * tau)
+    let glow = mm_scale4(leaf_transmittance, shade * layers)
+    Vec4f { x: fleck + glow.x, y: fleck + glow.y, z: fleck + glow.z, w: fleck + glow.w }
+}

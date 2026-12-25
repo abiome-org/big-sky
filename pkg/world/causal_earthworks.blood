@@ -1,0 +1,2140 @@
+namespace world
+
+// ============================================================================
+// Causal Earthworks
+//
+// Where a tile's DEM meets a building pad, a road, or a stream crossing at a harsh
+// step, a real site has something holding the ground up. This module finds those
+// steps and builds it:
+//   - terraced retaining walls (board-formed concrete or dry-stacked stone) with
+//     copings, weep pipes, and backfilled benches
+//   - angular riprap on road embankments and culvert outfalls
+//   - concrete culverts: headwall, flared wingwalls, apron, and a dark barrel
+//   - weed and grass clumps along cut toes, wall joints, and curb cracks
+//
+// Right-handed Z-up metres. Every solid reaches at least `embed_m` below the lowest
+// ground in front of it, so no edge floats on a coarse DEM. A wall front always sits
+// at or before the point where the DEM first rises past the wall's footing, so the
+// terrain mesh cannot poke through a wall face or a bench.
+//
+// `geometry.cutouts` holds a `TunnelHole` per culvert, plus a `ChannelTrough` where the
+// pipe lies below the stream bed. Apply them to the terrain mesh, or soil fills the bore.
+// ============================================================================
+
+priv const K_WALL_PART: u16 = 1
+priv const K_RIPRAP_PART: u16 = 2
+priv const K_CULVERT_PART: u16 = 3
+priv const K_WEED_PART: u16 = 4
+priv const K_BACKFILL_PART: u16 = 5
+
+priv const K_ROCK_PROTOTYPES: u64 = 8
+priv const K_WEED_PROTOTYPES: u64 = 6
+
+/// Backfill sits this far below the coping, so the coping reads as a raised cap.
+priv const K_BENCH_DROP: f32 = 0.03
+priv const K_COPING_HEIGHT: f32 = 0.1
+priv const K_PIPE_WALL: f32 = 0.06
+/// Crown of the bore to the deck. A headwall stands 0.4 m over its crown, so it stays under
+/// the road surface.
+priv const K_PIPE_COVER: f32 = 0.45
+
+// ============================================================================
+// 1. Inputs & Results
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum EarthworkWallStyle {
+    BoardFormedConcrete
+    DryStackStone
+}
+
+@derive(Copy, Eq, Show)
+pub enum EarthworkSource {
+    Pad
+    RoadLeft
+    RoadRight
+}
+
+/// Graded building pad. The outline may wind either way.
+pub struct EarthworkPad {
+    pub id: u32
+    pub outline: Vec<core.Vec2f>
+    pub grade_z: f32
+}
+
+/// Pipe crossing under a road. `flow` points downstream.
+@derive(Copy, Show)
+pub struct EarthworkCulvert {
+    pub center: core.Vec2f
+    pub flow: core.Vec2f
+    pub road_half_width_m: f32
+    pub bore_radius_m: f32
+    pub deck_z: f32
+}
+
+pub struct EarthworkSite {
+    pub pads: Vec<EarthworkPad>
+    /// Known crossings, added to those `find_culvert_crossings` finds.
+    pub culverts: Vec<EarthworkCulvert>
+    /// Soil moisture 0..1 on the DEM's own nodes, or empty when unknown.
+    pub moisture: Vec<f32>
+}
+
+pub fn EarthworkSite.new() -> EarthworkSite {
+    EarthworkSite { pads: [], culverts: [], moisture: [] }
+}
+
+@derive(Copy, Show)
+pub struct EarthworkConfig {
+    /// Rise over run next to an edge that counts as a harsh cut.
+    pub max_slope: f32
+    /// Height difference next to an edge that counts as a harsh cut.
+    pub min_step_m: f32
+    /// Distance from the edge searched for a harsh cut.
+    pub probe_m: f32
+    /// Distance from the edge an earthwork may occupy.
+    pub reach_m: f32
+    /// Slope at which soil stands unsupported, which ends a retained cut.
+    pub natural_slope: f32
+    pub station_m: f32
+    pub embed_m: f32
+    pub tier_height_m: f32
+    pub pad_wall: EarthworkWallStyle
+    pub road_wall: EarthworkWallStyle
+    /// Drop from road to swale bed that needs a pipe.
+    pub culvert_min_depth_m: f32
+    /// Weed clumps per metre of toe line.
+    pub weed_density: f32
+}
+
+pub fn EarthworkConfig.standard() -> EarthworkConfig {
+    EarthworkConfig {
+        max_slope: 0.7,
+        min_step_m: 0.35,
+        probe_m: 1.5,
+        reach_m: 6.0,
+        natural_slope: 0.62,
+        station_m: 1.25,
+        embed_m: 0.3,
+        tier_height_m: 1.5,
+        pad_wall: EarthworkWallStyle.BoardFormedConcrete,
+        road_wall: EarthworkWallStyle.DryStackStone,
+        culvert_min_depth_m: 0.6,
+        weed_density: 2.2,
+    }
+}
+
+/// One sample of a cut line. `outward` points away from the pad or road and is
+/// lengthened at corners, so `edge + outward * d` stays `d` metres from both sides.
+@derive(Copy, Show)
+pub struct EarthworkStation {
+    pub edge: core.Vec2f
+    pub outward: core.Vec2f
+    pub grade_z: f32
+    /// Ground where the harsh ramp ends, `ramp_m` from the edge.
+    pub terrain_z: f32
+    pub ramp_m: f32
+    pub slope: f32
+}
+
+/// Contiguous harsh cut (terrain above grade) or fill (terrain below grade).
+pub struct EarthworkCut {
+    pub source: EarthworkSource
+    pub source_id: u32
+    pub is_fill: bool
+    pub stations: Vec<EarthworkStation>
+}
+
+pub struct CausalEarthworks {
+    pub geometry: SierraAssetGeometry
+    pub cuts: Vec<EarthworkCut>
+    pub culverts: Vec<EarthworkCulvert>
+}
+
+// ============================================================================
+// 2. Cut Detection
+// ============================================================================
+
+@derive(Copy)
+priv struct EdgePoint {
+    pub q: core.Vec2f
+    pub outward: core.Vec2f
+    pub arc: f32
+}
+
+@derive(Copy, Eq)
+priv enum EdgeState {
+    Natural
+    Cut
+    Fill
+    Blocked
+}
+
+@inline
+priv fn v2f_along(p: core.Vec2f, dir: core.Vec2f, d: f32) -> core.Vec2f {
+    core.v2f_add(p, core.v2f_scale(dir, d))
+}
+
+@inline
+priv fn v3f_at(p: core.Vec2f, z: f32) -> core.Vec3f {
+    core.vec3f(p.x, p.y, z)
+}
+
+priv fn miter_normal(a: core.Vec2f, b: core.Vec2f) -> core.Vec2f {
+    let mid = sierra_v2f_unit(core.v2f_add(a, b))
+    core.v2f_scale(mid, 1.0 / std.f32.max(0.55, core.v2f_dot(mid, a)))
+}
+
+/// Samples a polyline every `spacing` or less, always keeping its corners. `side` is
+/// +1 for the left of travel and -1 for the right.
+priv fn sample_edge(line: [core.Vec2f], closed: bool, side: f32, spacing: f32) -> Vec<EdgePoint> {
+    let out: Vec<EdgePoint> = []
+    let pts: Vec<core.Vec2f> = []
+    for i in 0..line.len() {
+        if pts.is_empty() || core.v2f_len(core.v2f_sub(line[i], pts[pts.len() - 1u64])) > 0.02 {
+            pts.push(line[i])
+        }
+    }
+    if closed && pts.len() > 2u64 && core.v2f_len(core.v2f_sub(pts[0], pts[pts.len() - 1u64])) <= 0.02 {
+        let _ = pts.pop() catch { NotFound { .. } => core.vec2f(0.0, 0.0) }
+    }
+    let n = pts.len()
+    if n < 2u64 {
+        return out
+    }
+    let segs = if closed { n } else { n - 1u64 }
+    let normals: Vec<core.Vec2f> = []
+    for i in 0..segs {
+        let dir = sierra_v2f_unit(core.v2f_sub(pts[(i + 1u64) % n], pts[i]))
+        normals.push(core.v2f_scale(sierra_v2f_left(dir), side))
+    }
+    let arc: f32 = 0.0
+    for i in 0..segs {
+        let a = pts[i]
+        let b = pts[(i + 1u64) % n]
+        let len = core.v2f_len(core.v2f_sub(b, a))
+        let steps = std.f32.max(1.0, std.f32.ceil(len / spacing - 0.01)).to_u64()
+        for k in 0..steps {
+            let normal = normals[i]
+            if k == 0u64 && (closed || i > 0u64) {
+                normal = miter_normal(normals[(i + segs - 1u64) % segs], normals[i])
+            }
+            let t = k.to_f32() / steps.to_f32()
+            out.push(EdgePoint { q: sierra_v2f_lerp(a, b, t), outward: normal, arc: arc + len * t })
+        }
+        arc += len
+    }
+    if !closed {
+        out.push(EdgePoint { q: pts[n - 1u64], outward: normals[segs - 1u64], arc: arc })
+    }
+    out
+}
+
+/// Where the ground beside a road starts: past the shoulder, curb, or sidewalk slab.
+priv fn road_edge_offset(road: SierraRoadInput) -> f32 {
+    let beyond: f32 = if road.has_sidewalk { 3.2 } else if road.has_curb { 0.4 } else { 0.6 }
+    0.5 * road.width_m + beyond
+}
+
+priv fn distance_to_line(line: [core.Vec2f], p: core.Vec2f) -> f32 {
+    let best = std.f32.INFINITY
+    let i: u64 = 1
+    while i < line.len() {
+        let axis = core.v2f_sub(line[i], line[i - 1u64])
+        let t = core.saturate_f32(core.v2f_dot(core.v2f_sub(p, line[i - 1u64]), axis) / std.f32.max(1e-10, core.v2f_dot(axis, axis)))
+        best = std.f32.min(best, core.v2f_len(core.v2f_sub(p, v2f_along(line[i - 1u64], axis, t))))
+        i += 1u64
+    }
+    best
+}
+
+/// True on any road or junction other than road number `own`.
+priv fn on_other_road(network: SierraRoadNetwork, own: u64, p: core.Vec2f, margin: f32) -> bool {
+    for r in 0..network.roads.len() {
+        if r != own {
+            let road = network.roads[r]
+            if distance_to_line(road.points_xy.view_of(), p) < 0.5 * road.width_m + margin {
+                return true
+            }
+        }
+    }
+    for j in 0..network.junctions.len() {
+        if point_in_poly_2d(network.junctions[j].outline.view_of(), p) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn on_other_pad(pads: [EarthworkPad], own: u64, p: core.Vec2f, margin: f32) -> bool {
+    for i in 0..pads.len() {
+        if i != own && signed_distance_poly_2d(pads[i].outline.view_of(), p) < margin {
+            return true
+        }
+    }
+    false
+}
+
+priv fn near_culvert(culverts: [EarthworkCulvert], p: core.Vec2f, reach: f32) -> bool {
+    for i in 0..culverts.len() {
+        let c = culverts[i]
+        let q = core.v2f_sub(p, c.center)
+        let across = std.f32.abs(sierra_v2f_cross(c.flow, q))
+        let along = std.f32.abs(core.v2f_dot(c.flow, q))
+        if across < headwall_half_width(c.bore_radius_m) + 1.6 && along < c.road_half_width_m + reach + 1.0 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn on_span(spans: [SierraRoadSpan], arc: f32) -> bool {
+    for i in 0..spans.len() {
+        if arc > spans[i].s0 - 0.5 && arc < spans[i].s1 + 0.5 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn any_near(arcs: [f32], arc: f32, gap: f32) -> bool {
+    for i in 0..arcs.len() {
+        if std.f32.abs(arcs[i] - arc) < gap {
+            return true
+        }
+    }
+    false
+}
+
+priv fn inside_dem(dem: SierraDemGrid, p: core.Vec2f) -> bool {
+    p.x >= dem.min_xy.x && p.y >= dem.min_xy.y && p.x <= dem.max_xy.x && p.y <= dem.max_xy.y
+}
+
+/// Walks away from an edge, past the probed strip, until the ground lies back to its
+/// natural slope.
+priv fn probe_ramp(
+    dem: SierraDemGrid,
+    edge: core.Vec2f,
+    outward: core.Vec2f,
+    grade: f32,
+    is_fill: bool,
+    config: EarthworkConfig,
+) -> EarthworkStation {
+    let sign: f32 = if is_fill { -1.0 } else { 1.0 }
+    let h: f32 = 0.25
+    let end = config.probe_m
+    let steepest: f32 = 0.0
+    let done = false
+    let d: f32 = 0.0
+    while d < config.reach_m && !done {
+        let z = dem.elevation_at(v2f_along(edge, outward, d))
+        let slope = sign * (dem.elevation_at(v2f_along(edge, outward, d + h)) - z) / h
+        steepest = std.f32.max(steepest, slope)
+        if d >= config.probe_m && slope < config.natural_slope {
+            end = d
+            done = true
+        } else {
+            end = d + h
+        }
+        d += h
+    }
+    EarthworkStation {
+        edge: edge,
+        outward: outward,
+        grade_z: grade,
+        terrain_z: dem.elevation_at(v2f_along(edge, outward, end)),
+        ramp_m: end,
+        slope: steepest,
+    }
+}
+
+/// Applies the harsh-cut test beside one edge point.
+priv fn classify_edge(
+    dem: SierraDemGrid,
+    edge: core.Vec2f,
+    outward: core.Vec2f,
+    grade: f32,
+    config: EarthworkConfig,
+) -> EdgeState {
+    let h: f32 = 0.25
+    let step: f32 = 0.0
+    let slope: f32 = 0.0
+    let d: f32 = 0.0
+    while d <= config.probe_m {
+        let z = dem.elevation_at(v2f_along(edge, outward, d))
+        if std.f32.abs(z - grade) > std.f32.abs(step) {
+            step = z - grade
+        }
+        slope = std.f32.max(slope, std.f32.abs(dem.elevation_at(v2f_along(edge, outward, d + h)) - z) / h)
+        d += h
+    }
+    if std.f32.abs(step) <= config.min_step_m && slope <= config.max_slope {
+        EdgeState.Natural
+    } else if step < 0.0 {
+        EdgeState.Fill
+    } else {
+        EdgeState.Cut
+    }
+}
+
+/// Splits classified edge points into contiguous runs. Each run takes in one natural
+/// neighbour at either end, so a wall tapers out instead of stopping at full height.
+priv fn collect_cut_runs(
+    dem: SierraDemGrid,
+    edges: [EdgePoint],
+    offset: f32,
+    grades: [f32],
+    states: [EdgeState],
+    closed: bool,
+    source: EarthworkSource,
+    source_id: u32,
+    config: EarthworkConfig,
+    mut out: Vec<EarthworkCut>,
+) {
+    let n = edges.len()
+    let i: u64 = 0
+    while i < n {
+        let state = states[i]
+        let has_prev = closed || i > 0u64
+        let prev = if has_prev { states[(i + n - 1u64) % n] } else { EdgeState.Blocked }
+        let harsh = state == EdgeState.Cut || state == EdgeState.Fill
+        // A closed outline that is harsh all round has no run start, so begin it at 0.
+        let ring = harsh && closed && i == 0u64
+        for k in 0..n {
+            ring = ring && states[k] == state
+        }
+        if harsh && (prev != state || ring) {
+            let count: u64 = 1
+            while count < n && (closed || i + count < n) && states[(i + count) % n] == state {
+                count += 1u64
+            }
+            let first = i
+            if ring {
+                count += 1u64
+            } else {
+                if prev == EdgeState.Natural {
+                    first = (i + n - 1u64) % n
+                    count += 1u64
+                }
+                let next = (first + count) % n
+                if count < n && (closed || first + count < n) && states[next] == EdgeState.Natural {
+                    count += 1u64
+                }
+            }
+            if count >= 2u64 {
+                let stations: Vec<EarthworkStation> = Vec.with_capacity(count)
+                for k in 0..count {
+                    let e = edges[(first + k) % n]
+                    stations.push(probe_ramp(
+                        dem, v2f_along(e.q, e.outward, offset), e.outward, grades[(first + k) % n],
+                        state == EdgeState.Fill, config,
+                    ))
+                }
+                out.push(EarthworkCut {
+                    source: source, source_id: source_id, is_fill: state == EdgeState.Fill, stations: move stations,
+                })
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Finds every harsh DEM step beside a pad or road: slope above `max_slope`, or ground
+/// more than `min_step_m` off grade. Edges that lie on another road, on another pad, or
+/// at a culvert mouth are left open.
+pub fn detect_earthwork_cuts(
+    dem: SierraDemGrid,
+    network: SierraRoadNetwork,
+    site: EarthworkSite,
+    culverts: [EarthworkCulvert],
+    config: EarthworkConfig,
+) -> Vec<EarthworkCut> {
+    let cuts: Vec<EarthworkCut> = []
+    for p in 0..site.pads.len() {
+        let pad = site.pads[p]
+        let outline = counterclockwise_poly(pad.outline.view_of())
+        if outline.len() >= 3u64 {
+            let edges = sample_edge(outline.view_of(), true, -1.0, config.station_m)
+            let grades: Vec<f32> = Vec.filled(edges.len(), pad.grade_z)
+            let states: Vec<EdgeState> = Vec.with_capacity(edges.len())
+            for i in 0..edges.len() {
+                let e = edges[i]
+                let near = v2f_along(e.q, e.outward, 1.0)
+                let shut = !inside_dem(dem, near) || on_other_road(network, std.u64.MAX, e.q, 0.4) ||
+                    on_other_road(network, std.u64.MAX, near, 0.4) || on_other_pad(site.pads.view_of(), p, near, 0.0) ||
+                    near_culvert(culverts, e.q, config.reach_m)
+                states.push(if shut { EdgeState.Blocked } else { classify_edge(dem, e.q, e.outward, pad.grade_z, config) })
+            }
+            collect_cut_runs(
+                dem, edges.view_of(), 0.0, grades.view_of(), states.view_of(), true, EarthworkSource.Pad, pad.id, config, mut cuts,
+            )
+        }
+    }
+    let sides: [f32; 2] = [1.0, -1.0]
+    for r in 0..network.roads.len() {
+        let road = network.roads[r]
+        let offset = road_edge_offset(road)
+        for s in 0..2u64 {
+            let edges = sample_edge(road.points_xy.view_of(), false, sides[s], config.station_m)
+            let grades: Vec<f32> = Vec.with_capacity(edges.len())
+            let states: Vec<EdgeState> = Vec.with_capacity(edges.len())
+            for i in 0..edges.len() {
+                let e = edges[i]
+                let edge = v2f_along(e.q, e.outward, offset)
+                let grade = dem.elevation_at(e.q)
+                grades.push(grade)
+                let shut = !inside_dem(dem, v2f_along(edge, e.outward, 1.0)) || on_other_road(network, r, edge, 0.6) ||
+                    on_other_pad(site.pads.view_of(), std.u64.MAX, edge, 0.5) || near_culvert(culverts, edge, config.reach_m) ||
+                    on_span(road.spans.view_of(), e.arc)
+                states.push(if shut { EdgeState.Blocked } else { classify_edge(dem, edge, e.outward, grade, config) })
+            }
+            collect_cut_runs(
+                dem, edges.view_of(), offset, grades.view_of(), states.view_of(), false,
+                if s == 0u64 { EarthworkSource.RoadLeft } else { EarthworkSource.RoadRight }, road.instance_id, config, mut cuts,
+            )
+        }
+    }
+    cuts
+}
+
+/// Finds road-stream crossings: every `Culvert` span, and every swale that dips below
+/// the road on both sides at the same chainage.
+pub fn find_culvert_crossings(dem: SierraDemGrid, network: SierraRoadNetwork, config: EarthworkConfig) -> Vec<EarthworkCulvert> {
+    let found: Vec<EarthworkCulvert> = []
+    for r in 0..network.roads.len() {
+        let road = network.roads[r]
+        let edges = sample_edge(road.points_xy.view_of(), false, 1.0, 1.0)
+        let half = road_edge_offset(road)
+        let beds: Vec<core.Vec2f> = Vec.with_capacity(edges.len())
+        for i in 0..edges.len() {
+            let left = std.f32.INFINITY
+            let right = std.f32.INFINITY
+            let d = half + 0.5
+            while d <= half + 3.0 {
+                left = std.f32.min(left, dem.elevation_at(v2f_along(edges[i].q, edges[i].outward, d)))
+                right = std.f32.min(right, dem.elevation_at(v2f_along(edges[i].q, edges[i].outward, -d)))
+                d += 0.5
+            }
+            beds.push(core.vec2f(left, right))
+        }
+        let taken: Vec<f32> = []
+        for s in 0..road.spans.len() {
+            let sp = road.spans[s]
+            taken.push(0.5 * (sp.s0 + sp.s1))
+            if sp.kind == SierraSpanKind.Culvert && !edges.is_empty() {
+                let mid = 0.5 * (sp.s0 + sp.s1)
+                let best: u64 = 0
+                for i in 0..edges.len() {
+                    if std.f32.abs(edges[i].arc - mid) < std.f32.abs(edges[best].arc - mid) {
+                        best = i
+                    }
+                }
+                found.push(crossing_at(dem, edges[best], beds[best], half))
+            }
+        }
+        let n = edges.len()
+        let i: u64 = 0
+        while i < n {
+            let e = edges[i]
+            let deck = dem.elevation_at(e.q)
+            let bed = beds[i]
+            if deck - std.f32.max(bed.x, bed.y) >= config.culvert_min_depth_m &&
+                is_thalweg(edges.view_of(), beds.view_of(), i) &&
+                !any_near(taken.view_of(), e.arc, 8.0) &&
+                inside_dem(dem, v2f_along(e.q, e.outward, half + 2.0)) &&
+                inside_dem(dem, v2f_along(e.q, e.outward, -half - 2.0)) &&
+                !on_other_road(network, r, e.q, 2.0) {
+                taken.push(e.arc)
+                found.push(crossing_at(dem, e, bed, half))
+            }
+            i += 1u64
+        }
+    }
+    found
+}
+
+/// A swale bed is the lowest point within 8 m of road and climbs 0.3 m both ways.
+priv fn is_thalweg(edges: [EdgePoint], beds: [core.Vec2f], i: u64) -> bool {
+    let here = beds[i].x + beds[i].y
+    let before = here
+    let after = here
+    for k in 0..edges.len() {
+        let ds = edges[k].arc - edges[i].arc
+        if std.f32.abs(ds) <= 8.0 {
+            let z = beds[k].x + beds[k].y
+            if z < here || (z == here && k < i) {
+                return false
+            }
+            if ds < 0.0 {
+                before = std.f32.max(before, z)
+            } else {
+                after = std.f32.max(after, z)
+            }
+        }
+    }
+    before - here >= 0.6 && after - here >= 0.6
+}
+
+priv fn crossing_at(dem: SierraDemGrid, e: EdgePoint, bed: core.Vec2f, half: f32) -> EarthworkCulvert {
+    let deck = dem.elevation_at(e.q)
+    let left_dir = sierra_v2f_unit(e.outward)
+    EarthworkCulvert {
+        center: e.q,
+        flow: if bed.x < bed.y { left_dir } else { core.v2f_scale(left_dir, -1.0) },
+        road_half_width_m: half,
+        bore_radius_m: core.clamp_f32(0.3 * (deck - std.f32.min(bed.x, bed.y)), 0.25, 0.75),
+        deck_z: deck,
+    }
+}
+
+// ============================================================================
+// 3. Weathered Solids
+// ============================================================================
+
+/// Surface history shared by the faces of one solid.
+@derive(Copy)
+priv struct SolidFinish {
+    pub material: u32
+    pub part: u16
+    pub ground_z: f32
+    /// Wetness of the ground it stands in, 0..1.
+    pub damp: f32
+    pub jitter: f32
+    pub drip: f32
+    pub wear: f32
+    /// Outlet of a weep pipe whose runoff stains the face below it.
+    pub weep: core.Vec3f
+    pub has_weep: bool
+}
+
+priv fn SolidFinish.plain(material: u32, part: u16, ground_z: f32, damp: f32) -> SolidFinish {
+    SolidFinish {
+        material: material, part: part, ground_z: ground_z, damp: damp, jitter: 0.0, drip: 0.0, wear: 0.1,
+        weep: core.vec3f_zero(), has_weep: false,
+    }
+}
+
+/// Stamps weathering on every vertex from `first` on, and materials on the new faces.
+priv fn apply_finish(mut m: SierraMesh, first: u64, f: SolidFinish) {
+    ensure_attrs(mut m)
+    for i in first..m.positions.len() {
+        let p = m.positions[i]
+        let n = m.normals[i]
+        let h = std.f32.max(0.0, p.z - f.ground_z)
+        let splash = 1.0 - core.smoothstep_f32(0.0, 0.55, h)
+        let drip = if std.f32.abs(n.z) < 0.5 { f.drip } else { 0.0 }
+        if f.has_weep && p.z <= f.weep.z + 0.02 {
+            let dx = p.x - f.weep.x
+            let dy = p.y - f.weep.y
+            drip = std.f32.max(drip, 0.95 * std.f32.exp(-(dx * dx + dy * dy) / 0.045))
+        }
+        m.attrs[i] = core.SierraSurfaceAttrs {
+            curvature: 0.0,
+            ao: 0.55 + 0.45 * core.smoothstep_f32(0.0, 0.45, h),
+            height_above_ground: h,
+            sky_exposure: core.saturate_f32(0.5 + 0.5 * n.z),
+            drip_factor: drip,
+            moisture: core.saturate_f32(f.damp * (0.25 + 0.75 * splash) + 0.25 * splash + 0.3 * drip),
+            color_jitter: f.jitter,
+            wear: core.saturate_f32(f.wear + 0.25 * std.f32.max(0.0, n.z)),
+        }
+    }
+    while m.face_materials.len() < m.triangle_count() {
+        m.face_materials.push(f.material)
+    }
+    while m.face_parts.len() < m.triangle_count() {
+        m.face_parts.push(f.part)
+    }
+}
+
+/// Flat face of a convex solid, turned to face away from `inside`.
+priv fn push_solid_face(mut m: SierraMesh, inside: core.Vec3f, pts: [core.Vec3f]) {
+    let n = core.vec3f_zero()
+    let mid = core.vec3f_zero()
+    for i in 0..pts.len() {
+        n = core.v3f_add(n, core.v3f_cross(core.v3f_sub(pts[i], pts[0]), core.v3f_sub(pts[(i + 1u64) % pts.len()], pts[0])))
+        mid = core.v3f_add(mid, core.v3f_scale(pts[i], 1.0 / pts.len().to_f32()))
+    }
+    if core.v3f_len(n) < 1e-9 {
+        return
+    }
+    push_hard_face(mut m, if core.v3f_dot(n, core.v3f_sub(mid, inside)) < 0.0 { core.v3f_neg(n) } else { n }, pts)
+}
+
+/// Closed six-sided solid. `lo` and `hi` are its bottom and top rings, in matching order.
+priv fn push_hexahedron(mut m: SierraMesh, lo: [core.Vec3f; 4], hi: [core.Vec3f; 4], finish: SolidFinish) {
+    let first = m.positions.len()
+    let c = core.vec3f_zero()
+    for i in 0..4u64 {
+        c = core.v3f_add(c, core.v3f_scale(core.v3f_add(lo[i], hi[i]), 0.125))
+    }
+    push_solid_face(mut m, c, lo)
+    // Top corners need not be coplanar where a bench meets sloping ground.
+    push_solid_face(mut m, c, [hi[0], hi[1], hi[2]])
+    push_solid_face(mut m, c, [hi[0], hi[2], hi[3]])
+    for i in 0..4u64 {
+        let j = (i + 1u64) % 4u64
+        push_solid_face(mut m, c, [lo[i], lo[j], hi[j], hi[i]])
+    }
+    apply_finish(mut m, first, finish)
+}
+
+/// Bakes flat facets into a smooth mesh, so fracture planes keep crisp arrises.
+priv fn facet_mesh(src: SierraMesh) -> SierraMesh {
+    let m = SierraMesh.with_mat(src.default_material, src.default_part)
+    let t: u64 = 0
+    while t + 2u64 < src.indices.len() {
+        push_solid_face(mut m, core.vec3f_zero(), [
+            src.positions[src.indices[t].to_u64()],
+            src.positions[src.indices[t + 1u64].to_u64()],
+            src.positions[src.indices[t + 2u64].to_u64()],
+        ])
+        t += 3u64
+    }
+    m
+}
+
+// ============================================================================
+// 4. Retaining Walls
+// ============================================================================
+
+/// Ground profile at one station, always read uphill from the wall's lowest foot.
+@derive(Copy)
+priv struct SlopeSection {
+    pub foot: core.Vec2f
+    pub up: core.Vec2f
+    pub base: f32
+    pub crest: f32
+    pub span: f32
+}
+
+/// One level wall along a run. Panel `i` joins stations `i` and `i + 1`.
+priv struct WallTier {
+    pub depth: Vec<f32>
+    pub front: Vec<core.Vec2f>
+    pub up: Vec<core.Vec2f>
+    pub arc: Vec<f32>
+    pub built: Vec<bool>
+    pub top: Vec<f32>
+    pub ground: Vec<f32>
+    pub thickness: f32
+    pub course_origin: f32
+}
+
+/// Grounded root of a weed clump and the way it leans.
+@derive(Copy)
+priv struct WeedAnchor {
+    pub p: core.Vec3f
+    pub lean: core.Vec2f
+    pub scale: f32
+    pub moisture: f32
+}
+
+priv fn slope_section(s: EarthworkStation, is_fill: bool, config: EarthworkConfig) -> SlopeSection {
+    if is_fill {
+        SlopeSection {
+            foot: v2f_along(s.edge, s.outward, s.ramp_m), up: core.v2f_scale(s.outward, -1.0),
+            base: std.f32.min(s.terrain_z, s.grade_z), crest: s.grade_z, span: s.ramp_m,
+        }
+    } else {
+        SlopeSection {
+            foot: s.edge, up: s.outward, base: s.grade_z,
+            crest: std.f32.max(s.terrain_z, s.grade_z), span: config.reach_m,
+        }
+    }
+}
+
+/// First distance uphill at which the DEM reaches `z`, or the section's span.
+priv fn first_rise(dem: SierraDemGrid, s: SlopeSection, z: f32) -> f32 {
+    let step: f32 = 0.05
+    let t: f32 = 0.0
+    while t < s.span {
+        if dem.elevation_at(v2f_along(s.foot, s.up, t)) >= z {
+            return std.f32.max(0.0, t - step)
+        }
+        t += step
+    }
+    s.span
+}
+
+/// Straightens a wall line. The mean of windowed minima never exceeds the input, so the
+/// wall never moves uphill past ground it has to stay in front of.
+priv fn straighten_depths(raw: [f32]) -> Vec<f32> {
+    let n = raw.len().to_i64()
+    let low: Vec<f32> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let best = raw[i]
+        for k in -2i64..=2i64 {
+            let j = i.to_i64() + k
+            if j >= 0i64 && j < n {
+                best = std.f32.min(best, raw[j.to_u64()])
+            }
+        }
+        low.push(best)
+    }
+    let out: Vec<f32> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let sum: f32 = 0.0
+        let count: f32 = 0.0
+        for k in -2i64..=2i64 {
+            let j = i.to_i64() + k
+            if j >= 0i64 && j < n {
+                sum += low[j.to_u64()]
+                count += 1.0
+            }
+        }
+        out.push(std.f32.max(0.08, sum / count))
+    }
+    out
+}
+
+/// Lays out one wall per level interval, or none if the ground is too steep to leave a
+/// bench between them.
+priv fn lay_out_tiers(
+    dem: SierraDemGrid,
+    sections: [SlopeSection],
+    tops: [f32],
+    levels: [f32],
+    is_fill: bool,
+    thickness: f32,
+    course_origin: f32,
+) -> Vec<WallTier> {
+    let n = sections.len()
+    let tiers: Vec<WallTier> = []
+    let last = levels.len()
+    for j in 0..=last {
+        let raw: Vec<f32> = Vec.with_capacity(n)
+        let caps: Vec<f32> = Vec.with_capacity(n)
+        let stands: Vec<bool> = Vec.with_capacity(n)
+        for i in 0..n {
+            let s = sections[i]
+            let footing = if j == 0u64 { s.base } else { levels[j - 1u64] }
+            let cap = if j == last { tops[i] } else { std.f32.min(tops[i], levels[j]) }
+            raw.push(first_rise(dem, s, if j == 0u64 { footing + 0.06 } else { footing - 0.05 }))
+            caps.push(cap)
+            stands.push(if j == 0u64 { !is_fill || last == 0u64 || s.base < cap - 0.3 } else { cap > footing + 0.4 })
+        }
+        let depth = straighten_depths(raw.view_of())
+        let front: Vec<core.Vec2f> = Vec.with_capacity(n)
+        let up: Vec<core.Vec2f> = Vec.with_capacity(n)
+        let arc: Vec<f32> = Vec.with_capacity(n)
+        for i in 0..n {
+            let p = v2f_along(sections[i].foot, sections[i].up, depth[i])
+            arc.push(if i == 0u64 { 0.0 } else { arc[i - 1u64] + core.v2f_len(core.v2f_sub(p, front[i - 1u64])) })
+            front.push(p)
+            up.push(sections[i].up)
+        }
+        let built: Vec<bool> = Vec.with_capacity(n)
+        let top: Vec<f32> = Vec.with_capacity(n)
+        let ground: Vec<f32> = Vec.with_capacity(n)
+        for i in 0..n - 1u64 {
+            let on = stands[i] || stands[i + 1u64]
+            let cap = if !stands[i] { caps[i + 1u64] } else if !stands[i + 1u64] { caps[i] } else { std.f32.max(caps[i], caps[i + 1u64]) }
+            let benched = j > 0u64 && tiers[j - 1u64].built[i]
+            if on && benched {
+                let a = tiers[j - 1u64].depth[i] + thickness + 0.6
+                let b = tiers[j - 1u64].depth[i + 1u64] + thickness + 0.6
+                if depth[i] < a || depth[i + 1u64] < b {
+                    return []
+                }
+            }
+            let low = std.f32.INFINITY
+            for k in 0..=4u64 {
+                let t = 0.25 * k.to_f32()
+                let q = v2f_along(sierra_v2f_lerp(front[i], front[i + 1u64], t), sierra_v2f_lerp(up[i], up[i + 1u64], t), -0.06)
+                low = std.f32.min(low, dem.elevation_at(q))
+            }
+            built.push(on)
+            top.push(cap)
+            ground.push(if benched { levels[j - 1u64] - K_BENCH_DROP } else { low })
+        }
+        tiers.push(WallTier {
+            depth: move depth, front: move front, up: move up, arc: move arc, built: move built,
+            top: move top, ground: move ground, thickness: thickness, course_origin: course_origin,
+        })
+    }
+    tiers
+}
+
+/// Steps the wall top in whole lifts and splits tall walls into terraces.
+priv fn plan_wall_tiers(
+    dem: SierraDemGrid,
+    sections: [SlopeSection],
+    is_fill: bool,
+    lift: f32,
+    config: EarthworkConfig,
+) -> Vec<WallTier> {
+    let n = sections.len()
+    let origin = if is_fill { sections[0].crest } else { sections[0].base }
+    let tops: Vec<f32> = Vec.with_capacity(n)
+    let lowest = std.f32.INFINITY
+    let highest = -std.f32.INFINITY
+    let tallest: f32 = 0.0
+    let level_grade = true
+    for i in 0..n {
+        let s = sections[i]
+        let top = s.crest
+        if !is_fill {
+            let lifts = std.f32.floor((s.crest - origin) / lift + 0.02)
+            top = origin + lift * std.f32.max(lifts, std.f32.ceil((s.base - origin) / lift - 0.02) + 1.0)
+        }
+        tops.push(top)
+        lowest = std.f32.min(lowest, s.base)
+        highest = std.f32.max(highest, top)
+        tallest = std.f32.max(tallest, top - s.base)
+        let grade = if is_fill { s.crest } else { s.base }
+        level_grade = level_grade && std.f32.abs(grade - origin) < 0.05
+    }
+    let levels: Vec<f32> = []
+    let tier = lift * std.f32.round(config.tier_height_m / lift)
+    let count = std.f32.max(0.0, std.f32.ceil((highest - lowest - 0.45) / tier) - 1.0).to_u64()
+    if level_grade {
+        for k in 0..count {
+            levels.push(if is_fill { highest - tier * (count - k).to_f32() } else { origin + tier * (k + 1u64).to_f32() })
+        }
+    }
+    if !levels.is_empty() {
+        let terraced = lay_out_tiers(dem, sections, tops.view_of(), levels.view_of(), is_fill, 0.3, origin)
+        if !terraced.is_empty() {
+            return terraced
+        }
+    }
+    lay_out_tiers(dem, sections, tops.view_of(), [], is_fill, core.clamp_f32(0.2 + 0.08 * tallest, 0.26, 0.6), origin)
+}
+
+/// Plan position `a` metres along the wall and `d` metres behind its face.
+priv fn WallTier.at(w: WallTier, a: f32, d: f32) -> core.Vec2f {
+    let i: u64 = 0
+    while i + 2u64 < w.arc.len() && a > w.arc[i + 1u64] {
+        i += 1u64
+    }
+    let t = core.saturate_f32((a - w.arc[i]) / std.f32.max(1e-5, w.arc[i + 1u64] - w.arc[i]))
+    v2f_along(sierra_v2f_lerp(w.front[i], w.front[i + 1u64], t), sierra_v2f_lerp(w.up[i], w.up[i + 1u64], t), d)
+}
+
+/// Chamfered block in wall coordinates: along the wall, behind its face, and up.
+@derive(Copy)
+priv struct WallBlock {
+    pub a0: f32
+    pub a1: f32
+    pub d0: f32
+    pub d1: f32
+    pub z0: f32
+    pub z1: f32
+    pub chamfer: f32
+    /// Face columns, so a weep stain can fall between the ends of a wide panel.
+    pub columns: u64
+    /// Height of the rough hump on a hewn stone's face.
+    pub hump: f32
+}
+
+priv fn push_wall_block(mut m: SierraMesh, w: WallTier, b: WallBlock, finish: SolidFinish) {
+    if b.a1 - b.a0 < 0.01 || b.z1 - b.z0 < 0.008 {
+        return
+    }
+    let first = m.positions.len()
+    let c = std.f32.min(b.chamfer, 0.3 * std.f32.min(b.a1 - b.a0, b.z1 - b.z0))
+    let am = 0.5 * (b.a0 + b.a1)
+    let zm = 0.5 * (b.z0 + b.z1)
+    let inside = v3f_at(w.at(am, 0.5 * (b.d0 + b.d1)), zm)
+
+    let face_l = w.at(b.a0 + c, b.d0)
+    let face_r = w.at(b.a1 - c, b.d0)
+    let face: [core.Vec3f; 4] = [
+        v3f_at(face_l, b.z0 + c), v3f_at(face_r, b.z0 + c), v3f_at(face_r, b.z1 - c), v3f_at(face_l, b.z1 - c),
+    ]
+    let rim_l = w.at(b.a0, b.d0 + c)
+    let rim_r = w.at(b.a1, b.d0 + c)
+    let rim: [core.Vec3f; 4] = [v3f_at(rim_l, b.z0), v3f_at(rim_r, b.z0), v3f_at(rim_r, b.z1), v3f_at(rim_l, b.z1)]
+    let back_l = w.at(b.a0, b.d1)
+    let back_r = w.at(b.a1, b.d1)
+    let back: [core.Vec3f; 4] = [v3f_at(back_l, b.z0), v3f_at(back_r, b.z0), v3f_at(back_r, b.z1), v3f_at(back_l, b.z1)]
+
+    if b.hump > 0.0 {
+        let peak = v3f_at(w.at(am, b.d0 - b.hump), zm)
+        for i in 0..4u64 {
+            push_solid_face(mut m, inside, [face[i], face[(i + 1u64) % 4u64], peak])
+        }
+    } else {
+        for k in 0..b.columns {
+            let t0 = k.to_f32() / b.columns.to_f32()
+            let t1 = (k + 1u64).to_f32() / b.columns.to_f32()
+            push_solid_face(mut m, inside, [
+                core.v3f_lerp(face[0], face[1], t0), core.v3f_lerp(face[0], face[1], t1),
+                core.v3f_lerp(face[3], face[2], t1), core.v3f_lerp(face[3], face[2], t0),
+            ])
+        }
+    }
+    for i in 0..4u64 {
+        let j = (i + 1u64) % 4u64
+        push_solid_face(mut m, inside, [face[i], face[j], rim[j], rim[i]])
+        push_solid_face(mut m, inside, [rim[i], rim[j], back[j], back[i]])
+    }
+    push_solid_face(mut m, inside, back)
+    apply_finish(mut m, first, finish)
+}
+
+/// Open pipe stub through a wall face, dark a little way in.
+priv fn push_weep_pipe(mut m: SierraMesh, w: WallTier, a: f32, z: f32, finish: SolidFinish) {
+    let radius: f32 = 0.032
+    let mouth = w.at(a, -0.045)
+    let root = w.at(a, 0.02)
+    let out3 = core.v3f_norm(v3f_at(core.v2f_sub(mouth, root), 0.0))
+    let up3 = core.vec3f(0.0, 0.0, 1.0)
+    let side = core.v3f_cross(up3, out3)
+    let first = m.positions.len()
+    let pipe = make_hollow_cylinder(radius, radius + 0.007, core.v2f_len(core.v2f_sub(mouth, root)), 12i32, 1i32, finish.material, finish.part)
+    append_mesh(mut m, pipe, sierra_mat4f_from_basis(side, up3, out3, v3f_at(root, z)), 0.0)
+    apply_finish(mut m, first, finish)
+
+    let shade = SolidFinish.plain(core.SIERRA_BUILTIN_DARK_INTERIOR, finish.part, finish.ground_z, finish.damp)
+    let plug = v3f_at(w.at(a, -0.012), z)
+    let ring: Vec<core.Vec3f> = Vec.with_capacity(12u64)
+    for i in 0..12u64 {
+        let r = sierra_radial(i.to_f32() / 12.0)
+        ring.push(core.v3f_add(plug, core.v3f_add(core.v3f_scale(side, r.x * radius), core.v3f_scale(up3, r.y * radius))))
+    }
+    first = m.positions.len()
+    push_hard_face(mut m, out3, ring.view_of())
+    apply_finish(mut m, first, shade)
+}
+
+/// Poured wall: one formwork panel per station pair, printed with 0.15 m boards.
+priv fn push_concrete_tier(mut m: SierraMesh, w: WallTier, damp: [f32], seed: core.Seed, embed: f32) {
+    for i in 0..w.built.len() {
+        if w.built[i] {
+            let rng = core.Rng.from_seed(seed.child("panel", i))
+            let a0 = w.arc[i]
+            let a1 = w.arc[i + 1u64]
+            let ground = w.ground[i]
+            let bottom = ground - embed
+            let body_top = std.f32.max(bottom + 0.1, w.top[i] - K_COPING_HEIGHT)
+            let finish = SolidFinish.plain(core.SIERRA_BUILTIN_WEATHERED_CONCRETE, K_WALL_PART, ground, damp[i])
+            finish.drip = 0.3
+            finish.jitter = rng.range_f32(-0.18, 0.18)
+            push_wall_block(mut m, w, WallBlock {
+                a0: a0, a1: a1, d0: 0.012, d1: w.thickness, z0: bottom, z1: body_top, chamfer: 0.0, columns: 1u64, hump: 0.0,
+            }, finish)
+
+            let weep_a = core.lerp_f32(a0, a1, 0.4)
+            let weep_z = ground + 0.16
+            if i % 2u64 == 0u64 && body_top - ground > 0.45 && a1 - a0 > 0.6 {
+                finish.weep = v3f_at(w.at(weep_a, 0.0), weep_z)
+                finish.has_weep = true
+            }
+            let panel_jitter = finish.jitter
+            let board: f32 = 0.15
+            let k = std.f32.floor((bottom - w.course_origin) / board)
+            while w.course_origin + k * board < body_top - 0.004 {
+                let relief = rng.range_f32(0.0, 0.007)
+                let z0 = std.f32.max(bottom, w.course_origin + k * board)
+                let z1 = std.f32.min(body_top, w.course_origin + (k + 1.0) * board)
+                finish.jitter = core.clamp_f32(panel_jitter + rng.range_f32(-0.22, 0.22), -1.0, 1.0)
+                finish.material = if z1 < ground + 0.31 && damp[i] > 0.5 {
+                    core.SIERRA_BUILTIN_CONCRETE_DAMP_ALGAE
+                } else {
+                    core.SIERRA_BUILTIN_WEATHERED_CONCRETE
+                }
+                push_wall_block(mut m, w, WallBlock {
+                    a0: a0 + 0.004, a1: a1 - 0.004, d0: -relief, d1: 0.02, z0: z0, z1: z1,
+                    chamfer: 0.004, columns: 5u64, hump: 0.0,
+                }, finish)
+                k += 1.0
+            }
+            if finish.has_weep {
+                let pipe = SolidFinish.plain(core.SIERRA_BUILTIN_RUSTED_STEEL, K_WALL_PART, ground, damp[i])
+                push_weep_pipe(mut m, w, weep_a, weep_z, pipe)
+            }
+
+            let cap = SolidFinish.plain(core.SIERRA_BUILTIN_CAST_CONCRETE, K_WALL_PART, ground, 0.4 * damp[i])
+            cap.jitter = rng.range_f32(-0.15, 0.15)
+            cap.wear = 0.35
+            push_wall_block(mut m, w, WallBlock {
+                a0: a0 + 0.003, a1: a1 - 0.003, d0: -0.045, d1: w.thickness + 0.03, z0: body_top, z1: w.top[i],
+                chamfer: 0.012, columns: 1u64, hump: 0.0,
+            }, cap)
+        }
+    }
+}
+
+/// True when the wall runs straight through station `i`, so one stone can span it.
+priv fn is_straight_at(w: WallTier, i: u64) -> bool {
+    let a = sierra_v2f_unit(core.v2f_sub(w.front[i], w.front[i - 1u64]))
+    let b = sierra_v2f_unit(core.v2f_sub(w.front[i + 1u64], w.front[i]))
+    core.v2f_dot(a, b) > 0.997
+}
+
+/// Dry-stacked wall: every course breaks joint, and stones run past station lines.
+priv fn push_stone_tier(
+    mut m: SierraMesh,
+    w: WallTier,
+    damp: [f32],
+    seed: core.Seed,
+    lift: f32,
+    embed: f32,
+    mut weeds: Vec<WeedAnchor>,
+) {
+    let cap_height: f32 = 0.08
+    let panels = w.built.len()
+    let lowest = std.f32.INFINITY
+    let highest = -std.f32.INFINITY
+    for i in 0..panels {
+        if w.built[i] {
+            lowest = std.f32.min(lowest, w.ground[i] - embed)
+            highest = std.f32.max(highest, w.top[i])
+            // Packed earth behind the joints keeps daylight out of the wall. It stops short of
+            // every exposed end, which shows stone.
+            let open_start = i == 0u64 || !w.built[i - 1u64] || w.top[i - 1u64] < w.top[i] - 0.01
+            let open_end = i + 1u64 == panels || !w.built[i + 1u64] || w.top[i + 1u64] < w.top[i] - 0.01
+            let core_fill = SolidFinish.plain(core.SIERRA_BUILTIN_DAMP_SOIL, K_WALL_PART, w.ground[i], damp[i])
+            push_wall_block(mut m, w, WallBlock {
+                a0: w.arc[i] + (if open_start { 0.12 } else { 0.0 }),
+                a1: w.arc[i + 1u64] - (if open_end { 0.12 } else { 0.0 }),
+                d0: 0.09, d1: w.thickness - 0.06, z0: w.ground[i] - embed, z1: w.top[i] - cap_height,
+                chamfer: 0.0, columns: 1u64, hump: 0.0,
+            }, core_fill)
+        }
+    }
+    if highest < lowest {
+        return
+    }
+
+    let k = std.f32.floor((lowest - w.course_origin) / lift)
+    let course: u64 = 0
+    while w.course_origin + k * lift < highest {
+        let rng = core.Rng.from_seed(seed.child("course", course))
+        let z0 = w.course_origin + k * lift
+        // A course never spans panels whose tops or footings cut it at different heights.
+        let i: u64 = 0
+        while i < panels {
+            let lo = course_floor(w, i, z0, embed)
+            let hi = course_ceiling(w, i, z0 + lift, cap_height)
+            if !w.built[i] || hi - lo < 0.06 {
+                i += 1u64
+                continue
+            }
+            let j = i + 1u64
+            while j < panels && w.built[j] && is_straight_at(w, j) &&
+                std.f32.abs(course_floor(w, j, z0, embed) - lo) < 1e-3 &&
+                std.f32.abs(course_ceiling(w, j, z0 + lift, cap_height) - hi) < 1e-3 {
+                j += 1u64
+            }
+            lay_stones(mut m, w, w.arc[i], w.arc[j], lo, hi, false, damp[i], w.ground[i], mut rng, mut weeds)
+            i = j
+        }
+        k += 1.0
+        course += 1u64
+    }
+
+    let rng = core.Rng.from_seed(seed.child("coping", 0u64))
+    let i: u64 = 0
+    while i < panels {
+        if !w.built[i] {
+            i += 1u64
+            continue
+        }
+        let j = i + 1u64
+        while j < panels && w.built[j] && is_straight_at(w, j) && std.f32.abs(w.top[j] - w.top[i]) < 1e-3 {
+            j += 1u64
+        }
+        lay_stones(mut m, w, w.arc[i], w.arc[j], w.top[i] - cap_height, w.top[i], true, damp[i], w.ground[i], mut rng, mut weeds)
+        i = j
+    }
+}
+
+priv fn course_floor(w: WallTier, i: u64, z0: f32, embed: f32) -> f32 {
+    let bottom = w.ground[i] - embed
+    // A course that would leave a sliver under it reaches down to the footing instead.
+    if z0 < bottom + 0.06 { bottom } else { z0 }
+}
+
+priv fn course_ceiling(w: WallTier, i: u64, z1: f32, cap_height: f32) -> f32 {
+    std.f32.min(z1, w.top[i] - cap_height)
+}
+
+priv fn lay_stones(
+    mut m: SierraMesh,
+    w: WallTier,
+    from: f32,
+    to: f32,
+    z0: f32,
+    z1: f32,
+    is_coping: bool,
+    damp: f32,
+    ground: f32,
+    mut rng: core.Rng,
+    mut weeds: Vec<WeedAnchor>,
+) {
+    let a = from
+    while a < to - 0.01 {
+        let width = if is_coping { rng.range_f32(0.45, 0.85) } else { rng.range_f32(0.24, 0.6) }
+        if to - a - width < 0.2 {
+            width = to - a
+        }
+        let mossy = rng.next_f32() < damp * (1.0 - core.smoothstep_f32(0.1, 0.9, z0 - ground))
+        let finish = SolidFinish.plain(
+            if mossy { core.SIERRA_BUILTIN_SIERRA_GRANITE_MOSSY } else { core.SIERRA_BUILTIN_SIERRA_GRANITE },
+            K_WALL_PART, ground, damp,
+        )
+        finish.jitter = rng.range_f32(-0.75, 0.75)
+        finish.drip = if is_coping { 0.05 } else { rng.range_f32(0.05, 0.45) }
+        let set = rng.range_f32(-0.022, 0.022)
+        let hump = rng.range_f32(0.006, 0.03)
+        let settle = rng.range_f32(0.002, 0.009)
+        push_wall_block(mut m, w, WallBlock {
+            a0: a + 0.005, a1: a + width - 0.005,
+            d0: (if is_coping { -0.05 } else { 0.0 }) + set,
+            d1: w.thickness + (if is_coping { 0.03 } else { 0.0 }),
+            z0: z0, z1: z1 - (if is_coping { 0.0 } else { settle }),
+            chamfer: rng.range_f32(0.012, 0.028), columns: 1u64, hump: hump,
+        }, finish)
+        if rng.next_f32() < 0.035 && !is_coping && z0 > ground + 0.1 {
+            let p = w.at(a + 0.005, 0.02)
+            let face = core.v2f_sub(w.at(a, -0.1), w.at(a, 0.0))
+            weeds.push(WeedAnchor { p: v3f_at(p, z0), lean: face, scale: rng.range_f32(0.3, 0.55), moisture: damp })
+        }
+        a += width
+    }
+}
+
+/// Fill height `d` metres behind the inner face of a wall: a short level shelf, then a
+/// batter down.
+@inline
+priv fn batter_z(bench: f32, d: f32) -> f32 {
+    bench - 0.6 * std.f32.max(0.0, d - 0.6)
+}
+
+/// How far uphill the fill behind panel `i` runs at one of its two stations: to the next
+/// tier, to the pad it carries, or to where its batter meets the hillside.
+priv fn backfill_end(
+    dem: SierraDemGrid,
+    s: SlopeSection,
+    tiers: [WallTier],
+    j: u64,
+    i: u64,
+    station: u64,
+    is_fill: bool,
+) -> f32 {
+    let w = tiers[j]
+    let inner = w.depth[station] + w.thickness - 0.03
+    let outer = s.span
+    if j + 1u64 < tiers.len() && tiers[j + 1u64].built[i] {
+        outer = tiers[j + 1u64].depth[station] + 0.04
+    } else if is_fill {
+        outer = first_rise(dem, s, w.top[i])
+    } else {
+        let t = inner
+        while t < s.span && dem.elevation_at(v2f_along(s.foot, s.up, t)) < batter_z(w.top[i], t - inner) {
+            t += 0.05
+        }
+        outer = t
+    }
+    std.f32.max(outer + 0.06, inner + 0.15)
+}
+
+/// Fills behind each tier, level with its top, out to the next tier or the hillside.
+priv fn push_backfill(
+    mut m: SierraMesh,
+    dem: SierraDemGrid,
+    sections: [SlopeSection],
+    tiers: [WallTier],
+    j: u64,
+    is_fill: bool,
+    damp: [f32],
+    embed: f32,
+) {
+    let w = tiers[j]
+    for i in 0..w.built.len() {
+        if w.built[i] {
+            let bench = w.top[i] - K_BENCH_DROP
+            let next_wall = j + 1u64 < tiers.len() && tiers[j + 1u64].built[i]
+            let finish = SolidFinish.plain(core.SIERRA_BUILTIN_SIERRA_SOIL, K_BACKFILL_PART, bench, damp[i])
+            // Two slabs, a shelf and its batter, each with corners in the order near, near,
+            // far, far. The batter has no length where the shelf already reaches the hill.
+            let near: [core.Vec3f; 2] = [core.vec3f_zero(); 2]
+            let shelf: [core.Vec3f; 2] = [core.vec3f_zero(); 2]
+            let far: [core.Vec3f; 2] = [core.vec3f_zero(); 2]
+            let far_ground: f32 = std.f32.INFINITY
+            for e in 0..2u64 {
+                let s = sections[i + e]
+                let inner = w.depth[i + e] + w.thickness - 0.03
+                let outer = backfill_end(dem, s, tiers, j, i, i + e, is_fill)
+                let level = if next_wall || is_fill { outer } else { std.f32.min(outer, inner + 0.6) }
+                let end = v2f_along(s.foot, s.up, outer)
+                near[e] = v3f_at(v2f_along(s.foot, s.up, inner), bench)
+                shelf[e] = v3f_at(v2f_along(s.foot, s.up, level), bench)
+                far[e] = v3f_at(end, if next_wall { bench } else { std.f32.min(bench, dem.elevation_at(end) - 0.03) })
+                far_ground = std.f32.min(far_ground, dem.elevation_at(end))
+                if outer - level < 0.02 {
+                    shelf[e].z = far[e].z
+                }
+            }
+            let foot = std.f32.min(w.ground[i], far_ground) - embed
+            push_hexahedron(mut m, drop_to([near[0], near[1], shelf[1], shelf[0]], foot), [near[0], near[1], shelf[1], shelf[0]], finish)
+            push_hexahedron(mut m, drop_to([shelf[0], shelf[1], far[1], far[0]], foot), [shelf[0], shelf[1], far[1], far[0]], finish)
+        }
+    }
+}
+
+priv fn drop_to(ring: [core.Vec3f; 4], z: f32) -> [core.Vec3f; 4] {
+    [
+        core.vec3f(ring[0].x, ring[0].y, z), core.vec3f(ring[1].x, ring[1].y, z),
+        core.vec3f(ring[2].x, ring[2].y, z), core.vec3f(ring[3].x, ring[3].y, z),
+    ]
+}
+
+/// Return walls that close the fill's open flank, where a wall ends or steps down.
+priv fn wall_returns(
+    dem: SierraDemGrid,
+    sections: [SlopeSection],
+    tiers: [WallTier],
+    j: u64,
+    is_fill: bool,
+) -> Vec<WallTier> {
+    let returns: Vec<WallTier> = []
+    let w = tiers[j]
+    let panels = w.built.len()
+    let first = sections[0]
+    let is_ring = core.v2f_len(core.v2f_sub(first.foot, sections[panels].foot)) < 1e-3
+    for i in 0..panels {
+        for e in 0..2u64 {
+            let at_end = if e == 0u64 { i == 0u64 } else { i + 1u64 == panels }
+            let neighbour = if at_end { i } else if e == 0u64 { i - 1u64 } else { i + 1u64 }
+            let covered = (at_end && is_ring) || (!at_end && w.built[neighbour] && w.top[neighbour] > w.top[i] - 0.25)
+            if w.built[i] && !covered {
+                let k = i + e
+                let s = sections[k]
+                let from = w.depth[k] + w.thickness - 0.05
+                let to = backfill_end(dem, s, tiers, j, i, k, is_fill)
+                let next_wall = j + 1u64 < tiers.len() && tiers[j + 1u64].built[i]
+                if next_wall {
+                    // Carries the end of the next tier, whose own footing stops in the bench.
+                    to += tiers[j + 1u64].thickness
+                }
+                let inward = sierra_v2f_unit(core.v2f_sub(w.front[i + 1u64 - e], w.front[k]))
+                let pieces = std.f32.ceil((to - from) / 1.25).to_u64()
+                let r = WallTier {
+                    depth: [], front: [], up: [], arc: [], built: [], top: [], ground: [],
+                    thickness: 0.24, course_origin: w.course_origin,
+                }
+                for p in 0..=pieces {
+                    let t = core.lerp_f32(from, to, p.to_f32() / pieces.to_f32())
+                    // Stands 2 cm proud of the soil face it covers.
+                    let q = v2f_along(v2f_along(s.foot, s.up, t), inward, -0.02)
+                    r.depth.push(0.0)
+                    r.front.push(q)
+                    r.up.push(inward)
+                    r.arc.push((t - from) * core.v2f_len(s.up))
+                }
+                for p in 0..pieces {
+                    let low = std.f32.INFINITY
+                    for n in 0..=2u64 {
+                        let q = sierra_v2f_lerp(r.front[p], r.front[p + 1u64], 0.5 * n.to_f32())
+                        low = std.f32.min(low, dem.elevation_at(v2f_along(q, inward, -0.06)))
+                    }
+                    let t = core.lerp_f32(from, to, p.to_f32() / pieces.to_f32())
+                    let top = if is_fill || next_wall { w.top[i] } else { batter_z(w.top[i], t - from) }
+                    r.built.push(top > low + 0.05)
+                    // Tucks under the main coping instead of sharing its plane.
+                    r.top.push(top - 0.012)
+                    r.ground.push(low)
+                }
+                returns.push(move r)
+            }
+        }
+    }
+    returns
+}
+
+/// Seeds weeds where windblown soil collects: the wall toe and the joint behind the coping.
+priv fn anchor_wall_weeds(
+    dem: SierraDemGrid,
+    tiers: [WallTier],
+    j: u64,
+    damp: [f32],
+    density: f32,
+    seed: core.Seed,
+    mut weeds: Vec<WeedAnchor>,
+) {
+    let w = tiers[j]
+    let rng = core.Rng.from_seed(seed.child("wall_weeds", j))
+    for i in 0..w.built.len() {
+        if w.built[i] {
+            let len = w.arc[i + 1u64] - w.arc[i]
+            let count = std.f32.ceil(2.0 * density * len).to_u64()
+            for _ in 0..count {
+                let a = w.arc[i] + len * rng.next_f32()
+                let toe = w.at(a, -rng.range_f32(0.03, 0.2))
+                let size = rng.next_f32()
+                let keep = rng.next_f32()
+                let behind = w.at(a, w.thickness + rng.range_f32(0.05, 0.22))
+                // Patchy along the wall: a low-frequency field decides where seed caught.
+                let patch = core.saturate_f32(0.5 + 0.9 * core.gradient_noise(core.vec3f(toe.x * 0.45, toe.y * 0.45, 3.7)))
+                let lean = core.v2f_scale(core.v2f_sub(toe, w.at(a, 0.1)), 0.8)
+                if keep < patch * (0.55 + 0.45 * damp[i]) {
+                    let benched = j > 0u64 && tiers[j - 1u64].built[i]
+                    let z = if benched { w.ground[i] } else { dem.elevation_at(toe) }
+                    weeds.push(WeedAnchor { p: v3f_at(toe, z), lean: lean, scale: 0.55 + 0.75 * size, moisture: damp[i] })
+                } else if keep > 0.72 {
+                    weeds.push(WeedAnchor {
+                        p: v3f_at(behind, std.f32.max(w.top[i] - K_BENCH_DROP - 0.02, dem.elevation_at(behind))),
+                        lean: lean, scale: 0.5 + 0.6 * size, moisture: damp[i],
+                    })
+                }
+            }
+        }
+    }
+}
+
+priv fn push_tier(
+    mut m: SierraMesh,
+    w: WallTier,
+    style: EarthworkWallStyle,
+    damp: [f32],
+    seed: core.Seed,
+    lift: f32,
+    embed: f32,
+    mut weeds: Vec<WeedAnchor>,
+) {
+    if style == EarthworkWallStyle.DryStackStone {
+        push_stone_tier(mut m, w, damp, seed, lift, embed, mut weeds)
+    } else {
+        push_concrete_tier(mut m, w, damp, seed, embed)
+    }
+}
+
+priv fn build_retaining_wall(
+    dem: SierraDemGrid,
+    site: EarthworkSite,
+    cut: EarthworkCut,
+    config: EarthworkConfig,
+    seed: core.Seed,
+    mut weeds: Vec<WeedAnchor>,
+) -> SierraMesh {
+    let style = if cut.source == EarthworkSource.Pad { config.pad_wall } else { config.road_wall }
+    let lift: f32 = if style == EarthworkWallStyle.DryStackStone { 0.2 } else { 0.3 }
+    let sections: Vec<SlopeSection> = Vec.with_capacity(cut.stations.len())
+    let damp: Vec<f32> = Vec.with_capacity(cut.stations.len())
+    for i in 0..cut.stations.len() {
+        sections.push(slope_section(cut.stations[i], cut.is_fill, config))
+        damp.push(site_moisture(dem, site, sections[i].foot))
+    }
+    let m = SierraMesh.with_mat(core.SIERRA_BUILTIN_WEATHERED_CONCRETE, K_WALL_PART)
+    m.name = "retaining_wall_${cut.source_id}"
+    let tiers = plan_wall_tiers(dem, sections.view_of(), cut.is_fill, lift, config)
+    for j in 0..tiers.len() {
+        let tier_seed = seed.child("tier", j)
+        push_tier(mut m, tiers[j], style, damp.view_of(), tier_seed, lift, config.embed_m, mut weeds)
+        let returns = wall_returns(dem, sections.view_of(), tiers.view_of(), j, cut.is_fill)
+        for k in 0..returns.len() {
+            let wet: Vec<f32> = Vec.filled(returns[k].built.len(), site_moisture(dem, site, returns[k].front[0]))
+            push_tier(mut m, returns[k], style, wet.view_of(), tier_seed.child("return", k), lift, config.embed_m, mut weeds)
+        }
+        push_backfill(mut m, dem, sections.view_of(), tiers.view_of(), j, cut.is_fill, damp.view_of(), config.embed_m)
+        anchor_wall_weeds(dem, tiers.view_of(), j, damp.view_of(), config.weed_density, tier_seed, mut weeds)
+    }
+    finish_sierra_mesh(mut m)
+    m
+}
+
+priv fn site_moisture(dem: SierraDemGrid, site: EarthworkSite, p: core.Vec2f) -> f32 {
+    if site.moisture.len() != dem.rows.to_u64() * dem.cols.to_u64() || site.moisture.is_empty() {
+        return 0.4
+    }
+    core.saturate_f32(bilinear_f32(site.moisture.view_of(), dem.rows, dem.cols, dem.grid_coord(p)))
+}
+
+// ============================================================================
+// 5. Riprap
+// ============================================================================
+
+/// Angular quarry stone of unit half-size. Even prototypes are clean, odd ones mossy.
+priv fn riprap_prototype(seed: core.Seed, i: u64) -> SierraPrototype {
+    let rng = core.Rng.from_seed(seed.child("riprap_shape", i))
+    let radii = core.vec3f(rng.range_f32(0.85, 1.15), rng.range_f32(0.7, 0.95), rng.range_f32(0.6, 0.82))
+    let options = SierraRockOptions {
+        subdivisions: 2i32, fracture_planes: 11i32, fracture_strength: 0.62, ridge_strength: 0.05,
+        micro_roughness: 0.012, flatten_bottom: 0.0,
+        material: if i % 2u64 == 0u64 { core.SIERRA_BUILTIN_SIERRA_GRANITE } else { core.SIERRA_BUILTIN_SIERRA_GRANITE_MOSSY },
+        part: K_RIPRAP_PART,
+    }
+    let m = facet_mesh(make_displaced_rock(seed.child("riprap_rock", i), radii, options))
+    m.name = "riprap_$i"
+    // Fracturing shaves a varying amount off the stone, so scale it back to unit size.
+    let shaved = core.aabbf_extents(compute_mesh_bounds(m)).x
+    for p in mut m.positions {
+        p = core.v3f_scale(p, 2.0 / std.f32.max(0.1, shaved))
+    }
+    let finish = SolidFinish.plain(options.material, K_RIPRAP_PART, -0.15, if i % 2u64 == 0u64 { 0.25 } else { 0.7 })
+    apply_finish(mut m, 0u64, finish)
+    finish_sierra_mesh(mut m)
+    let proto = SierraPrototype.new("riprap_$i")
+    proto.meshes.push(move m)
+    proto
+}
+
+/// Beds one rock in the slope: tilted to the ground and sunk past its middle, so the
+/// underside is buried whatever the slope.
+priv fn place_rock(
+    dem: SierraDemGrid,
+    p: core.Vec2f,
+    radius: f32,
+    moisture: f32,
+    mut rng: core.Rng,
+    mut groups: Vec<SierraInstanceGroup>,
+) {
+    let n = dem.normal_at(p)
+    let tilt = core.v3f_norm(core.v3f_add(n, core.v3f_scale(rng.uniform_sphere_f32(), 0.22)))
+    let spin = core.SIERRA_TWO_PI * rng.next_f32()
+    let x = sierra_orthogonal(tilt, core.vec3f(std.f32.cos(spin), std.f32.sin(spin), 0.0))
+    let y = core.v3f_cross(tilt, x)
+    let r = radius * rng.range_f32(0.88, 1.12)
+    let center = core.v3f_add(v3f_at(p, dem.elevation_at(p)), core.v3f_scale(n, 0.12 * r))
+    let shape = (rng.next_f32() * 3.999).to_u64() * 2u64
+    let mossy: u64 = if rng.next_f32() < moisture - 0.25 { 1 } else { 0 }
+    let state = core.sierra_instance_state_default(0u32)
+    let tone = rng.range_f32(0.82, 1.12)
+    state.tint_scale = core.vec3f(tone, tone, tone * rng.range_f32(0.97, 1.02))
+    state.weathering = rng.range_f32(0.1, 0.45)
+    state.moisture = 0.35 * core.saturate_f32(moisture - 0.4)
+    groups[shape + mossy].add(
+        core.mat4f_mul(sierra_mat4f_from_basis(x, y, tilt, center), sierra_mat4f_scale_uniform(r)), state,
+    )
+}
+
+/// Armours a road embankment from below the shoulder to just past its toe.
+priv fn scatter_embankment_riprap(
+    dem: SierraDemGrid,
+    network: SierraRoadNetwork,
+    site: EarthworkSite,
+    cut: EarthworkCut,
+    seed: core.Seed,
+    mut groups: Vec<SierraInstanceGroup>,
+) {
+    let rng = core.Rng.from_seed(seed.child("embankment", 0u64))
+    let i: u64 = 1
+    while i < cut.stations.len() {
+        let a = cut.stations[i - 1u64]
+        let b = cut.stations[i]
+        let cells = std.f32.max(1.0, std.f32.round(core.v2f_len(core.v2f_sub(b.edge, a.edge)) / 0.42)).to_u64()
+        for c in 0..cells {
+            let d: f32 = 0.35
+            let toe = core.lerp_f32(a.ramp_m, b.ramp_m, 0.5) + 0.45
+            while d < toe {
+                let t = (c.to_f32() + rng.range_f32(0.1, 0.9)) / cells.to_f32()
+                let edge = sierra_v2f_lerp(a.edge, b.edge, t)
+                let out = sierra_v2f_lerp(a.outward, b.outward, t)
+                let p = v2f_along(edge, out, d + rng.range_f32(-0.12, 0.12))
+                let gap = v2f_along(edge, out, d + 0.2 + rng.range_f32(-0.08, 0.08))
+                // Quarry tip: the big stones roll to the toe.
+                let big = rng.range_f32(0.19, 0.29) * (1.0 + 0.35 * d / toe)
+                if inside_dem(dem, p) && !on_other_road(network, std.u64.MAX, p, 0.4) &&
+                    !on_other_pad(site.pads.view_of(), std.u64.MAX, p, 0.3) {
+                    let wet = site_moisture(dem, site, p)
+                    place_rock(dem, p, big, wet, mut rng, mut groups)
+                    place_rock(dem, gap, rng.range_f32(0.07, 0.13), wet, mut rng, mut groups)
+                }
+                d += 0.4
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Fan of stones that breaks the jet below an outfall.
+priv fn scatter_outfall_riprap(
+    dem: SierraDemGrid,
+    mouth: core.Vec2f,
+    facing: core.Vec2f,
+    start: f32,
+    length: f32,
+    half_width: f32,
+    mut rng: core.Rng,
+    mut groups: Vec<SierraInstanceGroup>,
+) {
+    let side = sierra_v2f_left(facing)
+    let x = start
+    while x < start + length {
+        let half = half_width + 0.35 * x
+        let y = -half
+        while y < half {
+            let p = v2f_along(v2f_along(mouth, facing, x + rng.range_f32(-0.12, 0.12)), side, y + rng.range_f32(-0.12, 0.12))
+            let fade = 1.0 - 0.4 * (x - start) / length
+            if inside_dem(dem, p) {
+                place_rock(dem, p, rng.range_f32(0.15, 0.27) * fade, 0.85, mut rng, mut groups)
+            }
+            y += 0.36
+        }
+        x += 0.36
+    }
+}
+
+// ============================================================================
+// 6. Culverts
+// ============================================================================
+
+@inline
+priv fn headwall_half_width(bore: f32) -> f32 {
+    1.5 * bore + 0.45
+}
+
+/// One end of a culvert: the headwall's face centre and the way it looks.
+@derive(Copy)
+priv struct CulvertMouth {
+    pub face: core.Vec2f
+    pub facing: core.Vec2f
+    pub invert: f32
+    /// The bed lies above the pipe here, so a trough is cut to let the water in or out.
+    pub is_ditched: bool
+}
+
+@inline
+priv fn CulvertMouth.at(c: CulvertMouth, across: f32, behind: f32, z: f32) -> core.Vec3f {
+    v3f_at(v2f_along(v2f_along(c.face, sierra_v2f_left(c.facing), across), c.facing, -behind), z)
+}
+
+@inline
+priv fn CulvertMouth.ground(c: CulvertMouth, dem: SierraDemGrid, across: f32, behind: f32) -> f32 {
+    let p = c.at(across, behind, 0.0)
+    dem.elevation_at(core.vec2f(p.x, p.y))
+}
+
+/// Fill behind the headwall: level over the pipe, battered at its sides, and never lower
+/// than just under the natural ground.
+priv fn CulvertMouth.fill_point(c: CulvertMouth, dem: SierraDemGrid, across: f32, behind: f32, half: f32, bench: f32) -> core.Vec3f {
+    let batter = bench - 1.5 * std.f32.max(0.0, std.f32.abs(across) - half)
+    c.at(across, behind, std.f32.max(batter, c.ground(dem, across, behind) - 0.03))
+}
+
+priv fn culvert_mouth(dem: SierraDemGrid, c: EarthworkCulvert, facing: core.Vec2f, config: EarthworkConfig) -> CulvertMouth {
+    let shoulder = v2f_along(c.center, facing, c.road_half_width_m)
+    let ramp = probe_ramp(dem, shoulder, facing, c.deck_z, true, config)
+    let face = v2f_along(shoulder, facing, ramp.ramp_m)
+    CulvertMouth { face: face, facing: facing, invert: dem.elevation_at(face) - 0.03, is_ditched: false }
+}
+
+priv fn set_invert(mut c: CulvertMouth, highest: f32) {
+    c.is_ditched = c.invert > highest + 0.05
+    c.invert = std.f32.min(c.invert, highest)
+}
+
+/// Headwall slab with a round hole, faced on both sides and lined through.
+priv fn push_headwall(mut m: SierraMesh, c: CulvertMouth, bore: f32, top: f32, bottom: f32, finish: SolidFinish) {
+    let half = headwall_half_width(bore)
+    let hole = bore + K_PIPE_WALL
+    let axis_z = c.invert + bore
+    let thick: f32 = 0.25
+    // Corner directions join the regular spokes, so each spoke pair spans one straight side.
+    let spokes: Vec<f32> = Vec.with_capacity(28u64)
+    for i in 0..24u64 {
+        spokes.push(core.SIERRA_TWO_PI * i.to_f32() / 24.0)
+    }
+    let corners: [core.Vec2f; 4] = [
+        core.vec2f(half, top - axis_z), core.vec2f(-half, top - axis_z),
+        core.vec2f(-half, bottom - axis_z), core.vec2f(half, bottom - axis_z),
+    ]
+    for i in 0..4u64 {
+        let angle = std.f32.atan2(corners[i].y, corners[i].x)
+        spokes.push(if angle < 0.0 { angle + core.SIERRA_TWO_PI } else { angle })
+    }
+    spokes.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+    let first = m.positions.len()
+    let front3 = v3f_at(c.facing, 0.0)
+    let mid = c.at(0.0, 0.5 * thick, 0.5 * (top + bottom))
+    for i in 0..spokes.len() {
+        let a = spokes[i]
+        let b = spokes[(i + 1u64) % spokes.len()]
+        let ca = core.vec2f(std.f32.cos(a), std.f32.sin(a))
+        let cb = core.vec2f(std.f32.cos(b), std.f32.sin(b))
+        let ra = rect_exit(ca, half, top - axis_z, bottom - axis_z)
+        let rb = rect_exit(cb, half, top - axis_z, bottom - axis_z)
+        for s in 0..2u64 {
+            let d = if s == 0u64 { 0.0 } else { thick }
+            push_hard_face(mut m, if s == 0u64 { front3 } else { core.v3f_neg(front3) }, [
+                c.at(ca.x * hole, d, axis_z + ca.y * hole), c.at(ca.x * ra, d, axis_z + ca.y * ra),
+                c.at(cb.x * rb, d, axis_z + cb.y * rb), c.at(cb.x * hole, d, axis_z + cb.y * hole),
+            ])
+        }
+        push_solid_face(mut m, mid, [
+            c.at(ca.x * ra, 0.0, axis_z + ca.y * ra), c.at(cb.x * rb, 0.0, axis_z + cb.y * rb),
+            c.at(cb.x * rb, thick, axis_z + cb.y * rb), c.at(ca.x * ra, thick, axis_z + ca.y * ra),
+        ])
+        let inward = core.v3f_sub(c.at(0.0, 0.0, axis_z), c.at(ca.x + cb.x, 0.0, axis_z + ca.y + cb.y))
+        push_hard_face(mut m, inward, [
+            c.at(ca.x * hole, 0.0, axis_z + ca.y * hole), c.at(cb.x * hole, 0.0, axis_z + cb.y * hole),
+            c.at(cb.x * hole, thick, axis_z + cb.y * hole), c.at(ca.x * hole, thick, axis_z + ca.y * hole),
+        ])
+    }
+    apply_finish(mut m, first, finish)
+}
+
+/// Distance along `dir` from inside a rectangle to its boundary.
+priv fn rect_exit(dir: core.Vec2f, half: f32, up: f32, down: f32) -> f32 {
+    let tx = if std.f32.abs(dir.x) > 1e-6 { half / std.f32.abs(dir.x) } else { std.f32.INFINITY }
+    let ty = if dir.y > 1e-6 { up / dir.y } else if dir.y < -1e-6 { down / dir.y } else { std.f32.INFINITY }
+    std.f32.min(tx, ty)
+}
+
+/// Headwall, coping, wingwalls, apron, and the fill behind them at one end.
+priv fn push_culvert_mouth(mut m: SierraMesh, dem: SierraDemGrid, c: CulvertMouth, bore: f32, embed: f32, mut rng: core.Rng) -> f32 {
+    let half = headwall_half_width(bore)
+    let top = c.invert + 2.0 * bore + K_PIPE_WALL + 0.34
+    let cell = (dem.max_xy.x - dem.min_xy.x) / (dem.cols - 1i32).to_f32()
+    let apron_m = core.clamp_f32(1.1 * cell, 1.1, 2.4)
+    let flare = core.vec2f(std.f32.sin(0.61), std.f32.cos(0.61))
+    let wing_m = apron_m / flare.y
+    let lowest = c.invert
+    for i in 0..=4u64 {
+        let y = core.lerp_f32(-1.0, 1.0, 0.25 * i.to_f32()) * (half + wing_m * flare.x)
+        lowest = std.f32.min(lowest, c.ground(dem, y, -apron_m))
+    }
+    let bottom = lowest - embed - 0.2
+
+    let cast = SolidFinish.plain(core.SIERRA_BUILTIN_WEATHERED_CONCRETE, K_CULVERT_PART, c.invert, 0.75)
+    cast.drip = 0.55
+    cast.jitter = rng.range_f32(-0.2, 0.2)
+    push_headwall(mut m, c, bore, top - 0.09, bottom, cast)
+
+    let cap = SolidFinish.plain(core.SIERRA_BUILTIN_CAST_CONCRETE, K_CULVERT_PART, c.invert, 0.4)
+    cap.wear = 0.35
+    push_hexahedron(mut m,
+        [c.at(-half - 0.04, -0.05, top - 0.09), c.at(half + 0.04, -0.05, top - 0.09), c.at(half + 0.04, 0.29, top - 0.09), c.at(-half - 0.04, 0.29, top - 0.09)],
+        [c.at(-half - 0.04, -0.05, top), c.at(half + 0.04, -0.05, top), c.at(half + 0.04, 0.29, top), c.at(-half - 0.04, 0.29, top)],
+        cap,
+    )
+
+    // Apron: flush with the invert and set under the wingwalls.
+    let algae = SolidFinish.plain(core.SIERRA_BUILTIN_CONCRETE_DAMP_ALGAE, K_CULVERT_PART, c.invert, 1.0)
+    let lip = half + wing_m * flare.x
+    let slab_z = c.invert + 0.045
+    push_hexahedron(mut m,
+        [c.at(-half, 0.05, bottom), c.at(half, 0.05, bottom), c.at(lip, -apron_m, bottom), c.at(-lip, -apron_m, bottom)],
+        [c.at(-half, 0.05, slab_z), c.at(half, 0.05, slab_z), c.at(lip, -apron_m, slab_z), c.at(-lip, -apron_m, slab_z)],
+        algae,
+    )
+
+    // Fill over the pipe, back to where the embankment stands above the headwall.
+    let bench = top - K_BENCH_DROP
+    let meet: f32 = 0.4
+    while meet < 6.0 && c.ground(dem, 0.0, meet) < bench {
+        meet += 0.1
+    }
+    meet += 0.1
+    let soil = SolidFinish.plain(core.SIERRA_BUILTIN_SIERRA_SOIL, K_BACKFILL_PART, bench, 0.5)
+    let first = m.positions.len()
+    // Cutting the bore removes whole terrain triangles, so the fill also relays the ground
+    // for one DEM cell around it.
+    let wide = std.f32.max(half, bore + 1.3 * cell)
+    let deep = meet + 1.5 * cell
+    let rows = std.f32.ceil((deep - 0.2) / 0.25).to_u64()
+    let inside = c.at(0.0, 0.5 * deep, bottom - 5.0)
+    // Columns break exactly at the headwall's edges, where the level top meets its batter.
+    let columns: Vec<f32> = []
+    let stops: [f32; 4] = [-wide, -half, half, wide]
+    for k in 0..3u64 {
+        let n = std.f32.ceil((stops[k + 1u64] - stops[k]) / 0.25).to_u64()
+        for q in 0..n {
+            columns.push(core.lerp_f32(stops[k], stops[k + 1u64], q.to_f32() / n.to_f32()))
+        }
+    }
+    columns.push(wide)
+    for r in 0..rows {
+        for k in 0..columns.len() - 1u64 {
+            let y0 = columns[k]
+            let y1 = columns[k + 1u64]
+            let d0 = core.lerp_f32(0.2, deep, r.to_f32() / rows.to_f32())
+            let d1 = core.lerp_f32(0.2, deep, (r + 1u64).to_f32() / rows.to_f32())
+            let p00 = c.fill_point(dem, y0, d0, half, bench)
+            let p10 = c.fill_point(dem, y1, d0, half, bench)
+            let p11 = c.fill_point(dem, y1, d1, half, bench)
+            let p01 = c.fill_point(dem, y0, d1, half, bench)
+            push_solid_face(mut m, inside, [p00, p10, p11])
+            push_solid_face(mut m, inside, [p00, p11, p01])
+        }
+    }
+
+    let sides: [f32; 2] = [-1.0, 1.0]
+    for s in 0..2u64 {
+        let sg = sides[s]
+        // The flank falls from the headwall corner and wingwall top to natural ground.
+        let tip_top = core.clamp_f32(c.ground(dem, sg * lip, -apron_m) + 0.14, c.invert + 0.28, top - 0.1)
+        let toe_z = std.f32.min(bench, c.ground(dem, sg * (lip + 0.8), 0.45 * meet) - 0.04)
+        let heel_z = std.f32.min(bench, c.ground(dem, sg * (half + 0.9), meet) - 0.03)
+        let corner = c.at(sg * half, 0.1, bench)
+        let shoulder = c.at(sg * half, meet, bench)
+        let tip = c.at(sg * lip, -apron_m, tip_top - 0.05)
+        let toe3 = c.at(sg * (lip + 0.8), 0.45 * meet, toe_z)
+        let heel3 = c.at(sg * (half + 0.9), meet, heel_z)
+        let below = c.at(sg * half, 0.5 * meet, bottom - 1.0)
+        push_solid_face(mut m, below, [corner, tip, toe3])
+        push_solid_face(mut m, below, [corner, toe3, heel3])
+        push_solid_face(mut m, below, [corner, heel3, shoulder])
+        let rim: [core.Vec3f; 4] = [tip, toe3, heel3, shoulder]
+        for i in 0..3u64 {
+            let a = rim[i]
+            let b = rim[i + 1u64]
+            push_solid_face(mut m, below, [a, b, core.vec3f(b.x, b.y, bottom), core.vec3f(a.x, a.y, bottom)])
+        }
+    }
+    apply_finish(mut m, first, soil)
+
+    for s in 0..2u64 {
+        let sg = sides[s]
+        let tip_top = core.clamp_f32(c.ground(dem, sg * lip, -apron_m) + 0.14, c.invert + 0.28, top - 0.1)
+        // Wall thickness lies on the soil side of the flared line.
+        let ox = sg * 0.2 * flare.y
+        let oy = 0.2 * flare.x
+        let root = sg * half
+        let tip = sg * lip
+        push_hexahedron(mut m,
+            [c.at(root, 0.02, bottom), c.at(tip, -apron_m, bottom), c.at(tip + ox, -apron_m + oy, bottom), c.at(root + ox, 0.02 + oy, bottom)],
+            [c.at(root, 0.02, top - 0.09), c.at(tip, -apron_m, tip_top), c.at(tip + ox, -apron_m + oy, tip_top), c.at(root + ox, 0.02 + oy, top - 0.09)],
+            cast,
+        )
+    }
+    apron_m
+}
+
+/// Concrete barrel between the two headwalls, black beyond the daylit first half metre.
+priv fn push_barrel(mut m: SierraMesh, inlet: core.Vec3f, outlet: core.Vec3f, bore: f32) {
+    let axis = core.v3f_norm(core.v3f_sub(outlet, inlet))
+    let start = core.v3f_sub(inlet, core.v3f_scale(axis, 0.05))
+    let length = core.v3f_len(core.v3f_sub(outlet, inlet)) + 0.1
+    let segments = std.f32.max(4.0, std.f32.ceil(length / 0.5)).to_i32()
+    let pipe = make_hollow_cylinder(bore, bore + K_PIPE_WALL, length, 24i32, segments, core.SIERRA_BUILTIN_CAST_CONCRETE, K_CULVERT_PART)
+    let materials: Vec<u32> = Vec.with_capacity(pipe.triangle_count())
+    let t: u64 = 0
+    while t + 2u64 < pipe.indices.len() {
+        let inner = true
+        let mid = core.vec3f_zero()
+        for k in 0..3u64 {
+            let p = pipe.positions[pipe.indices[t + k].to_u64()]
+            inner = inner && core.v2f_len(core.vec2f(p.x, p.y)) < bore + 0.25 * K_PIPE_WALL
+            mid = core.v3f_add(mid, core.v3f_scale(p, 1.0 / 3.0))
+        }
+        let depth = std.f32.min(mid.z, length - mid.z)
+        materials.push(
+            if inner && depth > 0.55 {
+                core.SIERRA_BUILTIN_DARK_INTERIOR
+            } else if inner {
+                core.SIERRA_BUILTIN_CONCRETE_DAMP_ALGAE
+            } else {
+                core.SIERRA_BUILTIN_CAST_CONCRETE
+            },
+        )
+        t += 3u64
+    }
+    pipe.face_materials = move materials
+    ensure_attrs(mut pipe)
+    for i in 0..pipe.attrs.len() {
+        let depth = std.f32.min(pipe.positions[i].z, length - pipe.positions[i].z)
+        pipe.attrs[i].ao = 1.0 - 0.85 * core.smoothstep_f32(0.0, 0.9, depth)
+        pipe.attrs[i].sky_exposure = 0.4 * (1.0 - core.smoothstep_f32(0.0, 0.7, depth))
+        pipe.attrs[i].height_above_ground = 0.05
+        pipe.attrs[i].moisture = 0.85
+    }
+    let x = sierra_orthogonal(axis, core.vec3f(0.0, 0.0, 1.0))
+    append_mesh(mut m, pipe, sierra_mat4f_from_basis(x, core.v3f_cross(axis, x), axis, start), 0.0)
+}
+
+priv fn build_culvert(
+    dem: SierraDemGrid,
+    c: EarthworkCulvert,
+    index: u64,
+    config: EarthworkConfig,
+    seed: core.Seed,
+    mut geometry: SierraAssetGeometry,
+    mut rocks: Vec<SierraInstanceGroup>,
+    mut weeds: Vec<WeedAnchor>,
+) {
+    let rng = core.Rng.from_seed(seed.child("culvert", index))
+    let flow = sierra_v2f_unit(c.flow)
+    let inlet = culvert_mouth(dem, c, core.v2f_scale(flow, -1.0), config)
+    let outlet = culvert_mouth(dem, c, flow, config)
+    // Keep K_PIPE_COVER of soil between the crown of the pipe and the deck. A shallow bed first
+    // gets a smaller pipe, then a deeper one with a ditch cut to it.
+    let bore = core.clamp_f32(c.bore_radius_m, 0.2, std.f32.max(0.2, 0.5 * (c.deck_z - inlet.invert - K_PIPE_COVER)))
+    set_invert(mut inlet, c.deck_z - K_PIPE_COVER - 2.0 * bore)
+    // Water sets the grade: the pipe may lie flat but never runs uphill.
+    set_invert(mut outlet, inlet.invert)
+
+    let m = SierraMesh.with_mat(core.SIERRA_BUILTIN_CAST_CONCRETE, K_CULVERT_PART)
+    m.name = "culvert_$index"
+    let inlet_apron = push_culvert_mouth(mut m, dem, inlet, bore, config.embed_m, mut rng)
+    let outlet_apron = push_culvert_mouth(mut m, dem, outlet, bore, config.embed_m, mut rng)
+    let a = v3f_at(inlet.face, inlet.invert + bore)
+    let b = v3f_at(outlet.face, outlet.invert + bore)
+    push_barrel(mut m, a, b, bore)
+    finish_sierra_mesh(mut m)
+    geometry.meshes.push(move m)
+
+    let axis = core.v3f_sub(b, a)
+    geometry.cutouts.push(SierraCutoutVolume.tunnel_hole(
+        core.v3f_lerp(a, b, 0.5), axis, core.v3f_cross(core.vec3f(0.0, 0.0, 1.0), axis),
+        std.f32.max(0.1, 0.5 * core.v3f_len(axis) - 0.02), bore,
+    ))
+
+    let half = headwall_half_width(bore)
+    for e in 0..2u64 {
+        let mouth = if e == 0u64 { inlet } else { outlet }
+        let apron = if e == 0u64 { inlet_apron } else { outlet_apron }
+        if mouth.is_ditched {
+            let reach = 0.5 * apron + 1.0
+            let trough = SierraCutoutVolume.channel_trough(
+                mouth.at(0.0, -reach, 0.0), core.vec3f(reach, half, 1.0), mouth.invert, 0.9, 0u32,
+            )
+            trough.axis_x = v3f_at(mouth.facing, 0.0)
+            trough.axis_y = v3f_at(sierra_v2f_left(mouth.facing), 0.0)
+            geometry.cutouts.push(trough)
+            // Stones and weeds are bedded on the DEM, which the ditch has just removed.
+            continue
+        }
+        let fan = if e == 0u64 { 0.9 } else { 1.6 + 4.0 * bore }
+        scatter_outfall_riprap(dem, mouth.face, mouth.facing, apron + 0.2, fan, half + 0.3, mut rng, mut rocks)
+        for i in 0..14u64 {
+            let side: f32 = if i % 2u64 == 0u64 { -1.0 } else { 1.0 }
+            let across = side * (half + 0.9 + apron * 0.7 + rng.range_f32(0.1, 0.9))
+            let q = mouth.at(across, rng.range_f32(-apron - 0.5, 0.2), 0.0)
+            let p = core.vec2f(q.x, q.y)
+            if inside_dem(dem, p) {
+                weeds.push(WeedAnchor {
+                    p: v3f_at(p, dem.elevation_at(p)), lean: core.v2f_scale(mouth.facing, 0.08),
+                    scale: rng.range_f32(0.8, 1.5), moisture: 0.8,
+                })
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 7. Weeds
+// ============================================================================
+
+/// Curved strip that tapers to a point. `u` crosses the blade and `v` runs root to tip,
+/// as the grass materials expect.
+priv fn push_blade(mut m: SierraMesh, root: core.Vec3f, lean: core.Vec2f, height: f32, half: f32, droop: f32, jitter: f32) {
+    let across = sierra_v2f_left(sierra_v2f_unit(lean))
+    let base = m.positions.len().to_u32()
+    let steps: [f32; 4] = [0.0, 0.4, 0.75, 1.0]
+    for i in 0..4u64 {
+        let t = steps[i]
+        let z = height * (t * (1.0 + 0.4 * (1.0 - t)) - droop * t * t * t) - 0.05 * (1.0 - t)
+        let mid = core.v3f_add(root, v3f_at(core.v2f_scale(lean, 0.25 * t + 0.75 * t * t), z))
+        let w = half * (1.0 - 0.45 * t)
+        if i < 3u64 {
+            m.positions.push(core.v3f_sub(mid, v3f_at(core.v2f_scale(across, w), 0.0)))
+            m.uvs.push(core.vec2f(0.0, t))
+            m.positions.push(core.v3f_add(mid, v3f_at(core.v2f_scale(across, w), 0.0)))
+            m.uvs.push(core.vec2f(1.0, t))
+        } else {
+            m.positions.push(mid)
+            m.uvs.push(core.vec2f(0.5, 1.0))
+        }
+    }
+    push_quad_indices(mut m, base, base + 1u32, base + 3u32, base + 2u32)
+    push_quad_indices(mut m, base + 2u32, base + 3u32, base + 5u32, base + 4u32)
+    m.indices.push(base + 4u32)
+    m.indices.push(base + 5u32)
+    m.indices.push(base + 6u32)
+    stamp_foliage(mut m, height, jitter)
+}
+
+/// Broad leaf folded along its midrib.
+priv fn push_leaf(mut m: SierraMesh, root: core.Vec3f, lean: core.Vec2f, rise: f32, half: f32, jitter: f32) {
+    let across = sierra_v2f_left(sierra_v2f_unit(lean))
+    let base = m.positions.len().to_u32()
+    let steps: [f32; 3] = [0.0, 0.35, 0.72]
+    let widths: [f32; 3] = [0.12, 1.0, 0.78]
+    for i in 0..3u64 {
+        let t = steps[i]
+        let mid = core.v3f_add(root, v3f_at(core.v2f_scale(lean, t), rise * t * (1.6 - 0.9 * t) - 0.03 * (1.0 - t)))
+        let edge = v3f_at(core.v2f_scale(across, half * widths[i]), 0.0)
+        let fold = core.vec3f(0.0, 0.0, 0.3 * half * widths[i])
+        m.positions.push(core.v3f_add(core.v3f_sub(mid, edge), fold))
+        m.uvs.push(core.vec2f(0.0, t))
+        m.positions.push(mid)
+        m.uvs.push(core.vec2f(0.5, t))
+        m.positions.push(core.v3f_add(core.v3f_add(mid, edge), fold))
+        m.uvs.push(core.vec2f(1.0, t))
+    }
+    m.positions.push(core.v3f_add(root, v3f_at(lean, 0.6 * rise)))
+    m.uvs.push(core.vec2f(0.5, 1.0))
+    for i in 0..2u32 {
+        let r = base + 3u32 * i
+        push_quad_indices(mut m, r, r + 1u32, r + 4u32, r + 3u32)
+        push_quad_indices(mut m, r + 1u32, r + 2u32, r + 5u32, r + 4u32)
+    }
+    let r = base + 6u32
+    m.indices.push(r)
+    m.indices.push(r + 1u32)
+    m.indices.push(r + 3u32)
+    m.indices.push(r + 1u32)
+    m.indices.push(r + 2u32)
+    m.indices.push(r + 3u32)
+    stamp_foliage(mut m, rise, jitter)
+}
+
+priv fn stamp_foliage(mut m: SierraMesh, height: f32, jitter: f32) {
+    while m.attrs.len() < m.positions.len() {
+        let a = core.sierra_surface_attrs_default()
+        let z = std.f32.max(0.0, m.positions[m.attrs.len()].z)
+        a.height_above_ground = z
+        a.ao = 0.4 + 0.6 * core.saturate_f32(z / std.f32.max(0.02, height))
+        a.color_jitter = jitter
+        m.attrs.push(a)
+    }
+}
+
+/// Prototypes 0 and 1 are green grass, 2 and 3 dry grass, 4 and 5 broadleaf weeds.
+priv fn weed_prototype(seed: core.Seed, i: u64) -> SierraPrototype {
+    let rng = core.Rng.from_seed(seed.child("weed_shape", i))
+    let dry = i == 2u64 || i == 3u64
+    let m = SierraMesh.with_mat(if dry { core.SIERRA_BUILTIN_DRY_GRASS } else { core.SIERRA_BUILTIN_LIVE_GRASS }, K_WEED_PART)
+    m.name = "roadside_weed_$i"
+    m.double_sided = true
+    let blades: u64 = if i < 4u64 { 34 } else { 9 }
+    for _ in 0..blades {
+        let heading = sierra_radial(rng.next_f32())
+        let spread = 0.055 * std.f32.sqrt(rng.next_f32())
+        let root = core.vec3f(heading.x * spread, heading.y * spread, 0.0)
+        let height = rng.range_f32(0.15, 0.4)
+        let reach = height * rng.range_f32(0.2, 0.75)
+        let half = rng.range_f32(0.0022, 0.0042)
+        let droop = rng.range_f32(0.05, if dry { 0.65 } else { 0.4 })
+        push_blade(mut m, root, core.vec2f(heading.x * reach, heading.y * reach), height, half, droop, rng.range_f32(-0.6, 0.6))
+    }
+    if i >= 4u64 {
+        let turn = rng.next_f32()
+        for k in 0..13u64 {
+            // Golden-angle spiral: old leaves lie flat outside, young ones stand inside.
+            let age = 1.0 - k.to_f32() / 13.0
+            let heading = sierra_radial(turn + 0.381966 * k.to_f32())
+            let length = rng.range_f32(0.08, 0.13) * (0.45 + 0.75 * age)
+            let lean = core.vec2f(heading.x * length, heading.y * length)
+            push_leaf(mut m, core.vec3f(0.0, 0.0, 0.05 * (1.0 - age)), lean, 0.03 + 0.12 * (1.0 - age), 0.24 * length, rng.range_f32(-0.4, 0.4))
+        }
+    }
+    finish_sierra_mesh(mut m)
+    let proto = SierraPrototype.new("roadside_weed_$i")
+    proto.meshes.push(move m)
+    proto
+}
+
+/// Seeds weeds along the toe of road cuts and in the joint behind each curb.
+priv fn anchor_road_weeds(dem: SierraDemGrid, network: SierraRoadNetwork, site: EarthworkSite, seed: core.Seed, mut weeds: Vec<WeedAnchor>) {
+    let sides: [f32; 2] = [1.0, -1.0]
+    for r in 0..network.roads.len() {
+        let road = network.roads[r]
+        let half = 0.5 * road.width_m
+        if road.has_curb {
+            for s in 0..2u64 {
+                let rng = core.Rng.from_seed(seed.child("curb_${road.instance_id}", s))
+                let edges = sample_edge(road.points_xy.view_of(), false, sides[s], 0.5)
+                for i in 0..edges.len() {
+                    let e = edges[i]
+                    // Gutter joint on one draw in four, else the soil line behind the curb.
+                    let d = if rng.next_f32() < 0.25 { half - 0.19 } else { half + 0.27 }
+                    let p = v2f_along(e.q, e.outward, d + rng.range_f32(-0.01, 0.015))
+                    let draw = rng.next_f32()
+                    let scale = rng.range_f32(0.25, 0.6)
+                    let caught = core.saturate_f32(0.12 + 0.55 * core.gradient_noise(core.vec3f(p.x * 0.3, p.y * 0.3, 8.1)))
+                    if draw < caught && inside_dem(dem, p) && !on_other_road(network, r, p, 0.3) {
+                        weeds.push(WeedAnchor {
+                            p: v3f_at(p, dem.elevation_at(p)), lean: core.v2f_scale(e.outward, 0.04),
+                            scale: scale, moisture: site_moisture(dem, site, p),
+                        })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn plant_weeds(anchors: [WeedAnchor], seed: core.Seed, mut groups: Vec<SierraInstanceGroup>) {
+    let rng = core.Rng.from_seed(seed.child("weed_instances", 0u64))
+    for i in 0..anchors.len() {
+        let w = anchors[i]
+        let green = rng.next_f32() < 0.25 + 0.75 * w.moisture
+        let pick: u64 = if rng.next_f32() < 0.5 { 0 } else { 1 }
+        let broad = rng.next_f32() < 0.35
+        let slot = pick + (if !green { 2u64 } else if broad { 4u64 } else { 0u64 })
+        let up = core.v3f_norm(core.vec3f(w.lean.x, w.lean.y, 1.0))
+        let spin = sierra_radial(rng.next_f32())
+        let x = sierra_orthogonal(up, spin)
+        let s = w.scale
+        let tall = s * rng.range_f32(0.8, 1.2)
+        let state = core.sierra_instance_state_default(0u32)
+        let tone = rng.range_f32(0.8, 1.15)
+        state.tint_scale = core.vec3f(tone * rng.range_f32(0.95, 1.1), tone, tone)
+        let frame = sierra_mat4f_from_basis(x, core.v3f_cross(up, x), up, core.v3f_sub(w.p, core.vec3f(0.0, 0.0, 0.01)))
+        groups[slot].add(core.mat4f_mul(frame, sierra_mat4f_scale(core.vec3f(s, s, tall))), state)
+    }
+}
+
+// ============================================================================
+// 8. Assembly
+// ============================================================================
+
+/// Builds every earthwork a tile needs. The same inputs and seed always give the same
+/// geometry.
+pub fn build_causal_earthworks(
+    dem: SierraDemGrid,
+    network: SierraRoadNetwork,
+    site: EarthworkSite,
+    config: EarthworkConfig,
+    seed: core.Seed,
+) -> CausalEarthworks {
+    let geometry = SierraAssetGeometry.new("causal_earthworks", "terrain")
+    let _ = geometry.register_part("retaining_wall", "structure.retaining_wall")
+    let _ = geometry.register_part("riprap", "terrain.riprap")
+    let _ = geometry.register_part("culvert", "infrastructure.culvert")
+    let _ = geometry.register_part("roadside_weeds", "vegetation.weeds")
+    let _ = geometry.register_part("backfill", "terrain.ground")
+
+    let culverts = find_culvert_crossings(dem, network, config)
+    for i in 0..site.culverts.len() {
+        culverts.push(site.culverts[i])
+    }
+    let cuts = detect_earthwork_cuts(dem, network, site, culverts.view_of(), config)
+
+    let rocks: Vec<SierraInstanceGroup> = Vec.with_capacity(K_ROCK_PROTOTYPES)
+    for i in 0..K_ROCK_PROTOTYPES {
+        rocks.push(SierraInstanceGroup.new(geometry.add_prototype(riprap_prototype(seed, i))))
+    }
+    let clumps: Vec<SierraInstanceGroup> = Vec.with_capacity(K_WEED_PROTOTYPES)
+    for i in 0..K_WEED_PROTOTYPES {
+        clumps.push(SierraInstanceGroup.new(geometry.add_prototype(weed_prototype(seed, i))))
+    }
+
+    let weeds: Vec<WeedAnchor> = []
+    for i in 0..cuts.len() {
+        let cut_seed = seed.child("cut", i)
+        if cuts[i].is_fill && cuts[i].source != EarthworkSource.Pad {
+            scatter_embankment_riprap(dem, network, site, cuts[i], cut_seed, mut rocks)
+        } else {
+            let wall = build_retaining_wall(dem, site, cuts[i], config, cut_seed, mut weeds)
+            if !wall.is_empty() {
+                geometry.meshes.push(move wall)
+            }
+        }
+    }
+    for i in 0..culverts.len() {
+        build_culvert(dem, culverts[i], i, config, seed, mut geometry, mut rocks, mut weeds)
+    }
+    anchor_road_weeds(dem, network, site, seed, mut weeds)
+    plant_weeds(weeds.view_of(), seed, mut clumps)
+
+    for g in move rocks {
+        if g.count() > 0u64 {
+            geometry.instances.push(move g)
+        }
+    }
+    for g in move clumps {
+        if g.count() > 0u64 {
+            geometry.instances.push(move g)
+        }
+    }
+    geometry.bounds = compute_asset_bounds(geometry)
+    CausalEarthworks { geometry: move geometry, cuts: move cuts, culverts: move culverts }
+}

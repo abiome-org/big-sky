@@ -1,0 +1,1531 @@
+namespace optics
+
+// ============================================================================
+// Exact 1:1 Port of BigSky C++20 Multispectral Path Tracer (`src/render/renderer.cpp`)
+//
+// 100% FFI-free in `pkg/optics/` (zero-import WASM32 pure!):
+//   - Exact 288-byte `@repr(C)` `BsEmbreeHit` matching `c_bridge/embree_oidn_bridge.h`
+//   - `pub shareable service SierraRayBridge` implemented by `pkg/kernel/embree_ffi.blood`
+//   - Exact `SierraCamera`, `SierraProjection` (Newton Brown-Conrady `undistort`,
+//     orthographic near-plane `standoff`, DoF lens disk, cosine-4th `vignette`)
+//   - Exact multi-bounce NEE + MIS + `ThinGlass` visibility + `Water` refraction/downwelling
+//     + `ThinFoliage` cuticle & BTDF + `CloudGuide` + LWIR thermal + OIDN 2.3.3 CUDA/CPU
+//     albedo/cloud-normal prefilter + RSE residual noise preservation blend
+//   - Parallel row/tile tracing across all CPU cores via `std.tasks.par_for_chunks_mut`
+// ============================================================================
+
+// Texture sample flags matching `BS_TEX_FLAG_*` in `c_bridge/embree_oidn_bridge.h`
+pub const BS_TEX_FLAG_ALBEDO: u32 = 1u32
+pub const BS_TEX_FLAG_NIR: u32 = 2u32
+pub const BS_TEX_FLAG_NORMAL: u32 = 4u32
+pub const BS_TEX_FLAG_ROUGHNESS: u32 = 8u32
+pub const BS_TEX_FLAG_METALLIC: u32 = 16u32
+pub const BS_TEX_FLAG_AO: u32 = 32u32
+pub const BS_TEX_FLAG_EMISSION: u32 = 64u32
+
+// ============================================================================
+// Exact 288-Byte C-ABI Embree Hit Record (`c_bridge/embree_oidn_bridge.h`)
+// ============================================================================
+
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct BsEmbreeHit {
+    pub hit: u32
+    pub inside: u32
+    pub distance: f32
+    pub offset: f32
+    pub pos: [f32; 3]
+    pub geom_normal: [f32; 3]
+    pub local_pos: [f32; 3]
+    pub shade_normal: [f32; 3]
+    pub tangent: [f32; 3]
+    pub uv: [f32; 2]
+    pub attrs: [f32; 8]
+    pub mat_idx: u32
+    pub part_id: u32
+    pub instance_id: u32
+    pub tint_scale: [f32; 3]
+    pub nir_scale: f32
+    pub inst_weathering: f32
+    pub inst_moisture: f32
+    pub inst_scorch: f32
+    pub inst_snow: f32
+    pub inst_char_temp_k: f32
+    pub measured_rgbnir: [f32; 4]
+    pub albedo_blend: f32
+    pub is_curve: u32
+    pub has_tex: u32
+    pub tex_albedo: [f32; 3]
+    pub tex_nir: f32
+    pub tex_roughness: f32
+    pub tex_metallic: f32
+    pub tex_ao: f32
+    pub tex_opacity: f32
+    pub tex_emission: [f32; 3]
+    pub tex_tangent_normal: [f32; 3]
+    pub tex_flags: u32
+    pub edge_mat_idx: u32
+    pub edge_weight: f32
+    pub burn_sev: f32
+    pub ash_cover: f32
+    pub debris_cover: f32
+    pub hail_cover: f32
+    pub snow_cover: f32
+    pub wheel_track: f32
+    pub is_paving: u32
+}
+
+impl std.Default for BsEmbreeHit {
+    fn default() -> BsEmbreeHit {
+        BsEmbreeHit {
+            hit: 0u32,
+            inside: 0u32,
+            distance: 0.0f32,
+            offset: 0.0f32,
+            pos: [0.0f32, 0.0f32, 0.0f32],
+            geom_normal: [0.0f32, 0.0f32, 0.0f32],
+            local_pos: [0.0f32, 0.0f32, 0.0f32],
+            shade_normal: [0.0f32, 0.0f32, 0.0f32],
+            tangent: [0.0f32, 0.0f32, 0.0f32],
+            uv: [0.0f32, 0.0f32],
+            attrs: [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            mat_idx: 0u32,
+            part_id: 0u32,
+            instance_id: 0u32,
+            tint_scale: [1.0f32, 1.0f32, 1.0f32],
+            nir_scale: 1.0f32,
+            inst_weathering: 0.0f32,
+            inst_moisture: 0.0f32,
+            inst_scorch: 0.0f32,
+            inst_snow: 0.0f32,
+            inst_char_temp_k: 0.0f32,
+            measured_rgbnir: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            albedo_blend: 0.0f32,
+            is_curve: 0u32,
+            has_tex: 0u32,
+            tex_albedo: [1.0f32, 1.0f32, 1.0f32],
+            tex_nir: 0.0f32,
+            tex_roughness: 1.0f32,
+            tex_metallic: 0.0f32,
+            tex_ao: 1.0f32,
+            tex_opacity: 1.0f32,
+            tex_emission: [0.0f32, 0.0f32, 0.0f32],
+            tex_tangent_normal: [0.0f32, 0.0f32, 1.0f32],
+            tex_flags: 0u32,
+            edge_mat_idx: 0u32,
+            edge_weight: 0.0f32,
+            burn_sev: 0.0f32,
+            ash_cover: 0.0f32,
+            debris_cover: 0.0f32,
+            hail_cover: 0.0f32,
+            snow_cover: 0.0f32,
+            wheel_track: 0.0f32,
+            is_paving: 0u32,
+        }
+    }
+}
+
+// ============================================================================
+// Pure-Blood Shareable Raytracing & Denoising Service (No FFI in `pkg/optics/`)
+// ============================================================================
+
+pub shareable service SierraRayBridge {
+    fn intersect1(
+        scene_handle: u64,
+        orig: core.Vec3f,
+        dir: core.Vec3f,
+        tnear: f32,
+        tfar: f32,
+    ) -> BsEmbreeHit;
+
+    fn occluded1(
+        scene_handle: u64,
+        orig: core.Vec3f,
+        dir: core.Vec3f,
+        tnear: f32,
+        tfar: f32,
+    ) -> bool;
+
+    fn denoise_oidn(
+        width: u32,
+        height: u32,
+        use_cuda: bool,
+        color_rgb: [f32],
+        albedo_rgb: [f32],
+        normal_xyz: [f32],
+        nir_opt: [f32],
+        cloud_opacity_opt: [f32],
+        mut out_rgb: [f32],
+        mut out_nir_opt: [f32],
+    ) -> i32;
+}
+
+// ============================================================================
+// Camera, Projection, & Render Configuration (`include/sierra/renderer.hpp`)
+// ============================================================================
+
+@derive(Copy, Show)
+pub struct SierraCamera {
+    pub position: core.Vec3d
+    pub look_at: core.Vec3d
+    pub up: core.Vec3f
+    pub vfov_deg: f32
+    pub aperture_radius: f32
+    pub focus_dist: f32
+    pub width: u32
+    pub height: u32
+    pub orthographic: bool
+    pub gsd_meters: f32
+    pub sensor_altitude_m: f64
+    pub principal_point: core.Vec2f
+    pub pixel_aspect: f32
+    pub distortion: [f32; 5]
+    pub vignette: bool
+    pub has_exposure_ev: bool
+    pub exposure_ev: f32
+}
+
+pub fn SierraCamera.default_spec() -> SierraCamera {
+    SierraCamera {
+        position: core.vec3d(12.0, -14.0, 4.5),
+        look_at: core.vec3d(0.0, 0.0, 2.5),
+        up: core.Vec3f { x: 0.0f32, y: 0.0f32, z: 1.0f32 },
+        vfov_deg: 38.0f32,
+        aperture_radius: 0.0f32,
+        focus_dist: 0.0f32,
+        width: 1280u32,
+        height: 720u32,
+        orthographic: false,
+        gsd_meters: 0.0f32,
+        sensor_altitude_m: 0.0,
+        principal_point: core.Vec2f { x: 0.5f32, y: 0.5f32 },
+        pixel_aspect: 1.0f32,
+        distortion: [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        vignette: false,
+        has_exposure_ev: false,
+        exposure_ev: 0.0f32,
+    }
+}
+
+@inline
+pub fn SierraCamera.focal_length_px(cam: SierraCamera) -> core.Vec2f {
+    let fy = cam.height.to_f32() / (2.0f32 * std.f32.tan(0.5f32 * core.sierra_deg_to_rad(cam.vfov_deg)))
+    core.Vec2f { x: fy / cam.pixel_aspect, y: fy }
+}
+
+@derive(Copy, Show)
+pub struct SierraRenderOptions {
+    pub spp: u32
+    pub max_bounces: u32
+    pub denoise: bool
+    pub use_cuda_oidn: bool
+    pub render_nir: bool
+    pub render_aovs: bool
+    pub render_thermal: bool
+    pub seed: u64
+    pub is_flood: bool
+}
+
+pub fn SierraRenderOptions.default_options() -> SierraRenderOptions {
+    SierraRenderOptions {
+        spp: 96u32,
+        max_bounces: 6u32,
+        denoise: true,
+        use_cuda_oidn: true,
+        render_nir: false,
+        render_aovs: false,
+        render_thermal: false,
+        seed: 1337u64,
+        is_flood: false,
+    }
+}
+
+pub struct SierraRenderResult {
+    pub width: u32
+    pub height: u32
+    pub beauty_hdr: Vec<core.Vec3f>
+    pub denoised_hdr: Vec<core.Vec3f>
+    pub albedo: Vec<core.Vec3f>
+    pub normal: Vec<core.Vec3f>
+    pub depth: Vec<f32>
+    pub depth_offset_m: f64
+    pub nir_850: Vec<f32>
+    pub thermal_k: Vec<f32>
+    pub part_id: Vec<u32>
+    pub instance_id: Vec<u32>
+    pub total_rays: u64
+    pub root_instances: u64
+    pub child_instances: u64
+    pub rgb_to_reflectance: core.Vec3f
+    pub nir_to_reflectance: f32
+    pub path_rgb: core.Vec3f
+    pub path_nir: f32
+    pub panel_radiance: core.Vec4f
+    pub adjacency_rgb: core.Vec3f
+    pub adjacency_nir: f32
+    pub adjacency_sigma_pixels: f32
+    pub gsd_m: f32
+    pub pixel_integrated: bool
+}
+
+// ============================================================================
+// Exact Camera Projection (`Projection` in `src/render/renderer.cpp:42-158`)
+// ============================================================================
+
+@derive(Copy, Show, Default)
+pub struct SierraAimRay {
+    pub origin: core.Vec3f
+    pub dir: core.Vec3f
+    pub eye: core.Vec3f
+    pub skipped: f32
+    pub falloff: f32
+}
+
+pub struct SierraProjection {
+    pub axes: core.SierraBasis
+    pub anchor: core.Vec3d
+    pub focus: f32
+    pub center: core.Vec2f
+    pub scale: core.Vec2f
+    pub slopes: Vec<core.Vec2f>
+    pub standoff: f32
+    pub advance: f32
+    pub eye_offset: f32
+}
+
+/// Invert Brown-Conrady lens distortion via 16-iteration 2D Newton solve (`renderer.cpp:52-71`).
+pub fn sierra_undistort(p: core.Vec2f, coefficients: [f32; 5]) -> core.Vec2f {
+    let k1 = coefficients[0].to_f64()
+    let k2 = coefficients[1].to_f64()
+    let p1 = coefficients[2].to_f64()
+    let p2 = coefficients[3].to_f64()
+    let k3 = coefficients[4].to_f64()
+    let x = p.x.to_f64()
+    let y = p.y.to_f64()
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let r2 = x * x + y * y
+        let f = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3))
+        let u = x * f + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x) - p.x.to_f64()
+        let v = y * f + 2.0 * p2 * x * y + p1 * (r2 + 2.0 * y * y) - p.y.to_f64()
+        let df = 2.0 * (k1 + r2 * (2.0 * k2 + 3.0 * r2 * k3))
+        let a = f + x * x * df + 2.0 * p1 * y + 6.0 * p2 * x
+        let b = x * y * df + 2.0 * (p1 * x + p2 * y)
+        let c = f + y * y * df + 2.0 * p2 * x + 6.0 * p1 * y
+        let det = a * c - b * b
+        if !(a > 0.0 && det > 1e-10) {
+            break
+        }
+        if std.f64.abs(u) + std.f64.abs(v) < 1e-9 {
+            return core.Vec2f { x: x.to_f32(), y: y.to_f32() }
+        }
+        x -= (c * u - b * v) / det
+        y -= (a * v - b * u) / det
+        i += 1u64
+    }
+    core.Vec2f { x: x.to_f32(), y: y.to_f32() }
+}
+
+pub fn SierraProjection.new(camera: SierraCamera) -> SierraProjection {
+    let delta = core.v3d_sub(camera.look_at, camera.position)
+    let distance = core.v3d_len(delta)
+    let normal = core.v3d_to_f(core.v3d_norm(delta))
+    let right = core.v3f_cross(normal, camera.up)
+    let tangent = if core.v3f_len_sq(right) > 1e-10f32 {
+        core.v3f_norm(right)
+    } else {
+        core.SierraBasis.from_normal(normal).tangent
+    }
+    let bitangent = core.v3f_cross(tangent, normal)
+    let axes = core.SierraBasis { tangent: tangent, bitangent: bitangent, normal: normal }
+    let focus = if camera.focus_dist > 0.0f32 { camera.focus_dist } else { distance.to_f32() }
+    let dims = core.Vec2f { x: camera.width.to_f32(), y: camera.height.to_f32() }
+    let focal = camera.focal_length_px()
+    let center = core.v2f_mul(dims, camera.principal_point)
+    let scale = if camera.orthographic {
+        let s = if camera.gsd_meters > 0.0f32 { camera.gsd_meters } else { (distance / focal.y.to_f64()).to_f32() }
+        center = core.v2f_scale(dims, 0.5f32)
+        core.Vec2f { x: s, y: s }
+    } else {
+        core.Vec2f { x: 1.0f32 / focal.x, y: 1.0f32 / focal.y }
+    }
+
+    let has_dist = camera.distortion[0] != 0.0f32
+        || camera.distortion[1] != 0.0f32
+        || camera.distortion[2] != 0.0f32
+        || camera.distortion[3] != 0.0f32
+        || camera.distortion[4] != 0.0f32
+    let slopes: Vec<core.Vec2f> = Vec.new()
+    if !camera.orthographic && has_dist {
+        let w1 = camera.width.to_u64() + 1u64
+        let h1 = camera.height.to_u64() + 1u64
+        slopes = Vec.with_capacity(w1 * h1)
+        let y: u64 = 0u64
+        while y < h1 {
+            let x: u64 = 0u64
+            while x < w1 {
+                let p = core.v2f_mul(
+                    core.v2f_sub(core.Vec2f { x: x.to_f32(), y: y.to_f32() }, center),
+                    scale,
+                )
+                slopes.push(sierra_undistort(p, camera.distortion))
+                x += 1u64
+            }
+            y += 1u64
+        }
+    }
+
+    let distant = camera.orthographic || camera.sensor_altitude_m > 0.0 || distance > 1000.0
+    let anchor = if distant { camera.look_at } else { camera.position }
+    SierraProjection {
+        axes: axes,
+        anchor: anchor,
+        focus: focus,
+        center: center,
+        scale: scale,
+        slopes: move slopes,
+        standoff: 0.0f32,
+        advance: 0.0f32,
+        eye_offset: 0.0f32,
+    }
+}
+
+pub fn SierraProjection.set_plane(
+    mut proj: SierraProjection,
+    camera: SierraCamera,
+    bounds: core.Aabbf,
+    physical: bool,
+) {
+    let valid = bounds.min.x <= bounds.max.x && bounds.min.y <= bounds.max.y && bounds.min.z <= bounds.max.z
+    let near = if valid {
+        0.5f32 * core.v3f_dot(core.v3f_abs(proj.axes.normal), core.aabbf_extents(bounds))
+            - core.v3f_dot(proj.axes.normal, core.aabbf_center(bounds))
+    } else {
+        0.0f32
+    }
+    proj.standoff = std.f32.max(0.0f32, near) + 1.0f32
+    if !camera.orthographic {
+        let distance = core.v3d_len(core.v3d_sub(camera.position, proj.anchor)).to_f32()
+        proj.standoff = std.f32.min(proj.standoff, distance)
+        proj.advance = distance - proj.standoff
+    } else if physical && camera.sensor_altitude_m <= 0.0 {
+        proj.eye_offset = core.v3d_len(core.v3d_sub(camera.position, proj.anchor)).to_f32() - proj.standoff
+    }
+}
+
+@inline
+priv fn proj_offset(
+    proj: SierraProjection,
+    x: u32,
+    y: u32,
+    u: f32,
+    v: f32,
+    width: u32,
+) -> core.Vec3f {
+    if proj.slopes.is_empty() {
+        let tx = (x.to_f32() + u - proj.center.x) * proj.scale.x
+        let ty = (proj.center.y - y.to_f32() - v) * proj.scale.y
+        return core.v3f_add(core.v3f_scale(proj.axes.tangent, tx), core.v3f_scale(proj.axes.bitangent, ty))
+    }
+    let w1 = width.to_u64() + 1u64
+    let a_idx = y.to_u64() * w1 + x.to_u64()
+    if u == 0.0f32 && v == 0.0f32 {
+        let s = proj.slopes[a_idx]
+        return core.v3f_sub(core.v3f_scale(proj.axes.tangent, s.x), core.v3f_scale(proj.axes.bitangent, s.y))
+    }
+    let b_idx = a_idx + w1
+    let a0 = proj.slopes[a_idx]
+    let a1 = proj.slopes[a_idx + 1u64]
+    let b0 = proj.slopes[b_idx]
+    let b1 = proj.slopes[b_idx + 1u64]
+    let top = core.v2f_add(core.v2f_scale(a0, 1.0f32 - u), core.v2f_scale(a1, u))
+    let bot = core.v2f_add(core.v2f_scale(b0, 1.0f32 - u), core.v2f_scale(b1, u))
+    let slope = core.v2f_add(core.v2f_scale(top, 1.0f32 - v), core.v2f_scale(bot, v))
+    core.v3f_sub(core.v3f_scale(proj.axes.tangent, slope.x), core.v3f_scale(proj.axes.bitangent, slope.y))
+}
+
+pub fn SierraProjection.aim(
+    proj: SierraProjection,
+    camera: SierraCamera,
+    x: u32,
+    y: u32,
+    u: f32,
+    v: f32,
+    lens: core.Vec2f,
+) -> SierraAimRay {
+    let at = proj_offset(proj, x, y, u, v, camera.width)
+    let falloff = if camera.vignette && !camera.orthographic {
+        1.0f32 / sierra_square(1.0f32 + core.v3f_len_sq(at))
+    } else {
+        1.0f32
+    }
+    let origin = core.v3f_scale(proj.axes.normal, -proj.standoff)
+    let dir = proj.axes.normal
+    let skipped: f32 = 0.0f32
+    if camera.orthographic {
+        origin = core.v3f_add(origin, at)
+    } else {
+        if lens.x != 0.0f32 || lens.y != 0.0f32 {
+            let shift = core.v3f_add(core.v3f_scale(proj.axes.tangent, lens.x), core.v3f_scale(proj.axes.bitangent, lens.y))
+            origin = core.v3f_add(origin, shift)
+            at = core.v3f_sub(at, core.v3f_scale(shift, 1.0f32 / proj.focus))
+        }
+        origin = core.v3f_add(origin, core.v3f_scale(at, proj.advance))
+        dir = core.v3f_add(dir, at)
+        skipped = proj.advance * core.v3f_len(dir)
+        dir = core.v3f_norm(dir)
+    }
+    let eye = core.v3f_sub(origin, core.v3f_scale(dir, skipped + proj.eye_offset))
+    SierraAimRay { origin: origin, dir: dir, eye: eye, skipped: skipped, falloff: falloff }
+}
+
+// ============================================================================
+// Internal Path-Tracer Helpers (`renderer.cpp:17-44, 189-544` & `scene.hpp:593-609`)
+// ============================================================================
+
+@inline
+priv fn lwir_radiance(kelvin: f32) -> f32 {
+    let k = std.f32.max(150.0f32, kelvin)
+    1.0f32 / std.f32.max(1e-8f32, std.f32.exp(1308.0f32 / k) - 1.0f32)
+}
+
+@inline
+priv fn lwir_kelvin(radiance: f32) -> f32 {
+    1308.0f32 / std.f32.ln(1.0f32 + 1.0f32 / std.f32.max(1e-8f32, radiance))
+}
+
+@inline
+priv fn power_weight(a: f32, b: f32) -> f32 {
+    let a2 = sierra_square(a)
+    a2 / (a2 + sierra_square(b))
+}
+
+@inline
+priv fn ray_epsilon(p: core.Vec3f) -> f32 {
+    std.f32.max(2e-6f32, 6.0f32 * std.f32.EPSILON * core.v3f_max_component(core.v3f_abs(p)))
+}
+
+@inline
+priv fn radical_inverse(index_in: u32) -> f32 {
+    let index = index_in
+    let result: f32 = 0.0f32
+    let place: f32 = 0.5f32
+    while index != 0u32 {
+        result += (index & 1u32).to_f32() * place
+        index = index >> 1u32
+        place *= 0.5f32
+    }
+    result
+}
+
+/// Evaluate `SierraEvaluatedSurface` from a 288-byte `BsEmbreeHit` (exact 1:1 mirror of `scene.hpp:593-609`).
+pub fn sierra_evaluate_hit_surface(
+    h: BsEmbreeHit,
+    dir: core.Vec3f,
+    anchor: core.Vec3d,
+    materials: [core.SierraMaterial],
+) -> core.SierraEvaluatedSurface {
+    let world = core.Vec3f {
+        x: (anchor.x + h.pos[0].to_f64()).to_f32(),
+        y: (anchor.y + h.pos[1].to_f64()).to_f32(),
+        z: (anchor.z + h.pos[2].to_f64()).to_f32(),
+    }
+    let local = core.Vec3f { x: h.local_pos[0], y: h.local_pos[1], z: h.local_pos[2] }
+    let geom_n = core.Vec3f { x: h.geom_normal[0], y: h.geom_normal[1], z: h.geom_normal[2] }
+    let shade_n = core.Vec3f { x: h.shade_normal[0], y: h.shade_normal[1], z: h.shade_normal[2] }
+    let tangent = core.Vec3f { x: h.tangent[0], y: h.tangent[1], z: h.tangent[2] }
+    let uv = core.Vec2f { x: h.uv[0], y: h.uv[1] }
+    let attrs = core.SierraSurfaceAttrs {
+        curvature: h.attrs[0],
+        ao: h.attrs[1],
+        height_above_ground: h.attrs[2],
+        sky_exposure: h.attrs[3],
+        drip_factor: h.attrs[4],
+        moisture: h.attrs[5],
+        color_jitter: h.attrs[6],
+        wear: h.attrs[7],
+    }
+    let state = core.SierraInstanceState {
+        instance_id: h.instance_id,
+        part_override: 0u32,
+        material_override: 0u32,
+        tint_scale: core.Vec3f { x: h.tint_scale[0], y: h.tint_scale[1], z: h.tint_scale[2] },
+        nir_scale: h.nir_scale,
+        weathering: h.inst_weathering,
+        moisture: h.inst_moisture,
+        scorch: h.inst_scorch,
+        snow: h.inst_snow,
+        char_temp_k: h.inst_char_temp_k,
+    }
+    let measured = core.Vec4f {
+        x: h.measured_rgbnir[0],
+        y: h.measured_rgbnir[1],
+        z: h.measured_rgbnir[2],
+        w: h.measured_rgbnir[3],
+    }
+    let tex = if h.has_tex != 0u32 {
+        core.SierraTextureSample {
+            albedo: core.Vec3f { x: h.tex_albedo[0], y: h.tex_albedo[1], z: h.tex_albedo[2] },
+            tangent_normal: core.Vec3f { x: h.tex_tangent_normal[0], y: h.tex_tangent_normal[1], z: h.tex_tangent_normal[2] },
+            emission: core.Vec3f { x: h.tex_emission[0], y: h.tex_emission[1], z: h.tex_emission[2] },
+            nir: h.tex_nir,
+            roughness: h.tex_roughness,
+            metallic: h.tex_metallic,
+            ao: h.tex_ao,
+            opacity: h.tex_opacity,
+            has_albedo: (h.tex_flags & BS_TEX_FLAG_ALBEDO) != 0u32,
+            has_nir: (h.tex_flags & BS_TEX_FLAG_NIR) != 0u32,
+            has_normal: (h.tex_flags & BS_TEX_FLAG_NORMAL) != 0u32,
+            has_roughness: (h.tex_flags & BS_TEX_FLAG_ROUGHNESS) != 0u32,
+            has_metallic: (h.tex_flags & BS_TEX_FLAG_METALLIC) != 0u32,
+            has_ao: (h.tex_flags & BS_TEX_FLAG_AO) != 0u32,
+            has_emission: (h.tex_flags & BS_TEX_FLAG_EMISSION) != 0u32,
+        }
+    } else {
+        core.sierra_texture_sample_none()
+    }
+
+    let n_mats = materials.len()
+    let mat = if h.mat_idx.to_u64() < n_mats {
+        materials[h.mat_idx.to_u64()]
+    } else {
+        core.sierra_material_default()
+    }
+
+    let surf = core.sierra_evaluate_surface_material_with_tex(
+        mat, world, local, geom_n, shade_n, tangent, uv, attrs, state, measured, h.albedo_blend, tex,
+    )
+    if h.edge_weight > 0.0f32 && h.edge_mat_idx.to_u64() < n_mats {
+        let other = core.sierra_evaluate_surface_material_with_tex(
+            materials[h.edge_mat_idx.to_u64()],
+            world, local, geom_n, shade_n, tangent, uv, attrs, state, measured, h.albedo_blend, tex,
+        )
+        surf.albedo = core.v3f_lerp(surf.albedo, other.albedo, h.edge_weight)
+        surf.nir_reflectance = core.lerp_f32(surf.nir_reflectance, other.nir_reflectance, h.edge_weight)
+        surf.bump_normal = core.v3f_norm(core.v3f_lerp(surf.bump_normal, other.bump_normal, h.edge_weight))
+        surf.roughness = core.lerp_f32(surf.roughness, other.roughness, h.edge_weight)
+        surf.ior = core.lerp_f32(surf.ior, other.ior, h.edge_weight)
+    }
+
+    sierra_deposits(
+        mut surf,
+        world,
+        uv,
+        h.is_paving != 0u32,
+        h.wheel_track,
+        h.burn_sev,
+        h.ash_cover,
+        h.debris_cover,
+        h.hail_cover,
+        h.snow_cover,
+    )
+
+    if core.v3f_dot(surf.bump_normal, dir) >= -1e-5f32 || core.v3f_dot(surf.bump_normal, geom_n) <= 0.0f32 {
+        surf.bump_normal = geom_n
+    }
+    surf
+}
+
+/// What solid objects let through; panes of `ThinGlass` filter (`renderer.cpp:203-215`).
+priv fn trace_visibility(
+    scene_handle: u64,
+    anchor: core.Vec3d,
+    materials: [core.SierraMaterial],
+    origin_in: core.Vec3f,
+    dir: core.Vec3f,
+    limit_in: f32,
+    mut rays: u64,
+) -> atmo.SierraLight needs { SierraRayBridge } {
+    let throughput = atmo.sierra_light_splat(1.0f32)
+    let origin = origin_in
+    let limit = limit_in
+    let i: u64 = 0u64
+    while i < 16u64 {
+        rays += 1u64
+        let h = SierraRayBridge.intersect1(scene_handle, origin, dir, ray_epsilon(origin), limit)
+        if h.hit == 0u32 {
+            return throughput
+        }
+        limit -= h.distance
+        let surf = sierra_evaluate_hit_surface(h, dir, anchor, materials)
+        if surf.mat_class != core.SIERRA_MAT_CLASS_THIN_GLASS {
+            return atmo.sierra_light_zero()
+        }
+        let geom_n = core.Vec3f { x: h.geom_normal[0], y: h.geom_normal[1], z: h.geom_normal[2] }
+        let pane = sierra_interface(surf, geom_n, h.inside != 0u32, core.v3f_neg(dir))
+        throughput = atmo.sierra_light_mul(throughput, atmo.sierra_light_scale(pane.filter, 1.0f32 - pane.reflection))
+        origin = core.v3f_sub(core.Vec3f { x: h.pos[0], y: h.pos[1], z: h.pos[2] }, core.v3f_scale(geom_n, h.offset))
+        i += 1u64
+    }
+    atmo.sierra_light_zero()
+}
+
+@inline
+priv fn trace_sunlight(
+    scene_handle: u64,
+    anchor: core.Vec3d,
+    materials: [core.SierraMaterial],
+    sky: atmo.SierraSky,
+    p: core.Vec3f,
+    dir: core.Vec3f,
+    cached: bool,
+    mut rays: u64,
+) -> atmo.SierraLight needs { SierraRayBridge } {
+    let direct = sky.direct(p, dir, cached, false)
+    let vis = trace_visibility(scene_handle, anchor, materials, p, dir, std.f32.INFINITY, mut rays)
+    atmo.sierra_light_mul(direct, vis)
+}
+
+@inline
+priv fn trace_skylight(
+    scene_handle: u64,
+    anchor: core.Vec3d,
+    materials: [core.SierraMaterial],
+    sky: atmo.SierraSky,
+    p: core.Vec3f,
+    dir: core.Vec3f,
+    mut rng: core.Rng,
+    mut rays: u64,
+) -> atmo.SierraLight needs { SierraRayBridge } {
+    let dome = sky.dome(p, dir, mut rng, true, true)
+    let vis = trace_visibility(scene_handle, anchor, materials, p, dir, std.f32.INFINITY, mut rays)
+    atmo.sierra_light_mul(dome, vis)
+}
+
+priv fn trace_downwelling(
+    scene_handle: u64,
+    anchor: core.Vec3d,
+    materials: [core.SierraMaterial],
+    sky: atmo.SierraSky,
+    p: core.Vec3f,
+    n: core.Vec3f,
+    ior: f32,
+    mut rng: core.Rng,
+    mut rays: u64,
+) -> atmo.SierraLight needs { SierraRayBridge } {
+    let diffuse = core.SierraBasis.from_normal(n).to_world(sierra_rng_cosine_hemisphere(mut rng))
+    let incident = atmo.sierra_light_zero()
+    if diffuse.z > 0.0f32 {
+        let entry_d = 1.0f32 - sierra_dielectric(n, diffuse, 1.0f32 / ior).reflection
+        let sl = trace_skylight(scene_handle, anchor, materials, sky, p, diffuse, mut rng, mut rays)
+        incident = atmo.sierra_light_scale(sl, entry_d)
+    }
+    let sun = sky.sample_sun(mut rng)
+    let cosine = core.v3f_dot(n, sun)
+    if sun.z > 0.0f32 && cosine > 0.0f32 {
+        let entry_s = 1.0f32 - sierra_dielectric(n, sun, 1.0f32 / ior).reflection
+        let dl = trace_sunlight(scene_handle, anchor, materials, sky, p, sun, false, mut rays)
+        incident = atmo.sierra_light_add(incident, atmo.sierra_light_scale(dl, cosine * core.SIERRA_INV_PI * entry_s))
+    }
+    incident
+}
+
+/// Haze exposure shadow factor under trees/hills (`renderer.cpp:449-456`).
+priv fn trace_air_exposure(
+    scene_handle: u64,
+    sky: atmo.SierraSky,
+    from: core.Vec3f,
+    dir: core.Vec3f,
+    distance: f32,
+    mut rng: core.Rng,
+    mut rays: u64,
+) -> f32 needs { SierraRayBridge } {
+    let solar: f32 = 0.75f32
+    let u_d = atmo.sierra_rng_uniform(mut rng)
+    let spot = core.v3f_add(from, core.v3f_scale(dir, distance * u_d))
+    let sun = sky.sample_sun(mut rng)
+    let z = atmo.sierra_rng_uniform(mut rng)
+    let phi = core.SIERRA_TWO_PI * atmo.sierra_rng_uniform(mut rng)
+    let r = std.f32.sqrt(std.f32.max(0.0f32, 1.0f32 - z * z))
+    let sky_dir = core.Vec3f { x: r * std.f32.cos(phi), y: r * std.f32.sin(phi), z: z }
+    rays += 2u64
+    let sun_term = if sun.z > 0.0f32 && SierraRayBridge.occluded1(scene_handle, spot, sun, 0.0f32, std.f32.INFINITY) {
+        0.0f32
+    } else {
+        solar
+    }
+    let sky_term = if SierraRayBridge.occluded1(scene_handle, spot, sky_dir, 0.0f32, std.f32.INFINITY) {
+        0.0f32
+    } else {
+        1.0f32 - solar
+    }
+    sun_term + sky_term
+}
+
+@derive(Copy, Default)
+priv struct SierraPixelOut {
+    pub beauty: core.Vec3f
+    pub albedo: core.Vec3f
+    pub normal: core.Vec3f
+    pub guide_albedo: core.Vec3f
+    pub guide_normal: core.Vec3f
+    pub cloud_albedo: core.Vec3f
+    pub cloud_normal: core.Vec3f
+    pub cloud_opacity: f32
+    pub depth: f32
+    pub nir: f32
+    pub thermal_k: f32
+    pub part_id: u32
+    pub instance_id: u32
+    pub rse: f32
+    pub rays: u64
+}
+
+@inline
+priv fn choose_stratum(p: f32, mut stratum: f32, mut rng: core.Rng) -> bool {
+    let u = if stratum >= 0.0f32 { stratum } else { atmo.sierra_rng_uniform(mut rng) }
+    let yes = u < p
+    if stratum >= 0.0f32 {
+        stratum = if yes { u / p } else { (u - p) / std.f32.max(1e-6f32, 1.0f32 - p) }
+    }
+    yes
+}
+
+/// Trace one path sample (`Tracer::trace` in `src/render/renderer.cpp:250-445`).
+priv fn trace_sample(
+    scene_handle: u64,
+    anchor: core.Vec3d,
+    materials: [core.SierraMaterial],
+    sky: atmo.SierraSky,
+    energy: DirectionalAlbedo,
+    options: SierraRenderOptions,
+    sensor: bool,
+    origin_in: core.Vec3f,
+    dir_in: core.Vec3f,
+    eye_in: core.Vec3f,
+    skipped: f32,
+    mut rng: core.Rng,
+    mut albedo_acc: core.Vec3f,
+    mut normal_acc: core.Vec3f,
+    mut depth_out: f32,
+    mut part_out: u32,
+    mut instance_out: u32,
+    mut thermal_out: f32,
+    mut mirror_out: bool,
+    mut guide_albedo: core.Vec3f,
+    mut guide_normal: core.Vec3f,
+    stratum_in: f32,
+    mut rays: u64,
+) -> atmo.SierraLight needs { SierraRayBridge } {
+    let origin = origin_in
+    let dir = dir_in
+    let eye = eye_in
+    let stratum = stratum_in
+
+    let result = atmo.sierra_light_zero()
+    let weight = atmo.sierra_light_splat(1.0f32)
+    let clarity = core.vec3f_splat(1.0f32)
+    let guided = false
+    let previous_pdf: f32 = 0.0f32
+    let underwater = false
+    let water_entry: i32 = -1i32
+    let water_albedo = atmo.sierra_light_zero()
+    let water_transmission = atmo.sierra_light_zero()
+    let sediment = atmo.sierra_light_zero()
+    let water_surface = core.vec3f_zero()
+    let water_normal = core.Vec3f { x: 0.0f32, y: 0.0f32, z: 1.0f32 }
+    let water_ior: f32 = 1.0f32
+    let water_silt: f32 = 0.0f32
+
+    let bounce: u32 = 0u32
+    while bounce <= options.max_bounces {
+        let camera = bounce == 0u32
+        rays += 1u64
+        let tnear = if camera { 0.0f32 } else { ray_epsilon(origin) }
+        let h = SierraRayBridge.intersect1(scene_handle, origin, dir, tnear, std.f32.INFINITY)
+        let found = h.hit != 0u32
+        let hit_pos = core.Vec3f { x: h.pos[0], y: h.pos[1], z: h.pos[2] }
+        let geom_n = core.Vec3f { x: h.geom_normal[0], y: h.geom_normal[1], z: h.geom_normal[2] }
+        let surf = if found {
+            sierra_evaluate_hit_surface(h, dir, anchor, materials)
+        } else {
+            core.SierraEvaluatedSurface {
+                albedo: core.vec3f_zero(),
+                transmittance: core.vec3f_zero(),
+                nir_reflectance: 0.0f32,
+                nir_transmittance: 0.0f32,
+                roughness: 1.0f32,
+                metallic: 0.0f32,
+                ior: 1.5f32,
+                coat_weight: 0.0f32,
+                coat_roughness: 0.15f32,
+                bump_normal: core.Vec3f { x: 0.0f32, y: 0.0f32, z: 1.0f32 },
+                emission: core.vec3f_zero(),
+                nir_emission: 0.0f32,
+                thermal_k: 270.0f32,
+                mat_class: core.SIERRA_MAT_CLASS_OPAQUE_DIELECTRIC,
+                tangent: core.Vec3f { x: 1.0f32, y: 0.0f32, z: 0.0f32 },
+                anisotropy: 0.0f32,
+                subsurface: 0.0f32,
+            }
+        }
+
+        if camera {
+            if options.render_thermal {
+                thermal_out = lwir_radiance(if found { surf.thermal_k } else { 270.0f32 })
+            }
+            if found {
+                if surf.mat_class == core.SIERRA_MAT_CLASS_WATER || surf.mat_class == core.SIERRA_MAT_CLASS_THIN_GLASS {
+                    mirror_out = true
+                }
+                albedo_acc = core.v3f_add(albedo_acc, surf.albedo)
+                normal_acc = core.v3f_add(normal_acc, surf.bump_normal)
+                depth_out = h.distance + skipped
+                part_out = h.part_id
+                instance_out = h.instance_id
+            }
+        }
+
+        if underwater {
+            if !found {
+                if bounce.to_i32() != water_entry + 1i32 {
+                    break
+                }
+                let sun = sky.sample_sun(mut rng)
+                let diffuse = sierra_rng_cosine_hemisphere(mut rng)
+                let light = trace_skylight(scene_handle, anchor, materials, sky, water_surface, diffuse, mut rng, mut rays)
+                if sun.z > 0.0f32 {
+                    let dl = trace_sunlight(scene_handle, anchor, materials, sky, water_surface, sun, false, mut rays)
+                    light = atmo.sierra_light_add(light, atmo.sierra_light_scale(dl, sun.z * core.SIERRA_INV_PI))
+                }
+                result = atmo.sierra_light_add(
+                    result,
+                    atmo.sierra_light_scale(atmo.sierra_light_mul(weight, atmo.sierra_light_mul(water_albedo, light)), sierra_square(water_ior)),
+                )
+                if !guided {
+                    guide_albedo = core.v3f_add(guide_albedo, core.v3f_mul(clarity, water_albedo.rgb))
+                    guide_normal = core.v3f_add(guide_normal, water_normal)
+                }
+                break
+            }
+            let trans = sierra_transmission(water_transmission, h.distance)
+            if options.is_flood || water_silt > 0.0f32 {
+                if bounce.to_i32() == water_entry + 1i32 {
+                    let dw = trace_downwelling(scene_handle, anchor, materials, sky, water_surface, water_normal, water_ior, mut rng, mut rays)
+                    let silt_scale = (if water_silt > 0.0f32 { 1.0f32 } else { 0.65f32 }) * sierra_square(water_ior)
+                    sediment = atmo.sierra_light_scale(atmo.sierra_light_mul(dw, water_albedo), silt_scale)
+                }
+                let lost = atmo.sierra_light_sub(atmo.sierra_light_splat(1.0f32), trans)
+                result = atmo.sierra_light_add(result, atmo.sierra_light_mul(weight, atmo.sierra_light_mul(lost, sediment)))
+            }
+            if !guided {
+                let one_minus_tr = core.v3f_sub(core.vec3f_splat(1.0f32), trans.rgb)
+                guide_albedo = core.v3f_add(guide_albedo, core.v3f_mul(clarity, core.v3f_mul(one_minus_tr, water_albedo.rgb)))
+                clarity = core.v3f_mul(clarity, trans.rgb)
+            }
+            weight = atmo.sierra_light_mul(weight, trans)
+        } else if !found {
+            if !camera {
+                eye = origin
+            }
+            let dome = sky.dome(eye, dir, mut rng, previous_pdf > 0.0f32 && previous_pdf < 50.0f32, true)
+            result = atmo.sierra_light_add(result, atmo.sierra_light_mul(weight, dome))
+            if sky.on_disk(dir) {
+                let mis = if previous_pdf > 0.0f32 { power_weight(previous_pdf, sky.pdf) } else { 1.0f32 }
+                let disk = atmo.sierra_light_scale(sky.direct(eye, dir, false, true), sky.pdf * mis)
+                result = atmo.sierra_light_add(result, atmo.sierra_light_mul(weight, disk))
+            }
+            break
+        } else {
+            let airlight = atmo.sierra_light_zero()
+            let through = atmo.sierra_light_splat(1.0f32)
+            if camera && sensor {
+                sky.sensor_segment(hit_pos, dir, mut airlight, mut through, mut rng)
+            } else {
+                let seg_from = if camera { eye } else { origin }
+                sky.segment(seg_from, hit_pos, dir, mut airlight, mut through, mut rng)
+            }
+            if camera && !sensor && atmo.sierra_light_peak(airlight) > 0.0f32 {
+                let exp_f = trace_air_exposure(scene_handle, sky, origin, dir, h.distance, mut rng, mut rays)
+                airlight = atmo.sierra_light_scale(airlight, exp_f)
+            }
+            result = atmo.sierra_light_add(result, atmo.sierra_light_mul(weight, airlight))
+            weight = atmo.sierra_light_mul(weight, through)
+        }
+
+        if surf.mat_class == core.SIERRA_MAT_CLASS_WATER && surf.coat_weight > 0.0f32 {
+            if choose_stratum(surf.coat_weight, mut stratum, mut rng) {
+                sierra_show_foam(mut surf)
+            }
+        }
+        if !guided && surf.mat_class != core.SIERRA_MAT_CLASS_WATER && surf.mat_class != core.SIERRA_MAT_CLASS_THIN_GLASS {
+            guide_albedo = core.v3f_add(guide_albedo, core.v3f_mul(clarity, surf.albedo))
+            guide_normal = core.v3f_add(guide_normal, surf.bump_normal)
+            guided = true
+        }
+        result = atmo.sierra_light_add(result, atmo.sierra_light_mul(weight, atmo.sierra_light(surf.emission, surf.nir_emission)))
+        if atmo.sierra_light_peak(weight) <= 0.0f32 {
+            break
+        }
+
+        let view = core.v3f_neg(dir)
+        origin = hit_pos
+        if surf.mat_class == core.SIERRA_MAT_CLASS_THIN_GLASS || surf.mat_class == core.SIERRA_MAT_CLASS_WATER {
+            let boundary = sierra_interface(surf, geom_n, h.inside != 0u32, view)
+            let mirrored = choose_stratum(boundary.reflection, mut stratum, mut rng)
+            stratum = -1.0f32
+            if mirrored {
+                dir = boundary.reflected
+                weight = atmo.sierra_light_mul(weight, boundary.reflection_filter)
+                previous_pdf = 0.0f32
+            } else {
+                dir = boundary.transmitted
+                weight = atmo.sierra_light_mul(weight, boundary.filter)
+                if surf.mat_class == core.SIERRA_MAT_CLASS_WATER {
+                    underwater = h.inside == 0u32
+                    if underwater {
+                        water_entry = bounce.to_i32()
+                        water_albedo = atmo.sierra_light(surf.albedo, surf.nir_reflectance)
+                        water_transmission = atmo.sierra_light(surf.transmittance, surf.nir_transmittance)
+                        water_silt = surf.subsurface
+                        if water_silt > 0.0f32 {
+                            let clear = std.f32.exp(-water_silt)
+                            let sr = water_silt / (water_silt - std.f32.ln(std.f32.max(1e-9f32, water_transmission.rgb.x)))
+                            let sg = water_silt / (water_silt - std.f32.ln(std.f32.max(1e-9f32, water_transmission.rgb.y)))
+                            let sb = water_silt / (water_silt - std.f32.ln(std.f32.max(1e-9f32, water_transmission.rgb.z)))
+                            let sn = water_silt / (water_silt - std.f32.ln(std.f32.max(1e-9f32, water_transmission.nir)))
+                            water_albedo.rgb = core.Vec3f {
+                                x: water_albedo.rgb.x * sr,
+                                y: water_albedo.rgb.y * sg,
+                                z: water_albedo.rgb.z * sb,
+                            }
+                            water_albedo.nir *= sn
+                            water_transmission = atmo.sierra_light_scale(water_transmission, clear)
+                        }
+                        water_surface = core.v3f_add(origin, core.v3f_scale(geom_n, h.offset))
+                        water_normal = surf.bump_normal
+                        water_ior = surf.ior
+                        previous_pdf = 0.0f32
+                    } else {
+                        previous_pdf *= std.f32.abs(core.v3f_dot(dir, surf.bump_normal))
+                            / (sierra_square(surf.ior) * std.f32.max(1e-6f32, core.v3f_dot(view, surf.bump_normal)))
+                    }
+                }
+            }
+        } else {
+            if surf.mat_class == core.SIERRA_MAT_CLASS_THIN_FOLIAGE {
+                let shine = sierra_square((surf.ior - 1.0f32) / (surf.ior + 1.0f32)) + 0.04f32 * surf.coat_weight
+                surf.albedo = core.Vec3f {
+                    x: std.f32.max(0.5f32 * surf.albedo.x, surf.albedo.x - shine),
+                    y: std.f32.max(0.5f32 * surf.albedo.y, surf.albedo.y - shine),
+                    z: std.f32.max(0.5f32 * surf.albedo.z, surf.albedo.z - shine),
+                }
+                surf.nir_reflectance = std.f32.max(0.5f32 * surf.nir_reflectance, surf.nir_reflectance - shine)
+            }
+            let bsdf = SierraBsdf.new(surf, geom_n, view, energy)
+            let sun = sky.sample_sun(mut rng)
+            if sun.z > 0.0f32 {
+                let light_dir = sun
+                let jacobian: f32 = 1.0f32
+                let irradiance = atmo.sierra_light_zero()
+                if underwater {
+                    let entry_w = sierra_dielectric(water_normal, sun, 1.0f32 / water_ior)
+                    light_dir = core.v3f_neg(entry_w.transmitted)
+                    let ci = core.v3f_dot(sun, water_normal)
+                    let ct = core.v3f_dot(light_dir, water_normal)
+                    let side_w: f32 = if core.v3f_dot(light_dir, geom_n) > 0.0f32 { h.offset } else { -h.offset }
+                    let start = core.v3f_add(origin, core.v3f_scale(geom_n, side_w))
+                    rays += 1u64
+                    let top = SierraRayBridge.intersect1(scene_handle, start, light_dir, ray_epsilon(start), std.f32.INFINITY)
+                    if top.hit != 0u32 && ci > 0.0f32 && ct > 0.0f32 && top.inside != 0u32 {
+                        let top_surf = sierra_evaluate_hit_surface(top, light_dir, anchor, materials)
+                        if top_surf.mat_class == core.SIERRA_MAT_CLASS_WATER {
+                            jacobian = ci / (sierra_square(water_ior) * ct)
+                            let top_n = core.Vec3f { x: top.geom_normal[0], y: top.geom_normal[1], z: top.geom_normal[2] }
+                            let exit = core.v3f_sub(
+                                core.Vec3f { x: top.pos[0], y: top.pos[1], z: top.pos[2] },
+                                core.v3f_scale(top_n, top.offset),
+                            )
+                            let sl = trace_sunlight(scene_handle, anchor, materials, sky, exit, sun, false, mut rays)
+                            let tr_w = sierra_transmission(water_transmission, top.distance)
+                            irradiance = atmo.sierra_light_scale(atmo.sierra_light_mul(sl, tr_w), (1.0f32 - entry_w.reflection) * ci / ct)
+                        }
+                    }
+                }
+                let direct = bsdf.evaluate(light_dir, energy)
+                if atmo.sierra_light_peak(direct.weight) > 0.0f32 {
+                    let mis = if bounce == options.max_bounces { 1.0f32 } else { power_weight(sky.pdf, direct.pdf * jacobian) }
+                    if !underwater {
+                        let side_s: f32 = if core.v3f_dot(sun, geom_n) > 0.0f32 { h.offset } else { -h.offset }
+                        let sun_orig = core.v3f_add(origin, core.v3f_scale(geom_n, side_s))
+                        irradiance = trace_sunlight(scene_handle, anchor, materials, sky, sun_orig, sun, !camera, mut rays)
+                    }
+                    result = atmo.sierra_light_add(
+                        result,
+                        atmo.sierra_light_scale(atmo.sierra_light_mul(weight, atmo.sierra_light_mul(irradiance, direct.weight)), mis),
+                    )
+                }
+            }
+            if bounce == options.max_bounces {
+                break
+            }
+            let next = bsdf.sample(mut rng, energy)
+            weight = atmo.sierra_light_mul(weight, next.weight)
+            previous_pdf = next.pdf
+            dir = next.dir
+        }
+
+        if atmo.sierra_light_peak(weight) <= 0.0f32 {
+            break
+        }
+        if bounce >= 3u32 {
+            let survive = core.clamp_f32(atmo.sierra_light_peak(weight), 0.08f32, 0.95f32)
+            if !sierra_rng_chance(mut rng, survive) {
+                break
+            }
+            weight = atmo.sierra_light_scale(weight, 1.0f32 / survive)
+        }
+        stratum = -1.0f32
+        let side: f32 = if core.v3f_dot(dir, geom_n) > 0.0f32 { h.offset } else { -h.offset }
+        origin = core.v3f_add(origin, core.v3f_scale(geom_n, side))
+        bounce += 1u32
+    }
+
+    let peak = atmo.sierra_light_peak(result)
+    if depth_out > 0.0f32 && peak > 64.0f32 {
+        result = atmo.sierra_light_scale(result, (64.0f32 + 32.0f32 * std.f32.log1p((peak - 64.0f32) / 32.0f32)) / peak)
+    }
+    result
+}
+
+/// Trace all `opts.spp` samples for pixel `(x, y)` (`Tracer::pixel` in `renderer.cpp:458-544`).
+priv fn trace_pixel_sierra(
+    scene_handle: u64,
+    materials: [core.SierraMaterial],
+    sky: atmo.SierraSky,
+    energy: DirectionalAlbedo,
+    camera: SierraCamera,
+    proj: SierraProjection,
+    options: SierraRenderOptions,
+    sensor: bool,
+    has_clouds: bool,
+    want_rse: bool,
+    x: u32,
+    y: u32,
+) -> SierraPixelOut needs { SierraRayBridge } {
+    let i = y.to_u64() * camera.width.to_u64() + x.to_u64()
+    let seed = atmo.sierra_seed_child_tag(atmo.sierra_seed_from_u64(options.seed), "pixel", i)
+    let jitter = atmo.sierra_rng_from_seed(seed)
+    let shift_x = atmo.sierra_rng_uniform(mut jitter)
+    let shift_y = atmo.sierra_rng_uniform(mut jitter)
+    let shift = atmo.sierra_rng_uniform(mut jitter)
+
+    let sum = atmo.sierra_light_zero()
+    let thermal_sum: f32 = 0.0f32
+    let albedo = core.vec3f_zero()
+    let normal = core.vec3f_zero()
+    let guide_albedo = core.vec3f_zero()
+    let guide_normal = core.vec3f_zero()
+    let lum_sum: f64 = 0.0
+    let lum_sq: f64 = 0.0
+    let mirror = false
+    let best: f32 = 2.0f32
+    let sel_eye = core.vec3f_zero()
+    let sel_dir = core.Vec3f { x: 0.0f32, y: 0.0f32, z: 1.0f32 }
+    let sel_depth: f32 = 0.0f32
+    let sel_part: u32 = 0u32
+    let sel_inst: u32 = 0u32
+    let rays: u64 = 0u64
+
+    let spp_f = options.spp.to_f32()
+    let j: u32 = 0u32
+    while j < options.spp {
+        let jf = j.to_f32()
+        let u_raw = shift_x + jf / spp_f
+        let v_raw = shift_y + radical_inverse(j)
+        let u = u_raw - std.f32.floor(u_raw)
+        let v = v_raw - std.f32.floor(v_raw)
+
+        let rng = atmo.sierra_rng_from_seed(sierra_seed_child_u64(seed, j.to_u64()))
+        let lens = if camera.aperture_radius > 0.0f32 && !camera.orthographic {
+            core.v2f_scale(sierra_rng_disk(mut rng), camera.aperture_radius)
+        } else {
+            core.Vec2f { x: 0.0f32, y: 0.0f32 }
+        }
+        let aim = proj.aim(camera, x, y, u, v, lens)
+        let depth: f32 = 0.0f32
+        let thermal: f32 = 0.0f32
+        let part: u32 = 0u32
+        let inst: u32 = 0u32
+        let s_raw = shift + 0.61803399f32 * jf
+        let stratum = s_raw - std.f32.floor(s_raw)
+        let sample = atmo.sierra_light_scale(
+            trace_sample(
+                scene_handle,
+                proj.anchor,
+                materials,
+                sky,
+                energy,
+                options,
+                sensor,
+                aim.origin,
+                aim.dir,
+                aim.eye,
+                aim.skipped,
+                mut rng,
+                mut albedo,
+                mut normal,
+                mut depth,
+                mut part,
+                mut inst,
+                mut thermal,
+                mut mirror,
+                mut guide_albedo,
+                mut guide_normal,
+                stratum,
+                mut rays,
+            ),
+            aim.falloff,
+        )
+        if options.render_thermal {
+            thermal_sum += thermal
+        }
+        sum = atmo.sierra_light_add(sum, sample)
+        if want_rse {
+            let l = 0.2126 * sample.rgb.x.to_f64() + 0.7152 * sample.rgb.y.to_f64() + 0.0722 * sample.rgb.z.to_f64()
+            lum_sum += l
+            lum_sq += l * l
+        }
+        let d = sierra_square(u - 0.5f32) + sierra_square(v - 0.5f32)
+        if d < best {
+            sel_eye = aim.eye
+            sel_dir = aim.dir
+            sel_part = part
+            sel_inst = inst
+            sel_depth = depth
+            best = d
+        }
+        j += 1u32
+    }
+
+    let cg = atmo.SierraCloudGuide.default()
+    let clouded = false
+    if options.denoise && has_clouds {
+        let end = if sel_depth > 0.0f32 { sel_depth + proj.eye_offset } else { std.f32.INFINITY }
+        cg = sky.cloud_guide(sel_eye, sel_dir, end)
+        clouded = cg.opacity > 0.01f32
+    }
+
+    let inv = 1.0f32 / spp_f
+    let n_avg = core.v3f_scale(normal, inv)
+    let n_norm = if core.v3f_len_sq(n_avg) > 1e-8f32 { core.v3f_norm(n_avg) } else { core.vec3f_zero() }
+
+    let rse_v: f32 = 0.0f32
+    if want_rse {
+        if has_clouds && (mirror || clouded) {
+            rse_v = std.f32.INFINITY
+        } else {
+            let mean = lum_sum * inv.to_f64()
+            let var = std.f64.max(0.0, lum_sq * inv.to_f64() - mean * mean)
+            let denom_spp = std.num.max(1u32, if options.spp > 1u32 { options.spp - 1u32 } else { 1u32 }).to_f64()
+            rse_v = std.f64.sqrt(var / denom_spp).to_f32()
+        }
+    }
+
+    SierraPixelOut {
+        beauty: core.v3f_scale(sum.rgb, inv),
+        albedo: core.v3f_scale(albedo, inv),
+        normal: n_norm,
+        guide_albedo: core.v3f_scale(guide_albedo, inv),
+        guide_normal: core.v3f_scale(guide_normal, inv),
+        cloud_albedo: cg.albedo,
+        cloud_normal: cg.normal,
+        cloud_opacity: cg.opacity,
+        depth: sel_depth,
+        nir: if options.render_nir { sum.nir * inv } else { 0.0f32 },
+        thermal_k: if options.render_thermal { lwir_kelvin(thermal_sum * inv) } else { 0.0f32 },
+        part_id: sel_part,
+        instance_id: sel_inst,
+        rse: rse_v,
+        rays: rays,
+    }
+}
+
+// ============================================================================
+// Public Path-Tracer Entrypoint (`sierra_render_scene`)
+// Exact 1:1 port of `sierra::render_scene` (`src/render/renderer.cpp:817-989`)
+// ============================================================================
+
+/// Render a BigSky Embree scene using the exact 1:1 Blood port of `src/render/renderer.cpp`,
+/// parallelized across all CPU threads via `std.tasks.par_for_chunks_mut` and denoised via
+/// Intel OIDN 2.3.3 CUDA/CPU through `SierraRayBridge`.
+pub fn sierra_render_scene(
+    scene_handle: u64,
+    scene_bounds: core.Aabbf,
+    backdrop_bounds: core.Aabbf,
+    root_instances: u64,
+    child_instances: u64,
+    materials: [core.SierraMaterial],
+    sky_spec: atmo.SierraSunSkySpec,
+    camera: SierraCamera,
+    options: SierraRenderOptions,
+) -> SierraRenderResult needs { std.tasks.Tasks, SierraRayBridge } {
+    let w = camera.width
+    let h = camera.height
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let count = w64 * h64
+
+    let proj = SierraProjection.new(camera)
+    let bounds = scene_bounds
+    let back_valid = backdrop_bounds.min.x <= backdrop_bounds.max.x
+        && backdrop_bounds.min.y <= backdrop_bounds.max.y
+        && backdrop_bounds.min.z <= backdrop_bounds.max.z
+    if back_valid {
+        bounds = core.aabbf_expand_box(bounds, backdrop_bounds)
+    }
+
+    let sensor_eye = core.v3d_to_f(core.v3d_norm(core.v3d_sub(camera.position, camera.look_at)))
+    let sky = atmo.SierraSky.build_with_eye(
+        sky_spec,
+        camera.sensor_altitude_m,
+        camera.orthographic,
+        sensor_eye,
+        camera.position.z,
+        bounds,
+        proj.anchor,
+        .None,
+    )
+    proj.set_plane(camera, bounds, !sky_spec.atmosphere.legacy_turbidity)
+
+    let depth_offset_m = if camera.orthographic {
+        core.v3d_len(core.v3d_sub(camera.position, proj.anchor)) - proj.standoff.to_f64()
+    } else {
+        0.0
+    }
+
+    let sensor = camera.sensor_altitude_m > 0.0
+    let rgb_to_refl = core.vec3f_splat(1.0f32)
+    let nir_to_refl: f32 = 1.0f32
+    let path_rgb = core.vec3f_zero()
+    let path_nir: f32 = 0.0f32
+    let panel_rad = core.Vec4f { x: 1.0f32, y: 1.0f32, z: 1.0f32, w: 1.0f32 }
+    let adj_rgb = core.vec3f_zero()
+    let adj_nir: f32 = 0.0f32
+    let adj_sigma: f32 = 0.0f32
+    let gsd_m: f32 = 0.0f32
+
+    if sensor {
+        let delta = core.v3d_sub(camera.look_at, camera.position)
+        let pitch = if camera.orthographic {
+            proj.scale.y
+        } else {
+            proj.scale.y * core.v3d_len(delta).to_f32()
+        }
+        let meta = sky.sensor_calibration(proj.axes.normal, pitch)
+        rgb_to_refl = meta.rgb_to_reflectance
+        nir_to_refl = meta.nir_to_reflectance
+        path_rgb = meta.path_rgb
+        path_nir = meta.path_nir
+        panel_rad = meta.panel_radiance
+        adj_rgb = meta.adjacency_rgb
+        adj_nir = meta.adjacency_nir
+        adj_sigma = meta.adjacency_sigma_pixels
+        gsd_m = meta.gsd_m
+    } else {
+        let card = sky.incident(core.v3d_to_f(core.v3d_sub(camera.position, proj.anchor)))
+        panel_rad = core.Vec4f { x: card.rgb.x, y: card.rgb.y, z: card.rgb.z, w: card.nir }
+        if sky.sun.z > 0.0f32 {
+            let factor = atmo.sierra_light_div(atmo.sierra_light_splat(core.SIERRA_PI / sky.sun.z), sky.source)
+            rgb_to_refl = factor.rgb
+            nir_to_refl = factor.nir
+        }
+    }
+
+    let energy = DirectionalAlbedo.build()
+    let has_clouds = sky_spec.atmosphere.has_clouds()
+    let want_rse = options.denoise && options.spp >= 24u32
+
+    let pixels: Vec<SierraPixelOut> = Vec.filled(count, SierraPixelOut.default())
+    let chunk_len = if w64 > 0u64 { w64 } else { 1u64 }
+    std.tasks.par_for_chunks_mut(mut pixels, chunk_len, { chunk_idx, mut chunk =>
+        let base_pix = chunk_idx * chunk_len
+        let k: u64 = 0u64
+        while k < chunk.len() {
+            let idx = base_pix + k
+            let py = (idx / w64).to_u32()
+            let px = (idx - py.to_u64() * w64).to_u32()
+            chunk[k] = trace_pixel_sierra(
+                scene_handle,
+                materials,
+                sky,
+                energy,
+                camera,
+                proj,
+                options,
+                sensor,
+                has_clouds,
+                want_rse,
+                px,
+                py,
+            )
+            k += 1u64
+        }
+    })
+
+    let beauty_hdr: Vec<core.Vec3f> = Vec.with_capacity(count)
+    let denoised_hdr: Vec<core.Vec3f> = Vec.with_capacity(count)
+    let albedo: Vec<core.Vec3f> = Vec.with_capacity(count)
+    let normal: Vec<core.Vec3f> = Vec.with_capacity(count)
+    let depth: Vec<f32> = Vec.with_capacity(count)
+    let nir_850: Vec<f32> = if options.render_nir { Vec.with_capacity(count) } else { Vec.new() }
+    let thermal_k: Vec<f32> = if options.render_thermal { Vec.with_capacity(count) } else { Vec.new() }
+    let part_id: Vec<u32> = Vec.with_capacity(count)
+    let instance_id: Vec<u32> = Vec.with_capacity(count)
+    let total_rays: u64 = 0u64
+
+    let p: u64 = 0u64
+    while p < count {
+        let px = pixels[p]
+        beauty_hdr.push(px.beauty)
+        denoised_hdr.push(px.beauty)
+        albedo.push(px.albedo)
+        normal.push(px.normal)
+        depth.push(px.depth)
+        if options.render_nir {
+            nir_850.push(px.nir)
+        }
+        if options.render_thermal {
+            thermal_k.push(px.thermal_k)
+        }
+        part_id.push(px.part_id)
+        instance_id.push(px.instance_id)
+        total_rays += px.rays
+        p += 1u64
+    }
+
+    if options.denoise && count > 0u64 {
+        let color_f32: Vec<f32> = Vec.with_capacity(count * 3u64)
+        let alb_f32: Vec<f32> = Vec.with_capacity(count * 3u64)
+        let nrm_f32: Vec<f32> = Vec.with_capacity(count * 3u64)
+        let cloud_op: Vec<f32> = if has_clouds { Vec.with_capacity(count) } else { Vec.new() }
+        let raw_nir: Vec<f32> = if want_rse && options.render_nir { Vec.with_capacity(count) } else { Vec.new() }
+
+        let k: u64 = 0u64
+        while k < count {
+            let px = pixels[k]
+            color_f32.push(px.beauty.x)
+            color_f32.push(px.beauty.y)
+            color_f32.push(px.beauty.z)
+
+            let ga = px.guide_albedo
+            let gn = px.guide_normal
+            if has_clouds {
+                let op = px.cloud_opacity
+                cloud_op.push(core.saturate_f32(op))
+                ga = core.v3f_add(core.v3f_scale(ga, 1.0f32 - op), px.cloud_albedo)
+                gn = core.v3f_add(core.v3f_scale(gn, 1.0f32 - op), px.cloud_normal)
+            }
+            alb_f32.push(ga.x)
+            alb_f32.push(ga.y)
+            alb_f32.push(ga.z)
+            nrm_f32.push(gn.x)
+            nrm_f32.push(gn.y)
+            nrm_f32.push(gn.z)
+            if want_rse && options.render_nir {
+                raw_nir.push(px.nir)
+            }
+            k += 1u64
+        }
+
+        let out_rgb_f32: Vec<f32> = Vec.filled(count * 3u64, 0.0f32)
+        let out_nir_f32: Vec<f32> = if options.render_nir { Vec.filled(count, 0.0f32) } else { Vec.new() }
+        let rc = SierraRayBridge.denoise_oidn(
+            w,
+            h,
+            options.use_cuda_oidn,
+            color_f32.view_of(),
+            alb_f32.view_of(),
+            nrm_f32.view_of(),
+            nir_850.view_of(),
+            cloud_op.view_of(),
+            mut out_rgb_f32,
+            mut out_nir_f32,
+        )
+        if rc == 0i32 {
+            let d: u64 = 0u64
+            while d < count {
+                denoised_hdr[d] = core.Vec3f {
+                    x: out_rgb_f32[d * 3u64],
+                    y: out_rgb_f32[d * 3u64 + 1u64],
+                    z: out_rgb_f32[d * 3u64 + 2u64],
+                }
+                if options.render_nir {
+                    nir_850[d] = out_nir_f32[d]
+                }
+                d += 1u64
+            }
+
+            // Residual noise preservation blend (`src/render/renderer.cpp:956-978`)
+            if want_rse {
+                let weight = if camera.orthographic {
+                    core.smoothstep_f32(12.0f32, 32.0f32, options.spp.to_f32()) * 0.94f32
+                } else {
+                    core.smoothstep_f32(20.0f32, 44.0f32, options.spp.to_f32()) * 0.45f32
+                }
+                let rse_lo: f32 = if camera.orthographic { 0.18f32 } else { 0.03f32 }
+                let rse_hi: f32 = if camera.orthographic { 0.42f32 } else { 0.12f32 }
+                let level: f32 = 1.0f32
+                if !camera.orthographic {
+                    let log_sum: f64 = 0.0
+                    let li: u64 = 0u64
+                    while li < count {
+                        log_sum += std.f64.ln(std.f32.max(1e-5f32, core.sierra_luminance(denoised_hdr[li])).to_f64())
+                        li += 1u64
+                    }
+                    level = std.f32.min(1.0f32, std.f64.exp(log_sum / count.to_f64()).to_f32() / 0.15f32)
+                }
+                let ri: u64 = 0u64
+                while ri < count {
+                    if !(has_clouds && depth[ri] == 0.0f32) {
+                        let keep = weight * (
+                            1.0f32 - core.smoothstep_f32(
+                                rse_lo,
+                                rse_hi,
+                                pixels[ri].rse / (core.sierra_luminance(beauty_hdr[ri]) + 0.03f32 * level),
+                            )
+                        )
+                        let raw = core.v3f_min(
+                            beauty_hdr[ri],
+                            core.v3f_max(core.v3f_scale(denoised_hdr[ri], 2.5f32), core.vec3f_splat(0.15f32 * level)),
+                        )
+                        denoised_hdr[ri] = core.v3f_lerp(denoised_hdr[ri], raw, keep)
+                        if options.render_nir {
+                            let rn = std.f32.min(raw_nir[ri], std.f32.max(nir_850[ri] * 2.5f32, 0.15f32 * level))
+                            nir_850[ri] = core.lerp_f32(nir_850[ri], rn, keep)
+                        }
+                    }
+                    ri += 1u64
+                }
+            }
+        }
+    }
+
+    SierraRenderResult {
+        width: w,
+        height: h,
+        beauty_hdr: move beauty_hdr,
+        denoised_hdr: move denoised_hdr,
+        albedo: move albedo,
+        normal: move normal,
+        depth: move depth,
+        depth_offset_m: depth_offset_m,
+        nir_850: move nir_850,
+        thermal_k: move thermal_k,
+        part_id: move part_id,
+        instance_id: move instance_id,
+        total_rays: total_rays,
+        root_instances: root_instances,
+        child_instances: child_instances,
+        rgb_to_reflectance: rgb_to_refl,
+        nir_to_reflectance: nir_to_refl,
+        path_rgb: path_rgb,
+        path_nir: path_nir,
+        panel_radiance: panel_rad,
+        adjacency_rgb: adj_rgb,
+        adjacency_nir: adj_nir,
+        adjacency_sigma_pixels: adj_sigma,
+        gsd_m: gsd_m,
+        pixel_integrated: true,
+    }
+}

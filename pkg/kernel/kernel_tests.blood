@@ -1,0 +1,271 @@
+namespace kernel
+
+// ============================================================================
+// Layer E — Resident Session, Counterfactual Fork, Critique, & C-ABI Tests
+// ============================================================================
+
+test "session_create_all_four_domains_and_state_json" {
+    assert kernel_pkg_ready()
+    let domains: [u32; 4] = [DOMAIN_ORBITAL, DOMAIN_FLIGHT, DOMAIN_RACING, DOMAIN_BASIN_GEO]
+    for i in 0..4 {
+        let dom = domains[i]
+        let s = Session.create(dom, 1000u64 + i, 0u32)
+        assert s.domain == dom
+        assert s.replay_token.starts_with("bt1_")
+        assert s.scene.blases.len() > 0u64
+        assert s.scene.instances.len() > 0u64
+        assert s.scene.tlas_nodes.len() > 0u64
+        assert s.initial_water_vol > 0.0
+        assert std.f64.abs(s.initial_orbital_energy) > 1.0e6
+        let js = s.state_json()
+        assert js.contains("\"replay_token\":\"bt1_")
+        assert js.contains("\"domain_name\":\"${domain_name(dom)}\"")
+    }
+}
+
+test "session_fork_determinism_and_counterfactual_isolation" {
+    provide { std.tasks.PoolTasks } {
+        let parent = Session.create(DOMAIN_RACING, 4242u64, 0u32)
+        let ctrl_base: [f32; 3] = [0.0f32, 0.5f32, 0.0f32]
+        parent.step_cpu(ctrl_base, 0.05)
+
+        let fork_a = parent.fork(777u64)
+        let fork_b = parent.fork(777u64)
+        let fork_c = parent.fork(888u64)
+
+        assert fork_a.replay_token.starts_with("bt1_")
+        assert fork_a.replay_token == fork_b.replay_token
+        assert fork_a.replay_token != fork_c.replay_token
+        assert fork_a.replay_token != parent.replay_token
+        assert fork_a.gpu_scene_handle == 0u64
+        assert fork_a.gpu_blas_dirty
+
+        // Identical seeds + identical controls -> identical evolution
+        let ctrl_turn: [f32; 3] = [0.35f32, 0.8f32, 0.0f32]
+        fork_a.step_cpu(ctrl_turn, 0.05)
+        fork_b.step_cpu(ctrl_turn, 0.05)
+        assert std.f64.abs(fork_a.racing.pos_enu.x - fork_b.racing.pos_enu.x) < 1.0e-9
+        assert std.f64.abs(fork_a.racing.yaw - fork_b.racing.yaw) < 1.0e-9
+
+        // Counterfactual action on fork_c diverges cleanly over 0.25 s while parent stays untouched!
+        let parent_x_before = parent.racing.pos_enu.x
+        let ctrl_brake: [f32; 3] = [-0.4f32, 0.0f32, 0.9f32]
+        for _k in 0..5 {
+            fork_a.step_cpu(ctrl_turn, 0.05)
+            fork_b.step_cpu(ctrl_turn, 0.05)
+            fork_c.step_cpu(ctrl_brake, 0.05)
+        }
+        assert std.f64.abs(fork_a.racing.pos_enu.x - fork_b.racing.pos_enu.x) < 1.0e-9
+        assert std.f64.abs(fork_a.racing.pos_enu.x - fork_c.racing.pos_enu.x) > 0.25
+        assert std.f64.abs(fork_a.racing.yaw - fork_c.racing.yaw) > 0.02
+        assert std.f64.abs(parent.racing.pos_enu.x - parent_x_before) < 1.0e-12
+        assert parent.step_count == 1u64
+        assert fork_a.step_count == 7u64
+
+        // Reset restores deterministic initial step_count & new replay token
+        let prev_tok = parent.replay_token.clone()
+        parent.reset(9999u64)
+        assert parent.step_count == 0u64
+        assert parent.replay_token != prev_tok
+        assert parent.replay_token.starts_with("bt1_")
+    }
+}
+
+test "session_step_mutations_and_multisensor_observations" {
+    provide { std.tasks.PoolTasks, CudaBridge, SierraBridge } {
+        let s = Session.create(DOMAIN_BASIN_GEO, 77u64, 0u32)
+        defer s.free_gpu()
+
+        // Step coupled physics & micro-entities
+        let zero: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        s.step(zero, 0.05)
+        s.step(zero, 0.05)
+        assert s.step_count == 2u64
+        assert std.f64.abs(s.sim_time_s - 0.10) < 1.0e-9
+
+        // Mutate sun, atmosphere, clouds, wildfire
+        let r1 = s.mutate("{\"op\":\"set_sun\",\"elev_deg\":38.0,\"azim_deg\":135.0}")
+        assert r1.contains("\"ok\":true")
+        assert std.f32.abs(s.sun_elev_deg - 38.0f32) < 1.0e-4f32
+
+        let r2 = s.mutate("{\"op\":\"set_atmo\",\"preset\":\"alpine\"}")
+        assert r2.contains("\"ok\":true")
+        assert s.atmo_preset == .AlpineClear
+
+        let r3 = s.mutate("{\"op\":\"set_clouds\",\"coverage\":0.35,\"altitude_m\":1900.0,\"wind_x\":9.0,\"wind_y\":3.0}")
+        assert r3.contains("\"ok\":true")
+        assert std.f32.abs(s.atmo.table.spec.cumulus_coverage - 0.35f32) < 1.0e-4f32
+
+        let r4 = s.mutate("{\"op\":\"ignite\",\"x\":900.0,\"y\":-640.0}")
+        assert r4.contains("\"ok\":true")
+
+        // CPU multispectral camera render + Detector Sim v2 + CritiqueReport
+        let cam = optics.CameraSpec.pinhole(
+            core.vec3d(-520.0, -580.0, 420.0),
+            core.vec3d(0.0, 0.0, 40.0),
+            64u32,
+            48u32,
+            48.0f32,
+        )
+        let opts = optics.RenderOptions.reference(2u32)
+        opts.max_bounces = 2u32
+        let det = optics.DetectorSpec.satellite_maxar()
+
+        let (f_cpu, out_cpu) = s.observe_camera(cam, opts, det, false)
+        assert f_cpu.width == 64u32 && f_cpu.height == 48u32
+        assert out_cpu.rgb_display.len() == 64u64 * 48u64 * 3u64
+        let crit_cpu = evaluate_critique(s, f_cpu, out_cpu, cam)
+        assert crit_cpu.nan_inf_count == 0u32
+        assert crit_cpu.gsd_m > 0.0f32
+        assert crit_cpu.water_volume_rel_err < 0.05f32
+        assert crit_cpu.orbital_energy_rel_err < 0.05f32
+        assert crit_cpu.overall_valid
+        let crit_json = crit_cpu.to_json()
+        assert crit_json.contains("\"overall_valid\":true")
+
+        // CUDA GPU multispectral camera render when available
+        if gpu_available() {
+            let (f_gpu, out_gpu) = s.observe_camera(cam, opts, det, true)
+            assert s.gpu_scene_handle != 0u64
+            assert f_gpu.rgb_hdr.len() == 64u64 * 48u64 * 3u64
+            let crit_gpu = evaluate_critique(s, f_gpu, out_gpu, cam)
+            assert crit_gpu.nan_inf_count == 0u32
+            assert crit_gpu.target_coverage_frac > 0.1f32
+            assert crit_gpu.overall_valid
+        }
+
+        // LiDAR, SAR, Telemetry, and 6-DoF Pose Boxes
+        let lspec = optics.LidarSpec.solid_state(core.vec3d(0.0, 0.0, 120.0), 8u32, 16u32)
+        lspec.el_min_deg = -75.0f32
+        lspec.el_max_deg = -15.0f32
+        let lscan = s.observe_lidar(lspec, gpu_available())
+        assert lscan.total_rays == 128u64
+        assert lscan.hit_count > 10u64
+
+        let sspec = optics.SarSpec.x_band(
+            core.vec3d(-1200.0, -1200.0, 1400.0),
+            core.vec3d(0.0, 0.0, 20.0),
+            16u32,
+            16u32,
+            600.0f32,
+        )
+        let sar = s.observe_sar(sspec)
+        assert sar.intensity_db.len() == 256u64
+
+        let tele = s.observe_telemetry(optics.ImuTelemetrySpec.tactical_mems())
+        assert std.f64.is_finite(tele.gnss_geo.lat_deg)
+        assert tele.static_pressure_pa > 1000.0f32
+
+        let boxes = s.observe_pose_boxes(cam, f_cpu)
+        assert boxes.len() > 0u64
+    }
+}
+
+test "cabi_exported_session_zero_copy_render_critique_and_rl" {
+    assert bigsky_version_major() == KERNEL_VERSION_MAJOR
+    assert bigsky_version_minor() == KERNEL_VERSION_MINOR
+    let gpu_flag = bigsky_cabi_gpu_available()
+    assert gpu_flag == 0i32 || gpu_flag == 1i32
+    let n_assets = bigsky_cabi_sierra_asset_count()
+    assert n_assets >= 0i32
+
+    // Session lifecycle via C-ABI handles
+    let h = bigsky_session_create(DOMAIN_BASIN_GEO, 12345u64, 0u32)
+    assert h != 0u64
+
+    let h_fork = bigsky_session_fork(h, 999u64)
+    assert h_fork != 0u64
+    assert h_fork != h
+
+    let ctrl: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    assert bigsky_session_step(h, ctrl, 0.05) == 0i32
+
+    let mut_sun: [u8] = "{\"op\":\"set_sun\",\"elev_deg\":44.0,\"azim_deg\":145.0}"
+    assert bigsky_session_mutate(h, mut_sun) == 0i32
+
+    // Zero-copy render directly into caller-owned buffers (64x48)
+    let w: u32 = 64u32
+    let h_px: u32 = 48u32
+    let npx = w.to_u64() * h_px.to_u64()
+    let cam_d: [f64; 12] = [
+        -600.0, -680.0, 420.0,
+        0.0, 0.0, 30.0,
+        46.0, 0.0, 420.0,
+        0.0, 0.0, 0.002,
+    ]
+    let out_rgb: Vec<f32> = Vec.filled(npx * 3u64, 0.0f32)
+    let out_nir: Vec<f32> = Vec.filled(npx, 0.0f32)
+    let out_lwir: Vec<f32> = Vec.filled(npx, 0.0f32)
+    let out_depth: Vec<f32> = Vec.filled(npx, 0.0f32)
+    let out_sem: Vec<u32> = Vec.filled(npx, 0u32)
+    let out_inst: Vec<u32> = Vec.filled(npx, 0u32)
+
+    let rc = bigsky_session_render_zero_copy(
+        h,
+        cam_d,
+        w,
+        h_px,
+        2u32,
+        optics.COLOR_AGX,
+        if gpu_flag == 1i32 { 1u32 } else { 0u32 },
+        mut out_rgb,
+        mut out_nir,
+        mut out_lwir,
+        mut out_depth,
+        mut out_sem,
+        mut out_inst,
+    )
+    assert rc == 0i32
+    let any_hit = false
+    for p in 0..npx {
+        if out_depth[p] < 1.0e20f32 {
+            any_hit = true
+            break
+        }
+    }
+    assert any_hit
+
+    // Critique metrics via C-ABI
+    let metrics: Vec<f32> = Vec.filled(CRITIQUE_METRIC_COUNT, 0.0f32)
+    assert bigsky_session_critique(h, mut metrics) == 0i32
+    assert metrics[4] > 0.0f32     // gsd_m
+    assert metrics[12] == 0.0f32   // nan_inf_count
+    assert metrics[13] == 1.0f32   // overall_valid
+
+    // State JSON query + copy via C-ABI
+    let empty_buf: Vec<u8> = []
+    let need_len = bigsky_session_state_json(h, mut empty_buf)
+    assert need_len > 32u64
+    let jbuf: Vec<u8> = Vec.filled(need_len, 0u8)
+    let got_len = bigsky_session_state_json(h, mut jbuf)
+    assert got_len == need_len
+
+    // Save PNG via C-ABI into temp directory
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bigsky-cabi-") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        let png_path = std.path.join(tmp.path(), "cabi_test.png")
+        let path_bytes: [u8] = png_path
+        assert bigsky_session_save_png(h, path_bytes, cam_d, 32u32, 24u32, 1u32, 0u32, 0u32) == 0i32
+        assert (std.sys.Fs.exists(png_path) ?? false)
+        let _ = try tmp.close()
+    }
+
+    bigsky_session_destroy(h_fork)
+    bigsky_session_destroy(h)
+
+    // Vectorized RL Pool C-ABI lifecycle
+    let rlh = bigsky_rl_create(RL_DOMAIN_ORBITAL, 128u64, 42u64)
+    assert rlh != 0u64
+    let racts: Vec<f32> = Vec.filled(128u64 * RL_ACT_DIM, 0.1f32)
+    let robs: Vec<f32> = Vec.filled(128u64 * RL_OBS_DIM, 0.0f32)
+    let rrew: Vec<f32> = Vec.filled(128u64, 0.0f32)
+    let rdone: Vec<u8> = Vec.filled(128u64, 0u8)
+    assert bigsky_rl_step(rlh, racts.view_of(), 2.0f32, mut robs, mut rrew, mut rdone) == 0i32
+    assert bigsky_rl_fork_env(rlh, 0u64, 1u64, 777u64) == 0i32
+    bigsky_rl_destroy(rlh)
+}

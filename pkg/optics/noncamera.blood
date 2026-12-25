@@ -1,0 +1,1079 @@
+namespace optics
+
+// ============================================================================
+// Layer D — First-Class Non-Camera Sensor Viewports
+//
+//  1. LiDAR (`LidarSpec`, `LidarPoint`, `LidarScan`, `scan_lidar`, `scan_lidar_par`)
+//     Spinning multi-beam (Ouster/Velodyne) & solid-state grid LiDAR with exact
+//     905/1550 nm spectral reflectance, incidence weighting, retro-specular,
+//     two-way extinction, semantic/instance IDs, and optional range noise.
+//  2. Event Camera / DVS (`DvsSpec`, `DvsEvent`, `DvsFrame`, `compute_dvs_events`)
+//     Asynchronous `(x, y, t_us, polarity)` log-intensity spike stream generator.
+//  3. SAR / Radar Backscatter Proxy (`SarSpec`, `SarImage`, `simulate_sar`)
+//     Slant-range radar backscatter with corner-reflector double-bounce, Bragg
+//     roughness scatter, BVH shadow/layover, and multi-look Gamma speckle noise.
+//  4. Analytical 3D Scene Flow & 2D Optical Flow (`InstanceVelocity`, `FlowFrame`,
+//     `compute_scene_flow`) from camera ego-motion + depth + object velocities.
+//  5. 6-DoF Pose Bounding Boxes (`BBox3D`, `extract_pose_boxes`) with frustum
+//     projection, tight 2D boxes, distance, and exact pixel visibility ratio.
+//  6. Synchronized IMU / GNSS / Airdata Telemetry (`ImuTelemetrySpec`,
+//     `ImuTelemetry`, `synthesize_telemetry`) with Allan bias, white noise,
+//     WGS84 geodetic fix, and ISA airdata (IAS/TAS/baro alt/AoA/OAT).
+// ============================================================================
+
+pub const LIDAR_SPINNING: u32 = 0u32
+pub const LIDAR_SOLID_STATE: u32 = 1u32
+
+// ============================================================================
+// 1. Multi-Beam Spinning & Solid-State LiDAR
+// ============================================================================
+
+@repr(C)
+@derive(Copy, Show, Default, core.SensorModel, abi.C)
+pub struct LidarSpec {
+    pub pos_enu: core.Vec3d
+    pub rot: core.Quatd
+    pub mode: u32
+    pub channels: u32
+    pub azimuth_steps: u32
+    pub az_min_deg: f32
+    pub az_max_deg: f32
+    pub el_min_deg: f32
+    pub el_max_deg: f32
+    pub min_range_m: f32
+    pub max_range_m: f32
+    pub wavelength_nm: f32
+    pub range_noise_sigma_m: f32
+    pub seed: u64
+}
+
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct LidarPoint {
+    pub pos_enu: core.Vec3d
+    pub local_pos: core.Vec3f
+    pub range_m: f32
+    pub intensity: f32
+    pub azimuth_rad: f32
+    pub elevation_rad: f32
+    pub channel: u32
+    pub sem_id: u32
+    pub inst_id: u32
+}
+
+pub struct LidarScan {
+    pub points: Vec<LidarPoint>
+    pub total_rays: u64
+    pub hit_count: u64
+}
+
+/// 64-channel 360-deg spinning LiDAR preset (Ouster OS1-64 / Velodyne HDL-64 class, 905 nm).
+pub fn LidarSpec.ouster_os1_64(pos_enu: core.Vec3d, azimuth_steps: u32) -> LidarSpec {
+    LidarSpec {
+        pos_enu: pos_enu,
+        rot: core.quatd_identity(),
+        mode: LIDAR_SPINNING,
+        channels: 64u32,
+        azimuth_steps: if azimuth_steps > 0u32 { azimuth_steps } else { 512u32 },
+        az_min_deg: 0.0,
+        az_max_deg: 360.0,
+        el_min_deg: -22.5,
+        el_max_deg: 22.5,
+        min_range_m: 0.5,
+        max_range_m: 200.0,
+        wavelength_nm: 905.0,
+        range_noise_sigma_m: 0.0,
+        seed: 0x11da4064u64,
+    }
+}
+
+/// Forward-looking 1550 nm solid-state automotive/UAV LiDAR preset.
+pub fn LidarSpec.solid_state(pos_enu: core.Vec3d, channels: u32, azimuth_steps: u32) -> LidarSpec {
+    LidarSpec {
+        pos_enu: pos_enu,
+        rot: core.quatd_identity(),
+        mode: LIDAR_SOLID_STATE,
+        channels: if channels > 0u32 { channels } else { 32u32 },
+        azimuth_steps: if azimuth_steps > 0u32 { azimuth_steps } else { 128u32 },
+        az_min_deg: -60.0,
+        az_max_deg: 60.0,
+        el_min_deg: -20.0,
+        el_max_deg: 10.0,
+        min_range_m: 0.5,
+        max_range_m: 300.0,
+        wavelength_nm: 1550.0,
+        range_noise_sigma_m: 0.0,
+        seed: 0x11da1550u64,
+    }
+}
+
+/// Interpolate a `PhysicalMaterial`'s 16-band reflectance at arbitrary laser wavelength `nm`
+/// (exact match to `sample_mat_refl_at_nm` in `cuda/bigsky_cuda_trace.cu`).
+pub fn sample_material_refl_nm(mat: core.PhysicalMaterial, nm: f32) -> f32 {
+    if nm <= core.WAVELENGTHS_NM[0] {
+        return mat.reflectance.b[0]
+    }
+    if nm >= core.WAVELENGTHS_NM[15] {
+        return mat.reflectance.b[15]
+    }
+    let i: u64 = 0u64
+    while i < 15u64 {
+        if nm <= core.WAVELENGTHS_NM[i + 1u64] {
+            let t = (nm - core.WAVELENGTHS_NM[i]) / (core.WAVELENGTHS_NM[i + 1u64] - core.WAVELENGTHS_NM[i])
+            return core.lerp_f32(mat.reflectance.b[i], mat.reflectance.b[i + 1u64], t)
+        }
+        i += 1u64
+    }
+    mat.reflectance.b[10]
+}
+
+priv fn trace_lidar_beam(
+    scene: world.WorldScene,
+    spec: LidarSpec,
+    origin_scene: core.Vec3f,
+    rot_f: core.Quatf,
+    ch: u32,
+    az_idx: u32,
+) -> (bool, LidarPoint) {
+    let ch_f = if spec.channels > 1u32 {
+        ch.to_f32() / (spec.channels - 1u32).to_f32()
+    } else {
+        0.5
+    }
+    let az_f = if spec.mode == LIDAR_SPINNING {
+        az_idx.to_f32() / std.f32.max(1.0, spec.azimuth_steps.to_f32())
+    } else if spec.azimuth_steps > 1u32 {
+        az_idx.to_f32() / (spec.azimuth_steps - 1u32).to_f32()
+    } else {
+        0.5
+    }
+
+    let az_rad = core.lerp_f32(spec.az_min_deg, spec.az_max_deg, az_f) * core.DEG_TO_RAD_F32
+    let el_rad = core.lerp_f32(spec.el_min_deg, spec.el_max_deg, ch_f) * core.DEG_TO_RAD_F32
+    let cos_el = std.f32.cos(el_rad)
+    let local_dir = core.vec3f(
+        cos_el * std.f32.cos(az_rad),
+        cos_el * std.f32.sin(az_rad),
+        std.f32.sin(el_rad),
+    )
+    let world_dir = core.v3f_norm(core.quatf_rotate(rot_f, local_dir))
+
+    let tmin = std.f32.max(1e-3, spec.min_range_m)
+    let tmax = std.f32.max(tmin + 0.1, spec.max_range_m)
+    let ray = core.rayf_new(origin_scene, world_dir, tmin, tmax, 0.0)
+    let hit = scene.trace_ray(ray)
+    if hit.hit == 0u32 {
+        return (false, LidarPoint {
+            pos_enu: core.vec3d_zero(),
+            local_pos: core.vec3f_zero(),
+            range_m: -1.0,
+            intensity: 0.0,
+            azimuth_rad: az_rad,
+            elevation_rad: el_rad,
+            channel: ch,
+            sem_id: core.SEM_BACKGROUND,
+            inst_id: 0u32,
+        })
+    }
+
+    let range_m = hit.t
+    if spec.range_noise_sigma_m > 0.0 {
+        let beam_id = ch.to_u64() * spec.azimuth_steps.to_u64() + az_idx.to_u64()
+        let rng = core.Rng.from_u64(core.splitmix64(spec.seed ^ core.splitmix64(beam_id)))
+        range_m = core.clamp_f32(range_m + rng.normal_f32() * spec.range_noise_sigma_m, tmin, tmax)
+    }
+
+    let cos_inc = std.f32.abs(core.v3f_dot(hit.shade_normal, world_dir))
+    let mat = scene.materials.get(hit.material_id)
+    let wl = if spec.wavelength_nm > 100.0 { spec.wavelength_nm } else { 905.0 }
+    let refl = core.saturate_f32(sample_material_refl_nm(mat, wl))
+    let retro_spec: f32 = if mat.mat_class == core.MAT_CLASS_WATER || mat.mat_class == core.MAT_CLASS_CONDUCTOR {
+        std.f32.pow(cos_inc, 24.0) * (1.0 - core.saturate_f32(mat.roughness)) * 0.6
+    } else {
+        0.0
+    }
+    let two_way_att = std.f32.exp(-2.0 * 4.5e-5 * range_m)
+    let intensity = core.saturate_f32((refl * cos_inc + retro_spec) * two_way_att)
+
+    let local_pos = core.v3f_scale(local_dir, range_m)
+    let world_off = core.v3f_scale(world_dir, range_m)
+    let pos_enu = core.vec3d(
+        spec.pos_enu.x + world_off.x.to_f64(),
+        spec.pos_enu.y + world_off.y.to_f64(),
+        spec.pos_enu.z + world_off.z.to_f64(),
+    )
+
+    (true, LidarPoint {
+        pos_enu: pos_enu,
+        local_pos: local_pos,
+        range_m: range_m,
+        intensity: intensity,
+        azimuth_rad: az_rad,
+        elevation_rad: el_rad,
+        channel: ch,
+        sem_id: hit.semantic_id,
+        inst_id: hit.instance_id,
+    })
+}
+
+/// Trace a complete spinning or solid-state LiDAR scan against `scene`.
+pub fn scan_lidar(scene: world.WorldScene, spec: LidarSpec) -> LidarScan {
+    let n_ch = spec.channels.to_u64()
+    let n_az = spec.azimuth_steps.to_u64()
+    let total = n_ch * n_az
+    let points: Vec<LidarPoint> = Vec.with_capacity(total / 2u64 + 16u64)
+    if total == 0u64 {
+        return LidarScan { points: move points, total_rays: 0u64, hit_count: 0u64 }
+    }
+
+    let origin_scene = core.rebase_enu_to_camera_f32(scene.camera_origin_enu, spec.pos_enu)
+    let rot_f = core.quatd_to_f(core.quatd_norm(spec.rot))
+
+    let ch: u32 = 0u32
+    while ch < spec.channels {
+        let az: u32 = 0u32
+        while az < spec.azimuth_steps {
+            let (ok, pt) = trace_lidar_beam(scene, spec, origin_scene, rot_f, ch, az)
+            if ok {
+                points.push(pt)
+            }
+            az += 1u32
+        }
+        ch += 1u32
+    }
+
+    let hits = points.len()
+    LidarScan { points: move points, total_rays: total, hit_count: hits }
+}
+
+@derive(Copy, Default)
+priv struct LidarSlot {
+    pub hit: u32
+    pub pt: LidarPoint
+}
+
+/// Parallel multi-threaded LiDAR scan using `std.tasks.par_for_chunks_mut`.
+pub fn scan_lidar_par(scene: world.WorldScene, spec: LidarSpec) -> LidarScan needs { std.tasks.Tasks } {
+    let n_ch = spec.channels.to_u64()
+    let n_az = spec.azimuth_steps.to_u64()
+    let total = n_ch * n_az
+    if total == 0u64 {
+        return LidarScan { points: [], total_rays: 0u64, hit_count: 0u64 }
+    }
+
+    let origin_scene = core.rebase_enu_to_camera_f32(scene.camera_origin_enu, spec.pos_enu)
+    let rot_f = core.quatd_to_f(core.quatd_norm(spec.rot))
+
+    let slots: Vec<LidarSlot> = Vec.with_capacity(total)
+    let empty_slot = LidarSlot {
+        hit: 0u32,
+        pt: LidarPoint {
+            pos_enu: core.vec3d_zero(), local_pos: core.vec3f_zero(),
+            range_m: -1.0, intensity: 0.0, azimuth_rad: 0.0, elevation_rad: 0.0,
+            channel: 0u32, sem_id: 0u32, inst_id: 0u32,
+        },
+    }
+    let i: u64 = 0u64
+    while i < total {
+        slots.push(empty_slot)
+        i += 1u64
+    }
+
+    let chunk_len = if n_az > 0u64 { n_az } else { 1u64 }
+    std.tasks.par_for_chunks_mut(mut slots, chunk_len, { chunk_idx, mut chunk =>
+        let base = chunk_idx * chunk_len
+        let k: u64 = 0u64
+        while k < chunk.len() {
+            let id = base + k
+            let ch = (id / n_az).to_u32()
+            let az = (id - ch.to_u64() * n_az).to_u32()
+            let (ok, pt) = trace_lidar_beam(scene, spec, origin_scene, rot_f, ch, az)
+            chunk[k] = LidarSlot { hit: if ok { 1u32 } else { 0u32 }, pt: pt }
+            k += 1u64
+        }
+    })
+
+    let points: Vec<LidarPoint> = Vec.with_capacity(total / 2u64 + 16u64)
+    let j: u64 = 0u64
+    while j < total {
+        if slots[j].hit != 0u32 {
+            points.push(slots[j].pt)
+        }
+        j += 1u64
+    }
+    let hits = points.len()
+    LidarScan { points: move points, total_rays: total, hit_count: hits }
+}
+
+// ============================================================================
+// 2. Neuromorphic Event Camera / DVS
+// ============================================================================
+
+@repr(C)
+@derive(Copy, Show, Default, core.SensorModel, abi.C)
+pub struct DvsSpec {
+    pub contrast_threshold_pos: f32
+    pub contrast_threshold_neg: f32
+    pub log_eps: f32
+    pub refractory_us: u32
+    pub dt_us: u64
+    pub t0_us: u64
+    pub max_events_per_pixel: u32
+}
+
+pub fn DvsSpec.default_spec() -> DvsSpec {
+    DvsSpec {
+        contrast_threshold_pos: 0.15,
+        contrast_threshold_neg: 0.15,
+        log_eps: 1e-3,
+        refractory_us: 100u32,
+        dt_us: 10000u64,
+        t0_us: 0u64,
+        max_events_per_pixel: 8u32,
+    }
+}
+
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct DvsEvent {
+    pub x: u16
+    pub y: u16
+    pub t_us: u64
+    pub polarity: i8
+}
+
+pub struct DvsFrame {
+    pub width: u32
+    pub height: u32
+    pub events: Vec<DvsEvent>
+    pub on_count: u64
+    pub off_count: u64
+    pub polarity_map: Vec<i8>
+}
+
+/// Compute asynchronous neuromorphic DVS spike events between two consecutive RGB frames.
+pub fn compute_dvs_events(
+    prev_rgb: [f32],
+    curr_rgb: [f32],
+    width: u32,
+    height: u32,
+    spec: DvsSpec,
+) -> DvsFrame {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let npix = w * h
+    let events: Vec<DvsEvent> = Vec.with_capacity(npix / 4u64 + 16u64)
+    let polarity_map: Vec<i8> = Vec.with_capacity(npix)
+    let on_count: u64 = 0u64
+    let off_count: u64 = 0u64
+
+    let c_pos = std.f32.max(1e-4, if spec.contrast_threshold_pos > 0.0 { spec.contrast_threshold_pos } else { 0.15 })
+    let c_neg = std.f32.max(1e-4, if spec.contrast_threshold_neg > 0.0 { spec.contrast_threshold_neg } else { 0.15 })
+    let eps = std.f32.max(1e-6, if spec.log_eps > 0.0 { spec.log_eps } else { 1e-3 })
+    let max_ev: u32 = if spec.max_events_per_pixel > 0u32 { spec.max_events_per_pixel } else { 8u32 }
+    let dt_us = if spec.dt_us > 0u64 { spec.dt_us } else { 10000u64 }
+    let ref_us = spec.refractory_us.to_u64()
+
+    let py: u64 = 0u64
+    while py < h {
+        let px: u64 = 0u64
+        while px < w {
+            let idx = py * w + px
+            let p3 = idx * 3u64
+            let i0 = 0.2126 * std.f32.max(0.0, prev_rgb[p3])
+                + 0.7152 * std.f32.max(0.0, prev_rgb[p3 + 1u64])
+                + 0.0722 * std.f32.max(0.0, prev_rgb[p3 + 2u64])
+            let i1 = 0.2126 * std.f32.max(0.0, curr_rgb[p3])
+                + 0.7152 * std.f32.max(0.0, curr_rgb[p3 + 1u64])
+                + 0.0722 * std.f32.max(0.0, curr_rgb[p3 + 2u64])
+
+            let delta = std.f32.ln(i1 + eps) - std.f32.ln(i0 + eps)
+            if delta >= c_pos {
+                let raw_n = std.f32.floor(delta / c_pos).to_u32()
+                let n_ev = if raw_n > max_ev { max_ev } else { raw_n }
+                let last_t = spec.t0_us
+                let k: u32 = 1u32
+                while k <= n_ev {
+                    let frac = (k.to_f32() * c_pos) / delta
+                    let t_ev = spec.t0_us + (frac * dt_us.to_f32()).to_u64()
+                    if k == 1u32 || t_ev >= last_t + ref_us {
+                        events.push(DvsEvent { x: px.to_u16(), y: py.to_u16(), t_us: t_ev, polarity: 1i8 })
+                        on_count += 1u64
+                        last_t = t_ev
+                    }
+                    k += 1u32
+                }
+                polarity_map.push(1i8)
+            } else if delta <= -c_neg {
+                let mag = -delta
+                let raw_n = std.f32.floor(mag / c_neg).to_u32()
+                let n_ev = if raw_n > max_ev { max_ev } else { raw_n }
+                let last_t = spec.t0_us
+                let k: u32 = 1u32
+                while k <= n_ev {
+                    let frac = (k.to_f32() * c_neg) / mag
+                    let t_ev = spec.t0_us + (frac * dt_us.to_f32()).to_u64()
+                    if k == 1u32 || t_ev >= last_t + ref_us {
+                        events.push(DvsEvent { x: px.to_u16(), y: py.to_u16(), t_us: t_ev, polarity: -1i8 })
+                        off_count += 1u64
+                        last_t = t_ev
+                    }
+                    k += 1u32
+                }
+                polarity_map.push(-1i8)
+            } else {
+                polarity_map.push(0i8)
+            }
+            px += 1u64
+        }
+        py += 1u64
+    }
+
+    DvsFrame {
+        width: width,
+        height: height,
+        events: move events,
+        on_count: on_count,
+        off_count: off_count,
+        polarity_map: move polarity_map,
+    }
+}
+
+/// Convenience wrapper computing DVS events directly from two `RenderFrame`s.
+pub fn compute_dvs_from_frames(prev: RenderFrame, curr: RenderFrame, spec: DvsSpec) -> DvsFrame {
+    compute_dvs_events(prev.rgb_hdr.view_of(), curr.rgb_hdr.view_of(), curr.width, curr.height, spec)
+}
+
+// ============================================================================
+// 3. Synthetic Aperture Radar (SAR) Backscatter Proxy
+// ============================================================================
+
+@repr(C)
+@derive(Copy, Show, Default, core.SensorModel, abi.C)
+pub struct SarSpec {
+    pub radar_pos_enu: core.Vec3d
+    pub target_center_enu: core.Vec3d
+    pub range_bins: u32
+    pub azimuth_bins: u32
+    pub swath_range_m: f32
+    pub swath_azimuth_m: f32
+    pub freq_ghz: f32
+    pub looks: u32
+    pub noise_floor_db: f32
+    pub seed: u64
+}
+
+pub fn SarSpec.x_band(
+    radar_pos_enu: core.Vec3d,
+    target_center_enu: core.Vec3d,
+    range_bins: u32,
+    azimuth_bins: u32,
+    swath_m: f32,
+) -> SarSpec {
+    SarSpec {
+        radar_pos_enu: radar_pos_enu,
+        target_center_enu: target_center_enu,
+        range_bins: range_bins,
+        azimuth_bins: azimuth_bins,
+        swath_range_m: swath_m,
+        swath_azimuth_m: swath_m,
+        freq_ghz: 9.65,
+        looks: 4u32,
+        noise_floor_db: -24.0,
+        seed: 0x5a496500u64,
+    }
+}
+
+pub struct SarImage {
+    pub range_bins: u32
+    pub azimuth_bins: u32
+    pub intensity_linear: Vec<f32>
+    pub intensity_db: Vec<f32>
+    pub shadow_mask: Vec<u8>
+    pub layover_count: Vec<u32>
+    pub min_slant_range_m: f32
+    pub max_slant_range_m: f32
+}
+
+/// Simulate slant-range SAR backscatter with corner-reflector double-bounce,
+/// Bragg roughness scatter, BVH shadow & layover, and multi-look Gamma speckle noise.
+pub fn simulate_sar(scene: world.WorldScene, spec: SarSpec) -> SarImage {
+    let nr = spec.range_bins.to_u64()
+    let na = spec.azimuth_bins.to_u64()
+    let nbins = nr * na
+    let intensity_linear: Vec<f32> = Vec.with_capacity(nbins)
+    let intensity_db: Vec<f32> = Vec.with_capacity(nbins)
+    let shadow_mask: Vec<u8> = Vec.with_capacity(nbins)
+    let layover_count: Vec<u32> = Vec.with_capacity(nbins)
+
+    let i: u64 = 0u64
+    while i < nbins {
+        intensity_linear.push(0.0)
+        intensity_db.push(-30.0)
+        shadow_mask.push(1u8)
+        layover_count.push(0u32)
+        i += 1u64
+    }
+    if nbins == 0u64 {
+        return SarImage {
+            range_bins: spec.range_bins,
+            azimuth_bins: spec.azimuth_bins,
+            intensity_linear: move intensity_linear,
+            intensity_db: move intensity_db,
+            shadow_mask: move shadow_mask,
+            layover_count: move layover_count,
+            min_slant_range_m: 0.0,
+            max_slant_range_m: 0.0,
+        }
+    }
+
+    // Build ground-range & azimuth orthonormal frame on the target plane
+    let diff = core.v3d_sub(spec.target_center_enu, spec.radar_pos_enu)
+    let slant_center = core.v3d_len(diff).to_f32()
+    let horiz = core.vec3f(diff.x.to_f32(), diff.y.to_f32(), 0.0)
+    let rg_dir = if core.v3f_len_sq(horiz) > 1e-6 {
+        core.v3f_norm(horiz)
+    } else {
+        core.vec3f(1.0, 0.0, 0.0)
+    }
+    let az_dir = core.v3f_norm(core.v3f_cross(core.vec3f(0.0, 0.0, 1.0), rg_dir))
+
+    let half_rg = 0.5 * std.f32.max(1.0, spec.swath_range_m)
+    let half_az = 0.5 * std.f32.max(1.0, spec.swath_azimuth_m)
+
+    // Compute exact slant-range bounds across near/far edges of the target swath
+    let near_pt = core.v3d_sub(
+        spec.target_center_enu,
+        core.v3d_scale(core.v3f_to_d(rg_dir), half_rg.to_f64()),
+    )
+    let far_pt = core.v3d_add(
+        spec.target_center_enu,
+        core.v3d_scale(core.v3f_to_d(rg_dir), half_rg.to_f64()),
+    )
+    let r_near = core.v3d_len(core.v3d_sub(near_pt, spec.radar_pos_enu)).to_f32()
+    let r_far = core.v3d_len(core.v3d_sub(far_pt, spec.radar_pos_enu)).to_f32()
+    let min_sr = std.f32.min(r_near, r_far) - 0.1 * half_rg
+    let max_sr = std.f32.max(r_near, r_far) + 0.1 * half_rg
+    let sr_span = std.f32.max(1.0, max_sr - min_sr)
+
+    let radar_scene = core.rebase_enu_to_camera_f32(scene.camera_origin_enu, spec.radar_pos_enu)
+    let target_scene = core.rebase_enu_to_camera_f32(scene.camera_origin_enu, spec.target_center_enu)
+    let freq_scale = core.clamp_f32((if spec.freq_ghz > 0.1 { spec.freq_ghz } else { 9.65 }) / 5.4, 0.3, 3.0)
+
+    // Oversample ground range 2x to accurately detect radar shadow & terrain/building layover
+    let oversample: u64 = 2u64
+    let sample_rg = nr * oversample
+    let ia: u64 = 0u64
+    while ia < na {
+        let a_frac = (ia.to_f32() + 0.5) / na.to_f32() - 0.5
+        let az_off = core.v3f_scale(az_dir, a_frac * 2.0 * half_az)
+
+        let ir_s: u64 = 0u64
+        while ir_s < sample_rg {
+            let r_frac = (ir_s.to_f32() + 0.5) / sample_rg.to_f32() - 0.5
+            let rg_off = core.v3f_scale(rg_dir, r_frac * 2.0 * half_rg)
+            let aim = core.v3f_add(target_scene, core.v3f_add(az_off, rg_off))
+
+            // Side-looking strip-map geometry: radar moves along azimuth with the beam!
+            let platform_pos = core.v3f_add(radar_scene, az_off)
+            let to_aim = core.v3f_sub(aim, platform_pos)
+            let dist_aim = core.v3f_len(to_aim)
+            if dist_aim > 1e-3 {
+                let rd = core.v3f_scale(to_aim, 1.0 / dist_aim)
+                let ray = core.rayf_new(platform_pos, rd, 1.0, slant_center * 3.0 + 1e5, 0.0)
+                let hit = scene.trace_ray(ray)
+                if hit.hit != 0u32 {
+                    let sr_norm = (hit.t - min_sr) / sr_span
+                    if sr_norm >= 0.0 && sr_norm < 1.0 {
+                        let rb = std.f32.floor(sr_norm * nr.to_f32()).to_u64()
+                        let rb_clamped = if rb >= nr { nr - 1u64 } else { rb }
+                        let bin = ia * nr + rb_clamped
+
+                        let cos_inc = std.f32.abs(core.v3f_dot(hit.shade_normal, rd))
+                        let mat = scene.materials.get(hit.material_id)
+                        let rough = core.saturate_f32(mat.roughness)
+                        let metal = core.saturate_f32(mat.metallic)
+
+                        // Complex dielectric/conductor radar cross section (sigma^0)
+                        let sigma0: f32 = if mat.mat_class == core.MAT_CLASS_WATER {
+                            // Calm water reflects away from monostatic radar except near nadir
+                            0.004 + 0.65 * std.f32.pow(cos_inc, 14.0)
+                        } else if mat.mat_class == core.MAT_CLASS_CONDUCTOR
+                            || hit.semantic_id == core.SEM_BUILDING_WALL
+                            || hit.semantic_id == core.SEM_VEHICLE
+                            || hit.semantic_id == core.SEM_AIRCRAFT
+                        {
+                            // Strong urban/metallic dihedral & trihedral corner-reflector bounce
+                            let dihedral = 2.8 * (1.0 - std.f32.abs(hit.shade_normal.z)) * (0.4 + 0.6 * cos_inc)
+                            (0.65 + 2.4 * metal) * std.f32.pow(cos_inc, 0.8) + dihedral
+                        } else if mat.mat_class == core.MAT_CLASS_THIN_FOLIAGE {
+                            // Volume scattering in forest canopy (depolarized, moderate return)
+                            0.18 * freq_scale * (0.35 + 0.65 * cos_inc)
+                        } else {
+                            // Bragg surface roughness scatter + quasi-specular slope return
+                            let bragg = 0.24 * std.f32.pow(std.f32.max(0.08, rough), 1.35) * freq_scale * std.f32.pow(cos_inc, 1.5)
+                            let spec_lobe = 0.45 * std.f32.pow(cos_inc, 8.0) * (1.0 - 0.5 * rough)
+                            bragg + spec_lobe
+                        }
+
+                        intensity_linear[bin] = intensity_linear[bin] + sigma0 / oversample.to_f32()
+                        layover_count[bin] = layover_count[bin] + 1u32
+                        shadow_mask[bin] = 0u8
+                    }
+                }
+            }
+            ir_s += 1u64
+        }
+        ia += 1u64
+    }
+
+    // Apply multiplicative Gamma(L, 1/L) speckle noise + NESZ thermal noise floor -> dB
+    let noise_lin = std.f32.pow(10.0, spec.noise_floor_db / 10.0)
+    let k: u64 = 0u64
+    while k < nbins {
+        let rng = core.Rng.from_u64(core.splitmix64(spec.seed ^ core.splitmix64(k)))
+        let speckle: f32 = if spec.looks > 0u32 {
+            let acc: f32 = 0.0
+            let l: u32 = 0u32
+            while l < spec.looks {
+                let u = std.f32.max(1e-7, rng.next_f32())
+                acc += -std.f32.ln(u)
+                l += 1u32
+            }
+            acc / spec.looks.to_f32()
+        } else {
+            1.0
+        }
+        let val = intensity_linear[k] * speckle + noise_lin * (0.5 + 0.5 * speckle)
+        intensity_linear[k] = val
+        intensity_db[k] = 10.0 * std.f32.log10(std.f32.max(1e-6, val))
+        k += 1u64
+    }
+
+    SarImage {
+        range_bins: spec.range_bins,
+        azimuth_bins: spec.azimuth_bins,
+        intensity_linear: move intensity_linear,
+        intensity_db: move intensity_db,
+        shadow_mask: move shadow_mask,
+        layover_count: move layover_count,
+        min_slant_range_m: min_sr,
+        max_slant_range_m: max_sr,
+    }
+}
+
+// ============================================================================
+// 4. Analytical 3D Scene Flow & 2D Optical Flow
+// ============================================================================
+
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct InstanceVelocity {
+    pub instance_id: u32
+    pub vel_enu: core.Vec3f
+    pub ang_vel_rad_s: core.Vec3f
+    pub pivot_enu: core.Vec3d
+}
+
+pub struct FlowFrame {
+    pub width: u32
+    pub height: u32
+    pub flow_2d_u: Vec<f32>
+    pub flow_2d_v: Vec<f32>
+    pub scene_flow_3d: Vec<f32>
+    pub valid_mask: Vec<u8>
+}
+
+priv fn find_instance_velocity(moving: [InstanceVelocity], inst_id: u32) -> Option<InstanceVelocity> {
+    let i: u64 = 0u64
+    while i < moving.len() {
+        if moving[i].instance_id == inst_id {
+            return .Some(moving[i])
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Compute exact analytical 3D scene flow `(dx, dy, dz)` in ENU meters and 2D screen-space
+/// optical flow `(u, v)` in pixels from camera poses `cam_t0 -> cam_t1`, depth, and moving instances.
+pub fn compute_scene_flow(
+    frame: RenderFrame,
+    cam_t0: CameraSpec,
+    cam_t1: CameraSpec,
+    dt_s: f32,
+    moving: [InstanceVelocity],
+) -> FlowFrame {
+    let w = frame.width.to_u64()
+    let h = frame.height.to_u64()
+    let npix = w * h
+    let flow_2d_u: Vec<f32> = Vec.with_capacity(npix)
+    let flow_2d_v: Vec<f32> = Vec.with_capacity(npix)
+    let scene_flow_3d: Vec<f32> = Vec.with_capacity(npix * 3u64)
+    let valid_mask: Vec<u8> = Vec.with_capacity(npix)
+
+    let b0 = camera_basis(cam_t0)
+    let b1 = camera_basis(cam_t1)
+    let static_cam0 = cam_t0
+    static_cam0.exposure_s = 0.0
+    static_cam0.aperture_radius_m = 0.0
+    static_cam0.jitter_urad = 0.0
+
+    let dummy_rng = core.Rng.from_u64(1u64)
+    let py: u32 = 0u32
+    while py < frame.height {
+        let px: u32 = 0u32
+        while px < frame.width {
+            let idx = py.to_u64() * w + px.to_u64()
+            let d = frame.depth[idx]
+            if d > 1e-4 && d < 1e20 && std.f32.is_finite(d) {
+                let (ray0, _v) = generate_primary_ray(static_cam0, b0, px, py, 0.5, 0.5, mut dummy_rng)
+                let p0_local = core.v3f_add(ray0.origin, core.v3f_scale(ray0.dir, d))
+                let p0_enu = core.vec3d(
+                    cam_t0.pos_enu.x + p0_local.x.to_f64(),
+                    cam_t0.pos_enu.y + p0_local.y.to_f64(),
+                    cam_t0.pos_enu.z + p0_local.z.to_f64(),
+                )
+
+                let dp = core.vec3f_zero()
+                if find_instance_velocity(moving, frame.inst_id[idx]) is .Some(mv) {
+                    let r_arm = core.rebase_enu_to_camera_f32(mv.pivot_enu, p0_enu)
+                    let v_tot = core.v3f_add(mv.vel_enu, core.v3f_cross(mv.ang_vel_rad_s, r_arm))
+                    dp = core.v3f_scale(v_tot, dt_s)
+                }
+
+                let p1_enu = core.vec3d(
+                    p0_enu.x + dp.x.to_f64(),
+                    p0_enu.y + dp.y.to_f64(),
+                    p0_enu.z + dp.z.to_f64(),
+                )
+                let (in_front, px1, py1, _d1) = project_point_to_camera(cam_t1, b1, p1_enu)
+                if in_front {
+                    flow_2d_u.push(px1 - (px.to_f32() + 0.5))
+                    flow_2d_v.push(py1 - (py.to_f32() + 0.5))
+                    valid_mask.push(1u8)
+                } else {
+                    flow_2d_u.push(0.0)
+                    flow_2d_v.push(0.0)
+                    valid_mask.push(0u8)
+                }
+                scene_flow_3d.push(dp.x)
+                scene_flow_3d.push(dp.y)
+                scene_flow_3d.push(dp.z)
+            } else {
+                flow_2d_u.push(0.0)
+                flow_2d_v.push(0.0)
+                scene_flow_3d.push(0.0)
+                scene_flow_3d.push(0.0)
+                scene_flow_3d.push(0.0)
+                valid_mask.push(0u8)
+            }
+            px += 1u32
+        }
+        py += 1u32
+    }
+
+    FlowFrame {
+        width: frame.width,
+        height: frame.height,
+        flow_2d_u: move flow_2d_u,
+        flow_2d_v: move flow_2d_v,
+        scene_flow_3d: move scene_flow_3d,
+        valid_mask: move valid_mask,
+    }
+}
+
+// ============================================================================
+// 5. 6-DoF Pose Bounding Box Extraction
+// ============================================================================
+
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct BBox3D {
+    pub instance_id: u32
+    pub sem_id: u32
+    pub center_enu: core.Vec3d
+    pub extents_m: core.Vec3f
+    pub rot: core.Quatd
+    pub distance_m: f32
+    pub bbox2d_min_x: f32
+    pub bbox2d_min_y: f32
+    pub bbox2d_max_x: f32
+    pub bbox2d_max_y: f32
+    pub visible_pixels: u32
+    pub projected_pixels: u32
+    pub visibility_ratio: f32
+    pub occluded: u32
+}
+
+/// Project all visible scene instances into the camera frustum, producing tight 2D
+/// bounding boxes, 3D oriented boxes, distances, and exact visible/occluded coverage.
+pub fn extract_pose_boxes(
+    scene: world.WorldScene,
+    cam: CameraSpec,
+    frame: RenderFrame,
+) -> Vec<BBox3D> {
+    let n_inst = scene.instances.len()
+    let out: Vec<BBox3D> = Vec.with_capacity(64u64)
+    if n_inst == 0u64 {
+        return out
+    }
+
+    // Tally exact rendered pixel counts per instance_id from `frame.inst_id`
+    let vis_counts: Vec<u32> = Vec.with_capacity(n_inst)
+    let k: u64 = 0u64
+    while k < n_inst {
+        vis_counts.push(0u32)
+        k += 1u64
+    }
+    let npix = frame.inst_id.len()
+    let p: u64 = 0u64
+    while p < npix {
+        if frame.depth[p] < 1e20 {
+            let iid = frame.inst_id[p].to_u64()
+            if iid < n_inst {
+                vis_counts[iid] = vis_counts[iid] + 1u32
+            }
+        }
+        p += 1u64
+    }
+
+    let basis = camera_basis(cam)
+    let wf = cam.width.to_f32()
+    let hf = cam.height.to_f32()
+
+    let i: u64 = 0u64
+    while i < n_inst {
+        let inst = scene.instances[i]
+        let bid = inst.blas_id.to_u64()
+        if (inst.flags & world.INST_FLAG_HIDDEN) == 0u32 && bid < scene.blases.len() && scene.blases[bid].tris.len() > 0u64 {
+            let lb = scene.blases[bid].bounds
+            let lc = core.aabbf_center(lb)
+            let he = core.v3f_scale(core.aabbf_extents(lb), 0.5)
+            let pos = scene.inst_world_pos[i]
+            let rot = scene.inst_rot[i]
+            let sc = scene.inst_scale[i]
+
+            let scaled_lc = core.vec3d(
+                (lc.x * sc.x).to_f64(),
+                (lc.y * sc.y).to_f64(),
+                (lc.z * sc.z).to_f64(),
+            )
+            let center_enu = core.v3d_add(pos, core.quatd_rotate(rot, scaled_lc))
+            let dist_m = core.v3d_len(core.v3d_sub(center_enu, cam.pos_enu)).to_f32()
+
+            let xs: [f32; 2] = [lb.min.x, lb.max.x]
+            let ys: [f32; 2] = [lb.min.y, lb.max.y]
+            let zs: [f32; 2] = [lb.min.z, lb.max.z]
+
+            let min_x: f32 = 1e30
+            let min_y: f32 = 1e30
+            let max_x: f32 = -1e30
+            let max_y: f32 = -1e30
+            let any_front = false
+
+            for ix in 0..2 {
+                for iy in 0..2 {
+                    for iz in 0..2 {
+                        let local_c = core.vec3d(
+                            (xs[ix] * sc.x).to_f64(),
+                            (ys[iy] * sc.y).to_f64(),
+                            (zs[iz] * sc.z).to_f64(),
+                        )
+                        let wc = core.v3d_add(pos, core.quatd_rotate(rot, local_c))
+                        let (front, px, py, _d) = project_point_to_camera(cam, basis, wc)
+                        if front {
+                            any_front = true
+                            if px < min_x { min_x = px }
+                            if py < min_y { min_y = py }
+                            if px > max_x { max_x = px }
+                            if py > max_y { max_y = py }
+                        }
+                    }
+                }
+            }
+
+            if any_front && max_x > 0.0 && max_y > 0.0 && min_x < wf && min_y < hf {
+                let c_min_x = core.clamp_f32(min_x, 0.0, wf)
+                let c_min_y = core.clamp_f32(min_y, 0.0, hf)
+                let c_max_x = core.clamp_f32(max_x, 0.0, wf)
+                let c_max_y = core.clamp_f32(max_y, 0.0, hf)
+                let area = std.f32.max(1.0, (c_max_x - c_min_x) * (c_max_y - c_min_y))
+                let proj_px = area.to_u32()
+                let vis_px = vis_counts[i]
+                let vis_ratio = core.saturate_f32(vis_px.to_f32() / area)
+
+                let sem_id = if inst.sem_override != world.OVERRIDE_NONE && inst.sem_override != world.OVERRIDE_SENTINEL {
+                    inst.sem_override
+                } else {
+                    scene.blases[bid].tris[0].sem_id
+                }
+
+                out.push(BBox3D {
+                    instance_id: inst.instance_id,
+                    sem_id: sem_id,
+                    center_enu: center_enu,
+                    extents_m: core.vec3f(std.f32.abs(he.x * sc.x), std.f32.abs(he.y * sc.y), std.f32.abs(he.z * sc.z)),
+                    rot: rot,
+                    distance_m: dist_m,
+                    bbox2d_min_x: c_min_x,
+                    bbox2d_min_y: c_min_y,
+                    bbox2d_max_x: c_max_x,
+                    bbox2d_max_y: c_max_y,
+                    visible_pixels: vis_px,
+                    projected_pixels: proj_px,
+                    visibility_ratio: vis_ratio,
+                    occluded: if vis_px == 0u32 { 1u32 } else { 0u32 },
+                })
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+// ============================================================================
+// 6. Synchronized IMU / GNSS / Airdata Telemetry Synthesis
+// ============================================================================
+
+@repr(C)
+@derive(Copy, Show, Default, core.SensorModel, abi.C)
+pub struct ImuTelemetrySpec {
+    pub accel_noise_mps2: f32
+    pub gyro_noise_rad_s: f32
+    pub accel_bias_mps2: core.Vec3f
+    pub gyro_bias_rad_s: core.Vec3f
+    pub gnss_pos_sigma_m: f32
+    pub gnss_vel_sigma_mps: f32
+    pub baro_alt_sigma_m: f32
+    pub airspeed_sigma_mps: f32
+    pub seed: u64
+}
+
+pub fn ImuTelemetrySpec.tactical_mems() -> ImuTelemetrySpec {
+    ImuTelemetrySpec {
+        accel_noise_mps2: 0.015,
+        gyro_noise_rad_s: 0.0005,
+        accel_bias_mps2: core.vec3f(0.02, -0.015, 0.01),
+        gyro_bias_rad_s: core.vec3f(0.0002, -0.00015, 0.00025),
+        gnss_pos_sigma_m: 1.2,
+        gnss_vel_sigma_mps: 0.05,
+        baro_alt_sigma_m: 0.8,
+        airspeed_sigma_mps: 0.25,
+        seed: 0x1a07e1e0u64,
+    }
+}
+
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct ImuTelemetry {
+    pub time_s: f64
+    pub accel_body_mps2: core.Vec3f
+    pub gyro_body_rad_s: core.Vec3f
+    pub gnss_geo: core.Geodetic
+    pub gnss_vel_enu: core.Vec3f
+    pub ias_mps: f32
+    pub tas_mps: f32
+    pub baro_alt_m: f32
+    pub aoa_rad: f32
+    pub sideslip_rad: f32
+    pub oat_k: f32
+    pub static_pressure_pa: f32
+}
+
+/// Synthesize synchronized IMU specific force & angular rate (with Allan bias + white noise),
+/// WGS84 GNSS geodetic fix, and ISA airdata (IAS, TAS, barometric altitude, AoA, sideslip, OAT).
+pub fn synthesize_telemetry(
+    origin: core.TangentFrame,
+    pos_enu: core.Vec3d,
+    vel_enu: core.Vec3d,
+    accel_enu: core.Vec3d,
+    rot_body_to_enu: core.Quatd,
+    omega_body_rad_s: core.Vec3d,
+    air: core.AirSample,
+    time_s: f64,
+    step_idx: u64,
+    spec: ImuTelemetrySpec,
+) -> ImuTelemetry {
+    let rng = core.Rng.from_u64(core.splitmix64(spec.seed ^ core.splitmix64(step_idx)))
+    let q_enu_to_body = core.quatd_conj(core.quatd_norm(rot_body_to_enu))
+
+    // Specific force f_body = R_body<-enu * (a_enu - g_enu); stationary level reads +9.80665 on +Z
+    let g_enu = core.vec3d(0.0, 0.0, -core.GRAVITY_STD)
+    let sf_body = core.v3d_to_f(core.quatd_rotate(q_enu_to_body, core.v3d_sub(accel_enu, g_enu)))
+    let an = spec.accel_noise_mps2
+    let accel_body = core.vec3f(
+        sf_body.x + spec.accel_bias_mps2.x + rng.normal_f32() * an,
+        sf_body.y + spec.accel_bias_mps2.y + rng.normal_f32() * an,
+        sf_body.z + spec.accel_bias_mps2.z + rng.normal_f32() * an,
+    )
+
+    let gn = spec.gyro_noise_rad_s
+    let gyro_body = core.vec3f(
+        omega_body_rad_s.x.to_f32() + spec.gyro_bias_rad_s.x + rng.normal_f32() * gn,
+        omega_body_rad_s.y.to_f32() + spec.gyro_bias_rad_s.y + rng.normal_f32() * gn,
+        omega_body_rad_s.z.to_f32() + spec.gyro_bias_rad_s.z + rng.normal_f32() * gn,
+    )
+
+    // Noisy GNSS position converted to WGS84 geodetic (lat, lon, alt)
+    let gp = spec.gnss_pos_sigma_m
+    let noisy_enu = core.vec3d(
+        pos_enu.x + (rng.normal_f32() * gp).to_f64(),
+        pos_enu.y + (rng.normal_f32() * gp).to_f64(),
+        pos_enu.z + (rng.normal_f32() * gp * 1.5).to_f64(),
+    )
+    let gnss_geo = core.ecef_to_geodetic(core.enu_to_ecef(origin, noisy_enu))
+
+    let gv = spec.gnss_vel_sigma_mps
+    let gnss_vel = core.vec3f(
+        vel_enu.x.to_f32() + rng.normal_f32() * gv,
+        vel_enu.y.to_f32() + rng.normal_f32() * gv,
+        vel_enu.z.to_f32() + rng.normal_f32() * gv,
+    )
+
+    // Airdata: relative airspeed vector in body frame (+X forward, +Y left, +Z up)
+    let v_air_enu = core.vec3d(
+        vel_enu.x - air.wind_x.to_f64(),
+        vel_enu.y - air.wind_y.to_f64(),
+        vel_enu.z - air.wind_z.to_f64(),
+    )
+    let v_air_body = core.v3d_to_f(core.quatd_rotate(q_enu_to_body, v_air_enu))
+    let tas_true = core.v3f_len(v_air_body)
+    let rho = if air.density_kg_m3 > 1e-6 { air.density_kg_m3 } else { 1.225 }
+    let ias_true = tas_true * core.safe_sqrt_f32(rho / 1.225)
+    let as_noise = rng.normal_f32() * spec.airspeed_sigma_mps
+    let tas_mps = std.f32.max(0.0, tas_true + as_noise)
+    let ias_mps = std.f32.max(0.0, ias_true + as_noise)
+
+    let aoa_rad = if tas_true > 0.5 {
+        std.f32.atan2(-v_air_body.z, std.f32.max(0.1, std.f32.abs(v_air_body.x)))
+    } else {
+        0.0
+    }
+    let sideslip_rad = if tas_true > 0.5 {
+        std.f32.asin(core.clamp_f32(-v_air_body.y / tas_true, -1.0, 1.0))
+    } else {
+        0.0
+    }
+
+    // Standard ISA barometric pressure altitude inversion: h = 44330.77 * (1 - (P / P0)^0.190263)
+    let p_pa = if air.pressure_pa > 1.0 { air.pressure_pa } else { 101325.0 }
+    let baro_true = 44330.77 * (1.0 - std.f32.pow(p_pa / 101325.0, 0.190263))
+    let baro_alt_m = baro_true + rng.normal_f32() * spec.baro_alt_sigma_m
+    let oat_k = if air.temperature_k > 50.0 { air.temperature_k } else { 288.15 }
+
+    ImuTelemetry {
+        time_s: time_s,
+        accel_body_mps2: accel_body,
+        gyro_body_rad_s: gyro_body,
+        gnss_geo: gnss_geo,
+        gnss_vel_enu: gnss_vel,
+        ias_mps: ias_mps,
+        tas_mps: tas_mps,
+        baro_alt_m: baro_alt_m,
+        aoa_rad: aoa_rad,
+        sideslip_rad: sideslip_rad,
+        oat_k: oat_k,
+        static_pressure_pa: p_pa,
+    }
+}

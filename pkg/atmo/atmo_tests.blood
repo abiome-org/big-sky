@@ -1,0 +1,655 @@
+namespace atmo
+
+// ============================================================================
+// Atmosphere Sim v2 — Comprehensive Physical, Property, & Zero-Alloc Test Suite
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_aerial_perspective(
+    tbl: AtmosphereTable,
+    cam_alt_m: f32,
+    hit_alt_m: f32,
+    view_dir: core.Vec3f,
+    dist_m: f32,
+) -> (core.Spectrum16, core.Spectrum16) {
+    tbl.aerial_perspective(cam_alt_m, hit_alt_m, view_dir, dist_m)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_sky_radiance(
+    tbl: AtmosphereTable,
+    cam_alt_m: f32,
+    view_dir: core.Vec3f,
+) -> core.Spectrum16 {
+    tbl.sky_radiance(cam_alt_m, view_dir)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_sample_air(
+    tbl: AtmosphereTable,
+    pos_enu: core.Vec3f,
+    clouds: CloudField,
+    base_wind: core.Vec3f,
+    time_s: f32,
+) -> core.AirSample {
+    tbl.sample_air(pos_enu, clouds, base_wind, time_s)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_cloud_march(
+    clouds: CloudField,
+    origin: core.Vec3f,
+    dir: core.Vec3f,
+    dist_m: f32,
+    sun_dir: core.Vec3f,
+    sun_rad: core.Spectrum16,
+    sky_rad: core.Spectrum16,
+    time_s: f32,
+    mut rng: core.Rng,
+) -> (core.Spectrum16, core.Spectrum16) {
+    clouds.march_segment(origin, dir, dist_m, sun_dir, sun_rad, sky_rad, time_s, mut rng)
+}
+
+test "ussa1976_sea_level_tropopause_stratopause_and_leo_continuity" {
+    // Sea level (0 m)
+    assert std.f64.abs(temperature_k(0.0) - 288.15) < 1e-4
+    assert std.f64.abs(pressure_pa(0.0) - 101325.0) < 1e-2
+    assert std.f64.abs(density_kg_m3(0.0) - 1.2250) < 1e-4
+    assert std.f64.abs(speed_of_sound_mps(0.0) - 340.294) < 0.05
+
+    // Below sea level (-500 m, e.g. Death Valley / Dead Sea basin)
+    assert temperature_k(-500.0) > 288.15
+    assert pressure_pa(-500.0) > 101325.0
+    assert density_kg_m3(-500.0) > 1.225
+
+    // Tropopause (~11 km geometric -> ~10.98 km geopotential -> ~216.65 K)
+    let t_11 = temperature_k(11019.0)
+    assert std.f64.abs(t_11 - 216.65) < 0.2
+    let p_11 = pressure_pa(11019.0)
+    assert std.f64.abs(p_11 - 22632.0) < 150.0
+    let a_11 = speed_of_sound_mps(11019.0)
+    assert std.f64.abs(a_11 - 295.07) < 0.5
+
+    // Isothermal lower stratosphere (11..20 km)
+    assert std.f64.abs(temperature_k(15000.0) - 216.65) < 0.1
+
+    // Stratopause (~47..51 km geopotential -> ~47.35..51.41 km geometric -> 270.65 K)
+    let t_49 = temperature_k(49000.0)
+    assert std.f64.abs(t_49 - 270.65) < 0.2
+    let p_49 = pressure_pa(49000.0)
+    assert p_49 > 70.0 && p_49 < 120.0
+
+    // Continuity across 86 km mesopause boundary into thermosphere
+    let t_below = temperature_k(85999.0)
+    let t_above = temperature_k(86001.0)
+    assert std.f64.abs(t_above - t_below) < 0.1
+    let p_below = pressure_pa(85999.0)
+    let p_above = pressure_pa(86001.0)
+    assert std.f64.abs(p_above - p_below) / p_below < 1e-3
+    let r_below = density_kg_m3(85999.0)
+    let r_above = density_kg_m3(86001.0)
+    assert std.f64.abs(r_above - r_below) / r_below < 1e-3
+
+    // Smooth monotonic exponential decay from 100 km up to 600 km LEO
+    let rho_100 = density_kg_m3(100000.0)
+    let rho_200 = density_kg_m3(200000.0)
+    let rho_400 = density_kg_m3(400000.0)
+    let rho_500 = density_kg_m3(500000.0)
+    let rho_600 = density_kg_m3(600000.0)
+    assert rho_100 > rho_200 && rho_200 > rho_400 && rho_400 > rho_500 && rho_500 > rho_600
+    assert rho_600 > 1e-14 && rho_600 < 1e-12
+    assert pressure_pa(100000.0) > pressure_pa(400000.0) && pressure_pa(600000.0) > 0.0
+    assert temperature_k(500000.0) > 900.0
+}
+
+test "rayleigh_lambda4_scaling_ozone_water_and_phase_functions" {
+    // Bodhaine Rayleigh at 550 nm ~ 0.097
+    let tau_550 = rayleigh_optical_depth(550.0)
+    assert tau_550 > 0.092 && tau_550 < 0.102
+
+    // Lambda^-4 scaling in VIS/NIR & exact lambda^-4 in SWIR/MWIR/LWIR
+    let tau_440 = rayleigh_optical_depth(440.0)
+    let tau_680 = rayleigh_optical_depth(680.0)
+    let ratio_vis = tau_440 / tau_680
+    let expected_vis = std.f32.pow(680.0 / 440.0, 4.0)
+    assert std.f32.abs(ratio_vis - expected_vis) / expected_vis < 0.06
+
+    let tau_1610 = rayleigh_optical_depth(1610.0)
+    let tau_2200 = rayleigh_optical_depth(2200.0)
+    let ratio_swir = tau_1610 / tau_2200
+    let expected_swir = std.f32.pow(2200.0 / 1610.0, 4.0)
+    assert std.f32.abs(ratio_swir - expected_swir) / expected_swir < 1e-4
+
+    let tau_10500 = rayleigh_optical_depth(10500.0)
+    assert tau_10500 > 0.0 && tau_10500 < 1e-5
+
+    // Ozone peaks in Chappuis band (600 nm) and has 9.6 um wing at 10.5 um
+    let o3 = ozone_column_spectrum(300.0)
+    assert o3.b[5] > o3.b[0] * 100.0
+    assert o3.b[15] > 0.01 && o3.b[15] < 0.05
+
+    // H2O has strong 950 nm band and monotonic LWIR continuum growth
+    let dry = water_vapor_column_spectrum(0.6)
+    let wet = water_vapor_column_spectrum(3.4)
+    assert dry.b[11] > dry.b[10] * 3.0
+    assert wet.b[15] > dry.b[15] * 5.0
+
+    // Phase function normalization (integral over 4*pi steradians == 1.0)
+    let n_quad: u64 = 256
+    let int_ray: f32 = 0.0
+    let int_dhg: f32 = 0.0
+    let i: u64 = 0
+    while i < n_quad {
+        let mu = -1.0 + 2.0 * (i.to_f32() + 0.5) / n_quad.to_f32()
+        let d_omega = 2.0 * core.TAU_F32 / n_quad.to_f32()
+        int_ray += phase_rayleigh(mu) * d_omega
+        int_dhg += phase_dual_hg(0.76, -0.28, 0.94, mu) * d_omega
+        i += 1
+    }
+    assert std.f32.abs(int_ray - 1.0) < 1e-3
+    assert std.f32.abs(int_dhg - 1.0) < 0.02
+    // Forward scatter dominates dual-HG Mie phase
+    assert phase_dual_hg(0.76, -0.28, 0.94, 0.95) > phase_dual_hg(0.76, -0.28, 0.94, -0.5) * 10.0
+
+    // Rayleigh polarization: 0 at forward/back, 1 at 90 degrees
+    assert std.f32.abs(rayleigh_polarization(1.0)) < 1e-6
+    assert std.f32.abs(rayleigh_polarization(-1.0)) < 1e-6
+    assert std.f32.abs(rayleigh_polarization(0.0) - 1.0) < 1e-6
+}
+
+test "ray_sphere_intersect_precision_ground_to_leo" {
+    let re = core.EARTH_RADIUS_MEAN_M
+    let r_toa = re + 100000.0
+    let r_leo = re + 500000.0
+
+    // Exact 10 m vertical shell from ground without catastrophic cancellation
+    let (h1, _a1, b1) = ray_sphere_intersect(re, 1.0, re + 10.0)
+    assert h1 && std.f64.abs(b1 - 10.0) < 1e-6
+
+    // 500 km LEO nadir ray enters 100 km TOA at exact 400 km distance
+    let (h2, a2, _b2) = ray_sphere_intersect(r_leo, -1.0, r_toa)
+    assert h2 && std.f64.abs(a2 - 400000.0) < 1e-5
+
+    // 500 km LEO grazing limb ray at 20 km tangent altitude misses Earth, intersects TOA twice
+    let r_tan = re + 20000.0
+    let sin_t = r_tan / r_leo
+    let mu_limb = -std.f64.sqrt(1.0 - sin_t * sin_t)
+    let (h_earth, _e0, _e1) = ray_sphere_intersect(r_leo, mu_limb, re)
+    assert !h_earth
+    let (h_toa, t_in, t_out) = ray_sphere_intersect(r_leo, mu_limb, r_toa)
+    assert h_toa && t_in > 1000000.0 && t_out > t_in + 1500000.0
+
+    // Upward ray from LEO misses TOA completely on positive half-line
+    let (h_up, u0, u1) = ray_sphere_intersect(r_leo, 0.5, r_toa)
+    assert !h_up || u1 <= 0.0
+    assert u0 <= u1
+}
+
+test "all_nine_calibrated_presets_valid_and_distinct" {
+    let presets: [AtmospherePreset; 9] = [
+        .AlpineClear,
+        .SierraRural,
+        .ValleyInversion,
+        .WildfireSmoke,
+        .PartlyCloudyCirrus,
+        .MorningValleyFog,
+        .MarineHaze,
+        .GoldenCumulus,
+        .OrbitalLimb,
+    ]
+    for i in 0..9 {
+        let p = preset_spec(presets[i])
+        assert p.pbl_aod_550 >= 0.0 && p.pbl_height_m > 0.0
+        assert p.ozone_du > 0.0 && p.pwv_g_cm2 > 0.0
+        assert p.ssa_550 > 0.0 && p.ssa_550 <= 1.0
+        assert p.surface_temp_k > 250.0 && p.surface_temp_k < 340.0
+    }
+    let alpine = AtmosphereSpec.from_preset(.AlpineClear)
+    let smoke = preset_spec(.WildfireSmoke)
+    let fog = preset_spec(.MorningValleyFog)
+    let marine = preset_spec(.MarineHaze)
+    let orbital = preset_spec(.OrbitalLimb)
+    assert smoke.lofted_aod_550 > alpine.pbl_aod_550 * 10.0
+    assert fog.fog_extinction_550 > 0.01
+    assert marine.pwv_g_cm2 > alpine.pwv_g_cm2 * 4.0
+    assert orbital.site_elevation_m == 0.0 && orbital.has_clouds()
+    assert atmosphere_preset_by_name("orbital") == .OrbitalLimb
+    assert atmosphere_preset_by_name("AlpineClear") == .AlpineClear
+}
+
+test "beer_lambert_transmittance_bounds_and_umbra_penumbra" {
+    let spec = preset_spec(.SierraRural)
+    let sun_dir = core.v3f_norm(core.vec3f(0.4, 0.2, 0.8))
+    let tbl = AtmosphereTable.build(spec, sun_dir)
+
+    // Transmittance bounded in [0, 1] across all 16 bands and altitudes
+    let alts: [f32; 5] = [0.0, 2000.0, 12000.0, 50000.0, 500000.0]
+    let mus: [f32; 5] = [-0.5, -0.1, 0.0, 0.3, 1.0]
+    for ai in 0..5 {
+        for mi in 0..5 {
+            let tr = tbl.sun_transmittance(alts[ai], mus[mi])
+            for b in 0..16 {
+                assert std.f32.is_finite(tr.b[b])
+                assert tr.b[b] >= 0.0 && tr.b[b] <= 1.0001
+            }
+        }
+    }
+
+    // Higher altitude has higher vertical transmittance; higher zenith has higher transmittance
+    let t_ground_zenith = tbl.sun_transmittance(0.0, 1.0)
+    let t_ground_low = tbl.sun_transmittance(0.0, 0.15)
+    let t_flight_zenith = tbl.sun_transmittance(15000.0, 1.0)
+    let t_leo_sunlit = tbl.sun_transmittance(500000.0, 0.2)
+    assert t_flight_zenith.b[1] > t_ground_zenith.b[1]
+    assert t_ground_zenith.b[1] > t_ground_low.b[1]
+    // Blue attenuates much more than Red/NIR in clear air
+    assert t_ground_zenith.b[10] > t_ground_zenith.b[1]
+    // Sunlit LEO spacecraft gets full TOA solar transmittance == 1.0
+    assert std.f32.abs(t_leo_sunlit.b[4] - 1.0) < 1e-5
+
+    // Earth shadow umbra at 500 km LEO (horizon at 500 km is ~ -0.3767)
+    let t_leo_umbra = tbl.sun_transmittance(500000.0, -0.50)
+    assert t_leo_umbra.b[4] == 0.0
+    // Grazing limb sunrise from 500 km LEO (tangent altitude ~20 km -> mu ~ -0.3672)
+    let t_leo_limb = tbl.sun_transmittance(500000.0, -0.367)
+    assert t_leo_limb.b[4] > 0.0 && t_leo_limb.b[4] < 1.0
+    // Red passes through orbital sunset limb much better than blue!
+    assert t_leo_limb.b[7] > t_leo_limb.b[1]
+}
+
+test "orbital_500km_leo_blue_limb_glow_vs_deep_space_blackness" {
+    let spec = preset_spec(.OrbitalLimb)
+    let sun_dir = core.v3f_norm(core.vec3f(0.8, 0.0, 0.6))
+    let tbl = AtmosphereTable.build(spec, sun_dir)
+
+    // 500 km LEO camera: horizon cosine is -sqrt(500*(2*6371+500))/(6371+500) = -0.37669
+    // Tangent altitude 20 km -> sin(theta) = 6391/6871 = 0.93014 -> mu = -0.36721
+    // Tangent altitude 180 km (above 100 km TOA) -> sin(theta) = 6551/6871 = 0.9534 -> mu = -0.3016
+    let limb_dir = core.v3f_norm(core.vec3f(0.93014, 0.0, -0.36721))
+    let space_dir = core.v3f_norm(core.vec3f(0.95343, 0.0, -0.30160))
+    let upward_space_dir = core.v3f_norm(core.vec3f(0.0, 0.0, 1.0))
+
+    let limb_rad = tbl.sky_radiance(500000.0, limb_dir)
+    let space_rad = tbl.sky_radiance(500000.0, space_dir)
+    let up_rad = tbl.sky_radiance(500000.0, upward_space_dir)
+
+    // Deep space above TOA is exact 0.0 across all 16 bands
+    for b in 0..16 {
+        assert space_rad.b[b] == 0.0
+        assert up_rad.b[b] == 0.0
+        assert std.f32.is_finite(limb_rad.b[b]) && limb_rad.b[b] >= 0.0
+    }
+    // Curved atmospheric limb glows brightly in VIS blue (> deep space 0) and is bluer than red!
+    assert limb_rad.b[1] > 10.0
+    assert limb_rad.b[1] > limb_rad.b[6] * 1.3
+    // Orbital LWIR limb also emits positive cold stratospheric thermal radiance (> deep space 0)
+    assert limb_rad.lwir_10500() > 0.05 && limb_rad.lwir_10500() < 8.0
+
+    // Continuous transition from ground (0 m) -> flight (10 km) -> LEO (500 km)
+    let ground_zenith = tbl.sky_radiance(0.0, core.vec3f(0.0, 0.0, 1.0))
+    let flight_zenith = tbl.sky_radiance(10000.0, core.vec3f(0.0, 0.0, 1.0))
+    assert ground_zenith.b[1] > flight_zenith.b[1]
+    assert flight_zenith.b[1] > 1.0
+    assert ground_zenith.b[1] > ground_zenith.b[6] * 2.0
+
+    // 10 km flight cockpit looking slightly below horizontal across the curved horizon above Earth
+    // (horizon at 10 km is mu ~ -0.0559; mu = -0.035 grazes ~6 km tangent altitude)
+    let cockpit_limb = tbl.sky_radiance(10000.0, core.v3f_norm(core.vec3f(0.99938, 0.0, -0.035)))
+    assert cockpit_limb.b[1] > flight_zenith.b[1] * 2.0
+}
+
+test "twilight_solar_depression_continuity" {
+    let spec = preset_spec(.AlpineClear)
+    let tbl = AtmosphereTable.build(spec, core.vec3f(0.99, 0.0, 0.14))
+
+    // Sweep sun elevation from +6 deg through horizon (0 deg) down to -7 deg civil/nautical twilight
+    // using O(1) set_sun_dir without rebuilding tables!
+    let sun_mus: [f32; 7] = [0.105, 0.052, 0.017, 0.0, -0.025, -0.060, -0.120]
+    let zenith_blue: [f32; 7] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+    for i in 0..7 {
+        let mz = sun_mus[i]
+        let mx = core.safe_sqrt_f32(std.f32.max(0.0, 1.0 - mz * mz))
+        tbl.set_sun_dir(core.vec3f(mx, 0.0, mz))
+        let sky = tbl.sky_radiance(0.0, core.vec3f(0.0, 0.0, 1.0))
+        for b in 0..16 {
+            assert std.f32.is_finite(sky.b[b]) && sky.b[b] >= 0.0
+        }
+        zenith_blue[i] = sky.b[1]
+    }
+
+    // Zenith brightness decreases smoothly and monotonically through sunset into twilight
+    for i in 0..6 {
+        assert zenith_blue[i] >= zenith_blue[i + 1] * 0.99
+    }
+    // At -3.4 deg solar depression (civil twilight), upper atmosphere still scatters real blue glow!
+    assert zenith_blue[5] > 0.01
+    // Daytime zenith is significantly brighter than deep twilight
+    assert zenith_blue[0] > zenith_blue[6] * 5.0
+}
+
+test "lwir_window_transmittance_exceeds_mwir_and_orbital_thermal_cooling" {
+    let rural_spec = preset_spec(.SierraRural)
+    let marine_spec = preset_spec(.MarineHaze)
+    let alpine_spec = preset_spec(.AlpineClear)
+    let sun_dir = core.v3f_norm(core.vec3f(0.3, 0.1, 0.95))
+
+    let rural = AtmosphereTable.build(rural_spec, sun_dir)
+    let marine = AtmosphereTable.build(marine_spec, sun_dir)
+    let alpine = AtmosphereTable.build(alpine_spec, sun_dir)
+
+    // LWIR 10.5 um clean atmospheric window transmittance > MWIR 4.0 um CO2 shoulder transmittance
+    let tr_rural = rural.sun_transmittance(0.0, 1.0)
+    assert tr_rural.lwir_10500() > 0.78 && tr_rural.lwir_10500() < 0.96
+    assert tr_rural.mwir_4000() > 0.35 && tr_rural.mwir_4000() < 0.75
+    assert tr_rural.lwir_10500() > tr_rural.mwir_4000() + 0.15
+
+    // Dry alpine air has higher LWIR transmittance than humid marine haze
+    let tr_alpine = alpine.sun_transmittance(0.0, 1.0)
+    let tr_marine = marine.sun_transmittance(0.0, 1.0)
+    assert tr_alpine.lwir_10500() > tr_marine.lwir_10500() + 0.12
+
+    // 500 km LEO nadir observation of a 300 K ground blackbody target
+    let (leo_tr, leo_path) = rural.aerial_perspective(500000.0, 0.0, core.vec3f(0.0, 0.0, -1.0), 500000.0)
+    assert leo_tr.lwir_10500() > leo_tr.mwir_4000()
+    // Positive atmospheric thermal path emission in LWIR
+    assert leo_path.lwir_10500() > 0.3 && leo_path.lwir_10500() < 3.5
+    // Apparent brightness temperature at satellite is cooler than 300 K surface (atmospheric water-vapor cooling!)
+    let surf_lwir = core.planck_radiance_nm(10500.0, 300.0).to_f32()
+    let sat_lwir = leo_tr.lwir_10500() * surf_lwir + leo_path.lwir_10500()
+    let sat_bt_k = core.inverse_planck_temp_k(10500.0, sat_lwir.to_f64())
+    assert sat_bt_k < 299.5 && sat_bt_k > 290.0
+
+    // Satellite-to-satellite vacuum ray at 500 km has zero attenuation and zero path radiance
+    let (vac_tr, vac_path) = rural.aerial_perspective(500000.0, 500000.0, core.vec3f(1.0, 0.0, 0.0), 10000.0)
+    assert std.f32.abs(vac_tr.b[4] - 1.0) < 1e-6
+    assert vac_path.b[4] == 0.0 && vac_path.lwir_10500() == 0.0
+}
+
+test "wildfire_smoke_lofted_plume_and_morning_valley_fog" {
+    let sun_dir = core.v3f_norm(core.vec3f(0.5, 0.0, 0.866))
+    let smoke = AtmosphereTable.build(preset_spec(.WildfireSmoke), sun_dir)
+    let alpine = AtmosphereTable.build(preset_spec(.AlpineClear), sun_dir)
+    let fog_spec = preset_spec(.MorningValleyFog)
+    let fog = AtmosphereTable.build(fog_spec, sun_dir)
+    let clear_clouds = CloudField.build(fog_spec, sun_dir)
+
+    // Wildfire smoke strongly dims VIS direct sunlight and reddens sun (red/blue ratio rises sharply!)
+    let sun_alpine = alpine.direct_sun_radiance(0.0)
+    let sun_smoke = smoke.direct_sun_radiance(0.0)
+    assert sun_smoke.b[4] < sun_alpine.b[4] * 0.45
+    let rb_alpine = sun_alpine.b[6] / std.f32.max(1e-3, sun_alpine.b[1])
+    let rb_smoke = sun_smoke.b[6] / std.f32.max(1e-3, sun_smoke.b[1])
+    assert rb_smoke > rb_alpine * 1.6
+
+    // Morning valley fog collapses visibility near ground (z=2 m) while clearing dramatically above fog top (z=50 m)
+    let air_fog = fog.sample_air(core.vec3f(0.0, 0.0, 2.0), clear_clouds, core.vec3f(2.0, 0.0, 0.0), 0.0)
+    let air_above = fog.sample_air(core.vec3f(0.0, 0.0, 50.0), clear_clouds, core.vec3f(2.0, 0.0, 0.0), 0.0)
+    assert air_fog.visibility_m < 600.0
+    assert air_above.visibility_m > 15000.0
+}
+
+test "cloud_3d_density_shadows_advection_and_lwir_cold_tops" {
+    let spec = preset_spec(.PartlyCloudyCirrus)
+    let sun_dir = core.v3f_norm(core.vec3f(0.5, 0.2, 0.84))
+    let tbl = AtmosphereTable.build(spec, sun_dir)
+    let clouds = CloudField.build(spec, sun_dir)
+
+    assert clouds.has_cumulus && clouds.has_cirrus
+    assert clouds.density.len() == CLOUD_NX * CLOUD_NY * CLOUD_NZ
+    assert clouds.sun_trans.len() == CLOUD_NX * CLOUD_NY * CLOUD_NZ
+    assert clouds.macro_max.len() == CLOUD_MACRO_NX * CLOUD_MACRO_NY * CLOUD_MACRO_NZ
+
+    // Scan cloud mid-layer to verify heterogeneous mix of dense clouds and clear openings
+    let mid_z = clouds.base_z_m + 0.45 * clouds.thick_m
+    let max_d: f32 = 0.0
+    let dense_hits: u64 = 0
+    let clear_hits: u64 = 0
+    let dense_x: f32 = 0.0
+    let dense_y: f32 = 0.0
+    let min_shadow: f32 = 1.0
+    let max_shadow: f32 = 0.0
+
+    let iy: u64 = 0
+    while iy < 16 {
+        let ix: u64 = 0
+        while ix < 16 {
+            let px = ix.to_f32() * (clouds.tile_xy_m / 16.0)
+            let py = iy.to_f32() * (clouds.tile_xy_m / 16.0)
+            let d = clouds.density_at(core.vec3f(px, py, mid_z), 0.0)
+            assert d >= 0.0 && std.f32.is_finite(d)
+            if d > max_d {
+                max_d = d
+                dense_x = px
+                dense_y = py
+            }
+            if d > 0.005 {
+                dense_hits += 1
+            } else {
+                clear_hits += 1
+            }
+            let sh = clouds.sun_transmittance(core.vec3f(px, py, 0.0), sun_dir, 0.0)
+            assert sh >= 0.0 && sh <= 1.0001
+            if sh < min_shadow {
+                min_shadow = sh
+            }
+            if sh > max_shadow {
+                max_shadow = sh
+            }
+            ix += 1
+        }
+        iy += 1
+    }
+    // Must contain both real cumulus cores and clear blue gaps, casting crisp shadows on terrain!
+    assert dense_hits > 10 && clear_hits > 10
+    assert max_d > 0.01
+    assert min_shadow < 0.45 && max_shadow > 0.80
+
+    // Non-baked sun_dir triggers exact 3D Amanatides-Woo DDA shadow ray and stays well-bounded
+    let alt_sun = core.v3f_norm(core.vec3f(-0.4, 0.3, 0.86))
+    let sh_dda = clouds.sun_transmittance(core.vec3f(dense_x, dense_y, 0.0), alt_sun, 0.0)
+    assert sh_dda >= 0.0 && sh_dda <= 1.0
+
+    // Advection check: translating position by wind * dt preserves exact cloud density!
+    let dt: f32 = 30.0
+    let d_t0 = clouds.density_at(core.vec3f(dense_x, dense_y, mid_z), 0.0)
+    let d_t1 = clouds.density_at(
+        core.vec3f(dense_x + spec.cloud_wind_x_mps * dt, dense_y + spec.cloud_wind_y_mps * dt, mid_z),
+        dt,
+    )
+    assert std.f32.abs(d_t0 - d_t1) < 1e-4
+
+    // Orbital nadir march straight down onto the dense cumulus turret:
+    // transmittance drops, VIS cloud top scatters brightly, and LWIR emits cold cloud-top signature!
+    let sun_at_cloud = tbl.direct_sun_radiance(mid_z)
+    let sky_at_cloud = tbl.sky_radiance(mid_z, core.vec3f(0.0, 0.0, 1.0))
+    let rng = core.Rng.from_u64(12345u64)
+    let (c_tr, c_in) = clouds.march_segment(
+        core.vec3f(dense_x, dense_y, 500000.0),
+        core.vec3f(0.0, 0.0, -1.0),
+        500000.0,
+        sun_dir,
+        sun_at_cloud,
+        sky_at_cloud,
+        0.0,
+        mut rng,
+    )
+    for b in 0..16 {
+        assert std.f32.is_finite(c_tr.b[b]) && c_tr.b[b] >= 0.0 && c_tr.b[b] <= 1.0001
+        assert std.f32.is_finite(c_in.b[b]) && c_in.b[b] >= 0.0
+    }
+    assert c_tr.b[4] < 0.65
+    assert c_in.b[4] > 20.0
+    // Cold cloud-top LWIR emission is positive AND significantly colder than 300 K ground!
+    let ground_lwir = core.planck_radiance_nm(10500.0, 300.0).to_f32()
+    assert c_in.lwir_10500() > 1.0
+    assert c_in.lwir_10500() < ground_lwir * (1.0 - c_tr.lwir_10500()) * 0.95
+
+    // Ground looking UP at the same cumulus base sees warmer LWIR base than orbital view of cold cloud top!
+    let (up_tr, up_in) = clouds.march_segment(
+        core.vec3f(dense_x, dense_y, 0.0),
+        core.vec3f(0.0, 0.0, 1.0),
+        30000.0,
+        sun_dir,
+        sun_at_cloud,
+        sky_at_cloud,
+        0.0,
+        mut rng,
+    )
+    assert up_tr.b[4] < 0.65
+    let eff_top_lwir = c_in.lwir_10500() / std.f32.max(0.05, 1.0 - c_tr.lwir_10500())
+    let eff_base_lwir = up_in.lwir_10500() / std.f32.max(0.05, 1.0 - up_tr.lwir_10500())
+    assert eff_base_lwir > eff_top_lwir
+}
+
+test "flight_through_cloud_lwc_and_visibility_drop" {
+    let spec = preset_spec(.GoldenCumulus)
+    let sun_dir = core.v3f_norm(core.vec3f(0.6, 0.2, 0.77))
+    let tbl = AtmosphereTable.build(spec, sun_dir)
+    let clouds = CloudField.build(spec, sun_dir)
+    let wind = core.vec3f(12.0, 4.0, 0.0)
+
+    // Locate the densest cloud core voxel for an aircraft flying right into a cumulus tower
+    let mid_z = clouds.base_z_m + 0.45 * clouds.thick_m
+    let best_x: f32 = 0.0
+    let best_y: f32 = 0.0
+    let best_d: f32 = 0.0
+    let iy: u64 = 0
+    while iy < 16 {
+        let ix: u64 = 0
+        while ix < 16 {
+            let px = ix.to_f32() * (clouds.tile_xy_m / 16.0)
+            let py = iy.to_f32() * (clouds.tile_xy_m / 16.0)
+            let d = clouds.density_at(core.vec3f(px, py, mid_z), 0.0)
+            if d > best_d {
+                best_d = d
+                best_x = px
+                best_y = py
+            }
+            ix += 1
+        }
+        iy += 1
+    }
+    assert best_d > 0.02
+
+    let clear_air = tbl.sample_air(core.vec3f(best_x, best_y, 500.0), clouds, wind, 10.0)
+    let in_cloud = tbl.sample_air(core.vec3f(best_x, best_y, mid_z), clouds, wind, 10.0)
+
+    // Clear air below cloud base: zero LWC, long VFR visibility (> 20 km)
+    assert clear_air.cloud_lwc_g_m3 == 0.0
+    assert clear_air.visibility_m > 20000.0
+    assert clear_air.density_kg_m3 > in_cloud.density_kg_m3
+    assert clear_air.pressure_pa > in_cloud.pressure_pa
+    assert clear_air.temperature_k > in_cloud.temperature_k
+
+    // Inside cumulus turret: substantial liquid water content & sharp IMC visibility collapse (< 500 m)!
+    assert in_cloud.cloud_lwc_g_m3 > 0.15
+    assert in_cloud.visibility_m < 500.0
+    assert in_cloud.visibility_m < clear_air.visibility_m * 0.02
+}
+
+test "gpu_lut_export_and_coupled_model_facade" {
+    let model = AtmosphereModel.from_preset(.OrbitalLimb, core.vec3f(0.5, 0.3, 0.8))
+    assert atmo_pkg_ready()
+
+    let lut = export_lut_f32(model.table)
+    let expected_len = 16 + NUM_NODES + NUM_NODES * T_SUN_MU_COUNT * 16 + NUM_NODES * MS_MU_COUNT * 16 + NUM_SHELLS * 32
+    assert lut.len() == expected_len
+    assert lut[0] == 2.0
+    assert lut[1] == NUM_NODES.to_f32()
+    assert lut[2] == T_SUN_MU_COUNT.to_f32()
+    assert lut[3] == MS_MU_COUNT.to_f32()
+
+    // Spot-check finiteness across the entire exported LUT
+    let i: u64 = 0
+    while i < lut.len() {
+        assert std.f32.is_finite(lut[i])
+        i += 257
+    }
+
+    let rng = core.Rng.from_u64(99u64)
+    let sky = model.eval_sky(core.vec3f(0.0, 0.0, 10.0), core.vec3f(0.2, 0.1, 0.97), 5.0, mut rng)
+    assert sky.b[1] > 1.0 && std.f32.is_finite(sky.lwir_10500())
+    let (seg_tr, seg_in) = model.eval_segment(
+        core.vec3f(0.0, 0.0, 500000.0),
+        0.0,
+        core.vec3f(0.0, 0.0, -1.0),
+        500000.0,
+        5.0,
+        mut rng,
+    )
+    assert seg_tr.b[4] >= 0.0 && seg_tr.b[4] <= 1.0
+    assert seg_in.b[1] > 0.0
+}
+
+test "zero_alloc_hot_paths_budget_proof" {
+    let spec = preset_spec(.PartlyCloudyCirrus)
+    let sun_dir = core.v3f_norm(core.vec3f(0.4, 0.2, 0.88))
+    let tbl = AtmosphereTable.build(spec, sun_dir)
+    let clouds = CloudField.build(spec, sun_dir)
+
+    // 1. Zero-alloc aerial_perspective (500 km LEO nadir & oblique)
+    let (tr1, rad1) = zero_alloc_aerial_perspective(tbl, 500000.0, 0.0, core.vec3f(0.0, 0.0, -1.0), 500000.0)
+    assert tr1.b[4] > 0.5 && rad1.b[1] > 0.0
+    let (tr2, rad2) = zero_alloc_aerial_perspective(tbl, 500000.0, 100.0, core.vec3f(0.25, 0.0, -0.9682), 516300.0)
+    assert tr2.b[4] > 0.4 && rad2.b[1] > 0.0
+
+    // 2. Zero-alloc sky_radiance (ground & 500 km orbital limb)
+    let s1 = zero_alloc_sky_radiance(tbl, 0.0, core.vec3f(0.0, 0.0, 1.0))
+    let s2 = zero_alloc_sky_radiance(tbl, 500000.0, core.vec3f(0.93014, 0.0, -0.36721))
+    assert s1.b[1] > 1.0 && s2.b[1] > 1.0
+
+    // 3. Zero-alloc sample_air
+    let air = zero_alloc_sample_air(tbl, core.vec3f(100.0, 200.0, 2000.0), clouds, core.vec3f(8.0, 2.0, 0.0), 12.0)
+    assert air.density_kg_m3 > 0.5 && air.visibility_m > 0.0
+
+    // 4. Zero-alloc cloud march_segment
+    let sun_rad = tbl.direct_sun_radiance(2000.0)
+    let sky_rad = tbl.sky_radiance(2000.0, core.vec3f(0.0, 0.0, 1.0))
+    let rng = core.Rng.from_u64(777u64)
+    let (ct, ci) = zero_alloc_cloud_march(
+        clouds,
+        core.vec3f(0.0, 0.0, 0.0),
+        core.vec3f(0.1, 0.0, 0.995),
+        30000.0,
+        sun_dir,
+        sun_rad,
+        sky_rad,
+        0.0,
+        mut rng,
+    )
+    assert ct.b[4] >= 0.0 && ct.b[4] <= 1.0 && ci.b[4] >= 0.0
+}
+
+test "property_radiative_invariants_across_ground_flight_and_leo" {
+    let tbl = AtmosphereTable.build(preset_spec(.OrbitalLimb), core.v3f_norm(core.vec3f(0.6, 0.2, 0.77)))
+    verify.property(seed: 2026u64, trials: 40u64) { mut t =>
+        let alt_u = t.uint_span(0u64, 600000u64).to_f32()
+        let hit_u = t.uint_span(0u64, 100000u64).to_f32()
+        let dist_u = t.uint_span(1u64, 600000u64).to_f32()
+        let mu_i = t.uint_span(0u64, 2000u64).to_f32() / 1000.0 - 1.0
+        let horiz = core.safe_sqrt_f32(std.f32.max(0.0, 1.0 - mu_i * mu_i))
+        let dir = core.vec3f(horiz, 0.0, mu_i)
+
+        let sky = tbl.sky_radiance(alt_u, dir)
+        let (tr, rad) = tbl.aerial_perspective(alt_u, hit_u, dir, dist_u)
+        let sun_tr = tbl.sun_transmittance(alt_u, mu_i)
+
+        let ok = true
+        for b in 0..16 {
+            if !std.f32.is_finite(sky.b[b]) || sky.b[b] < 0.0 {
+                ok = false
+            }
+            if !std.f32.is_finite(tr.b[b]) || tr.b[b] < 0.0 || tr.b[b] > 1.0001 {
+                ok = false
+            }
+            if !std.f32.is_finite(rad.b[b]) || rad.b[b] < 0.0 {
+                ok = false
+            }
+            if !std.f32.is_finite(sun_tr.b[b]) || sun_tr.b[b] < 0.0 || sun_tr.b[b] > 1.0001 {
+                ok = false
+            }
+        }
+        ok
+    }
+}

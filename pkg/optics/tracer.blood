@@ -1,0 +1,1085 @@
+namespace optics
+
+// ============================================================================
+// Pure-Blood Multi-Threaded 16-Band Multispectral Path Tracer (CUDA 1:1 Parity)
+//
+// Features:
+//  - Two-tier rendering:
+//      TIER_FAST_PROBE (1-spp primary + NEE shadow + fast ambient + thermal + AOVs)
+//      TIER_REFERENCE  (multi-bounce 16-band GGX/diffuse/foliage/glass/water/snow
+//                       + curved-Earth spherical-shell AtmosphereModel + 3D clouds)
+//  - All 12 `MICRO_*` procedural micro-detail perturbations (JONSWAP/Gerstner water
+//    waves, bark fissures, foliage needles, shingles, corrugated metal, urban facades,
+//    snow sparkle, asphalt/concrete/soil/rubbered track) + weathering/moisture/scorch
+//  - All 7 `MAT_CLASS_*` spectral BSDFs + Kirchhoff MWIR/LWIR thermal emission
+//  - Exact TOA reflectance-factor normalization (`pi * L / E_0`) for VIS/NIR/SWIR
+//    so surface, sky, clouds, and AgX/Maxar detectors stay physically calibrated
+//  - Bit-exact deterministic parallel scaling via `std.tasks.par_for_chunks_mut`
+// ============================================================================
+
+priv const INV_PI_F32: f32 = 0.3183098861837907
+
+/// Path tracer execution options.
+@derive(Copy, Show)
+pub struct RenderOptions {
+    pub spp: u32
+    pub max_bounces: u32
+    pub tier: u32
+    pub enable_clouds: bool
+    pub enable_micro_detail: bool
+    pub enable_thermal: bool
+    pub seed: u64
+}
+
+pub fn RenderOptions.fast_probe() -> RenderOptions {
+    RenderOptions {
+        spp: 1u32,
+        max_bounces: 1u32,
+        tier: TIER_FAST_PROBE,
+        enable_clouds: false,
+        enable_micro_detail: true,
+        enable_thermal: true,
+        seed: 0x10203040u64,
+    }
+}
+
+pub fn RenderOptions.reference(spp: u32) -> RenderOptions {
+    RenderOptions {
+        spp: if spp > 0u32 { spp } else { 4u32 },
+        max_bounces: 4u32,
+        tier: TIER_REFERENCE,
+        enable_clouds: true,
+        enable_micro_detail: true,
+        enable_thermal: true,
+        seed: 0x55aa1234u64,
+    }
+}
+
+/// Complete multispectral + thermal + geometric AOV render buffer.
+pub struct RenderFrame {
+    pub width: u32
+    pub height: u32
+    pub rgb_hdr: Vec<f32>
+    pub nir_850: Vec<f32>
+    pub swir1_1610: Vec<f32>
+    pub swir2_2200: Vec<f32>
+    pub mwir_4000: Vec<f32>
+    pub lwir_temp_k: Vec<f32>
+    pub albedo: Vec<f32>
+    pub normal: Vec<f32>
+    pub depth: Vec<f32>
+    pub sem_id: Vec<u32>
+    pub inst_id: Vec<u32>
+    pub cloud_trans: Vec<f32>
+    pub total_rays: u64
+    pub gsd_m: f32
+    pub path_rgb: core.Vec3f
+    pub path_nir: f32
+}
+
+/// Flat Portable per-pixel result used as the chunk element in `par_for_chunks_mut`.
+@derive(Copy, Default)
+priv struct PixelResult {
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub nir: f32
+    pub swir1: f32
+    pub swir2: f32
+    pub mwir: f32
+    pub lwir_k: f32
+    pub alb_r: f32
+    pub alb_g: f32
+    pub alb_b: f32
+    pub nx: f32
+    pub ny: f32
+    pub nz: f32
+    pub depth: f32
+    pub sem_id: u32
+    pub inst_id: u32
+    pub cloud_trans: f32
+    pub rays: u32
+}
+
+/// Frame-constant precomputed atmosphere & coordinate context shared read-only by all threads.
+@derive(Copy)
+priv struct TraceContext {
+    pub cam_offset: core.Vec3f
+    pub scene_origin: core.Vec3d
+    pub cam_alt_agl: f32
+    pub sun_dir: core.Vec3f
+    pub sun_at_cloud: core.Spectrum16
+    pub sky_at_cloud: core.Spectrum16
+    pub sky_zenith: core.Spectrum16
+    pub sky_horizon: core.Spectrum16
+    pub sky_ground: core.Spectrum16
+    pub sun_at_ground: core.Spectrum16
+    pub sky_lwir_down: f32
+    pub has_clouds: bool
+    pub wind_speed: f32
+    pub spp: u32
+    pub max_bounces: u32
+    pub is_fast_probe: bool
+}
+
+// ============================================================================
+// Radiometry Normalization & Helpers
+// ============================================================================
+
+@inline
+priv fn safe_finite_f32(x: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { fallback }
+}
+
+/// Convert physical spectral radiance `W/(m^2 * sr * um)` in bands 0..13 into
+/// TOA reflectance-equivalent HDR radiance `pi * L / E_0` (preserving bands 14..15 raw).
+priv fn normalize_solar_radiance(rad: core.Spectrum16) -> core.Spectrum16 {
+    let out = core.spec16_zero()
+    for i in 0..14 {
+        let e_ref = std.f32.max(1e-3, core.SOLAR_IRRADIANCE_TOA[i] * INV_PI_F32)
+        out.b[i] = std.f32.max(0.0, rad.b[i] / e_ref)
+    }
+    out.b[14] = std.f32.max(0.0, rad.b[14])
+    out.b[15] = std.f32.max(0.0, rad.b[15])
+    out
+}
+
+/// Fast FP32 Planck radiance at wavelength `um` (matching `cuda/bigsky_cuda_trace.cu`).
+@inline
+priv fn planck_um_f32(wavelength_um: f32, temp_k: f32) -> f32 {
+    if temp_k <= 1.0 || wavelength_um <= 0.01 {
+        return 0.0
+    }
+    let c1_um: f32 = 1.19104297e8
+    let c2_um: f32 = 14387.7688
+    let x = c2_um / (wavelength_um * temp_k)
+    if x > 80.0 {
+        return 0.0
+    }
+    let l2 = wavelength_um * wavelength_um
+    let l5 = l2 * l2 * wavelength_um
+    c1_um / (l5 * (std.f32.exp(x) - 1.0))
+}
+
+@inline
+priv fn fresnel_schlick(cos_theta: f32, f0: f32) -> f32 {
+    let m = core.saturate_f32(1.0 - cos_theta)
+    let m2 = m * m
+    f0 + (1.0 - f0) * (m2 * m2 * m)
+}
+
+@inline
+priv fn ggx_d(ndoth: f32, alpha: f32) -> f32 {
+    let a2 = alpha * alpha
+    let d = ndoth * ndoth * (a2 - 1.0) + 1.0
+    a2 / std.f32.max(1e-7, core.PI_F32 * d * d)
+}
+
+@inline
+priv fn ggx_g1(ndotv: f32, alpha: f32) -> f32 {
+    let a2 = alpha * alpha
+    (2.0 * ndotv) / (ndotv + core.safe_sqrt_f32(a2 + (1.0 - a2) * ndotv * ndotv))
+}
+
+priv fn sample_cosine_hemi_world(n: core.Vec3f, mut rng: core.Rng) -> core.Vec3f {
+    let local = rng.cosine_hemisphere_f32()
+    let (t, b) = core.orthonormal_basis_f32(n)
+    core.v3f_norm(core.v3f_add(
+        core.v3f_add(core.v3f_scale(t, local.x), core.v3f_scale(b, local.y)),
+        core.v3f_scale(n, local.z),
+    ))
+}
+
+priv fn sample_ggx_half_world(n: core.Vec3f, alpha: f32, mut rng: core.Rng) -> core.Vec3f {
+    let u1 = std.f32.min(0.99999, rng.next_f32())
+    let u2 = rng.next_f32()
+    let a2 = alpha * alpha
+    let cos_t = core.safe_sqrt_f32((1.0 - u1) / std.f32.max(1e-6, 1.0 + (a2 - 1.0) * u1))
+    let sin_t = core.safe_sqrt_f32(1.0 - cos_t * cos_t)
+    let phi = core.TAU_F32 * u2
+    let (t, b) = core.orthonormal_basis_f32(n)
+    core.v3f_norm(core.v3f_add(
+        core.v3f_add(core.v3f_scale(t, sin_t * std.f32.cos(phi)), core.v3f_scale(b, sin_t * std.f32.sin(phi))),
+        core.v3f_scale(n, cos_t),
+    ))
+}
+
+// ============================================================================
+// Procedural Micro-Detail Perturbations (All 12 MICRO_* Classes + Weathering)
+// ============================================================================
+
+priv fn apply_micro_detail_16(
+    mat: core.PhysicalMaterial,
+    tint: core.Vec3f,
+    moisture_in: f32,
+    scorch_in: f32,
+    world_pos: core.Vec3f,
+    n_in: core.Vec3f,
+    albedo_in: core.Spectrum16,
+    rough_in: f32,
+    time_s: f32,
+    wind_speed: f32,
+    enable_micro: bool,
+) -> (core.Vec3f, core.Spectrum16, f32) {
+    let n = n_in
+    let albedo = albedo_in
+    let rough = rough_in
+    if enable_micro {
+        let micro = mat.micro_detail
+        let strength = mat.bump_strength
+        let scale = if mat.bump_scale > 1e-3 { mat.bump_scale } else { 4.0 }
+        let (t, b) = core.orthonormal_basis_f32(n)
+
+        if micro == core.MICRO_WATER_WAVE {
+            // 6-component directional JONSWAP/Gerstner ocean/lake wave slope spectrum
+            let kx: [f32; 6] = [0.42, -0.31, 0.88, 1.45, -2.10, 3.80]
+            let ky: [f32; 6] = [0.28, 0.52, -0.64, 0.92, -1.65, 2.40]
+            let amp: [f32; 6] = [0.048, 0.036, 0.022, 0.014, 0.008, 0.0045]
+            let spd: [f32; 6] = [2.1, 2.5, 3.4, 4.3, 5.2, 6.8]
+            let dhdx: f32 = 0.0
+            let dhdy: f32 = 0.0
+            let wind_boost = 0.6 + 0.08 * wind_speed
+            for w in 0..6 {
+                let ph = kx[w] * world_pos.x + ky[w] * world_pos.y - spd[w] * time_s
+                let c = std.f32.cos(ph) * amp[w] * wind_boost
+                dhdx += kx[w] * c
+                dhdy += ky[w] * c
+            }
+            n = core.v3f_norm(core.vec3f(n.x - dhdx, n.y - dhdy, n.z))
+        } else if micro == core.MICRO_BARK {
+            let sx = world_pos.x * scale * 2.5
+            let sy = world_pos.y * scale * 2.5
+            let sz = world_pos.z * scale * 0.45
+            let n1 = core.noise3_f32(sx, sy, sz, 101u64)
+            let n2 = core.noise3_f32(sx + 0.07, sy, sz, 101u64)
+            let n3 = core.noise3_f32(sx, sy + 0.07, sz, 101u64)
+            let g1 = (n2 - n1) * 4.0 * strength
+            let g2 = (n3 - n1) * 4.0 * strength
+            n = core.v3f_norm(core.v3f_add(n, core.v3f_add(core.v3f_scale(t, g1), core.v3f_scale(b, g2))))
+            albedo = core.spec16_scale(albedo, 0.80 + 0.40 * n1)
+        } else if micro == core.MICRO_FOLIAGE {
+            let fn_v = core.noise3_f32(world_pos.x * 5.0, world_pos.y * 5.0, world_pos.z * 5.0, 202u64)
+            let gn_v = core.noise3_f32(world_pos.x * 13.0, world_pos.y * 13.0, world_pos.z * 13.0, 303u64)
+            n = core.v3f_norm(core.v3f_add(
+                n,
+                core.v3f_add(core.v3f_scale(t, (fn_v - 0.5) * 0.55), core.v3f_scale(b, (gn_v - 0.5) * 0.55)),
+            ))
+            albedo = core.spec16_scale(albedo, 0.82 + 0.36 * fn_v)
+        } else if micro == core.MICRO_ROOF_SHINGLE {
+            let coord = world_pos.z * 4.2 + world_pos.y * 1.2
+            let course = std.f32.floor(coord)
+            let frac = coord - course
+            let tab = core.noise3_f32(std.f32.floor(world_pos.x * 3.0 + course * 0.5), course, 0.0, 404u64)
+            let ridge: f32 = if frac < 0.14 { -0.35 } else { 0.05 }
+            n = core.v3f_norm(core.v3f_add(n, core.v3f_scale(b, ridge * strength)))
+            albedo = core.spec16_scale(albedo, 0.85 + 0.28 * tab)
+        } else if micro == core.MICRO_CORRUGATED_METAL {
+            let rib = std.f32.cos(world_pos.x * scale * 4.5) * strength * 0.8
+            n = core.v3f_norm(core.v3f_add(n, core.v3f_scale(t, rib)))
+        } else if micro == core.MICRO_URBAN_FACADE {
+            let bx = world_pos.x * 3.5
+            let bz = world_pos.z * 7.5
+            let fx = bx - std.f32.floor(bx)
+            let fz = bz - std.f32.floor(bz)
+            let mortar: f32 = if fx < 0.08 || fz < 0.10 { 1.0 } else { 0.0 }
+            albedo = core.spec16_scale(albedo, 1.0 - 0.25 * mortar)
+            rough = core.saturate_f32(rough + 0.15 * mortar)
+        } else if micro == core.MICRO_SNOW_SPARKLE {
+            let spk = core.noise3_f32(world_pos.x * 45.0, world_pos.y * 45.0, world_pos.z * 45.0, 909u64)
+            if spk > 0.94 {
+                rough = std.f32.min(rough, 0.06)
+            }
+            let drift = core.noise3_f32(world_pos.x * 0.35, world_pos.y * 0.35, world_pos.z * 0.35, 910u64)
+            n = core.v3f_norm(core.v3f_add(n, core.v3f_scale(t, (drift - 0.5) * 0.18)))
+        } else if micro == core.MICRO_RUBBERED_TRACK {
+            let gr = core.noise3_f32(world_pos.x * scale * 2.4, world_pos.y * scale * 2.4, world_pos.z * 2.0, 507u64)
+            let groove = std.f32.sin(world_pos.y * 8.0 + gr * 2.0) * 0.22 * strength
+            let rubber = core.noise2_f32(world_pos.x * 0.12, world_pos.y * 0.35, 508u64)
+            n = core.v3f_norm(core.v3f_add(n, core.v3f_scale(t, groove)))
+            albedo = core.spec16_scale(albedo, 0.78 + 0.28 * rubber)
+            rough = core.clamp_f32(rough - 0.12 * (1.0 - rubber), 0.15, 0.95)
+        } else if micro == core.MICRO_ASPHALT || micro == core.MICRO_CONCRETE || micro == core.MICRO_SOIL_GRAVEL {
+            let gr = core.noise3_f32(world_pos.x * scale * 2.0, world_pos.y * scale * 2.0, world_pos.z * scale * 2.0, 505u64)
+            let lg = core.noise3_f32(world_pos.x * 0.22, world_pos.y * 0.22, world_pos.z * 0.22, 606u64)
+            n = core.v3f_norm(core.v3f_add(
+                n,
+                core.v3f_add(core.v3f_scale(t, (gr - 0.5) * 0.4 * strength), core.v3f_scale(b, (lg - 0.5) * 0.3 * strength)),
+            ))
+            albedo = core.spec16_scale(albedo, 0.84 + 0.30 * (0.6 * lg + 0.4 * gr))
+        }
+    }
+
+    // Per-instance spectral tint (visible bands 0..8)
+    if tint.x > 0.0 || tint.y > 0.0 || tint.z > 0.0 {
+        for i in 0..9 {
+            let t_w: f32 = if i < 3 {
+                tint.z
+            } else if i < 6 {
+                tint.y
+            } else {
+                tint.x
+            }
+            albedo.b[i] = albedo.b[i] * t_w
+        }
+    }
+
+    // Moisture darkening & wet specular sheen
+    let moist = core.saturate_f32(moisture_in)
+    if moist > 0.001 {
+        let dark = 1.0 - moist * core.saturate_f32(mat.moisture_darkening) * 0.65
+        albedo = core.spec16_scale(albedo, dark)
+        rough = std.f32.max(0.05, rough * (1.0 - 0.55 * moist))
+    }
+
+    // Wildfire scorch charring & vegetation NIR red-edge collapse
+    let scorch = core.saturate_f32(scorch_in)
+    if scorch > 0.001 {
+        let char_spec = core.spec16_from_rgb_nir_swir(core.vec3f(0.032, 0.030, 0.028), 0.048, 0.065, 0.075, 0.03)
+        albedo = core.spec16_lerp(albedo, char_spec, scorch)
+        rough = core.saturate_f32(rough + 0.25 * scorch)
+    }
+
+    (n, albedo, rough)
+}
+
+// ============================================================================
+// 16-Band Physical BSDF Evaluation (All 7 MAT_CLASS_* Models)
+// ============================================================================
+
+priv fn eval_bsdf_16(
+    mat: core.PhysicalMaterial,
+    albedo: core.Spectrum16,
+    trans: core.Spectrum16,
+    rough: f32,
+    n: core.Vec3f,
+    wo: core.Vec3f,
+    wi: core.Vec3f,
+) -> core.Spectrum16 {
+    let ndotv = core.v3f_dot(n, wo)
+    let ndotl = core.v3f_dot(n, wi)
+
+    // Thin foliage backlit spectral transmission
+    if ndotl <= 0.0 {
+        if mat.mat_class == core.MAT_CLASS_THIN_FOLIAGE && ndotv > 0.0 {
+            return core.spec16_scale(trans, INV_PI_F32 * (-ndotl))
+        }
+        return core.spec16_zero()
+    }
+    if ndotv <= 1e-5 {
+        return core.spec16_zero()
+    }
+
+    let h = core.v3f_norm(core.v3f_add(wo, wi))
+    let ndoth = std.f32.max(0.0, core.v3f_dot(n, h))
+    let vdoth = std.f32.max(0.0, core.v3f_dot(wo, h))
+
+    let alpha = std.f32.max(0.02, rough * rough)
+    let ior = if mat.ior > 1.0 { mat.ior } else { 1.5 }
+    let f0_r = (ior - 1.0) / (ior + 1.0)
+    let f0_diel = f0_r * f0_r
+
+    let metal = core.saturate_f32(mat.metallic)
+    let f_diel = fresnel_schlick(vdoth, f0_diel)
+    let d_term = ggx_d(ndoth, alpha)
+    let g_term = ggx_g1(ndotv, alpha) * ggx_g1(ndotl, alpha)
+    let spec_geom = std.f32.min(50.0, (d_term * g_term) / std.f32.max(1e-5, 4.0 * ndotv * ndotl))
+
+    let m_f = core.saturate_f32(1.0 - vdoth)
+    let m2 = m_f * m_f
+    let m5 = m2 * m2 * m_f
+
+    let coat: f32 = if mat.coat_weight > 0.01 {
+        let ca = std.f32.max(0.02, mat.coat_roughness * mat.coat_roughness)
+        let cd = ggx_d(ndoth, ca)
+        let cg = ggx_g1(ndotv, ca) * ggx_g1(ndotl, ca)
+        let cf = fresnel_schlick(vdoth, 0.04) * mat.coat_weight
+        std.f32.min(40.0, (cf * cd * cg) / std.f32.max(1e-5, 4.0 * ndotv * ndotl))
+    } else {
+        0.0
+    }
+
+    let out = core.spec16_zero()
+    let diff_scale = INV_PI_F32 * (1.0 - metal) * (1.0 - f_diel)
+
+    if mat.mat_class == core.MAT_CLASS_WATER {
+        for i in 0..14 {
+            let sp_v = f_diel * spec_geom
+            let df_v = albedo.b[i] * INV_PI_F32 * (1.0 - f_diel) * 0.45
+            out.b[i] = (sp_v + df_v) * ndotl
+        }
+        return out
+    }
+    if mat.mat_class == core.MAT_CLASS_THIN_GLASS {
+        let sp_v = f_diel * spec_geom * ndotl
+        for i in 0..14 {
+            out.b[i] = sp_v
+        }
+        return out
+    }
+    if mat.mat_class == core.MAT_CLASS_SNOW_ICE {
+        // Ice crystal forward microfacet + subsurface-boosted diffuse snow lobe
+        let sss_boost = 1.0 + 0.14 * (1.0 - ndotv)
+        for i in 0..14 {
+            let sp_v = f_diel * spec_geom
+            let df_v = albedo.b[i] * INV_PI_F32 * (1.0 - f_diel) * sss_boost
+            out.b[i] = (sp_v + df_v) * ndotl
+        }
+        return out
+    }
+
+    // Dielectric, Conductor, Thin-Foliage frontside, and Emissive surfaces
+    for i in 0..14 {
+        let f0_i = core.lerp_f32(f0_diel, albedo.b[i], metal)
+        let f_i = f0_i + (1.0 - f0_i) * m5
+        let sp_v = f_i * spec_geom + coat
+        let df_v = albedo.b[i] * diff_scale
+        out.b[i] = (df_v + sp_v) * ndotl
+    }
+    out
+}
+
+/// Fast analytical sky dome interpolation for indirect bounces & fast-probe ambient fill.
+priv fn fast_sky_dome(ctx: TraceContext, rd: core.Vec3f) -> core.Spectrum16 {
+    if rd.z >= 0.0 {
+        let t = core.saturate_f32(std.f32.pow(rd.z, 0.55))
+        core.spec16_lerp(ctx.sky_horizon, ctx.sky_zenith, t)
+    } else {
+        let t = core.saturate_f32(-rd.z)
+        core.spec16_lerp(ctx.sky_horizon, ctx.sky_ground, t)
+    }
+}
+
+// ============================================================================
+// Single-Pixel Multispectral Path Tracing Kernel
+// ============================================================================
+
+priv fn trace_pixel(
+    scene: world.WorldScene,
+    atmo_model: atmo.AtmosphereModel,
+    cam: CameraSpec,
+    basis: CameraBasis,
+    opts: RenderOptions,
+    ctx: TraceContext,
+    px: u32,
+    py: u32,
+) -> PixelResult {
+    let pix = py.to_u64() * cam.width.to_u64() + px.to_u64()
+    let base_seed = core.splitmix64(opts.seed ^ cam.seed ^ core.splitmix64(pix))
+
+    let acc_spec = core.spec16_zero()
+    let acc_albedo = core.vec3f_zero()
+    let acc_normal = core.vec3f_zero()
+    let acc_depth: f32 = 0.0
+    let acc_cloud_tr: f32 = 0.0
+    let prim_sem = core.SEM_BACKGROUND
+    let prim_inst: u32 = 0u32
+    let total_rays: u32 = 0u32
+
+    let s: u32 = 0u32
+    while s < ctx.spp {
+        let rng = core.Rng.from_u64(core.splitmix64(base_seed ^ core.splitmix64(s.to_u64())))
+        let jx: f32 = if ctx.spp > 1u32 { rng.next_f32() } else { 0.5 }
+        let jy: f32 = if ctx.spp > 1u32 { rng.next_f32() } else { 0.5 }
+
+        let (local_ray, vig_w) = generate_primary_ray(cam, basis, px, py, jx, jy, mut rng)
+        let ro = core.v3f_add(local_ray.origin, ctx.cam_offset)
+        let rd = local_ray.dir
+        let t_ray = local_ray.time_s
+
+        let throughput = core.spec16_splat(vig_w)
+        let l_sample = core.spec16_zero()
+        let thermal_w: f32 = 1.0
+        let cur_alt = ctx.cam_alt_agl
+
+        let bounce: u32 = 0u32
+        while bounce < ctx.max_bounces {
+            let ray = core.rayf_new(ro, rd, 1e-4, 1e20, t_ray)
+            let hit = scene.trace_ray(ray)
+            total_rays += 1u32
+
+            if hit.hit == 0u32 {
+                // Sky / orbital limb / space escape
+                if bounce == 0u32 {
+                    let sky_rad = if ctx.is_fast_probe {
+                        fast_sky_dome(ctx, rd)
+                    } else {
+                        atmo_model.table.sky_radiance(cur_alt, rd)
+                    }
+                    let c_tr_scalar: f32 = 1.0
+                    let env = sky_rad
+
+                    if opts.enable_clouds && ctx.has_clouds {
+                        let world_ro = core.vec3f(
+                            ro.x + ctx.scene_origin.x.to_f32(),
+                            ro.y + ctx.scene_origin.y.to_f32(),
+                            cur_alt,
+                        )
+                        let (c_tr, c_in) = atmo_model.clouds.march_segment(
+                            world_ro, rd, 95000.0, ctx.sun_dir,
+                            ctx.sun_at_cloud, ctx.sky_at_cloud, t_ray, mut rng,
+                        )
+                        env = core.spec16_add(c_in, core.spec16_mul(c_tr, sky_rad))
+                        c_tr_scalar = c_tr.b[4]
+                    }
+
+                    // Direct solar disk
+                    let sun_cos = core.v3f_dot(rd, ctx.sun_dir)
+                    if sun_cos > 0.999985 {
+                        let t_sun_disk = atmo_model.table.direct_sun_radiance(cur_alt)
+                        env = core.spec16_add(env, core.spec16_scale(t_sun_disk, c_tr_scalar * 4.0))
+                    }
+
+                    l_sample = core.spec16_add(l_sample, core.spec16_mul(throughput, env))
+                    acc_depth += 1e30
+                    acc_cloud_tr += c_tr_scalar
+                    if s == 0u32 {
+                        prim_sem = if c_tr_scalar < 0.5 { core.SEM_CLOUD } else { core.SEM_BACKGROUND }
+                        prim_inst = 0u32
+                    }
+                } else {
+                    // Indirect GI sky dome bounce (analytic hemisphere — never double-counts NEE sun)
+                    let env = fast_sky_dome(ctx, rd)
+                    l_sample = core.spec16_add(l_sample, core.spec16_mul(throughput, env))
+                }
+                break
+            }
+
+            // Reconstruct shading frame & material
+            let hit_p = hit.pos
+            let world_p = core.vec3f(
+                hit_p.x + ctx.scene_origin.x.to_f32(),
+                hit_p.y + ctx.scene_origin.y.to_f32(),
+                hit_p.z + ctx.scene_origin.z.to_f32(),
+            )
+            let hit_alt = std.f32.max(0.0, cur_alt + rd.z * hit.t)
+
+            let n_world = hit.shade_normal
+            if core.v3f_dot(n_world, rd) > 0.0 {
+                n_world = core.v3f_neg(n_world)
+            }
+
+            let mat = scene.materials.get(hit.material_id)
+            let tint = if hit.instance_id.to_u64() < scene.instances.len() {
+                let inst = scene.instances[hit.instance_id.to_u64()]
+                core.vec3f(inst.tint_r, inst.tint_g, inst.tint_b)
+            } else {
+                core.vec3f(1.0, 1.0, 1.0)
+            }
+
+            let rough_init = core.saturate_f32(mat.roughness)
+            let (n_shaded, albedo, rough) = apply_micro_detail_16(
+                mat, tint, hit.moisture, hit.scorch, world_p,
+                n_world, mat.reflectance, rough_init,
+                t_ray, ctx.wind_speed, opts.enable_micro_detail,
+            )
+            let trans = mat.transmittance
+            let temp_k = if hit.temperature_k > 1.0 {
+                hit.temperature_k
+            } else if mat.base_temp_k > 1.0 {
+                mat.base_temp_k
+            } else {
+                294.0
+            }
+
+            // Aerial perspective & intervening 3D volumetric clouds on primary/long rays
+            let seg_tr = core.spec16_splat(1.0)
+            let c_tr_scalar: f32 = 1.0
+            if !ctx.is_fast_probe && (bounce == 0u32 || hit.t > 250.0) {
+                let (a_tr, a_in) = atmo_model.table.aerial_perspective(cur_alt, hit_alt, rd, hit.t)
+                let path_tr = a_tr
+                let path_in = a_in
+
+                if opts.enable_clouds && ctx.has_clouds {
+                    let world_ro = core.vec3f(
+                        ro.x + ctx.scene_origin.x.to_f32(),
+                        ro.y + ctx.scene_origin.y.to_f32(),
+                        cur_alt,
+                    )
+                    let (c_tr, c_in) = atmo_model.clouds.march_segment(
+                        world_ro, rd, hit.t, ctx.sun_dir,
+                        ctx.sun_at_cloud, ctx.sky_at_cloud, t_ray, mut rng,
+                    )
+                    path_tr = core.spec16_mul(a_tr, c_tr)
+                    path_in = core.spec16_add(a_in, core.spec16_mul(a_tr, c_in))
+                    c_tr_scalar = c_tr.b[4]
+                }
+
+                // Solar bands path inscatter
+                for bi in 0..14 {
+                    l_sample.b[bi] += throughput.b[bi] * path_in.b[bi]
+                    throughput.b[bi] *= path_tr.b[bi]
+                }
+                // Thermal path emission (Kirchhoff MWIR/LWIR atmospheric & cloud path radiance)
+                if opts.enable_thermal {
+                    l_sample.b[14] += thermal_w * path_in.b[14]
+                    l_sample.b[15] += thermal_w * path_in.b[15]
+                    seg_tr.b[14] = path_tr.b[14]
+                    seg_tr.b[15] = path_tr.b[15]
+                }
+            }
+
+            if bounce == 0u32 {
+                let alb_rgb = albedo.to_linear_srgb()
+                acc_albedo = core.v3f_add(acc_albedo, alb_rgb)
+                acc_normal = core.v3f_add(acc_normal, n_shaded)
+                acc_depth += hit.t
+                acc_cloud_tr += c_tr_scalar
+                if s == 0u32 {
+                    prim_sem = if c_tr_scalar < 0.35 { core.SEM_CLOUD } else { hit.semantic_id }
+                    prim_inst = hit.instance_id
+                }
+            }
+
+            // Kirchhoff MWIR (4.0 um) & LWIR (10.5 um) thermal emission + reflected downwelling sky LWIR
+            if opts.enable_thermal && thermal_w > 1e-4 {
+                let emiss = core.saturate_f32(if mat.thermal_emissivity > 0.0 { mat.thermal_emissivity } else { 0.94 })
+                let b_mw = planck_um_f32(4.0, temp_k)
+                let b_lw = planck_um_f32(10.5, temp_k)
+                l_sample.b[14] += thermal_w * seg_tr.b[14] * emiss * b_mw
+                l_sample.b[15] += thermal_w * seg_tr.b[15] * (emiss * b_lw + (1.0 - emiss) * ctx.sky_lwir_down)
+                thermal_w *= (1.0 - emiss) * seg_tr.b[15]
+            }
+
+            // Incandescent active wildfire ember / flame emission across VIS/NIR/SWIR
+            if mat.mat_class == core.MAT_CLASS_EMISSIVE || temp_k > 650.0 {
+                let glow = std.f32.max(0.0, (temp_k - 600.0) / 480.0)
+                let flicker = 0.75 + 0.25 * core.noise3_f32(world_p.x * 3.0, world_p.y * 3.0, t_ray * 4.0, 777u64)
+                let g2 = glow * glow * flicker
+                let fire_norm = core.spec16_from_rgb_nir_swir(
+                    core.vec3f(1.0, 0.30, 0.03), 1.0, 1.0, 1.0, 0.0,
+                )
+                for bi in 0..14 {
+                    let boost: f32 = if bi >= 12 { 5.5 } else if bi >= 9 { 3.2 } else { 2.4 }
+                    let e_ref = core.SOLAR_IRRADIANCE_TOA[bi] * INV_PI_F32
+                    l_sample.b[bi] += throughput.b[bi] * fire_norm.b[bi] * g2 * boost * e_ref
+                }
+            }
+
+            // Next-Event Estimation: Direct Sun + BVH Shadow Ray + 3D Cloud Shadow
+            let wo = core.v3f_neg(rd)
+            let ldir = ctx.sun_dir
+            if ctx.spp > 1u32 && !ctx.is_fast_probe {
+                let (st, sb) = core.orthonormal_basis_f32(ctx.sun_dir)
+                let r_s = 0.00465 * core.safe_sqrt_f32(rng.next_f32())
+                let phi_s = core.TAU_F32 * rng.next_f32()
+                ldir = core.v3f_norm(core.v3f_add(
+                    ctx.sun_dir,
+                    core.v3f_add(core.v3f_scale(st, r_s * std.f32.cos(phi_s)), core.v3f_scale(sb, r_s * std.f32.sin(phi_s))),
+                ))
+            }
+
+            let ndotl = core.v3f_dot(n_shaded, ldir)
+            let can_see_sun = ndotl > 0.0 || mat.mat_class == core.MAT_CLASS_THIN_FOLIAGE
+            if can_see_sun && ldir.z > -0.05 {
+                let eps_off = std.f32.max(2e-4, 1e-4 * hit.t)
+                let n_shift = if ndotl >= 0.0 { eps_off } else { -eps_off }
+                let sh_orig = core.v3f_add(hit_p, core.v3f_scale(n_shaded, n_shift))
+                let sh_ray = core.rayf_new(sh_orig, ldir, 1e-4, 1e12, t_ray)
+                let occluded = scene.trace_occluded(sh_ray)
+                total_rays += 1u32
+
+                if !occluded {
+                    let c_sh: f32 = if opts.enable_clouds && ctx.has_clouds {
+                        atmo_model.clouds.sun_transmittance(
+                            core.vec3f(world_p.x, world_p.y, hit_alt),
+                            ldir,
+                            t_ray,
+                        )
+                    } else {
+                        1.0
+                    }
+                    let e_sun = if ctx.is_fast_probe {
+                        ctx.sun_at_ground
+                    } else {
+                        atmo_model.table.direct_sun_radiance(hit_alt)
+                    }
+                    let f_bsdf = eval_bsdf_16(mat, albedo, trans, rough, n_shaded, wo, ldir)
+                    for bi in 0..14 {
+                        l_sample.b[bi] += throughput.b[bi] * f_bsdf.b[bi] * e_sun.b[bi] * c_sh
+                    }
+                }
+            }
+
+            // Fast-probe tier: add physically calibrated hemisphere sky fill and finish after 1 bounce
+            if ctx.is_fast_probe || bounce + 1u32 >= ctx.max_bounces {
+                if ctx.is_fast_probe {
+                    let hemi_up = core.saturate_f32(0.5 + 0.5 * n_shaded.z)
+                    let amb_sky = core.spec16_lerp(ctx.sky_horizon, ctx.sky_zenith, hemi_up)
+                    for bi in 0..14 {
+                        // Hemisphere diffuse sky irradiance ~ pi * L_sky -> reflected = albedo * L_sky
+                        l_sample.b[bi] += throughput.b[bi] * albedo.b[bi] * amb_sky.b[bi] * 0.85
+                    }
+                }
+                break
+            }
+
+            // Indirect bounce sampling (GGX / diffuse / thin foliage / glass / water)
+            let eps_off = std.f32.max(2e-4, 1e-4 * hit.t)
+            let ndotv = std.f32.max(1e-4, core.v3f_dot(n_shaded, wo))
+            let ior = if mat.ior > 1.0 { mat.ior } else { 1.5 }
+            let f0_r = (ior - 1.0) / (ior + 1.0)
+            let f0 = f0_r * f0_r
+            let f_v = fresnel_schlick(ndotv, f0)
+
+            let next_dir = n_shaded
+            let weight = core.spec16_zero()
+            let next_ro = core.v3f_add(hit_p, core.v3f_scale(n_shaded, eps_off))
+
+            if mat.mat_class == core.MAT_CLASS_THIN_GLASS {
+                if rng.next_f32() < f_v {
+                    next_dir = core.v3f_reflect(rd, n_shaded)
+                    weight = core.spec16_splat(1.0)
+                } else {
+                    next_dir = rd
+                    weight = trans
+                    next_ro = core.v3f_add(hit_p, core.v3f_scale(n_shaded, -eps_off))
+                }
+            } else if mat.mat_class == core.MAT_CLASS_WATER {
+                let p_spec = core.saturate_f32(std.f32.max(0.15, f_v))
+                if rng.next_f32() < p_spec {
+                    let h_vec = sample_ggx_half_world(n_shaded, std.f32.max(0.02, rough * rough), mut rng)
+                    next_dir = core.v3f_reflect(rd, h_vec)
+                    if core.v3f_dot(next_dir, n_shaded) <= 0.0 {
+                        break
+                    }
+                    weight = core.spec16_splat(f_v / p_spec)
+                } else {
+                    next_dir = sample_cosine_hemi_world(n_shaded, mut rng)
+                    weight = core.spec16_scale(albedo, (1.0 - f_v) / std.f32.max(1e-4, 1.0 - p_spec))
+                }
+            } else {
+                let metal = core.saturate_f32(mat.metallic)
+                let p_spec = core.clamp_f32(std.f32.max(metal, f_v), 0.05, 0.95)
+                if rng.next_f32() < p_spec {
+                    let alpha = std.f32.max(0.02, rough * rough)
+                    let h_vec = sample_ggx_half_world(n_shaded, alpha, mut rng)
+                    next_dir = core.v3f_reflect(rd, h_vec)
+                    if core.v3f_dot(next_dir, n_shaded) <= 0.0 {
+                        break
+                    }
+                    let vdoth = std.f32.max(0.0, core.v3f_dot(wo, h_vec))
+                    let fh = fresnel_schlick(vdoth, f0)
+                    let f_spec = core.spec16_lerp(core.spec16_splat(fh), albedo, metal)
+                    weight = core.spec16_scale(f_spec, 1.0 / p_spec)
+                } else if mat.mat_class == core.MAT_CLASS_THIN_FOLIAGE && rng.next_f32() < 0.32 {
+                    next_dir = sample_cosine_hemi_world(core.v3f_neg(n_shaded), mut rng)
+                    weight = core.spec16_scale(trans, 1.0 / (0.32 * (1.0 - p_spec)))
+                    next_ro = core.v3f_add(hit_p, core.v3f_scale(n_shaded, -eps_off))
+                } else {
+                    next_dir = sample_cosine_hemi_world(n_shaded, mut rng)
+                    weight = core.spec16_scale(albedo, ((1.0 - metal) * (1.0 - f_v)) / (1.0 - p_spec))
+                }
+            }
+
+            for bi in 0..14 {
+                throughput.b[bi] *= weight.b[bi]
+            }
+            ro = next_ro
+            rd = core.v3f_norm(next_dir)
+            cur_alt = hit_alt
+
+            // Unbiased Russian Roulette after bounce 1
+            if bounce >= 1u32 {
+                let max_t: f32 = 0.0
+                for bi in 0..14 {
+                    if throughput.b[bi] > max_t {
+                        max_t = throughput.b[bi]
+                    }
+                }
+                let p_surv = core.clamp_f32(max_t, 0.05, 0.95)
+                if rng.next_f32() > p_surv {
+                    break
+                }
+                let inv_p = 1.0 / p_surv
+                for bi in 0..14 {
+                    throughput.b[bi] *= inv_p
+                }
+            }
+
+            bounce += 1u32
+        }
+
+        acc_spec = core.spec16_add(acc_spec, l_sample)
+        s += 1u32
+    }
+
+    let inv_spp = 1.0 / ctx.spp.to_f32()
+    let avg_phys = core.spec16_scale(acc_spec, inv_spp)
+    let norm_spec = normalize_solar_radiance(avg_phys)
+    let rgb = norm_spec.to_linear_srgb()
+
+    let mwir_rad = safe_finite_f32(avg_phys.mwir_4000(), 0.0)
+    let lwir_rad = safe_finite_f32(avg_phys.lwir_10500(), 0.0)
+    let lwir_k: f32 = if opts.enable_thermal && lwir_rad > 1e-8 {
+        safe_finite_f32(core.inverse_planck_temp_k(10500.0, lwir_rad.to_f64()).to_f32(), 200.0)
+    } else {
+        0.0
+    }
+
+    let n_avg = if core.v3f_len_sq(acc_normal) > 1e-12 {
+        core.v3f_norm(acc_normal)
+    } else {
+        core.vec3f(0.0, 0.0, 1.0)
+    }
+
+    PixelResult {
+        r: safe_finite_f32(rgb.x, 0.0),
+        g: safe_finite_f32(rgb.y, 0.0),
+        b: safe_finite_f32(rgb.z, 0.0),
+        nir: safe_finite_f32(norm_spec.nir_850(), 0.0),
+        swir1: safe_finite_f32(norm_spec.swir1_1610(), 0.0),
+        swir2: safe_finite_f32(norm_spec.swir2_2200(), 0.0),
+        mwir: std.f32.max(0.0, mwir_rad),
+        lwir_k: std.f32.max(0.0, lwir_k),
+        alb_r: safe_finite_f32(acc_albedo.x * inv_spp, 0.0),
+        alb_g: safe_finite_f32(acc_albedo.y * inv_spp, 0.0),
+        alb_b: safe_finite_f32(acc_albedo.z * inv_spp, 0.0),
+        nx: safe_finite_f32(n_avg.x, 0.0),
+        ny: safe_finite_f32(n_avg.y, 0.0),
+        nz: safe_finite_f32(n_avg.z, 1.0),
+        depth: safe_finite_f32(acc_depth * inv_spp, 1e30),
+        sem_id: prim_sem,
+        inst_id: prim_inst,
+        cloud_trans: core.saturate_f32(safe_finite_f32(acc_cloud_tr * inv_spp, 1.0)),
+        rays: total_rays,
+    }
+}
+
+// ============================================================================
+// Context Preparation & Buffer Unpacking
+// ============================================================================
+
+priv fn build_trace_context(
+    scene: world.WorldScene,
+    atmo_model: atmo.AtmosphereModel,
+    cam: CameraSpec,
+    opts: RenderOptions,
+) -> TraceContext {
+    let site_z = atmo_model.table.spec.site_elevation_m.to_f64()
+    let cam_alt_agl: f32 = if cam.altitude_asl_m > site_z && cam.pos_enu.z <= 0.0 {
+        (cam.altitude_asl_m - site_z).to_f32()
+    } else if cam.pos_enu.z > 0.0 {
+        cam.pos_enu.z.to_f32()
+    } else {
+        std.f32.max(0.0, cam.altitude_asl_m.to_f32())
+    }
+
+    let has_clouds = atmo_model.clouds.has_cumulus || atmo_model.clouds.has_cirrus
+    let cloud_alt: f32 = if atmo_model.clouds.has_cumulus {
+        atmo_model.clouds.base_z_m + 0.5 * atmo_model.clouds.thick_m
+    } else {
+        atmo_model.clouds.cirrus_z_m
+    }
+    let sun_at_cloud = atmo_model.table.direct_sun_radiance(cloud_alt)
+    let sky_at_cloud = atmo_model.table.sky_radiance(cloud_alt, core.vec3f(0.0, 0.0, 1.0))
+
+    let sky_zenith = atmo_model.table.sky_radiance(0.0, core.vec3f(0.0, 0.0, 1.0))
+    let sky_horizon = atmo_model.table.sky_radiance(0.0, core.vec3f(0.99, 0.0, 0.14))
+    let sky_ground = core.spec16_scale(sky_horizon, 0.25)
+    let sun_at_ground = atmo_model.table.direct_sun_radiance(0.0)
+    let sky_lwir_down = planck_um_f32(10.5, 255.0)
+
+    let is_fast = opts.tier == TIER_FAST_PROBE
+    let spp: u32 = if is_fast {
+        1u32
+    } else if opts.spp > 0u32 {
+        opts.spp
+    } else {
+        1u32
+    }
+    let max_b: u32 = if is_fast {
+        1u32
+    } else if opts.max_bounces > 0u32 {
+        if opts.max_bounces > 8u32 { 8u32 } else { opts.max_bounces }
+    } else {
+        1u32
+    }
+
+    let sp = atmo_model.table.spec
+    TraceContext {
+        cam_offset: core.rebase_enu_to_camera_f32(scene.camera_origin_enu, cam.pos_enu),
+        scene_origin: scene.camera_origin_enu,
+        cam_alt_agl: cam_alt_agl,
+        sun_dir: atmo_model.table.sun_dir,
+        sun_at_cloud: sun_at_cloud,
+        sky_at_cloud: sky_at_cloud,
+        sky_zenith: sky_zenith,
+        sky_horizon: sky_horizon,
+        sky_ground: sky_ground,
+        sun_at_ground: sun_at_ground,
+        sky_lwir_down: sky_lwir_down,
+        has_clouds: has_clouds,
+        wind_speed: std.f32.hypot(sp.cloud_wind_x_mps, sp.cloud_wind_y_mps),
+        spp: spp,
+        max_bounces: max_b,
+        is_fast_probe: is_fast,
+    }
+}
+
+priv fn pack_render_frame(
+    pixels: [PixelResult],
+    cam: CameraSpec,
+    basis: CameraBasis,
+    atmo_model: atmo.AtmosphereModel,
+    ctx: TraceContext,
+) -> RenderFrame {
+    let npix = cam.width.to_u64() * cam.height.to_u64()
+    let rgb_hdr: Vec<f32> = Vec.with_capacity(npix * 3u64)
+    let nir_850: Vec<f32> = Vec.with_capacity(npix)
+    let swir1_1610: Vec<f32> = Vec.with_capacity(npix)
+    let swir2_2200: Vec<f32> = Vec.with_capacity(npix)
+    let mwir_4000: Vec<f32> = Vec.with_capacity(npix)
+    let lwir_temp_k: Vec<f32> = Vec.with_capacity(npix)
+    let albedo: Vec<f32> = Vec.with_capacity(npix * 3u64)
+    let normal: Vec<f32> = Vec.with_capacity(npix * 3u64)
+    let depth: Vec<f32> = Vec.with_capacity(npix)
+    let sem_id: Vec<u32> = Vec.with_capacity(npix)
+    let inst_id: Vec<u32> = Vec.with_capacity(npix)
+    let cloud_trans: Vec<f32> = Vec.with_capacity(npix)
+    let total_rays: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < npix {
+        let p = pixels[i]
+        rgb_hdr.push(p.r)
+        rgb_hdr.push(p.g)
+        rgb_hdr.push(p.b)
+        nir_850.push(p.nir)
+        swir1_1610.push(p.swir1)
+        swir2_2200.push(p.swir2)
+        mwir_4000.push(p.mwir)
+        lwir_temp_k.push(p.lwir_k)
+        albedo.push(p.alb_r)
+        albedo.push(p.alb_g)
+        albedo.push(p.alb_b)
+        normal.push(p.nx)
+        normal.push(p.ny)
+        normal.push(p.nz)
+        depth.push(p.depth)
+        sem_id.push(p.sem_id)
+        inst_id.push(p.inst_id)
+        cloud_trans.push(p.cloud_trans)
+        total_rays += p.rays.to_u64()
+        i += 1u64
+    }
+
+    // Center-ray atmospheric path radiance for downstream guided pansharpening & atcor
+    let hit_alt = std.f32.max(0.0, ctx.cam_alt_agl + basis.fwd.z * basis.target_dist_m)
+    let (_tr, path_phys) = atmo_model.table.aerial_perspective(
+        ctx.cam_alt_agl, hit_alt, basis.fwd, basis.target_dist_m,
+    )
+    let path_norm = normalize_solar_radiance(path_phys)
+    let path_rgb = path_norm.to_linear_srgb()
+    let path_nir = path_norm.nir_850()
+
+    RenderFrame {
+        width: cam.width,
+        height: cam.height,
+        rgb_hdr: move rgb_hdr,
+        nir_850: move nir_850,
+        swir1_1610: move swir1_1610,
+        swir2_2200: move swir2_2200,
+        mwir_4000: move mwir_4000,
+        lwir_temp_k: move lwir_temp_k,
+        albedo: move albedo,
+        normal: move normal,
+        depth: move depth,
+        sem_id: move sem_id,
+        inst_id: move inst_id,
+        cloud_trans: move cloud_trans,
+        total_rays: total_rays,
+        gsd_m: basis.gsd_m,
+        path_rgb: path_rgb,
+        path_nir: path_nir,
+    }
+}
+
+priv fn alloc_pixel_scratch(npix: u64) -> Vec<PixelResult> {
+    let out: Vec<PixelResult> = Vec.with_capacity(npix)
+    let zero = PixelResult {
+        r: 0.0, g: 0.0, b: 0.0, nir: 0.0, swir1: 0.0, swir2: 0.0,
+        mwir: 0.0, lwir_k: 0.0, alb_r: 0.0, alb_g: 0.0, alb_b: 0.0,
+        nx: 0.0, ny: 0.0, nz: 1.0, depth: 1e30, sem_id: 0u32, inst_id: 0u32,
+        cloud_trans: 1.0, rays: 0u32,
+    }
+    let i: u64 = 0u64
+    while i < npix {
+        out.push(zero)
+        i += 1u64
+    }
+    out
+}
+
+// ============================================================================
+// Public Parallel & Serial Path Tracer Entrypoints
+// ============================================================================
+
+/// Render a full 16-band multispectral + thermal + geometric AOV frame in parallel
+/// across all CPU worker threads using `std.tasks.par_for_chunks_mut`.
+pub fn render_frame(
+    scene: world.WorldScene,
+    atmo_model: atmo.AtmosphereModel,
+    cam: CameraSpec,
+    options: RenderOptions,
+) -> RenderFrame needs { std.tasks.Tasks } {
+    let basis = camera_basis(cam)
+    let ctx = build_trace_context(scene, atmo_model, cam, options)
+    let w64 = cam.width.to_u64()
+    let h64 = cam.height.to_u64()
+    let npix = w64 * h64
+    if npix == 0u64 {
+        let empty: Vec<PixelResult> = []
+        return pack_render_frame(empty.view_of(), cam, basis, atmo_model, ctx)
+    }
+
+    let pixels = alloc_pixel_scratch(npix)
+    // Partition by whole image rows (minimum 1 row per chunk) for high multi-core scaling
+    let chunk_len = if w64 > 0u64 { w64 } else { 1u64 }
+
+    std.tasks.par_for_chunks_mut(mut pixels, chunk_len, { chunk_idx, mut chunk =>
+        let base_pix = chunk_idx * chunk_len
+        let k: u64 = 0u64
+        while k < chunk.len() {
+            let idx = base_pix + k
+            let py = (idx / w64).to_u32()
+            let px = (idx - py.to_u64() * w64).to_u32()
+            chunk[k] = trace_pixel(scene, atmo_model, cam, basis, options, ctx, px, py)
+            k += 1u64
+        }
+    })
+
+    pack_render_frame(pixels.view_of(), cam, basis, atmo_model, ctx)
+}
+
+/// Deterministic single-thread (`needs`-free) 16-band multispectral path tracer.
+/// Produces bit-for-bit identical output to `render_frame`.
+pub fn render_frame_serial(
+    scene: world.WorldScene,
+    atmo_model: atmo.AtmosphereModel,
+    cam: CameraSpec,
+    options: RenderOptions,
+) -> RenderFrame {
+    let basis = camera_basis(cam)
+    let ctx = build_trace_context(scene, atmo_model, cam, options)
+    let w64 = cam.width.to_u64()
+    let h64 = cam.height.to_u64()
+    let npix = w64 * h64
+    if npix == 0u64 {
+        let empty: Vec<PixelResult> = []
+        return pack_render_frame(empty.view_of(), cam, basis, atmo_model, ctx)
+    }
+
+    let pixels = alloc_pixel_scratch(npix)
+    let py: u32 = 0u32
+    while py < cam.height {
+        let px: u32 = 0u32
+        while px < cam.width {
+            let idx = py.to_u64() * w64 + px.to_u64()
+            pixels[idx] = trace_pixel(scene, atmo_model, cam, basis, options, ctx, px, py)
+            px += 1u32
+        }
+        py += 1u32
+    }
+
+    pack_render_frame(pixels.view_of(), cam, basis, atmo_model, ctx)
+}

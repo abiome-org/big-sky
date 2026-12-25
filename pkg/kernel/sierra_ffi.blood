@@ -1,0 +1,339 @@
+namespace kernel
+
+// ============================================================================
+// Sierra 475-Asset C11 FFI Bridge (`libsierra_asset_bridge.so`)
+//
+// Loads ANY of BigSky's 475 compiled C++20 procedural 3D asset plugins
+// (`build/assets/*.so`) and knowledge/ indices straight into Blood `world.Blas`
+// with exact 104-byte `world.TriPrim` zero-conversion copies.
+// Never imported by `kernel.wasm` so WebAssembly builds stay zero-import pure.
+// ============================================================================
+
+/// Summary metadata for a spawned Sierra C++20 procedural asset.
+pub struct SierraSpawnedAsset {
+    pub blas: world.Blas
+    pub tri_count: u64
+    pub bounds: core.Aabbf
+    pub mass_kg: f64
+    pub meta_json: str
+}
+
+/// Knowledge library material and plant species index counts.
+@derive(Copy, Show, Default)
+pub struct SierraKnowledgeCounts {
+    pub material_count: i32
+    pub species_count: i32
+}
+
+/// Lazy-dlopen Sierra 475-asset & knowledge bridge service (`pkg/kernel/sierra_bridge.c`).
+extern service SierraBridge {
+    fn available() -> i32 = "bigsky_sierra_available";
+    fn default_assets_dir(mut out_path: [u8]) -> i32 = "bigsky_sierra_default_assets_dir";
+    fn count_assets(assets_dir: [u8]) -> i32 = "bigsky_sierra_count_assets";
+    fn list_assets(assets_dir: [u8], mut out_json: [u8]) -> i32 = "bigsky_sierra_list_assets";
+    fn probe_asset(so_path: [u8], mut out_json: [u8]) -> i32 = "bigsky_sierra_probe_asset";
+    fn generate(
+        so_path: [u8],
+        seed: u64,
+        age: f32,
+        moisture: f32,
+        weathering: f32,
+        burn_severity: f32,
+        snow_load: f32,
+        season: f32,
+        params_kv: [u8],
+    ) -> u64 = "bigsky_sierra_generate";
+    fn tri_count(handle: u64) -> u64 = "bigsky_sierra_tri_count";
+    fn copy_interleaved_tris(
+        handle: u64,
+        mut out_tris: [world.TriPrim],
+    ) -> i32 = "bigsky_sierra_copy_interleaved_tris";
+    fn copy_tris_soa(
+        handle: u64,
+        mut out_v0: [f32],
+        mut out_v1: [f32],
+        mut out_v2: [f32],
+        mut out_n0: [f32],
+        mut out_n1: [f32],
+        mut out_n2: [f32],
+        mut out_uv0: [f32],
+        mut out_uv1: [f32],
+        mut out_uv2: [f32],
+        mut out_mat_id: [u32],
+        mut out_sem_id: [u32],
+        max_tris: u64,
+    ) -> i32 = "bigsky_sierra_copy_tris";
+    fn get_bounds(
+        handle: u64,
+        mut out_min3: [f32],
+        mut out_max3: [f32],
+        mut out_mass_kg: [f64],
+    ) -> i32 = "bigsky_sierra_get_bounds";
+    fn get_asset_meta(handle: u64, mut out_json: [u8]) -> i32 = "bigsky_sierra_get_asset_meta";
+    fn free(handle: u64) = "bigsky_sierra_free";
+    fn knowledge_counts(
+        knowledge_dir: [u8],
+        mut out_mat_count: [i32],
+        mut out_species_count: [i32],
+    ) -> i32 = "bigsky_sierra_knowledge_counts";
+    fn knowledge_list_materials_json(
+        knowledge_dir: [u8],
+        mut out_json: [u8],
+    ) -> i32 = "bigsky_sierra_knowledge_list_materials_json";
+    fn knowledge_list_species_json(
+        knowledge_dir: [u8],
+        mut out_json: [u8],
+    ) -> i32 = "bigsky_sierra_knowledge_list_species_json";
+    fn last_error(mut out_buf: [u8]) -> i32 = "bigsky_sierra_last_error";
+}
+
+priv fn decode_utf8_len(buf: [u8], n: i32) -> str {
+    if n <= 0i32 {
+        return ""
+    }
+    let take = std.num.min(n.to_u64(), buf.len())
+    std.text.from_utf8_slice(buf[0..take]) catch {
+        Malformed { .. } => "<non-utf8 sierra bridge text>"
+    }
+}
+
+/// Returns `true` when `libsierra_asset_bridge.so` and `libsierra_core.so` are loaded.
+pub fn sierra_available() -> bool needs { SierraBridge } {
+    SierraBridge.available() == 1i32
+}
+
+/// Resolve the auto-discovered BigSky `build/assets` directory.
+pub fn sierra_default_assets_dir() -> str needs { SierraBridge } {
+    let empty: Vec<u8> = []
+    let req = SierraBridge.default_assets_dir(mut empty)
+    if req <= 0i32 {
+        return ""
+    }
+    let buf: Vec<u8> = Vec.filled(req.to_u64() + 1u64, 0u8)
+    let n = SierraBridge.default_assets_dir(mut buf)
+    decode_utf8_len(buf.view_of(), n)
+}
+
+/// Count compiled `.so` procedural asset plugins inside `assets_dir` (empty string auto-discovers).
+pub fn sierra_count_assets(assets_dir: str) -> i32 needs { SierraBridge } {
+    let dir_bytes: [u8] = assets_dir
+    SierraBridge.count_assets(dir_bytes)
+}
+
+/// List discovered `.so` asset plugins as compact JSON (empty `assets_dir` auto-discovers).
+pub fn sierra_list_assets_json(assets_dir: str) -> str needs { SierraBridge } {
+    let dir_bytes: [u8] = assets_dir
+    let empty: Vec<u8> = []
+    let req = SierraBridge.list_assets(dir_bytes, mut empty)
+    if req <= 0i32 {
+        return "[]"
+    }
+    let buf: Vec<u8> = Vec.filled(req.to_u64() + 1u64, 0u8)
+    let n = SierraBridge.list_assets(dir_bytes, mut buf)
+    if n <= 0i32 {
+        return "[]"
+    }
+    decode_utf8_len(buf.view_of(), n)
+}
+
+/// Probe metadata (`api_version`, `name`, `category`, `description`, `path`) for a single asset plugin.
+pub fn sierra_probe_asset_json(so_path_or_name: str) -> str needs { SierraBridge } {
+    let path_bytes: [u8] = so_path_or_name
+    let empty: Vec<u8> = []
+    let req = SierraBridge.probe_asset(path_bytes, mut empty)
+    if req <= 0i32 {
+        return ""
+    }
+    let buf: Vec<u8> = Vec.filled(req.to_u64() + 1u64, 0u8)
+    let n = SierraBridge.probe_asset(path_bytes, mut buf)
+    decode_utf8_len(buf.view_of(), n)
+}
+
+/// Retrieve thread-local last error string from `libsierra_asset_bridge.so`.
+pub fn sierra_last_error() -> str needs { SierraBridge } {
+    let buf: Vec<u8> = Vec.filled(512u64, 0u8)
+    let n = SierraBridge.last_error(mut buf)
+    decode_utf8_len(buf.view_of(), n)
+}
+
+/// Query calibrated material and plant species counts from `knowledge/`.
+pub fn sierra_knowledge_counts(knowledge_dir: str) -> SierraKnowledgeCounts needs { SierraBridge } {
+    let dir_bytes: [u8] = knowledge_dir
+    let mats: Vec<i32> = Vec.filled(1u64, 0i32)
+    let sps: Vec<i32> = Vec.filled(1u64, 0i32)
+    let rc = SierraBridge.knowledge_counts(dir_bytes, mut mats, mut sps)
+    if rc != 0i32 {
+        return SierraKnowledgeCounts { material_count: 0i32, species_count: 0i32 }
+    }
+    SierraKnowledgeCounts { material_count: mats[0], species_count: sps[0] }
+}
+
+/// Export calibrated `knowledge/materials` index as compact JSON.
+pub fn sierra_knowledge_materials_json(knowledge_dir: str) -> str needs { SierraBridge } {
+    let dir_bytes: [u8] = knowledge_dir
+    let empty: Vec<u8> = []
+    let req = SierraBridge.knowledge_list_materials_json(dir_bytes, mut empty)
+    if req <= 0i32 {
+        return "[]"
+    }
+    let buf: Vec<u8> = Vec.filled(req.to_u64() + 1u64, 0u8)
+    let n = SierraBridge.knowledge_list_materials_json(dir_bytes, mut buf)
+    decode_utf8_len(buf.view_of(), n)
+}
+
+/// Export botanical `knowledge/plants` species index as compact JSON.
+pub fn sierra_knowledge_species_json(knowledge_dir: str) -> str needs { SierraBridge } {
+    let dir_bytes: [u8] = knowledge_dir
+    let empty: Vec<u8> = []
+    let req = SierraBridge.knowledge_list_species_json(dir_bytes, mut empty)
+    if req <= 0i32 {
+        return "[]"
+    }
+    let buf: Vec<u8> = Vec.filled(req.to_u64() + 1u64, 0u8)
+    let n = SierraBridge.knowledge_list_species_json(dir_bytes, mut buf)
+    decode_utf8_len(buf.view_of(), n)
+}
+
+/// Spawn ANY of BigSky's 475 compiled C++20 `.so` procedural assets directly into a `world.Blas`
+/// with 8-bin SAH BVH and exact 104-byte `world.TriPrim` transfer!
+/// Accepts either a full/relative `.so` path or a bare plugin stem (e.g. `"a_frame_cabin"` or `"a_frame_cabin.so"`).
+pub fn spawn_sierra_asset_blas(
+    so_path_or_name: str,
+    seed: u64,
+    age: f32,
+    moisture: f32,
+    weathering: f32,
+    burn: f32,
+    snow: f32,
+    season: f32,
+    params_kv: str,
+) -> world.Blas needs { SierraBridge } {
+    let path_bytes: [u8] = so_path_or_name
+    let kv_bytes: [u8] = params_kv
+    let handle = SierraBridge.generate(
+        path_bytes,
+        seed,
+        age,
+        moisture,
+        weathering,
+        burn,
+        snow,
+        season,
+        kv_bytes,
+    )
+    if handle == 0u64 {
+        return world.Blas.build([])
+    }
+    defer SierraBridge.free(handle)
+
+    let n_tris = SierraBridge.tri_count(handle)
+    if n_tris == 0u64 {
+        return world.Blas.build([])
+    }
+    let tris: Vec<world.TriPrim> = Vec.filled(n_tris, world.TriPrim.default())
+    let copied = SierraBridge.copy_interleaved_tris(handle, mut tris)
+    if copied <= 0i32 {
+        return world.Blas.build([])
+    }
+    let got = copied.to_u64()
+    if got < n_tris {
+        let trimmed: Vec<world.TriPrim> = Vec.with_capacity(got)
+        for i in 0..got {
+            trimmed.push(tris[i])
+        }
+        return world.Blas.build(move trimmed)
+    }
+    world.Blas.build(move tris)
+}
+
+/// Spawn a Sierra C++20 `.so` asset and return its `world.Blas`, tight AABB bounds, mass (kg), and JSON metadata.
+pub fn spawn_sierra_asset_with_meta(
+    so_path_or_name: str,
+    seed: u64,
+    age: f32,
+    moisture: f32,
+    weathering: f32,
+    burn: f32,
+    snow: f32,
+    season: f32,
+    params_kv: str,
+) -> SierraSpawnedAsset needs { SierraBridge } {
+    let path_bytes: [u8] = so_path_or_name
+    let kv_bytes: [u8] = params_kv
+    let handle = SierraBridge.generate(
+        path_bytes,
+        seed,
+        age,
+        moisture,
+        weathering,
+        burn,
+        snow,
+        season,
+        kv_bytes,
+    )
+    if handle == 0u64 {
+        return SierraSpawnedAsset {
+            blas: world.Blas.build([]),
+            tri_count: 0u64,
+            bounds: core.aabbf_empty(),
+            mass_kg: 0.0,
+            meta_json: "",
+        }
+    }
+    defer SierraBridge.free(handle)
+
+    let n_tris = SierraBridge.tri_count(handle)
+    let bmin: Vec<f32> = Vec.filled(3u64, 0.0f32)
+    let bmax: Vec<f32> = Vec.filled(3u64, 0.0f32)
+    let mass: Vec<f64> = Vec.filled(1u64, 0.0)
+    let _ = SierraBridge.get_bounds(handle, mut bmin, mut bmax, mut mass)
+
+    let meta_empty: Vec<u8> = []
+    let meta_req = SierraBridge.get_asset_meta(handle, mut meta_empty)
+    let meta_json = if meta_req > 0i32 {
+        let mbuf: Vec<u8> = Vec.filled(meta_req.to_u64() + 1u64, 0u8)
+        let mn = SierraBridge.get_asset_meta(handle, mut mbuf)
+        decode_utf8_len(mbuf.view_of(), mn)
+    } else {
+        ""
+    }
+
+    if n_tris == 0u64 {
+        return SierraSpawnedAsset {
+            blas: world.Blas.build([]),
+            tri_count: 0u64,
+            bounds: core.Aabbf {
+                min: core.vec3f(bmin[0], bmin[1], bmin[2]),
+                max: core.vec3f(bmax[0], bmax[1], bmax[2]),
+            },
+            mass_kg: mass[0],
+            meta_json: meta_json,
+        }
+    }
+
+    let tris: Vec<world.TriPrim> = Vec.filled(n_tris, world.TriPrim.default())
+    let copied = SierraBridge.copy_interleaved_tris(handle, mut tris)
+    let got: u64 = if copied > 0i32 { copied.to_u64() } else { 0u64 }
+    let blas = if got == n_tris {
+        world.Blas.build(move tris)
+    } else if got > 0u64 {
+        let trimmed: Vec<world.TriPrim> = Vec.with_capacity(got)
+        for i in 0..got {
+            trimmed.push(tris[i])
+        }
+        world.Blas.build(move trimmed)
+    } else {
+        world.Blas.build([])
+    }
+
+    SierraSpawnedAsset {
+        blas: move blas,
+        tri_count: got,
+        bounds: core.Aabbf {
+            min: core.vec3f(bmin[0], bmin[1], bmin[2]),
+            max: core.vec3f(bmax[0], bmax[1], bmax[2]),
+        },
+        mass_kg: mass[0],
+        meta_json: meta_json,
+    }
+}

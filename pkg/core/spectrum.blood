@@ -1,0 +1,611 @@
+namespace core
+
+// ============================================================================
+// 16-Band Multispectral Radiometry (VIS + NIR + SWIR + MWIR + LWIR)
+//
+// Band centers (nm):
+//  0..8 : VIS   400, 440, 480, 520, 560, 600, 640, 680, 720
+//  9..11: NIR   780, 850, 950
+// 12..13: SWIR  1610 (SWIR-1), 2200 (SWIR-2)
+// 14    : MWIR  4000 (3-5 um thermal / plume)
+// 15    : LWIR  10500 (8-14 um Earth surface thermal)
+// ============================================================================
+
+pub const SPEC_BANDS: u64 = 16
+
+pub const WAVELENGTHS_NM: [f32; 16] = [
+    400.0, 440.0, 480.0, 520.0, 560.0, 600.0,
+    640.0, 680.0, 720.0, 780.0, 850.0, 950.0,
+    1610.0, 2200.0, 4000.0, 10500.0,
+]
+
+/// Top-of-atmosphere solar spectral irradiance (W / m^2 / um, ASTM E-490 / Thuillier binned).
+pub const SOLAR_IRRADIANCE_TOA: [f32; 16] = [
+    1479.0, 1810.0, 2074.0, 1833.0, 1840.0, 1742.0,
+    1605.0, 1480.0, 1345.0, 1185.0, 995.0,  812.0,
+    248.0,  82.0,   9.5,    0.22,
+]
+
+// D65-balanced linear sRGB projection weights for visible bands 0..8 (400..720 nm).
+priv const CIE_R: [f32; 9] = [0.008, -0.040, -0.145, -0.155, 0.195, 0.565, 0.445, 0.112, 0.015]
+priv const CIE_G: [f32; 9] = [-0.003, 0.015, 0.145, 0.410, 0.385, 0.098, -0.042, -0.008, 0.000]
+priv const CIE_B: [f32; 9] = [0.095, 0.485, 0.415, 0.048, -0.028, -0.012, -0.003, 0.000, 0.000]
+
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct Spectrum16 {
+    pub b: [f32; 16]
+}
+
+pub fn spec16_zero() -> Spectrum16 {
+    Spectrum16 {
+        b: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    }
+}
+
+pub fn spec16_splat(v: f32) -> Spectrum16 {
+    Spectrum16 { b: [v, v, v, v, v, v, v, v, v, v, v, v, v, v, v, v] }
+}
+
+pub fn spec16_add(x: Spectrum16, y: Spectrum16) -> Spectrum16 {
+    let out = spec16_zero()
+    for i in 0..16 {
+        out.b[i] = x.b[i] + y.b[i]
+    }
+    out
+}
+
+pub fn spec16_sub(x: Spectrum16, y: Spectrum16) -> Spectrum16 {
+    let out = spec16_zero()
+    for i in 0..16 {
+        out.b[i] = x.b[i] - y.b[i]
+    }
+    out
+}
+
+pub fn spec16_mul(x: Spectrum16, y: Spectrum16) -> Spectrum16 {
+    let out = spec16_zero()
+    for i in 0..16 {
+        out.b[i] = x.b[i] * y.b[i]
+    }
+    out
+}
+
+pub fn spec16_scale(x: Spectrum16, s: f32) -> Spectrum16 {
+    let out = spec16_zero()
+    for i in 0..16 {
+        out.b[i] = x.b[i] * s
+    }
+    out
+}
+
+pub fn spec16_lerp(x: Spectrum16, y: Spectrum16, t: f32) -> Spectrum16 {
+    let out = spec16_zero()
+    for i in 0..16 {
+        out.b[i] = x.b[i] + (y.b[i] - x.b[i]) * t
+    }
+    out
+}
+
+pub fn spec16_exp(x: Spectrum16) -> Spectrum16 {
+    let out = spec16_zero()
+    for i in 0..16 {
+        out.b[i] = std.f32.exp(x.b[i])
+    }
+    out
+}
+
+pub fn spec16_max(x: Spectrum16) -> f32 {
+    let m = x.b[0]
+    for i in 1..16 {
+        if x.b[i] > m {
+            m = x.b[i]
+        }
+    }
+    m
+}
+
+/// Project visible bands (0..8) into D65 linear sRGB.
+pub fn Spectrum16.to_linear_srgb(sp: Spectrum16) -> Vec3f {
+    let r: f32 = 0.0
+    let g: f32 = 0.0
+    let bl: f32 = 0.0
+    for i in 0..9 {
+        let v = sp.b[i]
+        r += v * CIE_R[i]
+        g += v * CIE_G[i]
+        bl += v * CIE_B[i]
+    }
+    Vec3f {
+        x: std.f32.max(0.0, r),
+        y: std.f32.max(0.0, g),
+        z: std.f32.max(0.0, bl),
+    }
+}
+
+@inline
+pub fn Spectrum16.nir_850(sp: Spectrum16) -> f32 {
+    sp.b[10]
+}
+
+@inline
+pub fn Spectrum16.swir1_1610(sp: Spectrum16) -> f32 {
+    sp.b[12]
+}
+
+@inline
+pub fn Spectrum16.swir2_2200(sp: Spectrum16) -> f32 {
+    sp.b[13]
+}
+
+@inline
+pub fn Spectrum16.mwir_4000(sp: Spectrum16) -> f32 {
+    sp.b[14]
+}
+
+@inline
+pub fn Spectrum16.lwir_10500(sp: Spectrum16) -> f32 {
+    sp.b[15]
+}
+
+/// Construct a smooth physical 16-band reflectance spectrum from linear sRGB + NIR + optional SWIR/LWIR reflectance.
+pub fn spec16_from_rgb_nir_swir(rgb: Vec3f, nir: f32, swir1: f32, swir2: f32, lwir_refl: f32) -> Spectrum16 {
+    let r = saturate_f32(rgb.x)
+    let g = saturate_f32(rgb.y)
+    let b = saturate_f32(rgb.z)
+    let n = saturate_f32(nir)
+    Spectrum16 {
+        b: [
+            b * 0.88,
+            b,
+            lerp_f32(b, g, 0.42),
+            lerp_f32(b, g, 0.85),
+            g,
+            lerp_f32(g, r, 0.55),
+            r,
+            lerp_f32(r, n, 0.18),
+            lerp_f32(r, n, 0.52),
+            lerp_f32(r, n, 0.86),
+            n,
+            n * 0.96,
+            saturate_f32(swir1),
+            saturate_f32(swir2),
+            saturate_f32(swir2 * 0.55),
+            saturate_f32(lwir_refl),
+        ],
+    }
+}
+
+/// Exact Planck spectral radiance B(lambda, T) in W / (m^2 * sr * um) at wavelength `nm` and temperature `temp_k`.
+pub fn planck_radiance_nm(wavelength_nm: f64, temp_k: f64) -> f64 {
+    if temp_k <= 1.0 || wavelength_nm <= 1.0 {
+        return 0.0
+    }
+    let lam_m = wavelength_nm * 1e-9
+    // c1 = 2 h c^2, c2 = h c / k
+    let c1 = 2.0 * PLANCK_H * SPEED_OF_LIGHT * SPEED_OF_LIGHT
+    let c2 = PLANCK_H * SPEED_OF_LIGHT / BOLTZMANN_K
+    let x = c2 / (lam_m * temp_k)
+    if x > 700.0 {
+        return 0.0
+    }
+    let lam5 = lam_m * lam_m * lam_m * lam_m * lam_m
+    // Convert from W/(m^2 sr m) to W/(m^2 sr um) via * 1e-6
+    (c1 / (lam5 * (std.f64.exp(x) - 1.0))) * 1e-6
+}
+
+/// Inverse Planck brightness temperature (K) at wavelength `nm` given radiance in W / (m^2 * sr * um).
+pub fn inverse_planck_temp_k(wavelength_nm: f64, radiance_w_m2_sr_um: f64) -> f64 {
+    if radiance_w_m2_sr_um <= 1e-12 || wavelength_nm <= 1.0 {
+        return 0.0
+    }
+    let lam_m = wavelength_nm * 1e-9
+    let c1 = 2.0 * PLANCK_H * SPEED_OF_LIGHT * SPEED_OF_LIGHT
+    let c2 = PLANCK_H * SPEED_OF_LIGHT / BOLTZMANN_K
+    let lam5 = lam_m * lam_m * lam_m * lam_m * lam_m
+    let rad_si = radiance_w_m2_sr_um * 1e6
+    let arg = 1.0 + c1 / (lam5 * rad_si)
+    if arg <= 1.0 {
+        return 0.0
+    }
+    c2 / (lam_m * std.f64.ln(arg))
+}
+
+/// Evaluate Planck thermal emission across all 16 spectral bands for a surface at `temp_k` with `emissivity`.
+pub fn blackbody_spectrum(temp_k: f32, emissivity: f32) -> Spectrum16 {
+    let out = spec16_zero()
+    let tk = temp_k.to_f64()
+    let em = clamp_f32(emissivity, 0.0, 1.0).to_f64()
+    for i in 0..16 {
+        let rad = planck_radiance_nm(WAVELENGTHS_NM[i].to_f64(), tk) * em
+        out.b[i] = rad.to_f32()
+    }
+    out
+}
+
+// ============================================================================
+// Material Class, Micro-Detail Kind, PhysicalMaterial, SurfaceAttrs, InstanceState
+// ============================================================================
+
+pub const MAT_CLASS_DIELECTRIC: u32 = 0
+pub const MAT_CLASS_CONDUCTOR: u32 = 1
+pub const MAT_CLASS_THIN_FOLIAGE: u32 = 2
+pub const MAT_CLASS_THIN_GLASS: u32 = 3
+pub const MAT_CLASS_WATER: u32 = 4
+pub const MAT_CLASS_EMISSIVE: u32 = 5
+pub const MAT_CLASS_SNOW_ICE: u32 = 6
+
+pub const MICRO_NONE: u32 = 0
+pub const MICRO_BARK: u32 = 1
+pub const MICRO_FOLIAGE: u32 = 2
+pub const MICRO_WATER_WAVE: u32 = 3
+pub const MICRO_ASPHALT: u32 = 4
+pub const MICRO_CONCRETE: u32 = 5
+pub const MICRO_ROOF_SHINGLE: u32 = 6
+pub const MICRO_CORRUGATED_METAL: u32 = 7
+pub const MICRO_SOIL_GRAVEL: u32 = 8
+pub const MICRO_SNOW_SPARKLE: u32 = 9
+pub const MICRO_URBAN_FACADE: u32 = 10
+pub const MICRO_RUBBERED_TRACK: u32 = 11
+
+// Builtin calibrated material IDs
+pub const MAT_DEFAULT: u32 = 0
+pub const MAT_SIERRA_SOIL: u32 = 1
+pub const MAT_SIERRA_GRANITE: u32 = 2
+pub const MAT_PINE_BARK: u32 = 3
+pub const MAT_PINE_NEEDLE_LIVE: u32 = 4
+pub const MAT_PINE_NEEDLE_DRY: u32 = 5
+pub const MAT_LIVE_GRASS: u32 = 6
+pub const MAT_DRY_GRASS: u32 = 7
+pub const MAT_OCEAN_WATER: u32 = 8
+pub const MAT_RIVER_WATER: u32 = 9
+pub const MAT_ASPHALT: u32 = 10
+pub const MAT_CONCRETE: u32 = 11
+pub const MAT_BRICK_WALL: u32 = 12
+pub const MAT_ROOF_SHINGLE: u32 = 13
+pub const MAT_STANDING_SEAM_STEEL: u32 = 14
+pub const MAT_ARCHITECTURAL_GLASS: u32 = 15
+pub const MAT_SNOW_FRESH: u32 = 16
+pub const MAT_ACTIVE_FIRE_EMBER: u32 = 17
+pub const MAT_CHARRED_TIMBER: u32 = 18
+pub const MAT_VEHICLE_PAINT_WHITE: u32 = 19
+pub const MAT_VEHICLE_PAINT_RED: u32 = 20
+pub const MAT_SOLAR_PANEL: u32 = 21
+pub const MAT_SPACECRAFT_MLI_GOLD: u32 = 22
+pub const MAT_RUNWAY_PAINT: u32 = 23
+pub const MAT_CARBON_FIBER: u32 = 24
+pub const MAT_KERB_RED_WHITE: u32 = 25
+
+@repr(C)
+@derive(Copy, Show, std.SoA, abi.C)
+pub struct PhysicalMaterial {
+    pub id: u32
+    pub mat_class: u32
+    pub micro_detail: u32
+    pub flags: u32
+    pub reflectance: Spectrum16
+    pub transmittance: Spectrum16
+    pub roughness: f32
+    pub metallic: f32
+    pub ior: f32
+    pub coat_weight: f32
+    pub coat_roughness: f32
+    pub bump_strength: f32
+    pub bump_scale: f32
+    pub moisture_darkening: f32
+    pub subsurface: f32
+    pub thermal_emissivity: f32
+    pub thermal_inertia: f32
+    pub combustibility: f32
+    pub base_temp_k: f32
+}
+
+@repr(C)
+@derive(Copy, Show, Default, std.SoA, abi.C)
+pub struct SurfaceAttrs {
+    pub curvature: f32
+    pub ao: f32
+    pub height_above_ground: f32
+    pub sky_exposure: f32
+    pub moisture: f32
+    pub wear: f32
+    pub color_jitter: f32
+    pub temperature_k: f32
+}
+
+@repr(C)
+@derive(Copy, Show, Default, std.SoA, abi.C)
+pub struct InstanceState {
+    pub instance_id: u32
+    pub part_override: u32
+    pub material_override: u32
+    pub flags: u32
+    pub tint_r: f32
+    pub tint_g: f32
+    pub tint_b: f32
+    pub nir_scale: f32
+    pub weathering: f32
+    pub moisture: f32
+    pub scorch: f32
+    pub snow: f32
+    pub char_temp_k: f32
+}
+
+pub fn instance_state_default(id: u32) -> InstanceState {
+    InstanceState {
+        instance_id: id,
+        part_override: 0u32,
+        material_override: 0u32,
+        flags: 0u32,
+        tint_r: 1.0,
+        tint_g: 1.0,
+        tint_b: 1.0,
+        nir_scale: 1.0,
+        weathering: 0.25,
+        moisture: 0.15,
+        scorch: 0.0,
+        snow: 0.0,
+        char_temp_k: 0.0,
+    }
+}
+
+pub struct MaterialLibrary {
+    pub mats: Vec<PhysicalMaterial>
+    pub names: Vec<str>
+}
+
+priv fn make_mat(
+    id: u32,
+    mat_class: u32,
+    micro: u32,
+    refl: Spectrum16,
+    trans: Spectrum16,
+    rough: f32,
+    metal: f32,
+    ior: f32,
+    emiss: f32,
+    temp_k: f32,
+    combust: f32,
+) -> PhysicalMaterial {
+    PhysicalMaterial {
+        id: id,
+        mat_class: mat_class,
+        micro_detail: micro,
+        flags: 0u32,
+        reflectance: refl,
+        transmittance: trans,
+        roughness: rough,
+        metallic: metal,
+        ior: ior,
+        coat_weight: if mat_class == MAT_CLASS_THIN_FOLIAGE { 0.22 } else { 0.0 },
+        coat_roughness: 0.18,
+        bump_strength: 0.16,
+        bump_scale: 6.0,
+        moisture_darkening: 0.42,
+        subsurface: if mat_class == MAT_CLASS_THIN_FOLIAGE { 0.28 } else { 0.0 },
+        thermal_emissivity: emiss,
+        thermal_inertia: 1200.0,
+        combustibility: combust,
+        base_temp_k: temp_k,
+    }
+}
+
+priv fn push_mat(mut mats: Vec<PhysicalMaterial>, mut names: Vec<str>, name: str, m: PhysicalMaterial) {
+    mats.push(m)
+    names.push(name.clone())
+}
+
+/// Build the calibrated 26-material physical spectral library (VIS + NIR + SWIR + MWIR + LWIR).
+pub fn MaterialLibrary.default_library() -> MaterialLibrary {
+    let mats: Vec<PhysicalMaterial> = Vec.with_capacity(32)
+    let names: Vec<str> = Vec.with_capacity(32)
+    let zero = spec16_zero()
+
+    push_mat(mut mats, mut names, "default_neutral", make_mat(MAT_DEFAULT, MAT_CLASS_DIELECTRIC, MICRO_NONE,
+        spec16_from_rgb_nir_swir(vec3f(0.35, 0.35, 0.35), 0.38, 0.32, 0.28, 0.08), zero, 0.72, 0.0, 1.5, 0.92, 294.0, 0.0))
+    push_mat(mut mats, mut names, "sierra_soil", make_mat(MAT_SIERRA_SOIL, MAT_CLASS_DIELECTRIC, MICRO_SOIL_GRAVEL,
+        spec16_from_rgb_nir_swir(vec3f(0.24, 0.17, 0.11), 0.32, 0.36, 0.30, 0.06), zero, 0.88, 0.0, 1.5, 0.94, 298.0, 0.05))
+    push_mat(mut mats, mut names, "sierra_granite", make_mat(MAT_SIERRA_GRANITE, MAT_CLASS_DIELECTRIC, MICRO_SOIL_GRAVEL,
+        spec16_from_rgb_nir_swir(vec3f(0.34, 0.33, 0.31), 0.39, 0.42, 0.38, 0.11), zero, 0.78, 0.0, 1.54, 0.89, 296.0, 0.0))
+    push_mat(mut mats, mut names, "pine_bark", make_mat(MAT_PINE_BARK, MAT_CLASS_DIELECTRIC, MICRO_BARK,
+        spec16_from_rgb_nir_swir(vec3f(0.16, 0.11, 0.08), 0.26, 0.28, 0.20, 0.04), zero, 0.86, 0.0, 1.5, 0.96, 293.0, 0.65))
+    push_mat(mut mats, mut names, "pine_needle_live", make_mat(MAT_PINE_NEEDLE_LIVE, MAT_CLASS_THIN_FOLIAGE, MICRO_FOLIAGE,
+        spec16_from_rgb_nir_swir(vec3f(0.055, 0.115, 0.045), 0.48, 0.18, 0.09, 0.02),
+        spec16_from_rgb_nir_swir(vec3f(0.03, 0.09, 0.02), 0.34, 0.12, 0.05, 0.0), 0.48, 0.0, 1.48, 0.98, 291.0, 0.85))
+    push_mat(mut mats, mut names, "pine_needle_dry", make_mat(MAT_PINE_NEEDLE_DRY, MAT_CLASS_THIN_FOLIAGE, MICRO_FOLIAGE,
+        spec16_from_rgb_nir_swir(vec3f(0.26, 0.16, 0.07), 0.36, 0.34, 0.24, 0.04), zero, 0.74, 0.0, 1.5, 0.96, 296.0, 0.98))
+    push_mat(mut mats, mut names, "live_grass", make_mat(MAT_LIVE_GRASS, MAT_CLASS_THIN_FOLIAGE, MICRO_FOLIAGE,
+        spec16_from_rgb_nir_swir(vec3f(0.08, 0.17, 0.055), 0.54, 0.22, 0.11, 0.02),
+        spec16_from_rgb_nir_swir(vec3f(0.04, 0.12, 0.03), 0.36, 0.14, 0.06, 0.0), 0.55, 0.0, 1.48, 0.98, 292.0, 0.72))
+    push_mat(mut mats, mut names, "dry_grass", make_mat(MAT_DRY_GRASS, MAT_CLASS_DIELECTRIC, MICRO_FOLIAGE,
+        spec16_from_rgb_nir_swir(vec3f(0.32, 0.25, 0.12), 0.42, 0.38, 0.28, 0.04), zero, 0.82, 0.0, 1.5, 0.96, 299.0, 0.95))
+    push_mat(mut mats, mut names, "ocean_water", make_mat(MAT_OCEAN_WATER, MAT_CLASS_WATER, MICRO_WATER_WAVE,
+        spec16_from_rgb_nir_swir(vec3f(0.014, 0.042, 0.072), 0.012, 0.004, 0.002, 0.015),
+        spec16_from_rgb_nir_swir(vec3f(0.35, 0.65, 0.82), 0.08, 0.01, 0.001, 0.0), 0.06, 0.0, 1.333, 0.985, 288.0, 0.0))
+    push_mat(mut mats, mut names, "river_water", make_mat(MAT_RIVER_WATER, MAT_CLASS_WATER, MICRO_WATER_WAVE,
+        spec16_from_rgb_nir_swir(vec3f(0.025, 0.058, 0.068), 0.020, 0.008, 0.004, 0.015),
+        spec16_from_rgb_nir_swir(vec3f(0.30, 0.52, 0.58), 0.10, 0.01, 0.002, 0.0), 0.10, 0.0, 1.333, 0.985, 286.0, 0.0))
+    push_mat(mut mats, mut names, "asphalt_weathered", make_mat(MAT_ASPHALT, MAT_CLASS_DIELECTRIC, MICRO_ASPHALT,
+        spec16_from_rgb_nir_swir(vec3f(0.11, 0.11, 0.115), 0.14, 0.16, 0.15, 0.05), zero, 0.68, 0.0, 1.52, 0.95, 310.0, 0.0))
+    push_mat(mut mats, mut names, "cast_concrete", make_mat(MAT_CONCRETE, MAT_CLASS_DIELECTRIC, MICRO_CONCRETE,
+        spec16_from_rgb_nir_swir(vec3f(0.42, 0.41, 0.39), 0.45, 0.44, 0.39, 0.07), zero, 0.78, 0.0, 1.52, 0.93, 304.0, 0.0))
+    push_mat(mut mats, mut names, "weathered_brick", make_mat(MAT_BRICK_WALL, MAT_CLASS_DIELECTRIC, MICRO_URBAN_FACADE,
+        spec16_from_rgb_nir_swir(vec3f(0.34, 0.15, 0.11), 0.40, 0.42, 0.35, 0.06), zero, 0.80, 0.0, 1.52, 0.94, 302.0, 0.0))
+    push_mat(mut mats, mut names, "roof_shingle", make_mat(MAT_ROOF_SHINGLE, MAT_CLASS_DIELECTRIC, MICRO_ROOF_SHINGLE,
+        spec16_from_rgb_nir_swir(vec3f(0.16, 0.15, 0.14), 0.21, 0.22, 0.19, 0.07), zero, 0.72, 0.0, 1.52, 0.93, 314.0, 0.2))
+    push_mat(mut mats, mut names, "standing_seam_steel", make_mat(MAT_STANDING_SEAM_STEEL, MAT_CLASS_CONDUCTOR, MICRO_CORRUGATED_METAL,
+        spec16_from_rgb_nir_swir(vec3f(0.48, 0.50, 0.52), 0.56, 0.62, 0.64, 0.55), zero, 0.30, 0.88, 2.4, 0.45, 308.0, 0.0))
+    push_mat(mut mats, mut names, "architectural_glass", make_mat(MAT_ARCHITECTURAL_GLASS, MAT_CLASS_THIN_GLASS, MICRO_NONE,
+        spec16_from_rgb_nir_swir(vec3f(0.08, 0.11, 0.14), 0.10, 0.12, 0.08, 0.12),
+        spec16_from_rgb_nir_swir(vec3f(0.75, 0.78, 0.76), 0.65, 0.45, 0.15, 0.0), 0.05, 0.0, 1.52, 0.88, 297.0, 0.0))
+    push_mat(mut mats, mut names, "snow_fresh", make_mat(MAT_SNOW_FRESH, MAT_CLASS_SNOW_ICE, MICRO_SNOW_SPARKLE,
+        spec16_from_rgb_nir_swir(vec3f(0.88, 0.91, 0.94), 0.76, 0.05, 0.03, 0.015), zero, 0.38, 0.0, 1.31, 0.985, 268.0, 0.0))
+    push_mat(mut mats, mut names, "active_fire_ember", make_mat(MAT_ACTIVE_FIRE_EMBER, MAT_CLASS_EMISSIVE, MICRO_BARK,
+        spec16_from_rgb_nir_swir(vec3f(0.06, 0.04, 0.03), 0.08, 0.06, 0.05, 0.02), zero, 0.85, 0.0, 1.5, 0.98, 1080.0, 1.0))
+    push_mat(mut mats, mut names, "charred_timber", make_mat(MAT_CHARRED_TIMBER, MAT_CLASS_DIELECTRIC, MICRO_BARK,
+        spec16_from_rgb_nir_swir(vec3f(0.035, 0.032, 0.030), 0.055, 0.07, 0.08, 0.03), zero, 0.90, 0.0, 1.5, 0.97, 328.0, 0.15))
+    push_mat(mut mats, mut names, "vehicle_paint_white", make_mat(MAT_VEHICLE_PAINT_WHITE, MAT_CLASS_DIELECTRIC, MICRO_NONE,
+        spec16_from_rgb_nir_swir(vec3f(0.78, 0.79, 0.80), 0.76, 0.65, 0.55, 0.10), zero, 0.18, 0.15, 1.54, 0.90, 315.0, 0.0))
+    push_mat(mut mats, mut names, "vehicle_paint_red", make_mat(MAT_VEHICLE_PAINT_RED, MAT_CLASS_DIELECTRIC, MICRO_NONE,
+        spec16_from_rgb_nir_swir(vec3f(0.58, 0.07, 0.06), 0.52, 0.44, 0.36, 0.10), zero, 0.16, 0.20, 1.54, 0.90, 318.0, 0.0))
+    push_mat(mut mats, mut names, "solar_panel", make_mat(MAT_SOLAR_PANEL, MAT_CLASS_CONDUCTOR, MICRO_NONE,
+        spec16_from_rgb_nir_swir(vec3f(0.04, 0.06, 0.14), 0.18, 0.24, 0.20, 0.18), zero, 0.12, 0.45, 2.2, 0.82, 322.0, 0.0))
+    push_mat(mut mats, mut names, "spacecraft_mli_gold", make_mat(MAT_SPACECRAFT_MLI_GOLD, MAT_CLASS_CONDUCTOR, MICRO_CORRUGATED_METAL,
+        spec16_from_rgb_nir_swir(vec3f(0.84, 0.62, 0.16), 0.92, 0.95, 0.96, 0.92), zero, 0.24, 0.96, 1.8, 0.08, 305.0, 0.0))
+    push_mat(mut mats, mut names, "runway_paint", make_mat(MAT_RUNWAY_PAINT, MAT_CLASS_DIELECTRIC, MICRO_ASPHALT,
+        spec16_from_rgb_nir_swir(vec3f(0.82, 0.81, 0.78), 0.80, 0.72, 0.65, 0.08), zero, 0.55, 0.0, 1.5, 0.92, 302.0, 0.0))
+    push_mat(mut mats, mut names, "carbon_fiber", make_mat(MAT_CARBON_FIBER, MAT_CLASS_CONDUCTOR, MICRO_NONE,
+        spec16_from_rgb_nir_swir(vec3f(0.05, 0.05, 0.055), 0.07, 0.08, 0.08, 0.12), zero, 0.22, 0.35, 1.8, 0.88, 325.0, 0.0))
+    push_mat(mut mats, mut names, "kerb_red_white", make_mat(MAT_KERB_RED_WHITE, MAT_CLASS_DIELECTRIC, MICRO_RUBBERED_TRACK,
+        spec16_from_rgb_nir_swir(vec3f(0.68, 0.12, 0.10), 0.58, 0.50, 0.42, 0.08), zero, 0.62, 0.0, 1.5, 0.92, 306.0, 0.0))
+
+    MaterialLibrary { mats: mats, names: names }
+}
+
+pub fn MaterialLibrary.get(lib: MaterialLibrary, id: u32) -> PhysicalMaterial {
+    let idx = id.to_u64()
+    if idx < lib.mats.len() {
+        lib.mats[idx]
+    } else {
+        lib.mats[0]
+    }
+}
+
+pub fn MaterialLibrary.register(mut lib: MaterialLibrary, name: str, mut mat: PhysicalMaterial) -> u32 {
+    let id = lib.mats.len().to_u32()
+    mat.id = id
+    lib.mats.push(mat)
+    lib.names.push(name.clone())
+    id
+}
+
+pub fn MaterialLibrary.find_by_name(lib: MaterialLibrary, name: str) -> Option<u32> {
+    let i: u64 = 0
+    while i < lib.names.len() {
+        if lib.names[i] == name {
+            return .Some(i.to_u32())
+        }
+        i += 1
+    }
+    .None
+}
+
+// ============================================================================
+// Dynamic Domain-Composable Semantic Ontology Registry (Layer A)
+// ============================================================================
+
+pub struct SemanticClass {
+    pub id: u32
+    pub name: str
+    pub domain: str
+    pub color: Vec3f
+}
+
+pub struct OntologyRegistry {
+    pub classes: Vec<SemanticClass>
+}
+
+pub const SEM_BACKGROUND: u32 = 0
+pub const SEM_TERRAIN_GROUND: u32 = 1
+pub const SEM_TERRAIN_ROCK: u32 = 2
+pub const SEM_TERRAIN_GRASS: u32 = 3
+pub const SEM_WATER_SURFACE: u32 = 4
+pub const SEM_ROAD_SURFACE: u32 = 5
+pub const SEM_BUILDING_WALL: u32 = 6
+pub const SEM_BUILDING_ROOF: u32 = 7
+pub const SEM_BUILDING_GLASS: u32 = 8
+pub const SEM_BUILDING_SOLAR: u32 = 9
+pub const SEM_TREE_WOOD: u32 = 10
+pub const SEM_TREE_FOLIAGE: u32 = 11
+pub const SEM_SHRUB: u32 = 12
+pub const SEM_INFRASTRUCTURE: u32 = 13
+pub const SEM_VEHICLE: u32 = 14
+pub const SEM_AIRCRAFT: u32 = 15
+pub const SEM_SPACECRAFT: u32 = 16
+pub const SEM_TRACK_SURFACE: u32 = 17
+pub const SEM_TRACK_KERB: u32 = 18
+pub const SEM_CLOUD: u32 = 19
+pub const SEM_FIRE_SMOKE: u32 = 20
+pub const SEM_LIFE: u32 = 21
+
+pub fn OntologyRegistry.default_registry() -> OntologyRegistry {
+    let reg = OntologyRegistry { classes: Vec.with_capacity(32) }
+    let _ = reg.register("background", "core", vec3f(0.05, 0.08, 0.14))
+    let _ = reg.register("terrain.ground", "geo", vec3f(0.48, 0.36, 0.24))
+    let _ = reg.register("terrain.rock", "geo", vec3f(0.52, 0.50, 0.48))
+    let _ = reg.register("terrain.grass", "geo", vec3f(0.32, 0.58, 0.22))
+    let _ = reg.register("water.surface", "geo", vec3f(0.10, 0.38, 0.78))
+    let _ = reg.register("road.surface", "geo", vec3f(0.24, 0.24, 0.26))
+    let _ = reg.register("building.wall", "urban", vec3f(0.74, 0.54, 0.42))
+    let _ = reg.register("building.roof", "urban", vec3f(0.62, 0.24, 0.22))
+    let _ = reg.register("building.glass", "urban", vec3f(0.45, 0.72, 0.88))
+    let _ = reg.register("building.solar", "urban", vec3f(0.14, 0.22, 0.58))
+    let _ = reg.register("vegetation.wood", "eco", vec3f(0.42, 0.26, 0.14))
+    let _ = reg.register("vegetation.foliage", "eco", vec3f(0.14, 0.48, 0.18))
+    let _ = reg.register("vegetation.shrub", "eco", vec3f(0.22, 0.56, 0.28))
+    let _ = reg.register("infrastructure.other", "urban", vec3f(0.60, 0.60, 0.62))
+    let _ = reg.register("vehicle.ground", "mobility", vec3f(0.92, 0.22, 0.20))
+    let _ = reg.register("vehicle.aircraft", "flight", vec3f(0.92, 0.82, 0.22))
+    let _ = reg.register("vehicle.spacecraft", "orbital", vec3f(0.92, 0.72, 0.28))
+    let _ = reg.register("racing.track", "racing", vec3f(0.20, 0.20, 0.22))
+    let _ = reg.register("racing.kerb", "racing", vec3f(0.90, 0.16, 0.16))
+    let _ = reg.register("atmo.cloud", "atmo", vec3f(0.95, 0.96, 0.98))
+    let _ = reg.register("hazard.fire_smoke", "hazard", vec3f(0.98, 0.44, 0.10))
+    let _ = reg.register("life.agent", "life", vec3f(0.88, 0.36, 0.78))
+    reg
+}
+
+pub fn OntologyRegistry.register(mut reg: OntologyRegistry, name: str, domain: str, color: Vec3f) -> u32 {
+    let i: u64 = 0
+    while i < reg.classes.len() {
+        if reg.classes[i].name == name {
+            return reg.classes[i].id
+        }
+        i += 1
+    }
+    let id = reg.classes.len().to_u32()
+    reg.classes.push(SemanticClass { id: id, name: name.clone(), domain: domain.clone(), color: color })
+    id
+}
+
+pub fn OntologyRegistry.lookup(reg: OntologyRegistry, name: str) -> Option<u32> {
+    let i: u64 = 0
+    while i < reg.classes.len() {
+        if reg.classes[i].name == name {
+            return .Some(reg.classes[i].id)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn OntologyRegistry.color_of(reg: OntologyRegistry, id: u32) -> Vec3f {
+    let idx = id.to_u64()
+    if idx < reg.classes.len() {
+        reg.classes[idx].color
+    } else {
+        vec3f(0.5, 0.5, 0.5)
+    }
+}
+
+pub fn OntologyRegistry.to_json(reg: OntologyRegistry) -> str {
+    let out = std.bytes.Bytes.with_capacity(reg.classes.len() * 64)
+    out.push_str("[")
+    let i: u64 = 0
+    while i < reg.classes.len() {
+        let c = reg.classes[i]
+        if i > 0 {
+            out.push_str(",")
+        }
+        out.push_str("{\"id\":")
+        out.push_u64(c.id.to_u64())
+        out.push_str(",\"name\":\"")
+        out.push_str(c.name)
+        out.push_str("\",\"domain\":\"")
+        out.push_str(c.domain)
+        out.push_str("\"}")
+        i += 1
+    }
+    out.push_str("]")
+    out.to_str() catch { Malformed { .. } => "[]" }
+}

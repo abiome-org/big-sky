@@ -1,0 +1,114 @@
+namespace kernel
+
+// ============================================================================
+// Hot-Reloadable Domain / Reward / Atmosphere Tuning Dylib
+//
+// Compiles cleanly with:
+//   blood build kernel.domain_tick --dev --emit dylib \
+//     --state-type kernel.HotDomainState -o build/bigsky_domain.dylib
+// ============================================================================
+
+/// Persistent typed state preserved across live hot reloads of `build/bigsky_domain.dylib`.
+@derive(Copy, Show, Default)
+@repr(C)
+pub struct HotDomainState {
+    pub domain_id: u32
+    pub revision: u32
+    pub tick_count: u64
+    pub w_pos_err: f64
+    pub w_att_err: f64
+    pub w_resource: f64
+    pub w_speed_match: f64
+    pub w_violation: f64
+    pub haze_od_scale: f64
+    pub cloud_cov_bias: f64
+    pub wind_gust_scale: f64
+    pub thermal_gain: f64
+    pub best_reward: f64
+    pub last_reward: f64
+    pub ema_reward: f64
+}
+
+/// Construct default live-tunable reward and atmosphere parameters for a BigSky RL domain.
+pub fn hot_domain_state_default(domain_id: u32) -> HotDomainState {
+    let w_pos = if domain_id == RL_DOMAIN_ORBITAL {
+        0.02
+    } else if domain_id == RL_DOMAIN_FLIGHT {
+        0.015
+    } else {
+        0.18
+    }
+    let w_att = if domain_id == RL_DOMAIN_ORBITAL {
+        2.5
+    } else if domain_id == RL_DOMAIN_FLIGHT {
+        1.8
+    } else {
+        1.4
+    }
+    let w_res = if domain_id == RL_DOMAIN_RACING { 0.01 } else { 0.05 }
+    HotDomainState {
+        domain_id: domain_id,
+        revision: 1u32,
+        tick_count: 0u64,
+        w_pos_err: w_pos,
+        w_att_err: w_att,
+        w_resource: w_res,
+        w_speed_match: 0.04,
+        w_violation: 5.0,
+        haze_od_scale: 1.0,
+        cloud_cov_bias: 0.0,
+        wind_gust_scale: 1.0,
+        thermal_gain: 1.0,
+        best_reward: -1.0e18,
+        last_reward: 0.0,
+        ema_reward: 0.0,
+    }
+}
+
+/// Hot-reloadable composite domain reward evaluation tick.
+/// Higher reward indicates tighter tracking, higher stability, lower violations, and target speed.
+pub fn domain_tick(
+    mut state: HotDomainState,
+    diag: RlDiagnostics,
+    speed_target_mps: f64,
+) -> f64 {
+    let pos_pen = state.w_pos_err * diag.primary_err.to_f64()
+    let att_pen = state.w_att_err * diag.heading_or_nadir_err.to_f64()
+    let spd_pen = state.w_speed_match * std.f64.abs(diag.speed_mps.to_f64() - speed_target_mps)
+    let viol_pen = state.w_violation * diag.violation_count.to_f64()
+    let stability_bonus = 0.5 * diag.stability_metric.to_f64()
+    let resource_bonus = state.w_resource * diag.resource_level.to_f64()
+
+    let reward = 1.0 + stability_bonus + resource_bonus - pos_pen - att_pen - spd_pen - viol_pen
+    state.tick_count += 1u64
+    state.last_reward = reward
+    if state.tick_count == 1u64 {
+        state.ema_reward = reward
+    } else {
+        state.ema_reward = 0.9 * state.ema_reward + 0.1 * reward
+    }
+    if reward > state.best_reward {
+        state.best_reward = reward
+    }
+    reward
+}
+
+/// Apply live hot-reloaded atmosphere tuning knobs onto a baseline `atmo.AtmosphereSpec`.
+pub fn domain_tune_atmosphere(
+    state: HotDomainState,
+    base_spec: atmo.AtmosphereSpec,
+) -> atmo.AtmosphereSpec {
+    let out = base_spec
+    let haze_sc = core.clamp_f64(state.haze_od_scale, 0.05, 5.0).to_f32()
+    out.pbl_aod_550 = core.clamp_f32(base_spec.pbl_aod_550 * haze_sc, 0.005f32, 3.0f32)
+    out.tropo_aod_550 = core.clamp_f32(base_spec.tropo_aod_550 * haze_sc, 0.002f32, 1.0f32)
+    out.cumulus_coverage = core.clamp_f32(
+        base_spec.cumulus_coverage + state.cloud_cov_bias.to_f32(),
+        0.0f32,
+        1.0f32,
+    )
+    let w_sc = core.clamp_f64(state.wind_gust_scale, 0.0, 4.0).to_f32()
+    out.cloud_wind_x_mps = base_spec.cloud_wind_x_mps * w_sc
+    out.cloud_wind_y_mps = base_spec.cloud_wind_y_mps * w_sc
+    out
+}

@@ -1,0 +1,13 @@
+Package {
+    name: "verify_suite"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "world" }
+        Dep { name: "atmo" }
+        Dep { name: "physics" }
+        Dep { name: "optics" }
+        Dep { name: "kernel", allow_ffi: true }
+        Dep { name: "verify", source: .Blood }
+    ]
+}

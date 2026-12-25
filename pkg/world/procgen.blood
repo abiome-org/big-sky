@@ -1,0 +1,2277 @@
+namespace world
+
+// ============================================================================
+// Layer B — Multi-Scale Orbital-to-Millimeter Procedural Assets, Terrain
+// Heightfields, and Flagship World Builders
+//
+// Pure Blood procedural 3D prototype BLAS builders (conifers, buildings,
+// vehicles, aircraft, spacecraft, granite rocks, terrain & curved regional
+// horizon skirts) + 3 ready-to-simulate flagship worlds:
+//   1. `build_orbital_basin_world`  (Sierra basin + alpine lake + 2k..10k+ trees + town + wildfire)
+//   2. `build_flight_corridor_world` (24 km valley + runway + airport + articulated aircraft)
+//   3. `build_racing_circuit_world`  (2.4 km banked circuit + wet sector + kerbs + articulated race car)
+// ============================================================================
+
+// ============================================================================
+// Procedural Mesh Builder Utilities (Outward CCW Winding + Smooth Normals)
+// ============================================================================
+
+pub struct MeshBuilder {
+    pub tris: Vec<TriPrim>
+}
+
+pub fn MeshBuilder.with_capacity(cap: u64) -> MeshBuilder {
+    MeshBuilder { tris: Vec.with_capacity(cap) }
+}
+
+pub fn MeshBuilder.push_tri(
+    mut mb: MeshBuilder,
+    v0: core.Vec3f,
+    v1: core.Vec3f,
+    v2: core.Vec3f,
+    uv0: core.Vec2f,
+    uv1: core.Vec2f,
+    uv2: core.Vec2f,
+    mat_id: u32,
+    sem_id: u32,
+) {
+    let n = core.v3f_norm(core.v3f_cross(core.v3f_sub(v1, v0), core.v3f_sub(v2, v0)))
+    mb.tris.push(TriPrim {
+        v0: v0, v1: v1, v2: v2,
+        n0: n, n1: n, n2: n,
+        uv0: uv0, uv1: uv1, uv2: uv2,
+        mat_id: mat_id, sem_id: sem_id,
+    })
+}
+
+pub fn MeshBuilder.push_tri_smooth(
+    mut mb: MeshBuilder,
+    v0: core.Vec3f,
+    v1: core.Vec3f,
+    v2: core.Vec3f,
+    n0: core.Vec3f,
+    n1: core.Vec3f,
+    n2: core.Vec3f,
+    uv0: core.Vec2f,
+    uv1: core.Vec2f,
+    uv2: core.Vec2f,
+    mat_id: u32,
+    sem_id: u32,
+) {
+    mb.tris.push(TriPrim {
+        v0: v0, v1: v1, v2: v2,
+        n0: core.v3f_norm(n0), n1: core.v3f_norm(n1), n2: core.v3f_norm(n2),
+        uv0: uv0, uv1: uv1, uv2: uv2,
+        mat_id: mat_id, sem_id: sem_id,
+    })
+}
+
+pub fn MeshBuilder.push_quad(
+    mut mb: MeshBuilder,
+    p00: core.Vec3f,
+    p10: core.Vec3f,
+    p11: core.Vec3f,
+    p01: core.Vec3f,
+    uv00: core.Vec2f,
+    uv10: core.Vec2f,
+    uv11: core.Vec2f,
+    uv01: core.Vec2f,
+    mat_id: u32,
+    sem_id: u32,
+) {
+    mb.push_tri(p00, p10, p11, uv00, uv10, uv11, mat_id, sem_id)
+    mb.push_tri(p00, p11, p01, uv00, uv11, uv01, mat_id, sem_id)
+}
+
+pub fn MeshBuilder.push_box(
+    mut mb: MeshBuilder,
+    mn: core.Vec3f,
+    mx: core.Vec3f,
+    mat_id: u32,
+    sem_id: u32,
+) {
+    let x0 = mn.x
+    let y0 = mn.y
+    let z0 = mn.z
+    let x1 = mx.x
+    let y1 = mx.y
+    let z1 = mx.z
+    let uv00 = core.vec2f(0.0, 0.0)
+    let uv10 = core.vec2f(1.0, 0.0)
+    let uv11 = core.vec2f(1.0, 1.0)
+    let uv01 = core.vec2f(0.0, 1.0)
+
+    // +Z top
+    mb.push_quad(core.vec3f(x0, y0, z1), core.vec3f(x1, y0, z1), core.vec3f(x1, y1, z1), core.vec3f(x0, y1, z1), uv00, uv10, uv11, uv01, mat_id, sem_id)
+    // -Z bottom
+    mb.push_quad(core.vec3f(x0, y1, z0), core.vec3f(x1, y1, z0), core.vec3f(x1, y0, z0), core.vec3f(x0, y0, z0), uv00, uv10, uv11, uv01, mat_id, sem_id)
+    // +X
+    mb.push_quad(core.vec3f(x1, y0, z0), core.vec3f(x1, y1, z0), core.vec3f(x1, y1, z1), core.vec3f(x1, y0, z1), uv00, uv10, uv11, uv01, mat_id, sem_id)
+    // -X
+    mb.push_quad(core.vec3f(x0, y1, z0), core.vec3f(x0, y0, z0), core.vec3f(x0, y0, z1), core.vec3f(x0, y1, z1), uv00, uv10, uv11, uv01, mat_id, sem_id)
+    // +Y
+    mb.push_quad(core.vec3f(x1, y1, z0), core.vec3f(x0, y1, z0), core.vec3f(x0, y1, z1), core.vec3f(x1, y1, z1), uv00, uv10, uv11, uv01, mat_id, sem_id)
+    // -Y
+    mb.push_quad(core.vec3f(x0, y0, z0), core.vec3f(x1, y0, z0), core.vec3f(x1, y0, z1), core.vec3f(x0, y0, z1), uv00, uv10, uv11, uv01, mat_id, sem_id)
+}
+
+@derive(Copy, Eq, Show)
+pub enum CapMode {
+    None
+    Bottom
+    Top
+    Both
+}
+
+/// Push a vertical Z-axis frustum/cone with smooth radial normals and typed end-cap mode.
+pub fn MeshBuilder.push_frustum_z(
+    mut mb: MeshBuilder,
+    base_c: core.Vec3f,
+    top_c: core.Vec3f,
+    r_base: f32,
+    r_top: f32,
+    sides: u32,
+    caps: CapMode,
+    mat_id: u32,
+    sem_id: u32,
+) {
+    let cap_bot = match caps {
+        .Bottom => true
+        .Both => true
+        _ => false
+    }
+    let cap_top = match caps {
+        .Top => true
+        .Both => true
+        _ => false
+    }
+    let n = if sides < 3u32 { 3u32 } else { sides }
+    let dz = top_c.z - base_c.z
+    let dr = r_base - r_top
+    let slope_len = core.safe_sqrt_f32(dz * dz + dr * dr)
+    let nz = if slope_len > 1e-6 { dr / slope_len } else { 0.0 }
+    let nr = if slope_len > 1e-6 { dz / slope_len } else { 1.0 }
+
+    let i: u32 = 0u32
+    while i < n {
+        let f0 = i.to_f32() / n.to_f32()
+        let f1 = (i + 1u32).to_f32() / n.to_f32()
+        let a0 = core.TAU_F32 * f0
+        let a1 = core.TAU_F32 * f1
+        let c0 = std.f32.cos(a0)
+        let s0 = std.f32.sin(a0)
+        let c1 = std.f32.cos(a1)
+        let s1 = std.f32.sin(a1)
+
+        let b0 = core.vec3f(base_c.x + r_base * c0, base_c.y + r_base * s0, base_c.z)
+        let b1 = core.vec3f(base_c.x + r_base * c1, base_c.y + r_base * s1, base_c.z)
+        let t0 = core.vec3f(top_c.x + r_top * c0, top_c.y + r_top * s0, top_c.z)
+        let t1 = core.vec3f(top_c.x + r_top * c1, top_c.y + r_top * s1, top_c.z)
+
+        let n0 = core.v3f_norm(core.vec3f(c0 * nr, s0 * nr, nz))
+        let n1 = core.v3f_norm(core.vec3f(c1 * nr, s1 * nr, nz))
+
+        if r_top > 1e-4 {
+            mb.push_tri_smooth(b0, b1, t1, n0, n1, n1, core.vec2f(f0, 0.0), core.vec2f(f1, 0.0), core.vec2f(f1, 1.0), mat_id, sem_id)
+            mb.push_tri_smooth(b0, t1, t0, n0, n1, n0, core.vec2f(f0, 0.0), core.vec2f(f1, 1.0), core.vec2f(f0, 1.0), mat_id, sem_id)
+        } else {
+            let n_tip = core.v3f_norm(core.v3f_add(n0, n1))
+            mb.push_tri_smooth(b0, b1, top_c, n0, n1, n_tip, core.vec2f(f0, 0.0), core.vec2f(f1, 0.0), core.vec2f(0.5 * (f0 + f1), 1.0), mat_id, sem_id)
+        }
+
+        if cap_top && r_top > 1e-4 {
+            mb.push_tri(top_c, t0, t1, core.vec2f(0.5, 0.5), core.vec2f(0.5 + 0.5 * c0, 0.5 + 0.5 * s0), core.vec2f(0.5 + 0.5 * c1, 0.5 + 0.5 * s1), mat_id, sem_id)
+        }
+        if cap_bot && r_base > 1e-4 {
+            mb.push_tri(base_c, b1, b0, core.vec2f(0.5, 0.5), core.vec2f(0.5 + 0.5 * c1, 0.5 + 0.5 * s1), core.vec2f(0.5 + 0.5 * c0, 0.5 + 0.5 * s0), mat_id, sem_id)
+        }
+        i += 1u32
+    }
+}
+
+/// Push a horizontal Y-axis cylinder (wheel/tire) with outward normals and side hubcaps.
+pub fn MeshBuilder.push_wheel_y(
+    mut mb: MeshBuilder,
+    center: core.Vec3f,
+    half_width: f32,
+    radius: f32,
+    sides: u32,
+    tire_mat: u32,
+    rim_mat: u32,
+    sem_id: u32,
+) {
+    let n = if sides < 6u32 { 6u32 } else { sides }
+    let c_neg = core.vec3f(center.x, center.y - half_width, center.z)
+    let c_pos = core.vec3f(center.x, center.y + half_width, center.z)
+
+    let i: u32 = 0u32
+    while i < n {
+        let f0 = i.to_f32() / n.to_f32()
+        let f1 = (i + 1u32).to_f32() / n.to_f32()
+        let a0 = core.TAU_F32 * f0
+        let a1 = core.TAU_F32 * f1
+        let c0 = std.f32.cos(a0)
+        let s0 = std.f32.sin(a0)
+        let c1 = std.f32.cos(a1)
+        let s1 = std.f32.sin(a1)
+
+        let p_n0 = core.vec3f(center.x + radius * c0, center.y - half_width, center.z + radius * s0)
+        let p_p0 = core.vec3f(center.x + radius * c0, center.y + half_width, center.z + radius * s0)
+        let p_p1 = core.vec3f(center.x + radius * c1, center.y + half_width, center.z + radius * s1)
+        let p_n1 = core.vec3f(center.x + radius * c1, center.y - half_width, center.z + radius * s1)
+
+        let n0 = core.vec3f(c0, 0.0, s0)
+        let n1 = core.vec3f(c1, 0.0, s1)
+
+        // Tread strip (outward normal (+Y) x tangent = (+c, 0, +s))
+        mb.push_tri_smooth(p_n0, p_p0, p_p1, n0, n0, n1, core.vec2f(0.0, f0), core.vec2f(1.0, f0), core.vec2f(1.0, f1), tire_mat, sem_id)
+        mb.push_tri_smooth(p_n0, p_p1, p_n1, n0, n1, n1, core.vec2f(0.0, f0), core.vec2f(1.0, f1), core.vec2f(0.0, f1), tire_mat, sem_id)
+
+        // Sidewalls & rims
+        let rim_r = radius * 0.58
+        let r_p0 = core.vec3f(center.x + rim_r * c0, center.y + half_width + 0.005, center.z + rim_r * s0)
+        let r_p1 = core.vec3f(center.x + rim_r * c1, center.y + half_width + 0.005, center.z + rim_r * s1)
+        let r_n0 = core.vec3f(center.x + rim_r * c0, center.y - half_width - 0.005, center.z + rim_r * s0)
+        let r_n1 = core.vec3f(center.x + rim_r * c1, center.y - half_width - 0.005, center.z + rim_r * s1)
+
+        // +Y face: (c_pos, p1, p0) -> +Y
+        mb.push_tri(c_pos, r_p1, r_p0, core.vec2f(0.5, 0.5), core.vec2f(0.5 + 0.5 * c1, 0.5 + 0.5 * s1), core.vec2f(0.5 + 0.5 * c0, 0.5 + 0.5 * s0), rim_mat, sem_id)
+        mb.push_quad(r_p1, p_p1, p_p0, r_p0, core.vec2f(0.5, f1), core.vec2f(1.0, f1), core.vec2f(1.0, f0), core.vec2f(0.5, f0), tire_mat, sem_id)
+
+        // -Y face: (c_neg, p0, p1) -> -Y
+        mb.push_tri(c_neg, r_n0, r_n1, core.vec2f(0.5, 0.5), core.vec2f(0.5 + 0.5 * c0, 0.5 + 0.5 * s0), core.vec2f(0.5 + 0.5 * c1, 0.5 + 0.5 * s1), rim_mat, sem_id)
+        mb.push_quad(r_n0, p_n0, p_n1, r_n1, core.vec2f(0.5, f0), core.vec2f(1.0, f0), core.vec2f(1.0, f1), core.vec2f(0.5, f1), tire_mat, sem_id)
+
+        i += 1u32
+    }
+}
+
+/// Push a horizontal X-axis frustum (aircraft fuselage/nacelle segment) from `x0` to `x1`.
+priv fn push_frustum_x(
+    mut mb: MeshBuilder,
+    x0: f32,
+    y0: f32,
+    z0: f32,
+    ry0: f32,
+    rz0: f32,
+    x1: f32,
+    y1: f32,
+    z1: f32,
+    ry1: f32,
+    rz1: f32,
+    sides: u32,
+    cap_back: bool,
+    cap_front: bool,
+    mat_id: u32,
+    sem_id: u32,
+) {
+    let n = if sides < 4u32 { 4u32 } else { sides }
+    let c0 = core.vec3f(x0, y0, z0)
+    let c1 = core.vec3f(x1, y1, z1)
+    let i: u32 = 0u32
+    while i < n {
+        let f0 = i.to_f32() / n.to_f32()
+        let f1 = (i + 1u32).to_f32() / n.to_f32()
+        let a0 = core.TAU_F32 * f0
+        let a1 = core.TAU_F32 * f1
+        let ca0 = std.f32.cos(a0)
+        let sa0 = std.f32.sin(a0)
+        let ca1 = std.f32.cos(a1)
+        let sa1 = std.f32.sin(a1)
+
+        // Circle in (Y, Z): tangent = (0, -sin, cos). (+X) x tangent = (0, -cos, -sin).
+        // So (p_x1_a0 - p_x0_a0) x (p_x0_a1 - p_x0_a0) = (+X) x tangent = inward;
+        // reverse order (p00, p01, p11, p10) gives tangent x (+X) = (0, +cos, +sin) = OUTWARD!
+        let p00 = core.vec3f(x0, y0 + ry0 * ca0, z0 + rz0 * sa0)
+        let p01 = core.vec3f(x0, y0 + ry0 * ca1, z0 + rz0 * sa1)
+        let p11 = core.vec3f(x1, y1 + ry1 * ca1, z1 + rz1 * sa1)
+        let p10 = core.vec3f(x1, y1 + ry1 * ca0, z1 + rz1 * sa0)
+
+        let nr0 = core.v3f_norm(core.vec3f(0.0, ca0, sa0))
+        let nr1 = core.v3f_norm(core.vec3f(0.0, ca1, sa1))
+        mb.push_tri_smooth(p00, p01, p11, nr0, nr1, nr1, core.vec2f(0.0, f0), core.vec2f(0.0, f1), core.vec2f(1.0, f1), mat_id, sem_id)
+        mb.push_tri_smooth(p00, p11, p10, nr0, nr1, nr0, core.vec2f(0.0, f0), core.vec2f(1.0, f1), core.vec2f(1.0, f0), mat_id, sem_id)
+
+        if cap_front && (ry1 > 1e-4 || rz1 > 1e-4) {
+            mb.push_tri(c1, p10, p11, core.vec2f(0.5, 0.5), core.vec2f(0.5 + 0.5 * ca0, 0.5 + 0.5 * sa0), core.vec2f(0.5 + 0.5 * ca1, 0.5 + 0.5 * sa1), mat_id, sem_id)
+        }
+        if cap_back && (ry0 > 1e-4 || rz0 > 1e-4) {
+            mb.push_tri(c0, p01, p00, core.vec2f(0.5, 0.5), core.vec2f(0.5 + 0.5 * ca1, 0.5 + 0.5 * sa1), core.vec2f(0.5 + 0.5 * ca0, 0.5 + 0.5 * sa0), mat_id, sem_id)
+        }
+        i += 1u32
+    }
+}
+
+// ============================================================================
+// Procedural 3D Prototype Asset BLAS Builders
+// ============================================================================
+
+/// Build a Sierra conifer prototype BLAS with embedded root base, tapered ridged trunk,
+/// and 4-6 sculpted scalloped whorl bough tiers (crisp from 5 m ground up to 500 km LEO).
+pub fn build_conifer_blas(p: ConiferParams, seed: core.Seed) -> Blas {
+    let rng = core.Rng.from_seed(seed.child("conifer", 0u64))
+    let mb = MeshBuilder.with_capacity(160u64)
+
+    let h = std.f32.max(4.0, p.height_m)
+    let crown_r = std.f32.max(1.0, p.crown_radius_m)
+    let trunk_r = std.f32.max(0.12, p.trunk_radius_m)
+    let whorls = if p.whorl_count < 3u32 {
+        3u32
+    } else if p.whorl_count > 7u32 {
+        7u32
+    } else {
+        p.whorl_count
+    }
+    let crown_start = h * core.clamp_f32(p.crown_start_frac, 0.12, 0.45)
+    let needle_mat = if p.dryness > 0.5 { core.MAT_PINE_NEEDLE_DRY } else { core.MAT_PINE_NEEDLE_LIVE }
+
+    // Buried root + lower trunk + upper trunk taper
+    let z_mid = h * 0.42
+    let z_top = h * 0.90
+    mb.push_frustum_z(
+        core.vec3f(0.0, 0.0, -0.65),
+        core.vec3f(0.0, 0.0, z_mid),
+        trunk_r * 1.28,
+        trunk_r * 0.68,
+        7u32,
+        .None,
+        core.MAT_PINE_BARK,
+        core.SEM_TREE_WOOD,
+    )
+    mb.push_frustum_z(
+        core.vec3f(0.0, 0.0, z_mid),
+        core.vec3f(0.0, 0.0, z_top),
+        trunk_r * 0.68,
+        trunk_r * 0.14,
+        6u32,
+        .Top,
+        core.MAT_PINE_BARK,
+        core.SEM_TREE_WOOD,
+    )
+
+    // Layered scalloped drooping whorl tiers (8-lobe radial silhouette with underside closure)
+    let lobes: u32 = 8u32
+    let w: u32 = 0u32
+    while w < whorls {
+        let frac = w.to_f32() / whorls.to_f32()
+        let next_frac = (w + 1u32).to_f32() / whorls.to_f32()
+        let tier_base_z = core.lerp_f32(crown_start, h * 0.86, frac)
+        let tier_apex_z = core.lerp_f32(crown_start + (h - crown_start) * 0.34, h * 1.01, next_frac)
+        let radial_env = std.f32.pow(1.0 - frac * 0.82, 0.85)
+        let jitter_r = rng.range_f32(0.90, 1.12)
+        let r_tier = crown_r * radial_env * jitter_r
+        let phase = rng.range_f32(0.0, core.TAU_F32)
+        let droop_m = r_tier * core.clamp_f32(p.droop, 0.05, 0.55) * (1.0 - 0.5 * frac)
+
+        let apex = core.vec3f(
+            rng.range_f32(-0.08, 0.08) * r_tier,
+            rng.range_f32(-0.08, 0.08) * r_tier,
+            tier_apex_z,
+        )
+        let under_c = core.vec3f(0.0, 0.0, tier_base_z + droop_m * 0.35)
+
+        let li: u32 = 0u32
+        while li < lobes {
+            let f0 = li.to_f32() / lobes.to_f32()
+            let f1 = (li + 1u32).to_f32() / lobes.to_f32()
+            let a0 = phase + core.TAU_F32 * f0
+            let a1 = phase + core.TAU_F32 * f1
+            // Alternating bough tip and notch for natural organic conifer crown from orbit & ground
+            let sc0: f32 = if (li % 2u32) == 0u32 { 1.08 } else { 0.72 }
+            let sc1: f32 = if ((li + 1u32) % 2u32) == 0u32 { 1.08 } else { 0.72 }
+            let z0 = tier_base_z - (if (li % 2u32) == 0u32 { droop_m } else { droop_m * 0.30 })
+            let z1 = tier_base_z - (if ((li + 1u32) % 2u32) == 0u32 { droop_m } else { droop_m * 0.30 })
+
+            let p0 = core.vec3f(r_tier * sc0 * std.f32.cos(a0), r_tier * sc0 * std.f32.sin(a0), z0)
+            let p1 = core.vec3f(r_tier * sc1 * std.f32.cos(a1), r_tier * sc1 * std.f32.sin(a1), z1)
+
+            // Upper sunlit bough face (CCW outward)
+            mb.push_tri(p0, p1, apex, core.vec2f(f0, 0.0), core.vec2f(f1, 0.0), core.vec2f(0.5, 1.0), needle_mat, core.SEM_TREE_FOLIAGE)
+            // Shaded underside face (solid shadows & upward views)
+            mb.push_tri(under_c, p1, p0, core.vec2f(0.5, 0.5), core.vec2f(f1, 0.0), core.vec2f(f0, 0.0), needle_mat, core.SEM_TREE_FOLIAGE)
+            li += 1u32
+        }
+        w += 1u32
+    }
+
+    Blas.build(move mb.tris)
+}
+
+/// Build an architectural building prototype BLAS with buried concrete foundation,
+/// brick/concrete/steel walls, inset reflective glass windows, gable/hip/flat roof
+/// with eaves overhang, and optional rooftop solar array & HVAC unit.
+pub fn build_building_blas(p: BuildingParams, seed: core.Seed) -> Blas {
+    let rng = core.Rng.from_seed(seed.child("building", 0u64))
+    let mb = MeshBuilder.with_capacity(140u64)
+
+    let hw = std.f32.max(2.0, p.width_m) * 0.5
+    let hd = std.f32.max(2.0, p.depth_m) * 0.5
+    let wh = std.f32.max(2.6, p.wall_height_m)
+    let rh = std.f32.max(0.4, p.roof_height_m)
+    let floors = if p.floors < 1u32 { 1u32 } else { p.floors }
+    let wall_mat = if p.wall_mat != 0u32 { p.wall_mat } else { core.MAT_BRICK_WALL }
+    let roof_mat = if p.roof_mat != 0u32 { p.roof_mat } else { core.MAT_ROOF_SHINGLE }
+    let base_z: f32 = 0.35
+    let eave_z = base_z + wh
+
+    // 1. Buried concrete foundation plinth (never floats on mountain slopes)
+    mb.push_box(
+        core.vec3f(-(hw + 0.12), -(hd + 0.12), -1.6),
+        core.vec3f(hw + 0.12, hd + 0.12, base_z),
+        core.MAT_CONCRETE,
+        core.SEM_BUILDING_WALL,
+    )
+
+    // 2. Main structural walls
+    mb.push_box(
+        core.vec3f(-hw, -hd, base_z),
+        core.vec3f(hw, hd, eave_z),
+        wall_mat,
+        core.SEM_BUILDING_WALL,
+    )
+
+    // 3. Inset reflective architectural glass windows on +/-X and +/-Y facades
+    let floor_h = wh / floors.to_f32()
+    let win_h = std.f32.min(1.35, floor_h * 0.52)
+    let win_w: f32 = 1.25
+    let nx_win = std.f32.max(1.0, std.f32.floor(p.width_m / 3.2)).to_u32()
+    let ny_win = std.f32.max(1.0, std.f32.floor(p.depth_m / 3.4)).to_u32()
+    let eps: f32 = 0.03
+
+    let fl: u32 = 0u32
+    while fl < floors {
+        let wz0 = base_z + fl.to_f32() * floor_h + floor_h * 0.32
+        let wz1 = wz0 + win_h
+
+        // -Y and +Y facades
+        let ix: u32 = 0u32
+        while ix < nx_win {
+            let cx = -hw + (ix.to_f32() + 0.5) * (p.width_m / nx_win.to_f32())
+            let x0 = cx - win_w * 0.5
+            let x1 = cx + win_w * 0.5
+            // -Y outward normal
+            mb.push_quad(
+                core.vec3f(x0, -hd - eps, wz0),
+                core.vec3f(x1, -hd - eps, wz0),
+                core.vec3f(x1, -hd - eps, wz1),
+                core.vec3f(x0, -hd - eps, wz1),
+                core.vec2f(0.0, 0.0), core.vec2f(1.0, 0.0), core.vec2f(1.0, 1.0), core.vec2f(0.0, 1.0),
+                core.MAT_ARCHITECTURAL_GLASS,
+                core.SEM_BUILDING_GLASS,
+            )
+            // +Y outward normal
+            mb.push_quad(
+                core.vec3f(x1, hd + eps, wz0),
+                core.vec3f(x0, hd + eps, wz0),
+                core.vec3f(x0, hd + eps, wz1),
+                core.vec3f(x1, hd + eps, wz1),
+                core.vec2f(0.0, 0.0), core.vec2f(1.0, 0.0), core.vec2f(1.0, 1.0), core.vec2f(0.0, 1.0),
+                core.MAT_ARCHITECTURAL_GLASS,
+                core.SEM_BUILDING_GLASS,
+            )
+            ix += 1u32
+        }
+
+        // +X and -X facades
+        let iy: u32 = 0u32
+        while iy < ny_win {
+            let cy = -hd + (iy.to_f32() + 0.5) * (p.depth_m / ny_win.to_f32())
+            let y0 = cy - win_w * 0.5
+            let y1 = cy + win_w * 0.5
+            // +X outward normal
+            mb.push_quad(
+                core.vec3f(hw + eps, y0, wz0),
+                core.vec3f(hw + eps, y1, wz0),
+                core.vec3f(hw + eps, y1, wz1),
+                core.vec3f(hw + eps, y0, wz1),
+                core.vec2f(0.0, 0.0), core.vec2f(1.0, 0.0), core.vec2f(1.0, 1.0), core.vec2f(0.0, 1.0),
+                core.MAT_ARCHITECTURAL_GLASS,
+                core.SEM_BUILDING_GLASS,
+            )
+            // -X outward normal
+            mb.push_quad(
+                core.vec3f(-hw - eps, y1, wz0),
+                core.vec3f(-hw - eps, y0, wz0),
+                core.vec3f(-hw - eps, y0, wz1),
+                core.vec3f(-hw - eps, y1, wz1),
+                core.vec2f(0.0, 0.0), core.vec2f(1.0, 0.0), core.vec2f(1.0, 1.0), core.vec2f(0.0, 1.0),
+                core.MAT_ARCHITECTURAL_GLASS,
+                core.SEM_BUILDING_GLASS,
+            )
+            iy += 1u32
+        }
+        fl += 1u32
+    }
+
+    // 4. Roof geometry with overhang
+    let ov: f32 = 0.48
+    let rx = hw + ov
+    let ry = hd + ov
+    let ridge_z = eave_z + rh
+
+    if p.roof_style == 0u32 {
+        // Flat commercial roof + perimeter parapet wall
+        mb.push_box(core.vec3f(-hw - 0.1, -hd - 0.1, eave_z), core.vec3f(hw + 0.1, hd + 0.1, eave_z + 0.35), roof_mat, core.SEM_BUILDING_ROOF)
+        let par_h: f32 = 0.75
+        let par_t: f32 = 0.28
+        mb.push_box(core.vec3f(-hw, -hd, eave_z + 0.35), core.vec3f(hw, -hd + par_t, eave_z + 0.35 + par_h), core.MAT_CONCRETE, core.SEM_BUILDING_ROOF)
+        mb.push_box(core.vec3f(-hw, hd - par_t, eave_z + 0.35), core.vec3f(hw, hd, eave_z + 0.35 + par_h), core.MAT_CONCRETE, core.SEM_BUILDING_ROOF)
+        mb.push_box(core.vec3f(-hw, -hd, eave_z + 0.35), core.vec3f(-hw + par_t, hd, eave_z + 0.35 + par_h), core.MAT_CONCRETE, core.SEM_BUILDING_ROOF)
+        mb.push_box(core.vec3f(hw - par_t, -hd, eave_z + 0.35), core.vec3f(hw, hd, eave_z + 0.35 + par_h), core.MAT_CONCRETE, core.SEM_BUILDING_ROOF)
+    } else if p.roof_style == 2u32 {
+        // Pitched hip roof (4 sloped planes meeting at shorter ridge along X)
+        let r_half = std.f32.max(0.0, rx - ry * 0.75)
+        let a_l = core.vec3f(-r_half, 0.0, ridge_z)
+        let a_r = core.vec3f(r_half, 0.0, ridge_z)
+        let c00 = core.vec3f(-rx, -ry, eave_z)
+        let c10 = core.vec3f(rx, -ry, eave_z)
+        let c11 = core.vec3f(rx, ry, eave_z)
+        let c01 = core.vec3f(-rx, ry, eave_z)
+        // -Y slope
+        mb.push_quad(c00, c10, a_r, a_l, core.vec2f(0.0, 0.0), core.vec2f(1.0, 0.0), core.vec2f(0.8, 1.0), core.vec2f(0.2, 1.0), roof_mat, core.SEM_BUILDING_ROOF)
+        // +Y slope
+        mb.push_quad(c11, c01, a_l, a_r, core.vec2f(0.0, 0.0), core.vec2f(1.0, 0.0), core.vec2f(0.8, 1.0), core.vec2f(0.2, 1.0), roof_mat, core.SEM_BUILDING_ROOF)
+        // +X hip triangle
+        mb.push_tri(c10, c11, a_r, core.vec2f(0.0, 0.0), core.vec2f(1.0, 0.0), core.vec2f(0.5, 1.0), roof_mat, core.SEM_BUILDING_ROOF)
+        // -X hip triangle
+        mb.push_tri(c01, c00, a_l, core.vec2f(0.0, 0.0), core.vec2f(1.0, 0.0), core.vec2f(0.5, 1.0), roof_mat, core.SEM_BUILDING_ROOF)
+        // Underside soffit closure
+        mb.push_quad(c01, c11, c10, c00, core.vec2f(0.0, 0.0), core.vec2f(1.0, 0.0), core.vec2f(1.0, 1.0), core.vec2f(0.0, 1.0), wall_mat, core.SEM_BUILDING_WALL)
+    } else {
+        // Pitched gable roof along X with overhang
+        let r_l = core.vec3f(-rx, 0.0, ridge_z)
+        let r_r = core.vec3f(rx, 0.0, ridge_z)
+        let c00 = core.vec3f(-rx, -ry, eave_z)
+        let c10 = core.vec3f(rx, -ry, eave_z)
+        let c11 = core.vec3f(rx, ry, eave_z)
+        let c01 = core.vec3f(-rx, ry, eave_z)
+        // -Y south roof plane
+        mb.push_quad(c00, c10, r_r, r_l, core.vec2f(0.0, 0.0), core.vec2f(1.0, 0.0), core.vec2f(1.0, 1.0), core.vec2f(0.0, 1.0), roof_mat, core.SEM_BUILDING_ROOF)
+        // +Y north roof plane
+        mb.push_quad(c11, c01, r_l, r_r, core.vec2f(0.0, 0.0), core.vec2f(1.0, 0.0), core.vec2f(1.0, 1.0), core.vec2f(0.0, 1.0), roof_mat, core.SEM_BUILDING_ROOF)
+        // Gable end triangles flush with walls
+        mb.push_tri(core.vec3f(hw, -hd, eave_z), core.vec3f(hw, hd, eave_z), core.vec3f(hw, 0.0, ridge_z), core.vec2f(0.0, 0.0), core.vec2f(1.0, 0.0), core.vec2f(0.5, 1.0), wall_mat, core.SEM_BUILDING_WALL)
+        mb.push_tri(core.vec3f(-hw, hd, eave_z), core.vec3f(-hw, -hd, eave_z), core.vec3f(-hw, 0.0, ridge_z), core.vec2f(0.0, 0.0), core.vec2f(1.0, 0.0), core.vec2f(0.5, 1.0), wall_mat, core.SEM_BUILDING_WALL)
+        // Underside soffit
+        mb.push_quad(c01, c11, c10, c00, core.vec2f(0.0, 0.0), core.vec2f(1.0, 0.0), core.vec2f(1.0, 1.0), core.vec2f(0.0, 1.0), wall_mat, core.SEM_BUILDING_WALL)
+    }
+
+    // 5. Optional rooftop solar array (south-facing roof slope or flat roof rack)
+    if p.has_solar != 0u32 {
+        let sx = hw * 0.65
+        if p.roof_style == 0u32 {
+            let sz = eave_z + 0.42
+            mb.push_quad(
+                core.vec3f(-sx, -hd * 0.45, sz),
+                core.vec3f(sx, -hd * 0.45, sz),
+                core.vec3f(sx, hd * 0.25, sz + 0.55),
+                core.vec3f(-sx, hd * 0.25, sz + 0.55),
+                core.vec2f(0.0, 0.0), core.vec2f(4.0, 0.0), core.vec2f(4.0, 2.0), core.vec2f(0.0, 2.0),
+                core.MAT_SOLAR_PANEL,
+                core.SEM_BUILDING_SOLAR,
+            )
+        } else {
+            // Mounted slightly above the -Y south roof plane
+            let lift: f32 = 0.09
+            let f_lo: f32 = 0.18
+            let f_hi: f32 = 0.82
+            let y_lo = -ry * (1.0 - f_lo)
+            let y_hi = -ry * (1.0 - f_hi)
+            let z_lo = core.lerp_f32(eave_z, ridge_z, f_lo) + lift
+            let z_hi = core.lerp_f32(eave_z, ridge_z, f_hi) + lift
+            mb.push_quad(
+                core.vec3f(-sx, y_lo, z_lo),
+                core.vec3f(sx, y_lo, z_lo),
+                core.vec3f(sx, y_hi, z_hi),
+                core.vec3f(-sx, y_hi, z_hi),
+                core.vec2f(0.0, 0.0), core.vec2f(4.0, 0.0), core.vec2f(4.0, 2.0), core.vec2f(0.0, 2.0),
+                core.MAT_SOLAR_PANEL,
+                core.SEM_BUILDING_SOLAR,
+            )
+        }
+    }
+
+    // 6. Optional rooftop HVAC unit / chimney vent
+    if p.has_hvac != 0u32 {
+        let hx = rng.range_f32(-hw * 0.35, hw * 0.35)
+        let hy = hd * 0.28
+        let hz = if p.roof_style == 0u32 { eave_z + 0.35 } else { eave_z + rh * 0.55 }
+        mb.push_box(
+            core.vec3f(hx - 0.75, hy - 0.65, hz),
+            core.vec3f(hx + 0.75, hy + 0.65, hz + 0.95),
+            core.MAT_STANDING_SEAM_STEEL,
+            core.SEM_INFRASTRUCTURE,
+        )
+    }
+
+    Blas.build(move mb.tris)
+}
+
+/// Build a ground vehicle prototype BLAS (+X forward, +Y left, +Z up, tires resting at z=0).
+pub fn build_vehicle_blas(p: VehicleParams, seed: core.Seed) -> Blas {
+    let _ = seed
+    let mb = MeshBuilder.with_capacity(180u64)
+
+    let hl = std.f32.max(2.5, p.length_m) * 0.5
+    let hw = std.f32.max(1.2, p.width_m) * 0.5
+    let h = std.f32.max(0.95, p.height_m)
+    let wr = core.clamp_f32(p.wheel_radius_m, 0.22, 0.55)
+    let wb_half = core.clamp_f32(p.wheelbase_m * 0.5, hl * 0.45, hl * 0.80)
+    let body_mat = if p.body_mat != 0u32 { p.body_mat } else { core.MAT_VEHICLE_PAINT_WHITE }
+
+    let floor_z = wr * 0.68
+    let belt_z = h * (if p.kind == 2u32 { 0.58 } else { 0.56 })
+    let roof_z = h
+
+    // Lower body chassis
+    mb.push_box(
+        core.vec3f(-hl, -hw * 0.94, floor_z),
+        core.vec3f(hl, hw * 0.94, belt_z),
+        body_mat,
+        core.SEM_VEHICLE,
+    )
+
+    // Tapered upper greenhouse cabin + sloped windshield and rear window
+    let cab_x0 = -hl * (if p.kind == 1u32 { 0.84 } else { 0.62 })
+    let cab_x1 = hl * 0.42
+    let roof_x0 = cab_x0 + 0.42
+    let roof_x1 = cab_x1 - 0.58
+    let cw_bot = hw * 0.86
+    let cw_top = hw * 0.68
+
+    let b00 = core.vec3f(cab_x0, -cw_bot, belt_z)
+    let b10 = core.vec3f(cab_x1, -cw_bot, belt_z)
+    let b11 = core.vec3f(cab_x1, cw_bot, belt_z)
+    let b01 = core.vec3f(cab_x0, cw_bot, belt_z)
+
+    let t00 = core.vec3f(roof_x0, -cw_top, roof_z)
+    let t10 = core.vec3f(roof_x1, -cw_top, roof_z)
+    let t11 = core.vec3f(roof_x1, cw_top, roof_z)
+    let t01 = core.vec3f(roof_x0, cw_top, roof_z)
+
+    let uv00 = core.vec2f(0.0, 0.0)
+    let uv10 = core.vec2f(1.0, 0.0)
+    let uv11 = core.vec2f(1.0, 1.0)
+    let uv01 = core.vec2f(0.0, 1.0)
+
+    // Roof panel (body paint)
+    mb.push_quad(t00, t10, t11, t01, uv00, uv10, uv11, uv01, body_mat, core.SEM_VEHICLE)
+    // Front windshield (+X)
+    mb.push_quad(b10, b11, t11, t10, uv00, uv10, uv11, uv01, core.MAT_ARCHITECTURAL_GLASS, core.SEM_VEHICLE)
+    // Rear window (-X)
+    mb.push_quad(b01, b00, t00, t01, uv00, uv10, uv11, uv01, core.MAT_ARCHITECTURAL_GLASS, core.SEM_VEHICLE)
+    // Right (-Y) and Left (+Y) side windows
+    mb.push_quad(b00, b10, t10, t00, uv00, uv10, uv11, uv01, core.MAT_ARCHITECTURAL_GLASS, core.SEM_VEHICLE)
+    mb.push_quad(b11, b01, t01, t11, uv00, uv10, uv11, uv01, core.MAT_ARCHITECTURAL_GLASS, core.SEM_VEHICLE)
+
+    // Headlights (+X) & taillights (-X)
+    let lx = hl + 0.015
+    mb.push_quad(
+        core.vec3f(lx, -hw * 0.78, floor_z + 0.22),
+        core.vec3f(lx, -hw * 0.42, floor_z + 0.22),
+        core.vec3f(lx, -hw * 0.42, belt_z - 0.06),
+        core.vec3f(lx, -hw * 0.78, belt_z - 0.06),
+        uv00, uv10, uv11, uv01, core.MAT_RUNWAY_PAINT, core.SEM_VEHICLE,
+    )
+    mb.push_quad(
+        core.vec3f(lx, hw * 0.42, floor_z + 0.22),
+        core.vec3f(lx, hw * 0.78, floor_z + 0.22),
+        core.vec3f(lx, hw * 0.78, belt_z - 0.06),
+        core.vec3f(lx, hw * 0.42, belt_z - 0.06),
+        uv00, uv10, uv11, uv01, core.MAT_RUNWAY_PAINT, core.SEM_VEHICLE,
+    )
+    let rx = -hl - 0.015
+    mb.push_quad(
+        core.vec3f(rx, hw * 0.78, floor_z + 0.24),
+        core.vec3f(rx, hw * 0.42, floor_z + 0.24),
+        core.vec3f(rx, hw * 0.42, belt_z - 0.06),
+        core.vec3f(rx, hw * 0.78, belt_z - 0.06),
+        uv00, uv10, uv11, uv01, core.MAT_VEHICLE_PAINT_RED, core.SEM_VEHICLE,
+    )
+    mb.push_quad(
+        core.vec3f(rx, -hw * 0.42, floor_z + 0.24),
+        core.vec3f(rx, -hw * 0.78, floor_z + 0.24),
+        core.vec3f(rx, -hw * 0.78, belt_z - 0.06),
+        core.vec3f(rx, -hw * 0.42, belt_z - 0.06),
+        uv00, uv10, uv11, uv01, core.MAT_VEHICLE_PAINT_RED, core.SEM_VEHICLE,
+    )
+
+    // Race rear wing when kind == 2
+    if p.kind == 2u32 {
+        mb.push_box(core.vec3f(-hl - 0.15, -hw * 0.92, belt_z + 0.34), core.vec3f(-hl + 0.28, hw * 0.92, belt_z + 0.42), core.MAT_CARBON_FIBER, core.SEM_VEHICLE)
+        mb.push_box(core.vec3f(-hl + 0.02, -hw * 0.55, belt_z), core.vec3f(-hl + 0.16, -hw * 0.48, belt_z + 0.36), core.MAT_CARBON_FIBER, core.SEM_VEHICLE)
+        mb.push_box(core.vec3f(-hl + 0.02, hw * 0.48, belt_z), core.vec3f(-hl + 0.16, hw * 0.55, belt_z + 0.36), core.MAT_CARBON_FIBER, core.SEM_VEHICLE)
+    }
+
+    // 4 wheels/tires touching z = 0
+    let w_half: f32 = 0.13
+    let ty = hw - w_half * 0.65
+    mb.push_wheel_y(core.vec3f(wb_half, ty, wr), w_half, wr, 10u32, core.MAT_CARBON_FIBER, core.MAT_STANDING_SEAM_STEEL, core.SEM_VEHICLE)
+    mb.push_wheel_y(core.vec3f(wb_half, -ty, wr), w_half, wr, 10u32, core.MAT_CARBON_FIBER, core.MAT_STANDING_SEAM_STEEL, core.SEM_VEHICLE)
+    mb.push_wheel_y(core.vec3f(-wb_half, ty, wr), w_half, wr, 10u32, core.MAT_CARBON_FIBER, core.MAT_STANDING_SEAM_STEEL, core.SEM_VEHICLE)
+    mb.push_wheel_y(core.vec3f(-wb_half, -ty, wr), w_half, wr, 10u32, core.MAT_CARBON_FIBER, core.MAT_STANDING_SEAM_STEEL, core.SEM_VEHICLE)
+
+    Blas.build(move mb.tris)
+}
+
+/// Build an articulated race car chassis prototype (without wheels, which attach via FK joints).
+pub fn build_race_chassis_blas(p: VehicleParams) -> Blas {
+    let mb = MeshBuilder.with_capacity(96u64)
+    let hl = std.f32.max(3.5, p.length_m) * 0.5
+    let hw = std.f32.max(1.6, p.width_m) * 0.5
+    let mat = if p.body_mat != 0u32 { p.body_mat } else { core.MAT_VEHICLE_PAINT_RED }
+
+    // Carbon undertray + front splitter + rear diffuser
+    mb.push_box(core.vec3f(-hl, -hw * 0.88, 0.08), core.vec3f(hl + 0.12, hw * 0.88, 0.18), core.MAT_CARBON_FIBER, core.SEM_VEHICLE)
+    // Tapered central monocoque tub + sculpted nose cone
+    push_frustum_x(mut mb, -hl * 0.85, 0.0, 0.42, hw * 0.48, 0.30, hl * 0.38, 0.0, 0.44, hw * 0.44, 0.30, 8u32, true, false, mat, core.SEM_VEHICLE)
+    push_frustum_x(mut mb, hl * 0.38, 0.0, 0.44, hw * 0.44, 0.30, hl + 0.05, 0.0, 0.28, hw * 0.18, 0.12, 8u32, false, true, mat, core.SEM_VEHICLE)
+    // Left and right aero sidepods
+    mb.push_box(core.vec3f(-hl * 0.42, hw * 0.38, 0.18), core.vec3f(hl * 0.25, hw * 0.86, 0.60), mat, core.SEM_VEHICLE)
+    mb.push_box(core.vec3f(-hl * 0.42, -hw * 0.86, 0.18), core.vec3f(hl * 0.25, -hw * 0.38, 0.60), mat, core.SEM_VEHICLE)
+    // Cockpit canopy / roll hoop + windshield
+    mb.push_box(core.vec3f(-hl * 0.35, -hw * 0.34, 0.68), core.vec3f(hl * 0.22, hw * 0.34, 1.04), core.MAT_ARCHITECTURAL_GLASS, core.SEM_VEHICLE)
+    // Front wing plane
+    mb.push_box(core.vec3f(hl - 0.18, -hw * 0.94, 0.14), core.vec3f(hl + 0.22, hw * 0.94, 0.22), core.MAT_CARBON_FIBER, core.SEM_VEHICLE)
+    // Rear wing pylons (wing blade attaches via articulated DRS joint)
+    mb.push_box(core.vec3f(-hl + 0.12, -0.32, 0.50), core.vec3f(-hl + 0.28, -0.25, 0.98), core.MAT_CARBON_FIBER, core.SEM_VEHICLE)
+    mb.push_box(core.vec3f(-hl + 0.12, 0.25, 0.50), core.vec3f(-hl + 0.28, 0.32, 0.98), core.MAT_CARBON_FIBER, core.SEM_VEHICLE)
+
+    Blas.build(move mb.tris)
+}
+
+/// Build a standalone wheel/tire prototype centered at origin with axle along +Y.
+pub fn build_wheel_blas(radius_m: f32, width_m: f32) -> Blas {
+    let mb = MeshBuilder.with_capacity(80u64)
+    mb.push_wheel_y(core.vec3f_zero(), width_m * 0.5, radius_m, 14u32, core.MAT_CARBON_FIBER, core.MAT_STANDING_SEAM_STEEL, core.SEM_VEHICLE)
+    Blas.build(move mb.tris)
+}
+
+/// Build an articulated aero spoiler/DRS wing blade hinged at origin along +Y.
+pub fn build_spoiler_wing_blas(span_m: f32, chord_m: f32) -> Blas {
+    let mb = MeshBuilder.with_capacity(24u64)
+    let hs = span_m * 0.5
+    mb.push_box(core.vec3f(-chord_m * 0.75, -hs, -0.03), core.vec3f(chord_m * 0.25, hs, 0.04), core.MAT_CARBON_FIBER, core.SEM_VEHICLE)
+    mb.push_box(core.vec3f(-chord_m * 0.80, -hs - 0.03, -0.10), core.vec3f(chord_m * 0.30, -hs, 0.12), core.MAT_VEHICLE_PAINT_RED, core.SEM_VEHICLE)
+    mb.push_box(core.vec3f(-chord_m * 0.80, hs, -0.10), core.vec3f(chord_m * 0.30, hs + 0.03, 0.12), core.MAT_VEHICLE_PAINT_RED, core.SEM_VEHICLE)
+    Blas.build(move mb.tris)
+}
+
+/// Build 3 linked aircraft prototypes: `(airframe_blas, control_surface_blas, propeller_blas)`.
+/// Coordinate frame: +X nose forward, +Y left wing, +Z up.
+pub fn build_aircraft_blas(p: AircraftParams) -> (Blas, Blas, Blas) {
+    let body_mat = if p.body_mat != 0u32 { p.body_mat } else { core.MAT_VEHICLE_PAINT_WHITE }
+    let l = std.f32.max(5.0, p.fuselage_length_m)
+    let span = std.f32.max(6.0, p.wingspan_m)
+    let chord = std.f32.max(0.9, p.wing_chord_m)
+    let tspan = std.f32.max(2.0, p.tail_span_m)
+    let pr = std.f32.max(0.5, p.prop_radius_m)
+    let blades = if p.blade_count < 2u32 { 2u32 } else if p.blade_count > 5u32 { 5u32 } else { p.blade_count }
+
+    // 1. Airframe (fuselage + canopy + main wings + horizontal & vertical tail)
+    let mb = MeshBuilder.with_capacity(220u64)
+    let x_nose = l * 0.44
+    let x_cowling = l * 0.24
+    let x_cabin_rear = -l * 0.14
+    let x_tail = -l * 0.56
+
+    push_frustum_x(mut mb, x_tail, 0.0, 0.15, 0.16, 0.20, x_cabin_rear, 0.0, 0.0, 0.62, 0.72, 8u32, true, false, body_mat, core.SEM_AIRCRAFT)
+    push_frustum_x(mut mb, x_cabin_rear, 0.0, 0.0, 0.62, 0.72, x_cowling, 0.0, 0.0, 0.62, 0.68, 8u32, false, false, body_mat, core.SEM_AIRCRAFT)
+    push_frustum_x(mut mb, x_cowling, 0.0, 0.0, 0.62, 0.68, x_nose, 0.0, -0.04, 0.22, 0.24, 8u32, false, true, body_mat, core.SEM_AIRCRAFT)
+
+    // Tinted cockpit canopy
+    mb.push_box(core.vec3f(-l * 0.08, -0.52, 0.36), core.vec3f(l * 0.22, 0.52, 0.88), core.MAT_ARCHITECTURAL_GLASS, core.SEM_AIRCRAFT)
+
+    // High-wing / mid-wing main airfoil spanning [-span/2, +span/2]
+    let hs = span * 0.5
+    let wx_le = l * 0.14
+    let wx_te = wx_le - chord
+    mb.push_box(core.vec3f(wx_te, -hs, 0.52), core.vec3f(wx_le, hs, 0.68), body_mat, core.SEM_AIRCRAFT)
+    // Wingtip fairings (red high-visibility accents)
+    mb.push_box(core.vec3f(wx_te - 0.06, hs, 0.50), core.vec3f(wx_le + 0.05, hs + 0.22, 0.70), core.MAT_VEHICLE_PAINT_RED, core.SEM_AIRCRAFT)
+    mb.push_box(core.vec3f(wx_te - 0.06, -hs - 0.22, 0.50), core.vec3f(wx_le + 0.05, -hs, 0.70), core.MAT_VEHICLE_PAINT_RED, core.SEM_AIRCRAFT)
+
+    // Horizontal stabilizer + vertical tail fin
+    let hts = tspan * 0.5
+    mb.push_box(core.vec3f(x_tail - 0.10, -hts, 0.12), core.vec3f(x_tail + chord * 0.55, hts, 0.22), body_mat, core.SEM_AIRCRAFT)
+    mb.push_box(core.vec3f(x_tail - 0.08, -0.06, 0.18), core.vec3f(x_tail + chord * 0.68, 0.06, 1.85), core.MAT_VEHICLE_PAINT_RED, core.SEM_AIRCRAFT)
+
+    let airframe_blas = Blas.build(move mb.tris)
+
+    // 2. Articulated control surface (aileron / elevator / rudder wedge hinged at x=0)
+    let cm = MeshBuilder.with_capacity(24u64)
+    let cs_chord = chord * 0.32
+    let cs_half_span = span * 0.14
+    cm.push_box(core.vec3f(-cs_chord, -cs_half_span, -0.045), core.vec3f(0.02, cs_half_span, 0.045), core.MAT_VEHICLE_PAINT_RED, core.SEM_AIRCRAFT)
+    let control_blas = Blas.build(move cm.tris)
+
+    // 3. Spinning propeller (spinner cone + N blades in YZ plane rotating around +X)
+    let pm = MeshBuilder.with_capacity(64u64)
+    push_frustum_x(mut pm, -0.05, 0.0, 0.0, 0.20, 0.20, 0.42, 0.0, 0.0, 0.02, 0.02, 8u32, true, true, core.MAT_STANDING_SEAM_STEEL, core.SEM_AIRCRAFT)
+    let bi: u32 = 0u32
+    while bi < blades {
+        let ang = core.TAU_F32 * bi.to_f32() / blades.to_f32()
+        let ca = std.f32.cos(ang)
+        let sa = std.f32.sin(ang)
+        let r0: f32 = 0.14
+        let r1 = pr
+        let bw: f32 = 0.075
+        let bx: f32 = 0.04
+        // Radial vector (0, ca, sa), perp in YZ (0, -sa, ca)
+        let p00 = core.vec3f(-bx, r0 * ca - bw * sa, r0 * sa + bw * ca)
+        let p10 = core.vec3f(bx, r0 * ca + bw * sa, r0 * sa - bw * ca)
+        let p11 = core.vec3f(bx * 0.5, r1 * ca + bw * 0.65 * sa, r1 * sa - bw * 0.65 * ca)
+        let p01 = core.vec3f(-bx * 0.5, r1 * ca - bw * 0.65 * sa, r1 * sa + bw * 0.65 * ca)
+        pm.push_quad(p00, p10, p11, p01, core.vec2f(0.0, 0.0), core.vec2f(1.0, 0.0), core.vec2f(1.0, 1.0), core.vec2f(0.0, 1.0), core.MAT_CARBON_FIBER, core.SEM_AIRCRAFT)
+        pm.push_quad(p01, p11, p10, p00, core.vec2f(0.0, 0.0), core.vec2f(1.0, 0.0), core.vec2f(1.0, 1.0), core.vec2f(0.0, 1.0), core.MAT_CARBON_FIBER, core.SEM_AIRCRAFT)
+        bi += 1u32
+    }
+    let prop_blas = Blas.build(move pm.tris)
+
+    (airframe_blas, control_blas, prop_blas)
+}
+
+/// Build an articulated landing gear strut + tire extending downward (`-Z`) from hinge origin.
+pub fn build_landing_gear_blas(strut_len: f32, wheel_r: f32) -> Blas {
+    let mb = MeshBuilder.with_capacity(80u64)
+    mb.push_frustum_z(
+        core.vec3f(0.0, 0.0, -strut_len),
+        core.vec3f(0.0, 0.0, 0.0),
+        0.055,
+        0.065,
+        6u32,
+        .Both,
+        core.MAT_STANDING_SEAM_STEEL,
+        core.SEM_AIRCRAFT,
+    )
+    mb.push_wheel_y(core.vec3f(0.0, 0.0, -strut_len), 0.11, wheel_r, 10u32, core.MAT_CARBON_FIBER, core.MAT_STANDING_SEAM_STEEL, core.SEM_AIRCRAFT)
+    Blas.build(move mb.tris)
+}
+
+/// Build 2 linked spacecraft prototypes: `(bus_and_telescope_blas, solar_wing_blas)`.
+/// Bus sits at origin with nadir optical baffle pointing `-Z`; solar wing extends `+Y` from yoke hinge.
+pub fn build_spacecraft_blas(p: SpacecraftParams) -> (Blas, Blas) {
+    let bus_mat = if p.bus_mat != 0u32 { p.bus_mat } else { core.MAT_SPACECRAFT_MLI_GOLD }
+    let bw = std.f32.max(0.8, p.bus_width_m)
+    let bh = std.f32.max(0.8, p.bus_height_m)
+    let bl = std.f32.max(0.4, p.baffle_length_m)
+    let br = std.f32.max(0.18, p.baffle_radius_m)
+
+    // 1. Gold MLI octagonal bus + nadir carbon-fiber optical telescope baffle + aperture lens + thrusters
+    let bm = MeshBuilder.with_capacity(140u64)
+    bm.push_frustum_z(
+        core.vec3f(0.0, 0.0, -bh * 0.5),
+        core.vec3f(0.0, 0.0, bh * 0.5),
+        bw * 0.55,
+        bw * 0.52,
+        8u32,
+        .Both,
+        bus_mat,
+        core.SEM_SPACECRAFT,
+    )
+    // Optical telescope baffle extending along -Z (nadir viewing)
+    bm.push_frustum_z(
+        core.vec3f(0.0, 0.0, -bh * 0.5 - bl),
+        core.vec3f(0.0, 0.0, -bh * 0.45),
+        br * 1.06,
+        br,
+        12u32,
+        .Top,
+        core.MAT_CARBON_FIBER,
+        core.SEM_SPACECRAFT,
+    )
+    // Recessed optical mirror/lens glass disk inside baffle
+    bm.push_frustum_z(
+        core.vec3f(0.0, 0.0, -bh * 0.5 - bl * 0.72),
+        core.vec3f(0.0, 0.0, -bh * 0.5 - bl * 0.65),
+        br * 0.90,
+        br * 0.90,
+        12u32,
+        .Bottom,
+        core.MAT_ARCHITECTURAL_GLASS,
+        core.SEM_SPACECRAFT,
+    )
+    // High-gain antenna mast on +Z zenith face
+    bm.push_frustum_z(
+        core.vec3f(0.0, 0.0, bh * 0.5),
+        core.vec3f(0.0, 0.0, bh * 0.5 + 0.65),
+        0.06,
+        0.52,
+        10u32,
+        .Top,
+        core.MAT_STANDING_SEAM_STEEL,
+        core.SEM_SPACECRAFT,
+    )
+    // 4 attitude RCS thruster bells on bus corners
+    bm.push_frustum_z(core.vec3f(bw * 0.45, bw * 0.45, bh * 0.35), core.vec3f(bw * 0.45, bw * 0.45, bh * 0.55), 0.05, 0.11, 6u32, .Bottom, core.MAT_STANDING_SEAM_STEEL, core.SEM_SPACECRAFT)
+    bm.push_frustum_z(core.vec3f(-bw * 0.45, -bw * 0.45, bh * 0.35), core.vec3f(-bw * 0.45, -bw * 0.45, bh * 0.55), 0.05, 0.11, 6u32, .Bottom, core.MAT_STANDING_SEAM_STEEL, core.SEM_SPACECRAFT)
+    let bus_blas = Blas.build(move bm.tris)
+
+    // 2. Articulated solar wing extending along +Y from hinge y=0
+    let sw = MeshBuilder.with_capacity(48u64)
+    let sl = std.f32.max(1.5, p.solar_wing_length_m)
+    let sw_half = std.f32.max(0.5, p.solar_wing_width_m) * 0.5
+    // Structural yoke boom
+    sw.push_box(core.vec3f(-0.08, 0.0, -0.05), core.vec3f(0.08, 0.55, 0.05), core.MAT_STANDING_SEAM_STEEL, core.SEM_SPACECRAFT)
+    // 3 segmented solar panels along +Y
+    let seg_len = (sl - 0.55) / 3.0
+    let k: u32 = 0u32
+    while k < 3u32 {
+        let y0 = 0.55 + k.to_f32() * seg_len + 0.03
+        let y1 = y0 + seg_len - 0.06
+        sw.push_box(core.vec3f(-sw_half, y0, -0.025), core.vec3f(sw_half, y1, 0.025), core.MAT_SOLAR_PANEL, core.SEM_SPACECRAFT)
+        k += 1u32
+    }
+    let solar_blas = Blas.build(move sw.tris)
+
+    (bus_blas, solar_blas)
+}
+
+/// Build a displaced Sierra granite boulder/outcrop BLAS with buried base skirt.
+pub fn build_rock_blas(seed: core.Seed) -> Blas {
+    let rng = core.Rng.from_seed(seed.child("rock", 0u64))
+    let mb = MeshBuilder.with_capacity(96u64)
+    let rx = rng.range_f32(1.1, 2.2)
+    let ry = rng.range_f32(1.0, 2.0)
+    let rz = rng.range_f32(0.75, 1.55)
+    let n_lon: u32 = 8u32
+    let n_lat: u32 = 4u32
+    let s_u64 = seed.val
+
+    let lat: u32 = 0u32
+    while lat < n_lat {
+        let v0 = lat.to_f32() / n_lat.to_f32()
+        let v1 = (lat + 1u32).to_f32() / n_lat.to_f32()
+        let phi0 = -0.35 + v0 * (core.PI_F32 * 0.5 + 0.35)
+        let phi1 = -0.35 + v1 * (core.PI_F32 * 0.5 + 0.35)
+
+        let lon: u32 = 0u32
+        while lon < n_lon {
+            let u0 = lon.to_f32() / n_lon.to_f32()
+            let u1 = (lon + 1u32).to_f32() / n_lon.to_f32()
+            let th0 = core.TAU_F32 * u0
+            let th1 = core.TAU_F32 * u1
+
+            let p00 = rock_vert(th0, phi0, rx, ry, rz, s_u64)
+            let p10 = rock_vert(th1, phi0, rx, ry, rz, s_u64)
+            let p11 = rock_vert(th1, phi1, rx, ry, rz, s_u64)
+            let p01 = rock_vert(th0, phi1, rx, ry, rz, s_u64)
+
+            if lat + 1u32 == n_lat {
+                mb.push_tri(p00, p10, p11, core.vec2f(u0, v0), core.vec2f(u1, v0), core.vec2f(0.5, 1.0), core.MAT_SIERRA_GRANITE, core.SEM_TERRAIN_ROCK)
+            } else {
+                mb.push_quad(p00, p10, p11, p01, core.vec2f(u0, v0), core.vec2f(u1, v0), core.vec2f(u1, v1), core.vec2f(u0, v1), core.MAT_SIERRA_GRANITE, core.SEM_TERRAIN_ROCK)
+            }
+            lon += 1u32
+        }
+        lat += 1u32
+    }
+
+    Blas.build(move mb.tris)
+}
+
+priv fn rock_vert(theta: f32, phi: f32, rx: f32, ry: f32, rz: f32, seed_u64: u64) -> core.Vec3f {
+    let cp = std.f32.cos(phi)
+    let sp = std.f32.sin(phi)
+    let dx = cp * std.f32.cos(theta)
+    let dy = cp * std.f32.sin(theta)
+    let dz = sp
+    let n = core.fbm3_f32(dx * 1.9 + 4.1, dy * 1.9 - 2.7, dz * 1.9 + 1.3, 3u32, seed_u64)
+    let disp = 0.72 + 0.56 * n
+    core.vec3f(dx * rx * disp, dy * ry * disp, dz * rz * disp)
+}
+
+/// Build an airport control tower prototype BLAS (concrete shaft + panoramic glass cab + radar).
+pub fn build_control_tower_blas() -> Blas {
+    let mb = MeshBuilder.with_capacity(96u64)
+    // Concrete shaft buried into ground
+    mb.push_frustum_z(core.vec3f(0.0, 0.0, -1.5), core.vec3f(0.0, 0.0, 15.0), 3.6, 2.7, 8u32, .Top, core.MAT_CONCRETE, core.SEM_BUILDING_WALL)
+    // Observation cab flared concrete floor
+    mb.push_frustum_z(core.vec3f(0.0, 0.0, 15.0), core.vec3f(0.0, 0.0, 16.4), 2.7, 4.6, 8u32, .Top, core.MAT_CONCRETE, core.SEM_BUILDING_WALL)
+    // Panoramic outward-slanted glass control cab
+    mb.push_frustum_z(core.vec3f(0.0, 0.0, 16.4), core.vec3f(0.0, 0.0, 19.6), 4.5, 5.1, 8u32, .None, core.MAT_ARCHITECTURAL_GLASS, core.SEM_BUILDING_GLASS)
+    // Overhanging roof slab + radar radome
+    mb.push_frustum_z(core.vec3f(0.0, 0.0, 19.6), core.vec3f(0.0, 0.0, 20.5), 5.4, 5.1, 8u32, .Both, core.MAT_STANDING_SEAM_STEEL, core.SEM_BUILDING_ROOF)
+    mb.push_box(core.vec3f(-1.2, -1.2, 20.5), core.vec3f(1.2, 1.2, 22.4), core.MAT_VEHICLE_PAINT_WHITE, core.SEM_INFRASTRUCTURE)
+    Blas.build(move mb.tris)
+}
+
+/// Build a stepped trackside grandstand prototype BLAS with roof canopy.
+pub fn build_grandstand_blas(length_m: f32) -> Blas {
+    let mb = MeshBuilder.with_capacity(80u64)
+    let hl = std.f32.max(10.0, length_m) * 0.5
+    // Concrete base & 5 stepped seating tiers facing -Y
+    mb.push_box(core.vec3f(-hl, -1.0, -1.2), core.vec3f(hl, 11.0, 0.4), core.MAT_CONCRETE, core.SEM_INFRASTRUCTURE)
+    let t: u32 = 0u32
+    while t < 5u32 {
+        let tf = t.to_f32()
+        let y0 = tf * 2.0
+        let z1 = 1.0 + tf * 1.15
+        mb.push_box(core.vec3f(-hl, y0, 0.4), core.vec3f(hl, y0 + 2.0, z1), core.MAT_CONCRETE, core.SEM_INFRASTRUCTURE)
+        mb.push_box(core.vec3f(-hl + 0.5, y0 + 0.4, z1), core.vec3f(hl - 0.5, y0 + 1.3, z1 + 0.35), core.MAT_VEHICLE_PAINT_RED, core.SEM_INFRASTRUCTURE)
+        t += 1u32
+    }
+    // Back wall + cantilevered roof canopy
+    mb.push_box(core.vec3f(-hl, 10.2, 0.4), core.vec3f(hl, 11.0, 9.6), core.MAT_STANDING_SEAM_STEEL, core.SEM_BUILDING_WALL)
+    mb.push_box(core.vec3f(-hl - 0.5, -1.5, 9.6), core.vec3f(hl + 0.5, 11.2, 10.2), core.MAT_STANDING_SEAM_STEEL, core.SEM_BUILDING_ROOF)
+    Blas.build(move mb.tris)
+}
+
+/// Build a concrete trackside safety barrier segment along local X.
+pub fn build_barrier_blas(length_m: f32) -> Blas {
+    let mb = MeshBuilder.with_capacity(24u64)
+    let hl = std.f32.max(2.0, length_m) * 0.5
+    mb.push_box(core.vec3f(-hl, -0.35, -0.4), core.vec3f(hl, 0.35, 1.05), core.MAT_CONCRETE, core.SEM_INFRASTRUCTURE)
+    mb.push_box(core.vec3f(-hl, -0.37, 0.72), core.vec3f(hl, 0.37, 0.96), core.MAT_VEHICLE_PAINT_RED, core.SEM_INFRASTRUCTURE)
+    Blas.build(move mb.tris)
+}
+
+// ============================================================================
+// Terrain Heightfield (Bilinear Elevation, Analytical Normals, Curved Earth)
+// ============================================================================
+
+/// Regular 2D elevation, moisture, wildfire fuel, and burn-scar heightfield supporting
+/// fast bilinear interpolation, analytical normals, and optional spherical Earth curvature drop.
+pub struct TerrainHeightfield {
+    pub nx: u32
+    pub ny: u32
+    pub origin_x: f32
+    pub origin_y: f32
+    pub cell_x: f32
+    pub cell_y: f32
+    pub water_level_m: f32
+    pub snow_line_m: f32
+    pub tree_line_m: f32
+    pub use_earth_curvature: bool
+    pub heights: Vec<f32>
+    pub moisture: Vec<f32>
+    pub fuel_load: Vec<f32>
+    pub burn_mask: Vec<f32>
+}
+
+priv fn sample_grid_bilinear(
+    grid: [f32],
+    nx: u32,
+    ny: u32,
+    origin_x: f32,
+    origin_y: f32,
+    cell_x: f32,
+    cell_y: f32,
+    x: f32,
+    y: f32,
+) -> f32 {
+    if nx < 2u32 || ny < 2u32 || grid.len() < (nx.to_u64() * ny.to_u64()) {
+        return 0.0
+    }
+    let gx = core.clamp_f32((x - origin_x) / cell_x, 0.0, (nx - 1u32).to_f32() - 1e-4)
+    let gy = core.clamp_f32((y - origin_y) / cell_y, 0.0, (ny - 1u32).to_f32() - 1e-4)
+    let ix = std.f32.floor(gx).to_u64()
+    let iy = std.f32.floor(gy).to_u64()
+    let fx = gx - ix.to_f32()
+    let fy = gy - iy.to_f32()
+    let stride = nx.to_u64()
+    let idx00 = iy * stride + ix
+    let h00 = grid[idx00]
+    let h10 = grid[idx00 + 1u64]
+    let h01 = grid[idx00 + stride]
+    let h11 = grid[idx00 + stride + 1u64]
+    let a = core.lerp_f32(h00, h10, fx)
+    let b = core.lerp_f32(h01, h11, fx)
+    core.lerp_f32(a, b, fy)
+}
+
+/// Bilinear elevation in local ENU meters WITHOUT spherical Earth curvature drop.
+pub fn TerrainHeightfield.raw_height_at(hf: TerrainHeightfield, x: f32, y: f32) -> f32 {
+    sample_grid_bilinear(hf.heights.view_of(), hf.nx, hf.ny, hf.origin_x, hf.origin_y, hf.cell_x, hf.cell_y, x, y)
+}
+
+/// Bilinear elevation in local ENU meters WITH optional spherical Earth curvature drop.
+pub fn TerrainHeightfield.height_at(hf: TerrainHeightfield, x: f32, y: f32) -> f32 {
+    let raw = hf.raw_height_at(x, y)
+    if hf.use_earth_curvature {
+        let xd = x.to_f64()
+        let yd = y.to_f64()
+        let dist = core.safe_sqrt_f64(xd * xd + yd * yd)
+        raw - core.earth_curvature_drop_m(dist).to_f32()
+    } else {
+        raw
+    }
+}
+
+/// Fast zero-allocation surface query returning elevation, analytical normal, biome
+/// material/semantic IDs, roughness, grip, moisture, and wildfire fuel load.
+pub fn TerrainHeightfield.query(hf: TerrainHeightfield, x: f32, y: f32) -> core.SurfaceQuery {
+    let h = hf.height_at(x, y)
+    let h_raw = hf.raw_height_at(x, y)
+    let eps_x = std.f32.max(0.5, hf.cell_x * 0.25)
+    let eps_y = std.f32.max(0.5, hf.cell_y * 0.25)
+    let dh_dx = (hf.height_at(x + eps_x, y) - hf.height_at(x - eps_x, y)) / (2.0 * eps_x)
+    let dh_dy = (hf.height_at(x, y + eps_y) - hf.height_at(x, y - eps_y)) / (2.0 * eps_y)
+    let n = core.v3f_norm(core.vec3f(-dh_dx, -dh_dy, 1.0))
+
+    let moist = core.saturate_f32(sample_grid_bilinear(
+        hf.moisture.view_of(), hf.nx, hf.ny, hf.origin_x, hf.origin_y, hf.cell_x, hf.cell_y, x, y,
+    ))
+    let fuel = std.f32.max(0.0, sample_grid_bilinear(
+        hf.fuel_load.view_of(), hf.nx, hf.ny, hf.origin_x, hf.origin_y, hf.cell_x, hf.cell_y, x, y,
+    ))
+    let burn = core.saturate_f32(sample_grid_bilinear(
+        hf.burn_mask.view_of(), hf.nx, hf.ny, hf.origin_x, hf.origin_y, hf.cell_x, hf.cell_y, x, y,
+    ))
+
+    let mat_id = core.MAT_SIERRA_SOIL
+    let sem_id = core.SEM_TERRAIN_GROUND
+    let rough: f32 = 0.84
+    let grip: f32 = 0.72
+
+    if h_raw <= hf.water_level_m {
+        mat_id = core.MAT_RIVER_WATER
+        sem_id = core.SEM_WATER_SURFACE
+        rough = 0.08
+        grip = 0.12
+        fuel = 0.0
+    } else if burn > 0.62 {
+        mat_id = core.MAT_ACTIVE_FIRE_EMBER
+        sem_id = core.SEM_FIRE_SMOKE
+        rough = 0.88
+        grip = 0.55
+    } else if burn > 0.22 {
+        mat_id = core.MAT_CHARRED_TIMBER
+        sem_id = core.SEM_TERRAIN_GROUND
+        rough = 0.90
+        grip = 0.58
+    } else if h_raw >= hf.snow_line_m && n.z > 0.62 {
+        mat_id = core.MAT_SNOW_FRESH
+        sem_id = core.SEM_TERRAIN_GROUND
+        rough = 0.38
+        grip = 0.34
+        fuel = 0.0
+    } else if n.z < 0.78 || h_raw >= hf.tree_line_m {
+        mat_id = core.MAT_SIERRA_GRANITE
+        sem_id = core.SEM_TERRAIN_ROCK
+        rough = 0.78
+        grip = 0.82
+        fuel = fuel * 0.15
+    } else if moist > 0.48 {
+        mat_id = core.MAT_LIVE_GRASS
+        sem_id = core.SEM_TERRAIN_GRASS
+        rough = 0.66
+        grip = 0.68
+    } else if h_raw < hf.water_level_m + 35.0 {
+        mat_id = core.MAT_DRY_GRASS
+        sem_id = core.SEM_TERRAIN_GRASS
+        rough = 0.78
+        grip = 0.72
+    } else {
+        mat_id = core.MAT_SIERRA_SOIL
+        sem_id = core.SEM_TERRAIN_GROUND
+        rough = 0.86
+        grip = 0.70
+    }
+
+    core.SurfaceQuery {
+        height_m: h,
+        normal_x: n.x,
+        normal_y: n.y,
+        normal_z: n.z,
+        roughness: rough,
+        grip: grip,
+        wetness: moist,
+        fuel_load_kg_m2: fuel,
+        material_id: mat_id,
+        semantic_id: sem_id,
+    }
+}
+
+/// Triangulate a rectangular terrain patch from `TerrainHeightfield` with smooth analytical
+/// normals, biome materials, and optional curvature-conforming alpine water surface mesh.
+pub fn build_terrain_mesh(
+    hf: TerrainHeightfield,
+    x_min: f32,
+    x_max: f32,
+    y_min: f32,
+    y_max: f32,
+    sub_nx: u32,
+    sub_ny: u32,
+    include_water_plane: bool,
+) -> Blas {
+    let nx = if sub_nx < 2u32 { 2u32 } else { sub_nx }
+    let ny = if sub_ny < 2u32 { 2u32 } else { sub_ny }
+    let vx = nx + 1u32
+    let vy = ny + 1u32
+    let n_verts = vx.to_u64() * vy.to_u64()
+
+    let pos: Vec<core.Vec3f> = Vec.with_capacity(n_verts)
+    let nrm: Vec<core.Vec3f> = Vec.with_capacity(n_verts)
+    let raw_h: Vec<f32> = Vec.with_capacity(n_verts)
+    let dx = (x_max - x_min) / nx.to_f32()
+    let dy = (y_max - y_min) / ny.to_f32()
+
+    let iy: u32 = 0u32
+    while iy < vy {
+        let y = y_min + iy.to_f32() * dy
+        let ix: u32 = 0u32
+        while ix < vx {
+            let x = x_min + ix.to_f32() * dx
+            let q = hf.query(x, y)
+            pos.push(core.vec3f(x, y, q.height_m))
+            nrm.push(core.vec3f(q.normal_x, q.normal_y, q.normal_z))
+            raw_h.push(hf.raw_height_at(x, y))
+            ix += 1u32
+        }
+        iy += 1u32
+    }
+
+    let mb = MeshBuilder.with_capacity(nx.to_u64() * ny.to_u64() * 3u64)
+    let stride = vx.to_u64()
+    let uv_scale: f32 = 1.0 / 64.0
+
+    let cy: u32 = 0u32
+    while cy < ny {
+        let y_mid = y_min + (cy.to_f32() + 0.5) * dy
+        let cx: u32 = 0u32
+        while cx < nx {
+            let x_mid = x_min + (cx.to_f32() + 0.5) * dx
+            let i00 = cy.to_u64() * stride + cx.to_u64()
+            let i10 = i00 + 1u64
+            let i01 = i00 + stride
+            let i11 = i01 + 1u64
+
+            let p00 = pos[i00]
+            let p10 = pos[i10]
+            let p11 = pos[i11]
+            let p01 = pos[i01]
+            let n00 = nrm[i00]
+            let n10 = nrm[i10]
+            let n11 = nrm[i11]
+            let n01 = nrm[i01]
+
+            let q_mid = hf.query(x_mid, y_mid)
+            let bed_mat = if q_mid.material_id == core.MAT_RIVER_WATER { core.MAT_SIERRA_SOIL } else { q_mid.material_id }
+            let bed_sem = if q_mid.semantic_id == core.SEM_WATER_SURFACE { core.SEM_TERRAIN_GROUND } else { q_mid.semantic_id }
+
+            let uv00 = core.vec2f(p00.x * uv_scale, p00.y * uv_scale)
+            let uv10 = core.vec2f(p10.x * uv_scale, p10.y * uv_scale)
+            let uv11 = core.vec2f(p11.x * uv_scale, p11.y * uv_scale)
+            let uv01 = core.vec2f(p01.x * uv_scale, p01.y * uv_scale)
+
+            mb.push_tri_smooth(p00, p10, p11, n00, n10, n11, uv00, uv10, uv11, bed_mat, bed_sem)
+            mb.push_tri_smooth(p00, p11, p01, n00, n11, n01, uv00, uv11, uv01, bed_mat, bed_sem)
+
+            if include_water_plane {
+                let min_raw = std.f32.min(std.f32.min(raw_h[i00], raw_h[i10]), std.f32.min(raw_h[i11], raw_h[i01]))
+                if min_raw < hf.water_level_m + 0.5 {
+                    let wl = hf.water_level_m
+                    let w00 = water_vert(p00.x, p00.y, wl, hf.use_earth_curvature)
+                    let w10 = water_vert(p10.x, p10.y, wl, hf.use_earth_curvature)
+                    let w11 = water_vert(p11.x, p11.y, wl, hf.use_earth_curvature)
+                    let w01 = water_vert(p01.x, p01.y, wl, hf.use_earth_curvature)
+                    let wn = core.vec3f(0.0, 0.0, 1.0)
+                    mb.push_tri_smooth(w00, w10, w11, wn, wn, wn, uv00, uv10, uv11, core.MAT_RIVER_WATER, core.SEM_WATER_SURFACE)
+                    mb.push_tri_smooth(w00, w11, w01, wn, wn, wn, uv00, uv11, uv01, core.MAT_RIVER_WATER, core.SEM_WATER_SURFACE)
+                }
+            }
+            cx += 1u32
+        }
+        cy += 1u32
+    }
+
+    Blas.build(move mb.tris)
+}
+
+priv fn water_vert(x: f32, y: f32, wl: f32, use_curv: bool) -> core.Vec3f {
+    let z = if use_curv {
+        let xd = x.to_f64()
+        let yd = y.to_f64()
+        wl - core.earth_curvature_drop_m(core.safe_sqrt_f64(xd * xd + yd * yd)).to_f32()
+    } else {
+        wl
+    }
+    core.vec3f(x, y, z)
+}
+
+/// Build a curved-Earth regional horizon skirt surrounding the core terrain square
+/// (`[-inner_half_m, +inner_half_m]`) out to `outer_half_m` for seamless orbital/flight horizons.
+pub fn build_curved_horizon_skirt_blas(
+    hf: TerrainHeightfield,
+    inner_half_m: f32,
+    outer_half_m: f32,
+    rings: u32,
+    segs_per_side: u32,
+    seed: core.Seed,
+) -> Blas {
+    let nr = if rings < 2u32 { 2u32 } else { rings }
+    let ns = if segs_per_side < 4u32 { 4u32 } else { segs_per_side }
+    let ring_pts = ns * 4u32
+    let mb = MeshBuilder.with_capacity(nr.to_u64() * ring_pts.to_u64() * 2u64)
+
+    let r: u32 = 0u32
+    while r < nr {
+        let f0 = r.to_f32() / nr.to_f32()
+        let f1 = (r + 1u32).to_f32() / nr.to_f32()
+        let h0 = core.lerp_f32(inner_half_m, outer_half_m, f0 * f0)
+        let h1 = core.lerp_f32(inner_half_m, outer_half_m, f1 * f1)
+
+        let k: u32 = 0u32
+        while k < ring_pts {
+            let kn = (k + 1u32) % ring_pts
+            let (x00, y00) = square_ring_xy(k, ns, h0)
+            let (x10, y10) = square_ring_xy(kn, ns, h0)
+            let (x11, y11) = square_ring_xy(kn, ns, h1)
+            let (x01, y01) = square_ring_xy(k, ns, h1)
+
+            let p00 = skirt_vert(hf, x00, y00, r == 0u32, seed.val)
+            let p10 = skirt_vert(hf, x10, y10, r == 0u32, seed.val)
+            let p11 = skirt_vert(hf, x11, y11, false, seed.val)
+            let p01 = skirt_vert(hf, x01, y01, false, seed.val)
+
+            let avg_z = 0.25 * (p00.z + p10.z + p11.z + p01.z)
+            let mat = if avg_z > hf.snow_line_m - 60.0 {
+                core.MAT_SNOW_FRESH
+            } else if avg_z > 180.0 {
+                core.MAT_SIERRA_GRANITE
+            } else {
+                core.MAT_SIERRA_SOIL
+            }
+            let sem = if mat == core.MAT_SIERRA_GRANITE { core.SEM_TERRAIN_ROCK } else { core.SEM_TERRAIN_GROUND }
+            // Outer ring is CCW around perimeter: inner->outer = radial outward, k->kn = CCW tangent.
+            // (p10 - p00) x (p01 - p00) = CCW_tangent x outward_radial = -Z, so use (p00, p01, p11, p10) -> +Z!
+            mb.push_quad(
+                p00, p01, p11, p10,
+                core.vec2f(0.0, f0), core.vec2f(0.0, f1), core.vec2f(1.0, f1), core.vec2f(1.0, f0),
+                mat, sem,
+            )
+            k += 1u32
+        }
+        r += 1u32
+    }
+
+    Blas.build(move mb.tris)
+}
+
+priv fn square_ring_xy(k: u32, ns: u32, half: f32) -> (f32, f32) {
+    let side = k / ns
+    let t = (k % ns).to_f32() / ns.to_f32()
+    let c = core.lerp_f32(-half, half, t)
+    if side == 0u32 {
+        (c, -half)
+    } else if side == 1u32 {
+        (half, c)
+    } else if side == 2u32 {
+        (-c, half)
+    } else {
+        (-half, -c)
+    }
+}
+
+priv fn skirt_vert(hf: TerrainHeightfield, x: f32, y: f32, on_inner_seam: bool, seed_u64: u64) -> core.Vec3f {
+    if on_inner_seam {
+        return core.vec3f(x, y, hf.height_at(x, y))
+    }
+    let xd = x.to_f64()
+    let yd = y.to_f64()
+    let dist = core.safe_sqrt_f64(xd * xd + yd * yd)
+    let ridge = core.ridged_fbm2_f32(x * 0.00018 + 3.1, y * 0.00018 - 1.7, 4u32, seed_u64)
+    let raw_z = 35.0 + ridge * 460.0
+    let drop = if hf.use_earth_curvature { core.earth_curvature_drop_m(dist).to_f32() } else { 0.0 }
+    core.vec3f(x, y, raw_z - drop)
+}
+
+// ============================================================================
+// Reusable Articulated Spacecraft Spawner (Solar Arrays + Gimballed EO Camera)
+// ============================================================================
+
+/// Spawn an articulated Earth-observation spacecraft with sun-tracking dual solar wings
+/// and a 2-axis gimballed camera mount inside `scene`.
+pub fn spawn_articulated_spacecraft(
+    mut scene: WorldScene,
+    p: SpacecraftParams,
+    root_tf: core.Mat4d,
+) -> ArticulationTree {
+    let (bus_blas, wing_blas) = build_spacecraft_blas(p)
+    let bus_id = scene.add_blas(move bus_blas)
+    let wing_id = scene.add_blas(move wing_blas)
+
+    let id_q = core.quatd_identity()
+    let one = core.vec3f(1.0, 1.0, 1.0)
+    let bus_slot = scene.add_instance(bus_id, core.vec3d_zero(), id_q, one, OVERRIDE_NONE, core.SEM_SPACECRAFT)
+    let wing_p_slot = scene.add_instance(wing_id, core.vec3d_zero(), id_q, one, OVERRIDE_NONE, core.SEM_SPACECRAFT)
+    let wing_m_slot = scene.add_instance(wing_id, core.vec3d_zero(), id_q, one, OVERRIDE_NONE, core.SEM_SPACECRAFT)
+
+    let tree = ArticulationTree.new("leo_spacecraft")
+    let j_bus = tree.add_joint("bus", -1i32, core.vec3f_zero(), core.vec3f(0.0, 0.0, 1.0), bus_id, bus_slot, OVERRIDE_NONE, core.SEM_SPACECRAFT)
+    let hw = p.bus_width_m * 0.52
+    let _ = tree.add_joint("solar_wing_pos_y", j_bus, core.vec3f(0.0, hw, 0.0), core.vec3f(0.0, 1.0, 0.0), wing_id, wing_p_slot, OVERRIDE_NONE, core.SEM_SPACECRAFT)
+    // Flip -Y wing 180 deg around Z via intermediate virtual joint, then sun-track around Y
+    let j_flip = tree.add_joint("solar_wing_neg_flip", j_bus, core.vec3f(0.0, -hw, 0.0), core.vec3f(0.0, 0.0, 1.0), wing_id, JOINT_NO_INSTANCE, OVERRIDE_NONE, OVERRIDE_NONE)
+    tree.set_joint_angle(j_flip, core.PI_F32)
+    let _ = tree.add_joint("solar_wing_neg_y", j_flip, core.vec3f_zero(), core.vec3f(0.0, 1.0, 0.0), wing_id, wing_m_slot, OVERRIDE_NONE, core.SEM_SPACECRAFT)
+
+    // 2-axis optical payload gimbal (roll + pitch)
+    let j_gim_r = tree.add_joint("gimbal_roll", j_bus, core.vec3f(0.0, 0.0, -(p.bus_height_m * 0.5 + p.baffle_length_m * 0.5)), core.vec3f(1.0, 0.0, 0.0), bus_id, JOINT_NO_INSTANCE, OVERRIDE_NONE, OVERRIDE_NONE)
+    let j_gim_p = tree.add_joint("gimbal_pitch", j_gim_r, core.vec3f_zero(), core.vec3f(0.0, 1.0, 0.0), bus_id, JOINT_NO_INSTANCE, OVERRIDE_NONE, OVERRIDE_NONE)
+
+    let _ = tree.add_mount("nadir_eo_camera", j_gim_p, core.vec3f(0.0, 0.0, -p.baffle_length_m * 0.5), id_q, PORT_SENSOR)
+    let _ = tree.add_mount("rcs_thruster_a", j_bus, core.vec3f(hw, hw, p.bus_height_m * 0.5), id_q, PORT_THRUSTER_PLUME)
+
+    tree.solve_fk(root_tf, mut scene)
+    tree
+}
+
+// ============================================================================
+// Flagship World 1: Sierra Coastal/Alpine Orbital Basin World
+// ============================================================================
+
+/// Build the flagship Sierra alpine lake mountain basin world:
+/// - 4 km x 4 km core basin + 24 km curved-Earth regional horizon skirt
+/// - Sparkling alpine lake & winding feeding river valley
+/// - Instanced conifer forests (`detail_level=0`: ~320, `1`: ~2,050, `2`: ~10,200+ trees)
+/// - Lakeside town (cabins, brick buildings, steel hangars, rooftop solar panels)
+/// - Scenic highway + moving vehicles + shoreline granite boulders
+/// - Active SE wildfire ridge (scorched/ember trees + thermal hotspots + airborne embers)
+pub fn build_orbital_basin_world(
+    seed: core.Seed,
+    detail_level: u32,
+) -> (WorldScene, TerrainHeightfield, Vec<core.MicroEntity>) {
+    let origin = core.tangent_frame_at(core.Geodetic {
+        lat_deg: 39.0968,
+        lon_deg: -120.0324,
+        alt_m: 1897.0,
+    })
+    let scene = WorldScene.new(origin)
+    let rng = core.Rng.from_seed(seed.child("orbital_basin", 0u64))
+
+    // 1. Construct 4 km x 4 km alpine lake basin heightfield
+    let nx: u32 = 97u32
+    let ny: u32 = 97u32
+    let half_m: f32 = 2000.0
+    let cell_m = (2.0 * half_m) / (nx - 1u32).to_f32()
+    let n_cells = nx.to_u64() * ny.to_u64()
+    let heights: Vec<f32> = Vec.with_capacity(n_cells)
+    let moisture: Vec<f32> = Vec.with_capacity(n_cells)
+    let fuel_load: Vec<f32> = Vec.with_capacity(n_cells)
+    let burn_mask: Vec<f32> = Vec.with_capacity(n_cells)
+    let water_level: f32 = 12.0
+
+    let iy: u32 = 0u32
+    while iy < ny {
+        let y = -half_m + iy.to_f32() * cell_m
+        let ix: u32 = 0u32
+        while ix < nx {
+            let x = -half_m + ix.to_f32() * cell_m
+
+            // Alpine lake depression centered around (-240, -60), elongated N-S
+            let lx = (x + 240.0) / 560.0
+            let ly = (y + 60.0) / 760.0
+            let lake_r = core.safe_sqrt_f32(lx * lx + ly * ly)
+            let lake_bowl = core.smoothstep_f32(0.55, 1.35, lake_r)
+
+            // Feeding river channel winding from NE (+1400, +1350) into the lake
+            let river_cx = 220.0 + y * 0.65 + 160.0 * std.f32.sin(y * 0.0028)
+            let river_d = std.f32.abs(x - river_cx)
+            let in_ne = core.smoothstep_f32(180.0, 520.0, y)
+            let river_carve = (1.0 - core.smoothstep_f32(35.0, 150.0, river_d)) * in_ne
+
+            // Surrounding dramatic ridged Sierra granite mountains
+            let dist_c = core.safe_sqrt_f32(x * x + y * y)
+            let rim = core.smoothstep_f32(450.0, 1950.0, dist_c)
+            let ridge = core.ridged_fbm2_f32(x * 0.00055 + 2.3, y * 0.00055 - 1.4, 5u32, seed.val)
+            let detail = core.fbm2_f32(x * 0.0018 - 5.1, y * 0.0018 + 3.2, 4u32, seed.val ^ 0x55aau64)
+
+            // Flatten town terrace on north-western lakeshore (-460..-60, 520..880)
+            let tx = (x + 260.0) / 260.0
+            let ty = (y - 700.0) / 220.0
+            let town_flat = 1.0 - core.smoothstep_f32(0.55, 1.25, core.safe_sqrt_f32(tx * tx + ty * ty))
+
+            let mtn_h = 16.0 + rim * (140.0 + 430.0 * ridge) + 42.0 * detail
+            let raw_z = core.lerp_f32(-22.0, mtn_h, lake_bowl)
+            raw_z = raw_z - river_carve * 58.0
+            raw_z = core.lerp_f32(raw_z, 26.0 + 4.0 * detail, town_flat * 0.85)
+
+            // Active SE wildfire ridge around (940, -680)
+            let fx = (x - 940.0) / 420.0
+            let fy = (y + 680.0) / 340.0
+            let fire_d = core.safe_sqrt_f32(fx * fx + fy * fy)
+            let fire_noise = core.fbm2_f32(x * 0.004, y * 0.004, 3u32, seed.val ^ 0xf12eu64)
+            let burn = core.saturate_f32((1.0 - core.smoothstep_f32(0.35, 1.15, fire_d)) * (0.55 + 0.75 * fire_noise))
+            if raw_z <= water_level + 2.0 {
+                burn = 0.0
+            }
+
+            let moist = core.saturate_f32(
+                0.78 * (1.0 - core.smoothstep_f32(0.0, 220.0, std.f32.max(0.0, raw_z - water_level)))
+                + 0.35 * river_carve
+                - 0.65 * burn
+                + 0.12 * detail,
+            )
+            let fuel = if raw_z <= water_level + 1.0 || raw_z > 430.0 {
+                0.0
+            } else {
+                core.clamp_f32(3.8 * (1.0 - 0.65 * burn) * (1.0 - town_flat), 0.2, 4.5)
+            }
+
+            heights.push(raw_z)
+            moisture.push(moist)
+            fuel_load.push(fuel)
+            burn_mask.push(burn)
+            ix += 1u32
+        }
+        iy += 1u32
+    }
+
+    let hf = TerrainHeightfield {
+        nx: nx,
+        ny: ny,
+        origin_x: -half_m,
+        origin_y: -half_m,
+        cell_x: cell_m,
+        cell_y: cell_m,
+        water_level_m: water_level,
+        snow_line_m: 445.0,
+        tree_line_m: 395.0,
+        use_earth_curvature: true,
+        heights: move heights,
+        moisture: move moisture,
+        fuel_load: move fuel_load,
+        burn_mask: move burn_mask,
+    }
+
+    // 2. Terrain core BLAS + curved regional horizon skirt out to 24 km
+    let mesh_res: u32 = if detail_level == 0u32 { 40u32 } else if detail_level == 1u32 { 64u32 } else { 80u32 }
+    let core_terrain = build_terrain_mesh(hf, -half_m, half_m, -half_m, half_m, mesh_res, mesh_res, true)
+    let core_terr_id = scene.add_blas(move core_terrain)
+    let _ = scene.add_instance(core_terr_id, core.vec3d_zero(), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), OVERRIDE_NONE, OVERRIDE_NONE)
+
+    let skirt = build_curved_horizon_skirt_blas(hf, half_m, 24000.0, 6u32, 12u32, seed.child("skirt", 0u64))
+    let skirt_id = scene.add_blas(move skirt)
+    let _ = scene.add_instance(skirt_id, core.vec3d_zero(), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), OVERRIDE_NONE, OVERRIDE_NONE)
+
+    // 3. Scenic lakeside highway spline + road BLAS
+    let hwy_pts: Vec<SplinePoint> = Vec.with_capacity(12u64)
+    let hwy_coords: [core.Vec2f; 9] = [
+        core.vec2f(-1550.0, 460.0),
+        core.vec2f(-980.0, 580.0),
+        core.vec2f(-480.0, 640.0),
+        core.vec2f(-40.0, 620.0),
+        core.vec2f(360.0, 430.0),
+        core.vec2f(520.0, 40.0),
+        core.vec2f(480.0, -480.0),
+        core.vec2f(220.0, -960.0),
+        core.vec2f(-380.0, -1420.0),
+    ]
+    let hi: u64 = 0u64
+    while hi < 9u64 {
+        let pt = hwy_coords[hi]
+        let hz = hf.height_at(pt.x, pt.y) + 0.18
+        hwy_pts.push(SplinePoint {
+            pos: core.vec3d(pt.x.to_f64(), pt.y.to_f64(), hz.to_f64()),
+            half_width_m: 4.8,
+            banking_rad: 0.0,
+            kerb_left: 0u32,
+            kerb_right: 0u32,
+            grip: 0.95,
+            wetness: 0.05,
+            roughness: 0.35,
+        })
+        hi += 1u64
+    }
+    let highway = SplineCorridor.build(move hwy_pts, false, 14u32, 0.5)
+    let hwy_blas = highway.build_mesh_blas(false)
+    let hwy_id = scene.add_blas(move hwy_blas)
+    let _ = scene.add_instance(hwy_id, core.vec3d_zero(), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), OVERRIDE_NONE, core.SEM_ROAD_SURFACE)
+
+    // 4. Register diverse procedural prototype BLASes
+    let p_tree0 = ConiferParams.default_sierra()
+    let p_tree1 = ConiferParams { height_m: 24.5, crown_radius_m: 4.1, trunk_radius_m: 0.45, whorl_count: 6u32, crown_start_frac: 0.20, droop: 0.32, age: 0.92, dryness: 0.0 }
+    let p_tree2 = ConiferParams { height_m: 13.5, crown_radius_m: 2.7, trunk_radius_m: 0.28, whorl_count: 4u32, crown_start_frac: 0.26, droop: 0.22, age: 0.45, dryness: 0.0 }
+    let p_tree_dry = ConiferParams { height_m: 17.5, crown_radius_m: 3.1, trunk_radius_m: 0.35, whorl_count: 4u32, crown_start_frac: 0.28, droop: 0.36, age: 0.85, dryness: 1.0 }
+
+    let tree_ids: [u32; 4] = [
+        scene.add_blas(build_conifer_blas(p_tree0, seed.child("pine", 0u64))),
+        scene.add_blas(build_conifer_blas(p_tree1, seed.child("pine", 1u64))),
+        scene.add_blas(build_conifer_blas(p_tree2, seed.child("pine", 2u64))),
+        scene.add_blas(build_conifer_blas(p_tree_dry, seed.child("pine", 3u64))),
+    ]
+
+    let cabin_id = scene.add_blas(build_building_blas(BuildingParams.default_cabin(), seed.child("cabin", 0u64)))
+    let town_bldg_p = BuildingParams {
+        width_m: 14.5, depth_m: 10.5, wall_height_m: 8.6, roof_height_m: 2.6,
+        roof_style: 2u32, floors: 3u32, wall_mat: core.MAT_CONCRETE,
+        roof_mat: core.MAT_ROOF_SHINGLE, has_solar: 1u32, has_hvac: 1u32,
+    }
+    let town_bldg_id = scene.add_blas(build_building_blas(town_bldg_p, seed.child("town_bldg", 0u64)))
+    let hangar_id = scene.add_blas(build_building_blas(BuildingParams.default_hangar(), seed.child("hangar", 0u64)))
+    let sedan_w_id = scene.add_blas(build_vehicle_blas(VehicleParams.default_sedan(), seed.child("veh", 0u64)))
+    let suv_r_p = VehicleParams { length_m: 4.9, width_m: 2.02, height_m: 1.78, wheel_radius_m: 0.39, wheelbase_m: 2.95, body_mat: core.MAT_VEHICLE_PAINT_RED, kind: 1u32 }
+    let suv_r_id = scene.add_blas(build_vehicle_blas(suv_r_p, seed.child("veh", 1u64)))
+    let rock_id = scene.add_blas(build_rock_blas(seed.child("rock", 0u64)))
+
+    // 5. Lakeside town on the northern terrace (24..36 buildings)
+    let town_cols: u32 = 6u32
+    let town_rows: u32 = if detail_level == 0u32 { 3u32 } else { 5u32 }
+    let tr: u32 = 0u32
+    while tr < town_rows {
+        let tc: u32 = 0u32
+        while tc < town_cols {
+            let jx = rng.range_f32(-6.0, 6.0)
+            let jy = rng.range_f32(-6.0, 6.0)
+            let bx = -440.0 + tc.to_f32() * 58.0 + jx
+            let by = 560.0 + tr.to_f32() * 52.0 + jy
+            let bz = hf.height_at(bx, by)
+            let b_raw = hf.raw_height_at(bx, by)
+            if b_raw > water_level + 3.0 {
+                let b_roll = rng.next_f32()
+                let b_id = if b_roll < 0.55 {
+                    cabin_id
+                } else if b_roll < 0.86 {
+                    town_bldg_id
+                } else {
+                    hangar_id
+                }
+                let yaw = rng.range_f32(-0.18, 0.18)
+                let sc = rng.range_f32(0.88, 1.15)
+                let rot = core.quatd_from_axis_angle(core.vec3d(0.0, 0.0, 1.0), yaw.to_f64())
+                let _ = scene.add_instance(
+                    b_id,
+                    core.vec3d(bx.to_f64(), by.to_f64(), bz.to_f64()),
+                    rot,
+                    core.vec3f(sc, sc, sc),
+                    OVERRIDE_NONE,
+                    OVERRIDE_NONE,
+                )
+            }
+            tc += 1u32
+        }
+        tr += 1u32
+    }
+
+    // 6. Scatter shoreline granite boulders
+    let n_rocks: u32 = if detail_level == 0u32 { 40u32 } else { 120u32 }
+    let rk: u32 = 0u32
+    while rk < n_rocks {
+        let rx = rng.range_f32(-1750.0, 1750.0)
+        let ry = rng.range_f32(-1750.0, 1750.0)
+        let q = hf.query(rx, ry)
+        if q.material_id == core.MAT_SIERRA_GRANITE || (hf.raw_height_at(rx, ry) > water_level - 0.5 && hf.raw_height_at(rx, ry) < water_level + 14.0) {
+            let yaw = rng.range_f32(0.0, core.TAU_F32)
+            let sc = rng.range_f32(0.8, 2.6)
+            let _ = scene.add_instance(
+                rock_id,
+                core.vec3d(rx.to_f64(), ry.to_f64(), q.height_m.to_f64()),
+                core.quatd_from_axis_angle(core.vec3d(0.0, 0.0, 1.0), yaw.to_f64()),
+                core.vec3f(sc, sc, sc * 0.8),
+                OVERRIDE_NONE,
+                core.SEM_TERRAIN_ROCK,
+            )
+        }
+        rk += 1u32
+    }
+
+    // 7. Instanced conifer forests + coupled MicroEntity swarm
+    // detail_level=0 -> ~320 trees, detail_level=1 -> ~2,050 trees, detail_level>=2 -> ~10,200+ trees
+    let target_trees: u32 = if detail_level == 0u32 {
+        320u32
+    } else if detail_level == 1u32 {
+        2050u32
+    } else {
+        10200u32
+    }
+    let micro_entities: Vec<core.MicroEntity> = Vec.with_capacity(target_trees.to_u64() + 192u64)
+
+    let placed: u32 = 0u32
+    let attempts: u32 = 0u32
+    let max_attempts = target_trees * 6u32
+    while placed < target_trees && attempts < max_attempts {
+        attempts += 1u32
+        let tx = rng.range_f32(-1880.0, 1880.0)
+        let ty = rng.range_f32(-1880.0, 1880.0)
+        let raw_z = hf.raw_height_at(tx, ty)
+        if raw_z <= water_level + 2.5 || raw_z >= hf.tree_line_m {
+            continue
+        }
+        // Keep town terrace clear
+        if tx > -500.0 && tx < -40.0 && ty > 500.0 && ty < 860.0 {
+            continue
+        }
+        let q = hf.query(tx, ty)
+        if q.normal_z < 0.72 {
+            continue
+        }
+        // Keep highway clear
+        let road_s = highway.query(tx.to_f64(), ty.to_f64())
+        if std.f32.abs(road_s.lateral_offset_m) < 9.5 {
+            continue
+        }
+
+        let burn = sample_grid_bilinear(hf.burn_mask.view_of(), hf.nx, hf.ny, hf.origin_x, hf.origin_y, hf.cell_x, hf.cell_y, tx, ty)
+        let proto_pick: u64 = if burn > 0.25 {
+            3u64
+        } else {
+            (rng.next_u64() % 3u64)
+        }
+        let blas_id = tree_ids[proto_pick]
+        let yaw = rng.range_f32(0.0, core.TAU_F32)
+        let sc = rng.range_f32(0.72, 1.38)
+        let rot = core.quatd_from_axis_angle(core.vec3d(0.0, 0.0, 1.0), yaw.to_f64())
+
+        let mat_ov = if burn > 0.62 {
+            core.MAT_ACTIVE_FIRE_EMBER
+        } else if burn > 0.30 {
+            core.MAT_CHARRED_TIMBER
+        } else {
+            OVERRIDE_NONE
+        }
+        let sem_ov = if burn > 0.62 { core.SEM_FIRE_SMOKE } else { OVERRIDE_NONE }
+        let slot = scene.add_instance(
+            blas_id,
+            core.vec3d(tx.to_f64(), ty.to_f64(), q.height_m.to_f64()),
+            rot,
+            core.vec3f(sc, sc, sc),
+            mat_ov,
+            sem_ov,
+        )
+
+        let tint_g = rng.range_f32(0.86, 1.16)
+        let temp_k: f32 = if burn > 0.62 {
+            rng.range_f32(840.0, 1080.0)
+        } else if burn > 0.25 {
+            rng.range_f32(345.0, 520.0)
+        } else {
+            291.0
+        }
+        let scorch_val = core.saturate_f32(burn * 1.15)
+        scene.set_instance_state(
+            slot,
+            core.vec3f(1.0 - 0.3 * scorch_val, tint_g * (1.0 - 0.4 * scorch_val), 0.96),
+            scorch_val,
+            temp_k,
+            q.wetness,
+            INST_FLAG_CAST_SHADOW,
+        )
+
+        let phase = rng.range_f32(0.0, core.TAU_F32)
+        micro_entities.push(core.MicroEntity {
+            x: tx,
+            y: ty,
+            z: q.height_m,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            yaw: yaw,
+            sway_x: 0.0,
+            sway_y: 0.0,
+            scale: sc,
+            temp_k: temp_k,
+            scorch: scorch_val,
+            kind: core.MICRO_ENTITY_TREE,
+            proto_id: blas_id,
+            instance_id: slot,
+            phase: phase,
+        })
+        placed += 1u32
+    }
+
+    // 8. Highway traffic vehicles (both WorldScene instances & MicroEntity entries)
+    let n_veh: u32 = if detail_level == 0u32 { 10u32 } else { 24u32 }
+    let vi: u32 = 0u32
+    while vi < n_veh {
+        let s_m = (vi.to_f64() + 0.5) * (highway.total_length_m / n_veh.to_f64())
+        let cs = highway.sample_at_s(s_m)
+        let lane_sign: f32 = if (vi % 2u32) == 0u32 { 2.1 } else { -2.1 }
+        let (rh, _, _) = compute_banked_frame(cs.tangent, 0.0)
+        let vx = cs.center_x + (rh.x * lane_sign).to_f64()
+        let vy = cs.center_y + (rh.y * lane_sign).to_f64()
+        let vz = cs.center_z
+        let base_yaw = std.f64.atan2(cs.tangent.y.to_f64(), cs.tangent.x.to_f64())
+        let yaw = if (vi % 2u32) == 0u32 { base_yaw } else { base_yaw + core.PI }
+        let v_blas = if (vi % 3u32) == 0u32 { suv_r_id } else { sedan_w_id }
+        let v_slot = scene.add_instance(
+            v_blas,
+            core.vec3d(vx, vy, vz),
+            core.quatd_from_axis_angle(core.vec3d(0.0, 0.0, 1.0), yaw),
+            core.vec3f(1.0, 1.0, 1.0),
+            OVERRIDE_NONE,
+            core.SEM_VEHICLE,
+        )
+        scene.set_instance_state(v_slot, core.vec3f(1.0, 1.0, 1.0), 0.0, 322.0, 0.05, INST_FLAG_CAST_SHADOW)
+        let speed: f32 = 18.0
+        micro_entities.push(core.MicroEntity {
+            x: vx.to_f32(),
+            y: vy.to_f32(),
+            z: vz.to_f32(),
+            vx: speed * std.f32.cos(yaw.to_f32()),
+            vy: speed * std.f32.sin(yaw.to_f32()),
+            vz: 0.0,
+            yaw: yaw.to_f32(),
+            sway_x: 0.0,
+            sway_y: 0.0,
+            scale: 1.0,
+            temp_k: 322.0,
+            scorch: 0.0,
+            kind: core.MICRO_ENTITY_VEHICLE,
+            proto_id: v_blas,
+            instance_id: v_slot,
+            phase: s_m.to_f32(),
+        })
+        vi += 1u32
+    }
+
+    // 9. Active wildfire airborne embers above the burning SE ridge
+    let n_embers: u32 = if detail_level == 0u32 { 48u32 } else { 128u32 }
+    let ei: u32 = 0u32
+    while ei < n_embers {
+        let ex = 940.0 + rng.range_f32(-260.0, 260.0)
+        let ey = -680.0 + rng.range_f32(-220.0, 220.0)
+        let ez = hf.height_at(ex, ey) + rng.range_f32(3.0, 65.0)
+        micro_entities.push(core.MicroEntity {
+            x: ex,
+            y: ey,
+            z: ez,
+            vx: rng.range_f32(3.0, 11.0),
+            vy: rng.range_f32(-4.0, 4.0),
+            vz: rng.range_f32(1.5, 6.5),
+            yaw: 0.0,
+            sway_x: 0.0,
+            sway_y: 0.0,
+            scale: rng.range_f32(0.05, 0.18),
+            temp_k: rng.range_f32(950.0, 1180.0),
+            scorch: 1.0,
+            kind: core.MICRO_ENTITY_EMBER,
+            proto_id: 0u32,
+            instance_id: 0u32,
+            phase: rng.range_f32(0.0, core.TAU_F32),
+        })
+        ei += 1u32
+    }
+
+    scene.build_tlas()
+    (scene, hf, micro_entities)
+}
+
+// ============================================================================
+// Flagship World 2: 24 km Mountain Flight Corridor + Runway + Articulated Aircraft
+// ============================================================================
+
+/// Build a 24 km alpine mountain valley flight corridor with a 2,400 m paved runway
+/// (piano-key thresholds, aiming point bars, centerline dashes), control tower, hangars,
+/// valley conifers, and a fully articulated aircraft (`ArticulationTree` + `MountPort`s).
+pub fn build_flight_corridor_world(
+    seed: core.Seed,
+) -> (WorldScene, TerrainHeightfield, SplineCorridor, ArticulationTree) {
+    let origin = core.tangent_frame_at(core.Geodetic {
+        lat_deg: 37.6240,
+        lon_deg: -118.8380,
+        alt_m: 2170.0,
+    })
+    let scene = WorldScene.new(origin)
+    let rng = core.Rng.from_seed(seed.child("flight_corridor", 0u64))
+
+    // 1. 24 km x 12 km mountain valley heightfield (-12000..+12000 E-W, -6000..+6000 N-S)
+    let nx: u32 = 97u32
+    let ny: u32 = 65u32
+    let half_x: f32 = 12000.0
+    let half_y: f32 = 6000.0
+    let cell_x = (2.0 * half_x) / (nx - 1u32).to_f32()
+    let cell_y = (2.0 * half_y) / (ny - 1u32).to_f32()
+    let n_cells = nx.to_u64() * ny.to_u64()
+    let heights: Vec<f32> = Vec.with_capacity(n_cells)
+    let moisture: Vec<f32> = Vec.with_capacity(n_cells)
+    let fuel_load: Vec<f32> = Vec.with_capacity(n_cells)
+    let burn_mask: Vec<f32> = Vec.with_capacity(n_cells)
+
+    let iy: u32 = 0u32
+    while iy < ny {
+        let y = -half_y + iy.to_f32() * cell_y
+        let ix: u32 = 0u32
+        while ix < nx {
+            let x = -half_x + ix.to_f32() * cell_x
+            // Winding valley axis meanders gently away from the runway zone
+            let outside_rwy = core.smoothstep_f32(1600.0, 3400.0, std.f32.abs(x))
+            let valley_cy = 550.0 * std.f32.sin(x * 0.00038) * outside_rwy
+            let dy_v = std.f32.abs(y - valley_cy)
+
+            // Flat airport plateau around x in [-1600..1600], y in [-350..450]
+            let rwy_flat = (1.0 - core.smoothstep_f32(1500.0, 2400.0, std.f32.abs(x)))
+                * (1.0 - core.smoothstep_f32(280.0, 720.0, std.f32.abs(y)))
+
+            let wall = core.smoothstep_f32(650.0, 5200.0, dy_v)
+            let ridge = core.ridged_fbm2_f32(x * 0.00024 + 1.5, y * 0.00024 - 0.9, 5u32, seed.val)
+            let detail = core.fbm2_f32(x * 0.0008, y * 0.0008, 3u32, seed.val ^ 0x9933u64)
+
+            let raw_z = wall * (240.0 + 920.0 * ridge) + (1.0 - rwy_flat) * 28.0 * detail
+            raw_z = raw_z * (1.0 - rwy_flat)
+
+            heights.push(raw_z)
+            moisture.push(core.saturate_f32(0.35 + 0.25 * (1.0 - wall)))
+            fuel_load.push(if raw_z > 760.0 || rwy_flat > 0.5 { 0.0 } else { 2.4 })
+            burn_mask.push(0.0)
+            ix += 1u32
+        }
+        iy += 1u32
+    }
+
+    let hf = TerrainHeightfield {
+        nx: nx,
+        ny: ny,
+        origin_x: -half_x,
+        origin_y: -half_y,
+        cell_x: cell_x,
+        cell_y: cell_y,
+        water_level_m: -50.0,
+        snow_line_m: 680.0,
+        tree_line_m: 540.0,
+        use_earth_curvature: true,
+        heights: move heights,
+        moisture: move moisture,
+        fuel_load: move fuel_load,
+        burn_mask: move burn_mask,
+    }
+
+    let terr_blas = build_terrain_mesh(hf, -half_x, half_x, -half_y, half_y, 72u32, 44u32, false)
+    let terr_id = scene.add_blas(move terr_blas)
+    let _ = scene.add_instance(terr_id, core.vec3d_zero(), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), OVERRIDE_NONE, OVERRIDE_NONE)
+
+    // 2. 2,400 m paved runway (`SplineCorridor`, closed=false, x in [-1200..+1200])
+    let rwy_pts: Vec<SplinePoint> = Vec.with_capacity(7u64)
+    let ri: u32 = 0u32
+    while ri < 7u32 {
+        let rx = -1200.0 + ri.to_f32() * 400.0
+        let rz = hf.height_at(rx, 0.0) + 0.14
+        rwy_pts.push(SplinePoint {
+            pos: core.vec3d(rx.to_f64(), 0.0, rz.to_f64()),
+            half_width_m: 22.5,
+            banking_rad: 0.0,
+            kerb_left: 0u32,
+            kerb_right: 0u32,
+            grip: 1.02,
+            wetness: 0.02,
+            roughness: 0.26,
+        })
+        ri += 1u32
+    }
+    let runway = SplineCorridor.build(move rwy_pts, false, 16u32, 0.0)
+    let rwy_blas = runway.build_mesh_blas(true)
+    let rwy_id = scene.add_blas(move rwy_blas)
+    let _ = scene.add_instance(rwy_id, core.vec3d_zero(), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), OVERRIDE_NONE, core.SEM_ROAD_SURFACE)
+
+    // 3. Airport complex (control tower + 3 steel hangars + terminal + apron vehicles)
+    let tower_id = scene.add_blas(build_control_tower_blas())
+    let hangar_id = scene.add_blas(build_building_blas(BuildingParams.default_hangar(), seed.child("air_hangar", 0u64)))
+    let fbo_p = BuildingParams {
+        width_m: 22.0, depth_m: 14.0, wall_height_m: 6.2, roof_height_m: 1.2,
+        roof_style: 0u32, floors: 2u32, wall_mat: core.MAT_CONCRETE,
+        roof_mat: core.MAT_STANDING_SEAM_STEEL, has_solar: 1u32, has_hvac: 1u32,
+    }
+    let fbo_id = scene.add_blas(build_building_blas(fbo_p, seed.child("fbo", 0u64)))
+    let truck_id = scene.add_blas(build_vehicle_blas(VehicleParams.default_sedan(), seed.child("air_veh", 0u64)))
+    let pine_id = scene.add_blas(build_conifer_blas(ConiferParams.default_sierra(), seed.child("air_pine", 0u64)))
+
+    let _ = scene.add_instance(tower_id, core.vec3d(-180.0, 115.0, hf.height_at(-180.0, 115.0).to_f64()), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), OVERRIDE_NONE, OVERRIDE_NONE)
+    let _ = scene.add_instance(fbo_id, core.vec3d(-80.0, 115.0, hf.height_at(-80.0, 115.0).to_f64()), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), OVERRIDE_NONE, OVERRIDE_NONE)
+    let hg: u32 = 0u32
+    while hg < 3u32 {
+        let hx = 40.0 + hg.to_f32() * 44.0
+        let _ = scene.add_instance(hangar_id, core.vec3d(hx.to_f64(), 125.0, hf.height_at(hx, 125.0).to_f64()), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), OVERRIDE_NONE, OVERRIDE_NONE)
+        hg += 1u32
+    }
+    let _ = scene.add_instance(truck_id, core.vec3d(-40.0, 82.0, hf.height_at(-40.0, 82.0).to_f64()), core.quatd_from_axis_angle(core.vec3d(0.0, 0.0, 1.0), 0.3), core.vec3f(1.0, 1.0, 1.0), OVERRIDE_NONE, core.SEM_VEHICLE)
+
+    // Valley-side conifers
+    let ti: u32 = 0u32
+    while ti < 240u32 {
+        let tx = rng.range_f32(-6500.0, 6500.0)
+        let side: f32 = if (ti % 2u32) == 0u32 { 1.0 } else { -1.0 }
+        let ty = side * rng.range_f32(280.0, 2200.0)
+        let q = hf.query(tx, ty)
+        if hf.raw_height_at(tx, ty) < hf.tree_line_m && q.normal_z > 0.72 {
+            let yaw = rng.range_f32(0.0, core.TAU_F32)
+            let sc = rng.range_f32(0.85, 1.45)
+            let _ = scene.add_instance(
+                pine_id,
+                core.vec3d(tx.to_f64(), ty.to_f64(), q.height_m.to_f64()),
+                core.quatd_from_axis_angle(core.vec3d(0.0, 0.0, 1.0), yaw.to_f64()),
+                core.vec3f(sc, sc, sc),
+                OVERRIDE_NONE,
+                OVERRIDE_NONE,
+            )
+        }
+        ti += 1u32
+    }
+
+    // 4. Articulated aircraft staged on runway threshold (x = -950, y = 0, facing +X)
+    let ac_p = AircraftParams.default_bush_plane()
+    let (airframe_b, ctrl_b, prop_b) = build_aircraft_blas(ac_p)
+    let gear_b = build_landing_gear_blas(1.15, 0.28)
+    let airframe_id = scene.add_blas(move airframe_b)
+    let ctrl_id = scene.add_blas(move ctrl_b)
+    let prop_id = scene.add_blas(move prop_b)
+    let gear_id = scene.add_blas(move gear_b)
+
+    let id_q = core.quatd_identity()
+    let one = core.vec3f(1.0, 1.0, 1.0)
+    let s_fuse = scene.add_instance(airframe_id, core.vec3d_zero(), id_q, one, OVERRIDE_NONE, core.SEM_AIRCRAFT)
+    let s_ail_l = scene.add_instance(ctrl_id, core.vec3d_zero(), id_q, one, OVERRIDE_NONE, core.SEM_AIRCRAFT)
+    let s_ail_r = scene.add_instance(ctrl_id, core.vec3d_zero(), id_q, one, OVERRIDE_NONE, core.SEM_AIRCRAFT)
+    let s_elev = scene.add_instance(ctrl_id, core.vec3d_zero(), id_q, one, OVERRIDE_NONE, core.SEM_AIRCRAFT)
+    let s_rud = scene.add_instance(ctrl_id, core.vec3d_zero(), id_q, one, OVERRIDE_NONE, core.SEM_AIRCRAFT)
+    let s_prop = scene.add_instance(prop_id, core.vec3d_zero(), id_q, one, OVERRIDE_NONE, core.SEM_AIRCRAFT)
+    let s_g_nose = scene.add_instance(gear_id, core.vec3d_zero(), id_q, one, OVERRIDE_NONE, core.SEM_AIRCRAFT)
+    let s_g_l = scene.add_instance(gear_id, core.vec3d_zero(), id_q, one, OVERRIDE_NONE, core.SEM_AIRCRAFT)
+    let s_g_r = scene.add_instance(gear_id, core.vec3d_zero(), id_q, one, OVERRIDE_NONE, core.SEM_AIRCRAFT)
+
+    let ac_tree = ArticulationTree.new("survey_aircraft")
+    let j_fuse = ac_tree.add_joint("fuselage", -1i32, core.vec3f_zero(), core.vec3f(0.0, 0.0, 1.0), airframe_id, s_fuse, OVERRIDE_NONE, core.SEM_AIRCRAFT)
+    let wx_te = ac_p.fuselage_length_m * 0.14 - ac_p.wing_chord_m
+    let _ = ac_tree.add_joint("aileron_left", j_fuse, core.vec3f(wx_te, ac_p.wingspan_m * 0.34, 0.60), core.vec3f(0.0, 1.0, 0.0), ctrl_id, s_ail_l, OVERRIDE_NONE, core.SEM_AIRCRAFT)
+    let _ = ac_tree.add_joint("aileron_right", j_fuse, core.vec3f(wx_te, -ac_p.wingspan_m * 0.34, 0.60), core.vec3f(0.0, 1.0, 0.0), ctrl_id, s_ail_r, OVERRIDE_NONE, core.SEM_AIRCRAFT)
+    let _ = ac_tree.add_joint("elevator", j_fuse, core.vec3f(-ac_p.fuselage_length_m * 0.57, 0.0, 0.17), core.vec3f(0.0, 1.0, 0.0), ctrl_id, s_elev, OVERRIDE_NONE, core.SEM_AIRCRAFT)
+    // Virtual 90-deg roll aligns rudder wedge vertically in XZ plane, then yaw-hinges around Z
+    let j_rud_ori = ac_tree.add_joint("rudder_mount", j_fuse, core.vec3f(-ac_p.fuselage_length_m * 0.57, 0.0, 1.05), core.vec3f(1.0, 0.0, 0.0), ctrl_id, JOINT_NO_INSTANCE, OVERRIDE_NONE, OVERRIDE_NONE)
+    ac_tree.set_joint_angle(j_rud_ori, core.PI_F32 * 0.5)
+    let _ = ac_tree.add_joint("rudder", j_rud_ori, core.vec3f_zero(), core.vec3f(0.0, 1.0, 0.0), ctrl_id, s_rud, OVERRIDE_NONE, core.SEM_AIRCRAFT)
+    let j_prop = ac_tree.add_joint("propeller", j_fuse, core.vec3f(ac_p.fuselage_length_m * 0.45, 0.0, -0.04), core.vec3f(1.0, 0.0, 0.0), prop_id, s_prop, OVERRIDE_NONE, core.SEM_AIRCRAFT)
+    let j_gn = ac_tree.add_joint("gear_nose", j_fuse, core.vec3f(2.6, 0.0, -0.42), core.vec3f(0.0, 1.0, 0.0), gear_id, s_g_nose, OVERRIDE_NONE, core.SEM_AIRCRAFT)
+    let j_gl = ac_tree.add_joint("gear_main_left", j_fuse, core.vec3f(-0.35, 1.35, -0.42), core.vec3f(1.0, 0.0, 0.0), gear_id, s_g_l, OVERRIDE_NONE, core.SEM_AIRCRAFT)
+    let j_gr = ac_tree.add_joint("gear_main_right", j_fuse, core.vec3f(-0.35, -1.35, -0.42), core.vec3f(1.0, 0.0, 0.0), gear_id, s_g_r, OVERRIDE_NONE, core.SEM_AIRCRAFT)
+
+    let _ = ac_tree.add_mount("cockpit_eo", j_fuse, core.vec3f(1.15, 0.0, 0.72), id_q, PORT_SENSOR)
+    let _ = ac_tree.add_mount("belly_lwir_pod", j_fuse, core.vec3f(0.40, 0.0, -0.78), core.quatd_from_axis_angle(core.vec3d(0.0, 1.0, 0.0), 0.35), PORT_SENSOR)
+    let _ = ac_tree.add_mount("nose_wheel", j_gn, core.vec3f(0.0, 0.0, -1.43), id_q, PORT_WHEEL_CONTACT)
+    let _ = ac_tree.add_mount("main_wheel_left", j_gl, core.vec3f(0.0, 0.0, -1.43), id_q, PORT_WHEEL_CONTACT)
+    let _ = ac_tree.add_mount("main_wheel_right", j_gr, core.vec3f(0.0, 0.0, -1.43), id_q, PORT_WHEEL_CONTACT)
+    let _ = ac_tree.add_mount("left_wing_aero", j_fuse, core.vec3f(0.25, ac_p.wingspan_m * 0.25, 0.60), id_q, PORT_AERO_SURFACE)
+    let _ = ac_tree.add_mount("prop_thrust", j_prop, core.vec3f(0.42, 0.0, 0.0), id_q, PORT_THRUSTER_PLUME)
+
+    let ac_z = hf.height_at(-950.0, 0.0).to_f64() + 1.99
+    let ac_root = core.mat4d_trs(core.vec3d(-950.0, 0.0, ac_z), id_q, core.vec3d(1.0, 1.0, 1.0))
+    ac_tree.solve_fk(ac_root, mut scene)
+
+    scene.build_tlas()
+    (scene, hf, runway, ac_tree)
+}
+
+// ============================================================================
+// Flagship World 3: 2.4 km Banked Racing Circuit + Articulated Race Car
+// ============================================================================
+
+/// Build a closed ~2.4 km banked racing circuit with elevation changes, alternating
+/// red/white apex kerbs, a wet downhill sector, pit complex/grandstands/barriers,
+/// and a fully articulated 4-wheel suspension/steering race car (`ArticulationTree`).
+pub fn build_racing_circuit_world(
+    seed: core.Seed,
+) -> (WorldScene, TerrainHeightfield, SplineCorridor, ArticulationTree) {
+    let origin = core.tangent_frame_at(core.Geodetic {
+        lat_deg: 36.5840,
+        lon_deg: -121.7530,
+        alt_m: 250.0,
+    })
+    let scene = WorldScene.new(origin)
+    let rng = core.Rng.from_seed(seed.child("racing_circuit", 0u64))
+
+    // 1. Closed ~2.4 km banked 3D racing circuit (CCW loop with hill climb, banked carousel, wet corkscrew)
+    let pts: Vec<SplinePoint> = Vec.with_capacity(14u64)
+    // Start/finish straight heading +X
+    pts.push(SplinePoint { pos: core.vec3d(-220.0, -210.0, 2.0),  half_width_m: 7.5, banking_rad: 0.00, kerb_left: 0u32, kerb_right: 0u32, grip: 1.08, wetness: 0.02, roughness: 0.24 })
+    pts.push(SplinePoint { pos: core.vec3d(80.0,   -210.0, 2.0),  half_width_m: 7.5, banking_rad: 0.00, kerb_left: 0u32, kerb_right: 0u32, grip: 1.08, wetness: 0.02, roughness: 0.24 })
+    pts.push(SplinePoint { pos: core.vec3d(340.0,  -205.0, 3.5),  half_width_m: 7.8, banking_rad: 0.06, kerb_left: 1u32, kerb_right: 1u32, grip: 1.05, wetness: 0.03, roughness: 0.26 })
+    // Turn 1-2 climbing banked left sweep
+    pts.push(SplinePoint { pos: core.vec3d(490.0,  -85.0,  11.0), half_width_m: 8.2, banking_rad: 0.14, kerb_left: 1u32, kerb_right: 1u32, grip: 1.04, wetness: 0.04, roughness: 0.26 })
+    pts.push(SplinePoint { pos: core.vec3d(450.0,  95.0,   20.5), half_width_m: 8.0, banking_rad: 0.16, kerb_left: 1u32, kerb_right: 1u32, grip: 1.04, wetness: 0.05, roughness: 0.28 })
+    // High-speed hilltop banked carousel
+    pts.push(SplinePoint { pos: core.vec3d(260.0,  225.0,  25.0), half_width_m: 8.2, banking_rad: 0.18, kerb_left: 1u32, kerb_right: 1u32, grip: 1.02, wetness: 0.08, roughness: 0.28 })
+    pts.push(SplinePoint { pos: core.vec3d(30.0,   250.0,  23.0), half_width_m: 7.8, banking_rad: 0.12, kerb_left: 1u32, kerb_right: 0u32, grip: 0.98, wetness: 0.18, roughness: 0.30 })
+    // Damp downhill chicane (variable wet patch!)
+    pts.push(SplinePoint { pos: core.vec3d(-160.0, 170.0,  16.0), half_width_m: 7.4, banking_rad: -0.06, kerb_left: 1u32, kerb_right: 1u32, grip: 0.64, wetness: 0.65, roughness: 0.44 })
+    pts.push(SplinePoint { pos: core.vec3d(-265.0, 225.0,  11.5), half_width_m: 7.4, banking_rad: 0.10, kerb_left: 1u32, kerb_right: 1u32, grip: 0.68, wetness: 0.58, roughness: 0.42 })
+    pts.push(SplinePoint { pos: core.vec3d(-435.0, 155.0,  8.0),  half_width_m: 8.0, banking_rad: 0.14, kerb_left: 1u32, kerb_right: 1u32, grip: 0.88, wetness: 0.25, roughness: 0.34 })
+    // Back stretch & sweeping final hairpin onto start/finish
+    pts.push(SplinePoint { pos: core.vec3d(-485.0, -35.0,  4.5),  half_width_m: 8.0, banking_rad: 0.12, kerb_left: 1u32, kerb_right: 1u32, grip: 1.04, wetness: 0.06, roughness: 0.26 })
+    pts.push(SplinePoint { pos: core.vec3d(-405.0, -185.0, 2.5),  half_width_m: 7.8, banking_rad: 0.10, kerb_left: 1u32, kerb_right: 1u32, grip: 1.06, wetness: 0.03, roughness: 0.25 })
+
+    let circuit = SplineCorridor.build(move pts, true, 18u32, 1.35)
+    let track_blas = circuit.build_mesh_blas(false)
+    let track_id = scene.add_blas(move track_blas)
+    let _ = scene.add_instance(track_id, core.vec3d_zero(), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), OVERRIDE_NONE, OVERRIDE_NONE)
+
+    // 2. Sculpt surrounding terrain heightfield seamlessly to match track corridor elevation
+    let nx: u32 = 65u32
+    let ny: u32 = 65u32
+    let half_m: f32 = 900.0
+    let cell_m = (2.0 * half_m) / (nx - 1u32).to_f32()
+    let n_cells = nx.to_u64() * ny.to_u64()
+    let heights: Vec<f32> = Vec.with_capacity(n_cells)
+    let moisture: Vec<f32> = Vec.with_capacity(n_cells)
+    let fuel_load: Vec<f32> = Vec.with_capacity(n_cells)
+    let burn_mask: Vec<f32> = Vec.with_capacity(n_cells)
+
+    let iy: u32 = 0u32
+    while iy < ny {
+        let y = -half_m + iy.to_f32() * cell_m
+        let ix: u32 = 0u32
+        while ix < nx {
+            let x = -half_m + ix.to_f32() * cell_m
+            let cs = circuit.query(x.to_f64(), y.to_f64())
+            let c_unbanked = circuit.sample_at_s(cs.s_m)
+            let lat = std.f32.abs(cs.lateral_offset_m)
+            // Keep terrain graded cleanly below track & banked kerbs across full cell margin
+            let blend = core.smoothstep_f32(38.0, 130.0, lat)
+            let hill = 6.0 + 48.0 * core.fbm2_f32(x * 0.0018 + 1.1, y * 0.0018 - 0.7, 4u32, seed.val)
+            let edge_rise = core.smoothstep_f32(480.0, 880.0, core.safe_sqrt_f32(x * x + y * y)) * 65.0
+            let bank_margin = (cs.half_width_m + 2.5) * std.f32.abs(std.f32.sin(cs.banking_rad))
+            let track_bed = c_unbanked.center_z.to_f32() - 0.55 - bank_margin
+            let z = core.lerp_f32(track_bed, hill + edge_rise, blend)
+
+            heights.push(z)
+            moisture.push(core.clamp_f32(0.35 + cs.wetness * (1.0 - blend), 0.1, 0.9))
+            fuel_load.push(1.2 * blend)
+            burn_mask.push(0.0)
+            ix += 1u32
+        }
+        iy += 1u32
+    }
+
+    let hf = TerrainHeightfield {
+        nx: nx,
+        ny: ny,
+        origin_x: -half_m,
+        origin_y: -half_m,
+        cell_x: cell_m,
+        cell_y: cell_m,
+        water_level_m: -40.0,
+        snow_line_m: 900.0,
+        tree_line_m: 500.0,
+        use_earth_curvature: false,
+        heights: move heights,
+        moisture: move moisture,
+        fuel_load: move fuel_load,
+        burn_mask: move burn_mask,
+    }
+
+    let terr_blas = build_terrain_mesh(hf, -half_m, half_m, -half_m, half_m, 56u32, 56u32, false)
+    let terr_id = scene.add_blas(move terr_blas)
+    let _ = scene.add_instance(terr_id, core.vec3d_zero(), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), OVERRIDE_NONE, OVERRIDE_NONE)
+
+    // 3. Trackside grandstands, pit garages, start/finish timing gantry, barriers & trees
+    let gs_id = scene.add_blas(build_grandstand_blas(44.0))
+    let pit_p = BuildingParams {
+        width_m: 52.0, depth_m: 14.0, wall_height_m: 6.4, roof_height_m: 0.8,
+        roof_style: 0u32, floors: 2u32, wall_mat: core.MAT_CONCRETE,
+        roof_mat: core.MAT_STANDING_SEAM_STEEL, has_solar: 1u32, has_hvac: 1u32,
+    }
+    let pit_id = scene.add_blas(build_building_blas(pit_p, seed.child("pit", 0u64)))
+    let bar_id = scene.add_blas(build_barrier_blas(12.0))
+    let pine_id = scene.add_blas(build_conifer_blas(ConiferParams.default_sierra(), seed.child("track_pine", 0u64)))
+
+    // Main grandstand south of start/finish straight (facing +Y -> rotated pi)
+    let _ = scene.add_instance(gs_id, core.vec3d(-40.0, -236.0, hf.height_at(-40.0, -236.0).to_f64()), core.quatd_from_axis_angle(core.vec3d(0.0, 0.0, 1.0), core.PI), core.vec3f(1.0, 1.0, 1.0), OVERRIDE_NONE, OVERRIDE_NONE)
+    let _ = scene.add_instance(gs_id, core.vec3d(120.0, -236.0, hf.height_at(120.0, -236.0).to_f64()), core.quatd_from_axis_angle(core.vec3d(0.0, 0.0, 1.0), core.PI), core.vec3f(1.0, 1.0, 1.0), OVERRIDE_NONE, OVERRIDE_NONE)
+    // Pit garage complex north of start/finish straight
+    let _ = scene.add_instance(pit_id, core.vec3d(20.0, -182.0, hf.height_at(20.0, -182.0).to_f64()), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), OVERRIDE_NONE, OVERRIDE_NONE)
+
+    // Safety barriers placed along outer perimeter of banked corners
+    let nb: u32 = 36u32
+    let bi: u32 = 0u32
+    while bi < nb {
+        let s_m = bi.to_f64() * (circuit.total_length_m / nb.to_f64())
+        let cs = circuit.sample_at_s(s_m)
+        let (rh, _, _) = compute_banked_frame(cs.tangent, cs.banking_rad)
+        let off = cs.half_width_m + 3.4
+        let bx = cs.center_x + (rh.x * off).to_f64()
+        let by = cs.center_y + (rh.y * off).to_f64()
+        let bz = hf.height_at(bx.to_f32(), by.to_f32()).to_f64()
+        let yaw = std.f64.atan2(cs.tangent.y.to_f64(), cs.tangent.x.to_f64())
+        let _ = scene.add_instance(
+            bar_id,
+            core.vec3d(bx, by, bz),
+            core.quatd_from_axis_angle(core.vec3d(0.0, 0.0, 1.0), yaw),
+            core.vec3f(1.0, 1.0, 1.0),
+            OVERRIDE_NONE,
+            core.SEM_INFRASTRUCTURE,
+        )
+        bi += 1u32
+    }
+
+    // Hillside conifers well outside the track runoff
+    let ti: u32 = 0u32
+    while ti < 200u32 {
+        let tx = rng.range_f32(-820.0, 820.0)
+        let ty = rng.range_f32(-820.0, 820.0)
+        let cs = circuit.query(tx.to_f64(), ty.to_f64())
+        if std.f32.abs(cs.lateral_offset_m) > 48.0 {
+            let tz = hf.height_at(tx, ty)
+            let yaw = rng.range_f32(0.0, core.TAU_F32)
+            let sc = rng.range_f32(0.75, 1.25)
+            let _ = scene.add_instance(
+                pine_id,
+                core.vec3d(tx.to_f64(), ty.to_f64(), tz.to_f64()),
+                core.quatd_from_axis_angle(core.vec3d(0.0, 0.0, 1.0), yaw.to_f64()),
+                core.vec3f(sc, sc, sc),
+                OVERRIDE_NONE,
+                OVERRIDE_NONE,
+            )
+        }
+        ti += 1u32
+    }
+
+    // 4. Articulated race car staged on the start/finish straight (s = 25 m)
+    let car_p = VehicleParams.default_race_car()
+    let ch_id = scene.add_blas(build_race_chassis_blas(car_p))
+    let wh_id = scene.add_blas(build_wheel_blas(car_p.wheel_radius_m, 0.32))
+    let wg_id = scene.add_blas(build_spoiler_wing_blas(1.88, 0.42))
+
+    let id_q = core.quatd_identity()
+    let one = core.vec3f(1.0, 1.0, 1.0)
+    let s_ch = scene.add_instance(ch_id, core.vec3d_zero(), id_q, one, OVERRIDE_NONE, core.SEM_VEHICLE)
+    let s_wfl = scene.add_instance(wh_id, core.vec3d_zero(), id_q, one, OVERRIDE_NONE, core.SEM_VEHICLE)
+    let s_wfr = scene.add_instance(wh_id, core.vec3d_zero(), id_q, one, OVERRIDE_NONE, core.SEM_VEHICLE)
+    let s_wrl = scene.add_instance(wh_id, core.vec3d_zero(), id_q, one, OVERRIDE_NONE, core.SEM_VEHICLE)
+    let s_wrr = scene.add_instance(wh_id, core.vec3d_zero(), id_q, one, OVERRIDE_NONE, core.SEM_VEHICLE)
+    let s_wg = scene.add_instance(wg_id, core.vec3d_zero(), id_q, one, OVERRIDE_NONE, core.SEM_VEHICLE)
+
+    let car_tree = ArticulationTree.new("gt_race_car")
+    let j_ch = car_tree.add_joint("chassis", -1i32, core.vec3f_zero(), core.vec3f(0.0, 0.0, 1.0), ch_id, s_ch, OVERRIDE_NONE, core.SEM_VEHICLE)
+    let wb_h = car_p.wheelbase_m * 0.5
+    let tr_h = car_p.width_m * 0.48
+    let wr = car_p.wheel_radius_m
+
+    // Front-Left: prismatic suspension (+Z) -> steering knuckle (+Z) -> spinning wheel (+Y)
+    let j_sfl = car_tree.add_joint("susp_fl", j_ch, core.vec3f(wb_h, tr_h, wr), core.vec3f(0.0, 0.0, 1.0), wh_id, JOINT_NO_INSTANCE, OVERRIDE_NONE, OVERRIDE_NONE)
+    let j_stfl = car_tree.add_joint("steer_fl", j_sfl, core.vec3f_zero(), core.vec3f(0.0, 0.0, 1.0), wh_id, JOINT_NO_INSTANCE, OVERRIDE_NONE, OVERRIDE_NONE)
+    let _ = car_tree.add_joint("wheel_fl", j_stfl, core.vec3f_zero(), core.vec3f(0.0, 1.0, 0.0), wh_id, s_wfl, OVERRIDE_NONE, core.SEM_VEHICLE)
+
+    // Front-Right
+    let j_sfr = car_tree.add_joint("susp_fr", j_ch, core.vec3f(wb_h, -tr_h, wr), core.vec3f(0.0, 0.0, 1.0), wh_id, JOINT_NO_INSTANCE, OVERRIDE_NONE, OVERRIDE_NONE)
+    let j_stfr = car_tree.add_joint("steer_fr", j_sfr, core.vec3f_zero(), core.vec3f(0.0, 0.0, 1.0), wh_id, JOINT_NO_INSTANCE, OVERRIDE_NONE, OVERRIDE_NONE)
+    let _ = car_tree.add_joint("wheel_fr", j_stfr, core.vec3f_zero(), core.vec3f(0.0, 1.0, 0.0), wh_id, s_wfr, OVERRIDE_NONE, core.SEM_VEHICLE)
+
+    // Rear-Left & Rear-Right: prismatic suspension (+Z) -> spinning wheel (+Y)
+    let j_srl = car_tree.add_joint("susp_rl", j_ch, core.vec3f(-wb_h, tr_h, wr), core.vec3f(0.0, 0.0, 1.0), wh_id, JOINT_NO_INSTANCE, OVERRIDE_NONE, OVERRIDE_NONE)
+    let _ = car_tree.add_joint("wheel_rl", j_srl, core.vec3f_zero(), core.vec3f(0.0, 1.0, 0.0), wh_id, s_wrl, OVERRIDE_NONE, core.SEM_VEHICLE)
+
+    let j_srr = car_tree.add_joint("susp_rr", j_ch, core.vec3f(-wb_h, -tr_h, wr), core.vec3f(0.0, 0.0, 1.0), wh_id, JOINT_NO_INSTANCE, OVERRIDE_NONE, OVERRIDE_NONE)
+    let _ = car_tree.add_joint("wheel_rr", j_srr, core.vec3f_zero(), core.vec3f(0.0, 1.0, 0.0), wh_id, s_wrr, OVERRIDE_NONE, core.SEM_VEHICLE)
+
+    // Adjustable DRS rear aero wing
+    let j_wg = car_tree.add_joint("rear_wing", j_ch, core.vec3f(-car_p.length_m * 0.46, 0.0, 1.02), core.vec3f(0.0, 1.0, 0.0), wg_id, s_wg, OVERRIDE_NONE, core.SEM_VEHICLE)
+
+    // Mount ports: cameras, LiDAR, 4 tire contact patches, rear aero surface
+    let _ = car_tree.add_mount("hood_cam", j_ch, core.vec3f(0.85, 0.0, 0.86), id_q, PORT_SENSOR)
+    let _ = car_tree.add_mount("roof_lidar", j_ch, core.vec3f(-0.15, 0.0, 1.15), id_q, PORT_SENSOR)
+    let _ = car_tree.add_mount("tire_fl", j_sfl, core.vec3f(0.0, 0.0, -wr), id_q, PORT_WHEEL_CONTACT)
+    let _ = car_tree.add_mount("tire_fr", j_sfr, core.vec3f(0.0, 0.0, -wr), id_q, PORT_WHEEL_CONTACT)
+    let _ = car_tree.add_mount("tire_rl", j_srl, core.vec3f(0.0, 0.0, -wr), id_q, PORT_WHEEL_CONTACT)
+    let _ = car_tree.add_mount("tire_rr", j_srr, core.vec3f(0.0, 0.0, -wr), id_q, PORT_WHEEL_CONTACT)
+    let _ = car_tree.add_mount("rear_wing_aero", j_wg, core.vec3f(-0.15, 0.0, 0.0), id_q, PORT_AERO_SURFACE)
+
+    let start_s = circuit.sample_at_s(25.0)
+    let start_yaw = std.f64.atan2(start_s.tangent.y.to_f64(), start_s.tangent.x.to_f64())
+    let car_root = core.mat4d_trs(
+        core.vec3d(start_s.center_x, start_s.center_y, start_s.center_z),
+        core.quatd_from_axis_angle(core.vec3d(0.0, 0.0, 1.0), start_yaw),
+        core.vec3d(1.0, 1.0, 1.0),
+    )
+    car_tree.solve_fk(car_root, mut scene)
+
+    scene.build_tlas()
+    (scene, hf, circuit, car_tree)
+}

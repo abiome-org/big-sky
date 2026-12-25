@@ -1,0 +1,337 @@
+namespace optics
+
+// ============================================================================
+// Pure-Blood Spec-Compliant PNG, Binary PPM, & Raw Little-Endian F32 Encoders
+//
+// Zero external dependencies: uses built-in `std.compress.deflate.deflate_zlib`
+// and `std.hash.crc32` (ISO 3309 / PNG standard polynomial 0xEDB88320).
+// ============================================================================
+
+@inline
+priv fn f32_to_u8_clamped(x: f32) -> u8 {
+    let v = core.saturate_f32(if std.f32.is_finite(x) { x } else { 0.0 })
+    std.f32.floor(v * 255.0 + 0.5).to_u8()
+}
+
+priv fn push_png_chunk(mut out: std.bytes.Bytes, t0: u8, t1: u8, t2: u8, t3: u8, data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    let crc_buf = std.bytes.Bytes.with_capacity(4u64 + data.len())
+    crc_buf.push_byte(t0)
+    crc_buf.push_byte(t1)
+    crc_buf.push_byte(t2)
+    crc_buf.push_byte(t3)
+    crc_buf.push_bytes(data)
+    let crc = std.hash.crc32(crc_buf.view_of())
+    out.push_bytes(crc_buf.view_of())
+    out.push_u32_be(crc)
+}
+
+/// Encode an 8-bit RGB image (`rgb_u8` length `>= w * h * 3`) into a 100%
+/// spec-compliant PNG byte buffer (`IHDR` + zlib-compressed `IDAT` + `IEND`).
+pub fn encode_png_rgb8(w: u32, h: u32, rgb_u8: [u8]) -> Vec<u8> {
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let row_bytes = w64 * 3u64
+    let raw = std.bytes.Bytes.with_capacity(h64 * (1u64 + row_bytes))
+
+    let y: u64 = 0u64
+    while y < h64 {
+        // PNG scanline filter type 0 (None)
+        raw.push_byte(0u8)
+        let row_start = y * row_bytes
+        let x: u64 = 0u64
+        while x < row_bytes {
+            let idx = row_start + x
+            let b: u8 = if idx < rgb_u8.len() { rgb_u8[idx] } else { 0u8 }
+            raw.push_byte(b)
+            x += 1u64
+        }
+        y += 1u64
+    }
+
+    let zdata = std.compress.deflate.deflate_zlib(raw.view_of())
+
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    ihdr.push_u32_be(w)
+    ihdr.push_u32_be(h)
+    ihdr.push_byte(8u8)   // bit depth = 8
+    ihdr.push_byte(2u8)   // color type = Truecolor RGB
+    ihdr.push_byte(0u8)   // compression = deflate
+    ihdr.push_byte(0u8)   // filter method = adaptive
+    ihdr.push_byte(0u8)   // interlace = none
+
+    let out = std.bytes.Bytes.with_capacity(64u64 + zdata.len())
+    // 8-byte PNG magic signature
+    out.push_byte(137u8)
+    out.push_byte(80u8)   // 'P'
+    out.push_byte(78u8)   // 'N'
+    out.push_byte(71u8)   // 'G'
+    out.push_byte(13u8)
+    out.push_byte(10u8)
+    out.push_byte(26u8)
+    out.push_byte(10u8)
+
+    push_png_chunk(mut out, 73u8, 72u8, 68u8, 82u8, ihdr.view_of())   // IHDR
+    push_png_chunk(mut out, 73u8, 68u8, 65u8, 84u8, zdata.view_of())  // IDAT
+    let empty_end: Vec<u8> = []
+    push_png_chunk(mut out, 73u8, 69u8, 78u8, 68u8, empty_end.view_of()) // IEND
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Convert `[0, 1]` floating-point RGB buffer to packed 8-bit RGB bytes.
+pub fn rgb_f32_to_u8(w: u32, h: u32, rgb_01: [f32]) -> Vec<u8> {
+    let n = w.to_u64() * h.to_u64() * 3u64
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let v: f32 = if i < rgb_01.len() { rgb_01[i] } else { 0.0 }
+        out.push(f32_to_u8_clamped(v))
+        i += 1u64
+    }
+    out
+}
+
+/// Encode a binary P6 PPM image from 8-bit RGB bytes.
+pub fn encode_ppm_rgb8(w: u32, h: u32, rgb_u8: [u8]) -> Vec<u8> {
+    let n = w.to_u64() * h.to_u64() * 3u64
+    let out = std.bytes.Bytes.with_capacity(32u64 + n)
+    out.push_str("P6\n")
+    out.push_u64(w.to_u64())
+    out.push_str(" ")
+    out.push_u64(h.to_u64())
+    out.push_str("\n255\n")
+    let i: u64 = 0u64
+    while i < n {
+        out.push_byte(if i < rgb_u8.len() { rgb_u8[i] } else { 0u8 })
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode raw IEEE-754 little-endian `f32` bytes for lossless scientific export.
+pub fn encode_raw_f32_le(data: [f32]) -> Vec<u8> {
+    let n = data.len()
+    let out = std.bytes.Bytes.with_capacity(n * 4u64)
+    let i: u64 = 0u64
+    while i < n {
+        out.push_u32_le(std.f32.to_bits(data[i]))
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ============================================================================
+// Pure In-Memory PNG Encoders for Scientific & Non-Camera Products
+// ============================================================================
+
+pub fn encode_png_rgb_f32(w: u32, h: u32, rgb_01: [f32]) -> Vec<u8> {
+    let u8_buf = rgb_f32_to_u8(w, h, rgb_01)
+    encode_png_rgb8(w, h, u8_buf.view_of())
+}
+
+pub fn encode_thermal_png(w: u32, h: u32, temp_k: [f32], min_k: f32, max_k: f32) -> Vec<u8> {
+    let rgb = colorize_thermal_inferno(temp_k, min_k, max_k)
+    encode_png_rgb_f32(w, h, rgb.view_of())
+}
+
+/// Colorize NDVI `[-1, 1]` using a remote-sensing water/soil/vegetation ramp.
+pub fn colorize_ndvi(ndvi: [f32]) -> Vec<f32> {
+    let n = ndvi.len()
+    let out: Vec<f32> = Vec.with_capacity(n * 3u64)
+    // Stops at [-1.0, -0.2, 0.0, 0.2, 0.45, 0.75, 1.0]: water blue -> soil brown -> tan -> yellow -> green -> deep lush green
+    let sr: [f32; 7] = [0.08, 0.22, 0.56, 0.86, 0.58, 0.16, 0.03]
+    let sg: [f32; 7] = [0.22, 0.34, 0.44, 0.78, 0.78, 0.58, 0.34]
+    let sb: [f32; 7] = [0.62, 0.52, 0.30, 0.32, 0.22, 0.14, 0.08]
+    let i: u64 = 0u64
+    while i < n {
+        let t = core.saturate_f32((ndvi[i] + 1.0) * 0.5)
+        let pos = t * 6.0
+        let idx = std.f32.floor(pos).to_u64()
+        let c = if idx >= 6u64 {
+            core.vec3f(sr[6], sg[6], sb[6])
+        } else {
+            let f = pos - idx.to_f32()
+            core.vec3f(
+                core.lerp_f32(sr[idx], sr[idx + 1u64], f),
+                core.lerp_f32(sg[idx], sg[idx + 1u64], f),
+                core.lerp_f32(sb[idx], sb[idx + 1u64], f),
+            )
+        }
+        out.push(c.x)
+        out.push(c.y)
+        out.push(c.z)
+        i += 1u64
+    }
+    out
+}
+
+pub fn encode_ndvi_png(w: u32, h: u32, ndvi: [f32]) -> Vec<u8> {
+    let rgb = colorize_ndvi(ndvi)
+    encode_png_rgb_f32(w, h, rgb.view_of())
+}
+
+pub fn encode_semantic_png(w: u32, h: u32, sem_id: [u32], ontology: core.OntologyRegistry) -> Vec<u8> {
+    let n = w.to_u64() * h.to_u64()
+    let u8_buf: Vec<u8> = Vec.with_capacity(n * 3u64)
+    let i: u64 = 0u64
+    while i < n {
+        let sid = if i < sem_id.len() { sem_id[i] } else { 0u32 }
+        let c = ontology.color_of(sid)
+        u8_buf.push(f32_to_u8_clamped(c.x))
+        u8_buf.push(f32_to_u8_clamped(c.y))
+        u8_buf.push(f32_to_u8_clamped(c.z))
+        i += 1u64
+    }
+    encode_png_rgb8(w, h, u8_buf.view_of())
+}
+
+pub fn encode_depth_png(w: u32, h: u32, depth: [f32], max_depth_m: f32) -> Vec<u8> {
+    let n = w.to_u64() * h.to_u64()
+    let u8_buf: Vec<u8> = Vec.with_capacity(n * 3u64)
+    let log_max = std.f32.ln(1.0 + std.f32.max(1.0, max_depth_m))
+    let i: u64 = 0u64
+    while i < n {
+        let d = if i < depth.len() { depth[i] } else { 1e30 }
+        if d >= 1e20 || !std.f32.is_finite(d) || d <= 0.0 {
+            u8_buf.push(0u8)
+            u8_buf.push(0u8)
+            u8_buf.push(0u8)
+        } else {
+            // Near = warm bright, far = deep cool indigo
+            let t = 1.0 - core.saturate_f32(std.f32.ln(1.0 + d) / log_max)
+            let c = inferno_color(t)
+            u8_buf.push(f32_to_u8_clamped(c.x))
+            u8_buf.push(f32_to_u8_clamped(c.y))
+            u8_buf.push(f32_to_u8_clamped(c.z))
+        }
+        i += 1u64
+    }
+    encode_png_rgb8(w, h, u8_buf.view_of())
+}
+
+/// Encode DVS event frame with red (ON +1) / blue (OFF -1) polarity visualization.
+pub fn encode_dvs_png(dvs: DvsFrame) -> Vec<u8> {
+    let n = dvs.width.to_u64() * dvs.height.to_u64()
+    let u8_buf: Vec<u8> = Vec.with_capacity(n * 3u64)
+    let i: u64 = 0u64
+    while i < n {
+        let p: i8 = if i < dvs.polarity_map.len() { dvs.polarity_map[i] } else { 0i8 }
+        if p > 0i8 {
+            // Bright red ON event
+            u8_buf.push(245u8)
+            u8_buf.push(48u8)
+            u8_buf.push(42u8)
+        } else if p < 0i8 {
+            // Bright blue OFF event
+            u8_buf.push(42u8)
+            u8_buf.push(115u8)
+            u8_buf.push(248u8)
+        } else {
+            // Quiet dark slate background
+            u8_buf.push(18u8)
+            u8_buf.push(20u8)
+            u8_buf.push(26u8)
+        }
+        i += 1u64
+    }
+    encode_png_rgb8(dvs.width, dvs.height, u8_buf.view_of())
+}
+
+/// Encode SAR backscatter image in calibrated log-dB grayscale.
+pub fn encode_sar_png(sar: SarImage, min_db: f32, max_db: f32) -> Vec<u8> {
+    let w = sar.range_bins
+    let h = sar.azimuth_bins
+    let n = w.to_u64() * h.to_u64()
+    let span = std.f32.max(1e-3, max_db - min_db)
+    let u8_buf: Vec<u8> = Vec.with_capacity(n * 3u64)
+    let i: u64 = 0u64
+    while i < n {
+        let db = if i < sar.intensity_db.len() { sar.intensity_db[i] } else { min_db }
+        let g = f32_to_u8_clamped((db - min_db) / span)
+        u8_buf.push(g)
+        u8_buf.push(g)
+        u8_buf.push(g)
+        i += 1u64
+    }
+    encode_png_rgb8(w, h, u8_buf.view_of())
+}
+
+// ============================================================================
+// Filesystem Writers (`needs { std.sys.Fs } fails { std.sys.IoError }`)
+// ============================================================================
+
+pub fn save_png_rgb8(path: str, w: u32, h: u32, rgb_u8: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = encode_png_rgb8(w, h, rgb_u8)
+    std.sys.Fs.write(path, bytes)?
+}
+
+pub fn save_png_rgb_f32(path: str, w: u32, h: u32, rgb_01: [f32]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = encode_png_rgb_f32(w, h, rgb_01)
+    std.sys.Fs.write(path, bytes)?
+}
+
+pub fn save_thermal_png(
+    path: str,
+    w: u32,
+    h: u32,
+    temp_k: [f32],
+    min_k: f32,
+    max_k: f32,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = encode_thermal_png(w, h, temp_k, min_k, max_k)
+    std.sys.Fs.write(path, bytes)?
+}
+
+pub fn save_ndvi_png(path: str, w: u32, h: u32, ndvi: [f32]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = encode_ndvi_png(w, h, ndvi)
+    std.sys.Fs.write(path, bytes)?
+}
+
+pub fn save_semantic_png(
+    path: str,
+    w: u32,
+    h: u32,
+    sem_id: [u32],
+    ontology: core.OntologyRegistry,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = encode_semantic_png(w, h, sem_id, ontology)
+    std.sys.Fs.write(path, bytes)?
+}
+
+pub fn save_depth_png(
+    path: str,
+    w: u32,
+    h: u32,
+    depth: [f32],
+    max_depth_m: f32,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = encode_depth_png(w, h, depth, max_depth_m)
+    std.sys.Fs.write(path, bytes)?
+}
+
+pub fn save_dvs_png(path: str, dvs: DvsFrame) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = encode_dvs_png(dvs)
+    std.sys.Fs.write(path, bytes)?
+}
+
+pub fn save_sar_png(
+    path: str,
+    sar: SarImage,
+    min_db: f32,
+    max_db: f32,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = encode_sar_png(sar, min_db, max_db)
+    std.sys.Fs.write(path, bytes)?
+}
+
+pub fn save_ppm_rgb_f32(path: str, w: u32, h: u32, rgb_01: [f32]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let u8_buf = rgb_f32_to_u8(w, h, rgb_01)
+    let bytes = encode_ppm_rgb8(w, h, u8_buf.view_of())
+    std.sys.Fs.write(path, bytes)?
+}
+
+pub fn save_raw_f32(path: str, data: [f32]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = encode_raw_f32_le(data)
+    std.sys.Fs.write(path, bytes)?
+}

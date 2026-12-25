@@ -1,0 +1,687 @@
+namespace core
+
+// ============================================================================
+// Comprehensive Unit, C-ABI, Zero-Alloc, & C++ Differential Parity Tests
+// for pkg/core/sierra_math.blood & pkg/core/sierra_material.blood
+// ============================================================================
+
+priv fn approx_f32(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn approx_v3(a: Vec3f, b: Vec3f, tol: f32) -> bool {
+    approx_f32(a.x, b.x, tol) && approx_f32(a.y, b.y, tol) && approx_f32(a.z, b.z, tol)
+}
+
+// ============================================================================
+// Private `@budget(max_heap_allocs: 0)` Zero-Allocation Proof Wrappers
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_eval_material(
+    mat: SierraMaterial,
+    world: Vec3f,
+    local: Vec3f,
+    geom: Vec3f,
+    normal: Vec3f,
+    tangent: Vec3f,
+    uv: Vec2f,
+    attrs: SierraSurfaceAttrs,
+    state: SierraInstanceState,
+    measured: Vec4f,
+    blend: f32,
+) -> SierraEvaluatedSurface {
+    sierra_evaluate_surface_material(mat, world, local, geom, normal, tangent, uv, attrs, state, measured, blend)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_eval_material_tex(
+    mat: SierraMaterial,
+    world: Vec3f,
+    local: Vec3f,
+    geom: Vec3f,
+    normal: Vec3f,
+    tangent: Vec3f,
+    uv: Vec2f,
+    attrs: SierraSurfaceAttrs,
+    state: SierraInstanceState,
+    measured: Vec4f,
+    blend: f32,
+    tex: SierraTextureSample,
+) -> SierraEvaluatedSurface {
+    sierra_evaluate_surface_material_with_tex(mat, world, local, geom, normal, tangent, uv, attrs, state, measured, blend, tex)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_noise_suite(p: Vec3f) -> Vec4f {
+    let g = gradient_noise(p)
+    let f = fbm(p, 4)
+    let w = worley_noise(p)
+    let b = SierraBasis.from_normal(Vec3f { x: 0.3, y: -0.5, z: 0.8 })
+    let v = b.to_local(b.to_world(Vec3f { x: g, y: f, z: w.x }))
+    Vec4f { x: v.x, y: v.y, z: v.z, w: w.y }
+}
+
+// ============================================================================
+// 1. Math, Noise, Hash, & Basis 1:1 C++ Parity
+// ============================================================================
+
+test "sierra_math_hash_noise_and_basis_cpp_parity" {
+    // Exact C++ hash_float reference values
+    assert approx_f32(hash_float(0u32), 0.0, 1e-7)
+    assert approx_f32(hash_float(42u32), 0.965633988, 1e-6)
+    assert approx_f32(hash_float(0xdeadbeefu32), 0.3254987, 1e-6)
+    assert approx_f32(hash_float(0xffffffffu32), 0.125618458, 1e-6)
+
+    // Positive & negative coordinate noise parity against src/core/math.cpp
+    let p0 = Vec3f { x: 0.25, y: 0.75, z: 0.5 }
+    assert approx_f32(value_noise(p0), 0.230499521, 1e-6)
+    assert approx_f32(gradient_noise(p0), -0.17458725, 1e-6)
+    assert approx_f32(fbm(p0, 4), -0.103385039, 1e-5)
+    assert approx_f32(ridged_fbm(p0, 4), 0.650292099, 1e-5)
+    let w0 = worley_noise(p0)
+    assert approx_f32(w0.x, 0.349585861, 1e-6)
+    assert approx_f32(w0.y, 0.604551911, 1e-6)
+    assert w0.y >= w0.x
+    let c0 = curl_noise(p0, 0.01)
+    assert approx_v3(c0, Vec3f { x: -1.19985938, y: 0.761285424, z: -0.019376725 }, 1e-4)
+
+    let p1 = Vec3f { x: -13.7, y: -0.25, z: -42.9 }
+    assert approx_f32(value_noise(p1), 0.403517455, 1e-6)
+    assert approx_f32(gradient_noise(p1), -0.169011474, 1e-6)
+    assert approx_f32(fbm(p1, 4), 0.0280065332, 1e-5)
+    assert approx_f32(ridged_fbm(p1, 4), 0.677404225, 1e-5)
+    let w1 = worley_noise(p1)
+    assert approx_f32(w1.x, 0.632126868, 1e-6)
+    assert approx_f32(w1.y, 0.71566236, 1e-6)
+    let c1 = curl_noise(p1, 0.01)
+    assert approx_v3(c1, Vec3f { x: -0.606470942, y: 0.675193965, z: 1.92400146 }, 1e-4)
+
+    // SierraBasis ONB orthogonality, -Z pole, and round-trip
+    let b_pos = SierraBasis.from_normal(Vec3f { x: 0.0, y: 0.0, z: 1.0 })
+    assert approx_v3(b_pos.tangent, Vec3f { x: 1.0, y: 0.0, z: 0.0 }, 1e-6)
+    assert approx_v3(b_pos.bitangent, Vec3f { x: 0.0, y: 1.0, z: 0.0 }, 1e-6)
+
+    let b_neg = SierraBasis.from_normal(Vec3f { x: 0.0, y: 0.0, z: -1.0 })
+    assert approx_v3(b_neg.tangent, Vec3f { x: 1.0, y: 0.0, z: 0.0 }, 1e-6)
+    assert approx_v3(b_neg.bitangent, Vec3f { x: 0.0, y: -1.0, z: 0.0 }, 1e-6)
+    assert approx_v3(b_neg.normal, Vec3f { x: 0.0, y: 0.0, z: -1.0 }, 1e-6)
+
+    let b2 = SierraBasis.from_normal(Vec3f { x: 0.3, y: -0.5, z: 0.8 })
+    assert approx_v3(b2.tangent, Vec3f { x: 0.949208796, y: 0.0846520439, z: -0.303045779 }, 1e-6)
+    assert approx_v3(b2.bitangent, Vec3f { x: 0.0846520439, y: 0.858913302, z: 0.50507623 }, 1e-6)
+    assert approx_v3(b2.normal, Vec3f { x: 0.303045779, y: -0.50507623, z: 0.808122039 }, 1e-6)
+    let probe = Vec3f { x: 0.42, y: -0.71, z: 0.57 }
+    assert approx_v3(b2.to_local(b2.to_world(probe)), probe, 1e-5)
+    assert approx_f32(sierra_rad_to_deg(sierra_deg_to_rad(37.5)), 37.5, 1e-5)
+    assert approx_f32(sierra_remap(5.0, 0.0, 10.0, 20.0, 40.0), 30.0, 1e-6)
+}
+
+// ============================================================================
+// 2. SierraSpectrum12, Blackbody, & Spectrum16 Interop
+// ============================================================================
+
+test "sierra_spectrum12_and_blackbody_parity" {
+    assert WAVELENGTHS_12_NM[0] == 400.0
+    assert WAVELENGTHS_12_NM[10] == 850.0
+    assert WAVELENGTHS_12_NM[11] == 950.0
+
+    // D65 neutral preservation
+    let gray = SierraSpectrum12.splat(0.45)
+    let gray_rgb = gray.to_linear_srgb()
+    assert approx_v3(gray_rgb, Vec3f { x: 0.45, y: 0.45, z: 0.45 }, 1e-5)
+    assert approx_f32(gray.nir_850nm(), 0.45, 1e-7)
+
+    // Smooth right-inverse round-trip
+    let target = Vec3f { x: 0.28, y: 0.19, z: 0.11 }
+    let sp = SierraSpectrum12.from_rgb_and_nir(target, 0.47)
+    assert approx_v3(sp.to_linear_srgb(), target, 1e-4)
+    assert approx_f32(sp.nir_850nm(), 0.47, 1e-6)
+
+    // Lossless 12-band round-trip with Spectrum16
+    let sp16 = sp.to_spectrum16()
+    let rt = SierraSpectrum12.from_spectrum16(sp16)
+    for i in 0..12 {
+        assert approx_f32(rt.v[i], sp.v[i], 1e-7)
+    }
+
+    // Blackbody radiance 12-band C++ parity
+    let bb_cold = sierra_blackbody_radiance_12(300.0)
+    assert bb_cold.nir_850nm() == 0.0
+    let bb_edge = sierra_blackbody_radiance_12(420.0)
+    assert bb_edge.nir_850nm() == 0.0
+    let bb_1100 = sierra_blackbody_radiance_12(1100.0)
+    assert approx_v3(bb_1100.to_linear_srgb(), Vec3f { x: 0.0902895555, y: 0.00364885502, z: -0.00194571191 }, 1e-5)
+    assert approx_f32(bb_1100.nir_850nm(), 6.71211386, 1e-4)
+    let bb_1500 = sierra_blackbody_radiance_12(1500.0)
+    assert approx_v3(bb_1500.to_linear_srgb(), Vec3f { x: 22.3007107, y: 3.14096403, z: -0.424249738 }, 1e-4)
+    assert approx_f32(bb_1500.nir_850nm(), 406.421082, 1e-3)
+}
+
+// ============================================================================
+// 3. C-ABI Struct Sizes & SierraMaterialLibrary (All 30 Builtins)
+// ============================================================================
+
+test "sierra_material_abi_and_library_operations" {
+    // Exact byte-for-byte C-ABI layout matching c_bridge/sierra_scene_bridge.h
+    assert std.mem.size_of<SierraSpectrum12>() == 48
+    assert std.mem.size_of<SierraMaterial>() == 192
+    assert std.mem.size_of<SierraSurfaceAttrs>() == 32
+    assert std.mem.size_of<SierraInstanceState>() == 48
+
+    let lib = SierraMaterialLibrary.default_library()
+    assert lib.size() == 30
+    assert lib.find_by_name("default_neutral") == SIERRA_BUILTIN_DEFAULT_NEUTRAL
+    assert lib.find_by_name("ponderosa_bark_outer") == SIERRA_BUILTIN_PONDEROSA_BARK_OUTER
+    assert lib.find_by_name("standing_seam_steel") == SIERRA_BUILTIN_STANDING_SEAM_STEEL
+    assert lib.find_by_name("gravel_road") == SIERRA_BUILTIN_GRAVEL_ROAD
+    assert lib.find_by_name("shallow_water") == SIERRA_BUILTIN_SHALLOW_WATER
+    assert lib.find_by_name("moss_lichen") == SIERRA_BUILTIN_MOSS_LICHEN
+
+    // Verify automatic name flags on builtin & custom materials
+    assert (lib.get(SIERRA_BUILTIN_GRAVEL_ROAD).flags & SIERRA_FLAG_GRAVEL) != 0u32
+    assert (lib.get(SIERRA_BUILTIN_STANDING_SEAM_STEEL).flags & SIERRA_FLAG_STANDING_SEAM) != 0u32
+    assert (sierra_material_flags_from_name("meadow/ground") & SIERRA_FLAG_GROUND_SUFFIX) != 0u32
+    assert (sierra_material_flags_from_name("road_paint") & SIERRA_FLAG_ROAD_PAINT) != 0u32
+    assert (sierra_material_flags_from_name("solar_panel") & SIERRA_FLAG_SOLAR_PANEL) != 0u32
+
+    // register_material & set_material in-place update without invalidating ID
+    let custom = sierra_material_default()
+    custom.roughness = 0.33
+    let cid = lib.register_material("solar_panel", mut custom)
+    assert cid == 30u32
+    assert (lib.get(cid).flags & SIERRA_FLAG_SOLAR_PANEL) != 0u32
+    let updated = sierra_material_default()
+    updated.roughness = 0.21
+    let uid = lib.set_material("solar_panel", mut updated)
+    assert uid == cid
+    assert approx_f32(lib.get(cid).roughness, 0.21, 1e-6)
+}
+
+// ============================================================================
+// 4. Exact 1:1 C++ Differential Parity — ALL 30 Builtin Materials
+// ============================================================================
+
+test "sierra_all_30_builtins_cpp_differential_parity" {
+    let lib = SierraMaterialLibrary.default_library()
+    let world = Vec3f { x: 12.34, y: -7.89, z: 3.21 }
+    let local = Vec3f { x: 1.23, y: -0.45, z: 2.10 }
+    let geom = v3f_norm(Vec3f { x: 0.18, y: -0.12, z: 0.976 })
+    let normal = v3f_norm(Vec3f { x: 0.15, y: -0.10, z: 0.983 })
+    let tangent = v3f_norm(Vec3f { x: 0.98, y: 0.12, z: -0.16 })
+    let uv = Vec2f { x: 0.37, y: 0.63 }
+    let attrs = sierra_surface_attrs_default()
+    let state = sierra_instance_state_default(0u32)
+    let zero4 = Vec4f { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+
+    // Golden reference vectors from C++ sierra::evaluate_surface_material (all 30 builtins)
+    let exp_alb: [Vec3f; 30] = [
+        Vec3f { x: 0.180000, y: 0.180000, z: 0.180000 },
+        Vec3f { x: 0.077086, y: 0.035005, z: 0.015526 },
+        Vec3f { x: 0.061022, y: 0.032866, z: 0.018430 },
+        Vec3f { x: 0.593583, y: 0.389293, z: 0.190164 },
+        Vec3f { x: 0.053316, y: 0.069828, z: 0.025562 },
+        Vec3f { x: 0.301982, y: 0.149764, z: 0.041052 },
+        Vec3f { x: 0.130654, y: 0.065262, z: 0.021957 },
+        Vec3f { x: 0.032492, y: 0.017055, z: 0.007320 },
+        Vec3f { x: 0.211223, y: 0.072252, z: 0.043870 },
+        Vec3f { x: 0.382665, y: 0.342545, z: 0.276287 },
+        Vec3f { x: 0.316332, y: 0.304320, z: 0.269515 },
+        Vec3f { x: 0.210053, y: 0.196017, z: 0.165653 },
+        Vec3f { x: 0.091322, y: 0.101778, z: 0.062607 },
+        Vec3f { x: 0.266942, y: 0.234091, z: 0.199526 },
+        Vec3f { x: 0.050219, y: 0.052445, z: 0.036785 },
+        Vec3f { x: 0.238995, y: 0.177705, z: 0.120049 },
+        Vec3f { x: 0.050533, y: 0.042623, z: 0.032467 },
+        Vec3f { x: 0.085680, y: 0.099733, z: 0.106797 },
+        Vec3f { x: 0.434980, y: 0.456442, z: 0.476334 },
+        Vec3f { x: 0.252659, y: 0.055140, z: 0.014827 },
+        Vec3f { x: 0.042000, y: 0.042000, z: 0.042000 },
+        Vec3f { x: 0.008000, y: 0.007000, z: 0.006000 },
+        Vec3f { x: 0.149092, y: 0.098292, z: 0.055865 },
+        Vec3f { x: 0.060847, y: 0.041208, z: 0.022360 },
+        Vec3f { x: 0.229792, y: 0.204966, z: 0.172991 },
+        Vec3f { x: 0.077086, y: 0.109594, z: 0.032077 },
+        Vec3f { x: 0.420618, y: 0.279290, z: 0.105017 },
+        Vec3f { x: 0.008895, y: 0.033127, z: 0.038342 },
+        Vec3f { x: 0.065318, y: 0.064407, z: 0.060762 },
+        Vec3f { x: 0.186144, y: 0.162588, z: 0.048413 },
+    ]
+    let exp_nir: [f32; 30] = [
+        0.180000, 0.123465, 0.126599, 0.642162, 0.307463,
+        0.366972, 0.232865, 0.054263, 0.273673, 0.407879,
+        0.337859, 0.237257, 0.188008, 0.267324, 0.078529,
+        0.366699, 0.089990, 0.125387, 0.280107, 0.209520,
+        0.042000, 0.009000, 0.233870, 0.098176, 0.275069,
+        0.530622, 0.456236, 0.001000, 0.068953, 0.935922,
+    ]
+    let exp_rough: [f32; 30] = [
+        0.650000, 0.866510, 0.936510, 0.696510, 0.429781,
+        0.669781, 0.816510, 0.960000, 0.772332, 0.859012,
+        0.749278, 0.886964, 0.584474, 0.726510, 0.718142,
+        0.806510, 0.546510, 0.411728, 0.411639, 0.929920,
+        0.024000, 0.980000, 0.960000, 0.714763, 0.928486,
+        0.429781, 0.669781, 0.048000, 0.877968, 0.910510,
+    ]
+    let exp_bn: [Vec3f; 30] = [
+        Vec3f { x: 0.150091, y: -0.100061, z: 0.983596 },
+        Vec3f { x: 0.244783, y: -0.036156, z: 0.968904 },
+        Vec3f { x: 0.219037, y:  0.000579, z: 0.975716 },
+        Vec3f { x: 0.157260, y: -0.103774, z: 0.982090 },
+        Vec3f { x: 0.148195, y: -0.094445, z: 0.984438 },
+        Vec3f { x: 0.148195, y: -0.094445, z: 0.984438 },
+        Vec3f { x: 0.745904, y: -0.281396, z: 0.603692 },
+        Vec3f { x: 0.064344, y: -0.083012, z: 0.994469 },
+        Vec3f { x: 0.148135, y: -0.108387, z: 0.983010 },
+        Vec3f { x: 0.134820, y: -0.126519, z: 0.982760 },
+        Vec3f { x: 0.119304, y: -0.096018, z: 0.988204 },
+        Vec3f { x: 0.130796, y: -0.060372, z: 0.989569 },
+        Vec3f { x: 0.112006, y: -0.079068, z: 0.990557 },
+        Vec3f { x: 0.161827, y: -0.091374, z: 0.982580 },
+        Vec3f { x: 0.109689, y: -0.097952, z: 0.989128 },
+        Vec3f { x: 0.255859, y: -0.127247, z: 0.958303 },
+        Vec3f { x: 0.159531, y: -0.124756, z: 0.979278 },
+        Vec3f { x: 0.137279, y: -0.108661, z: 0.984554 },
+        Vec3f { x: 0.149706, y: -0.097692, z: 0.983893 },
+        Vec3f { x: 0.134077, y: -0.042521, z: 0.990058 },
+        Vec3f { x: 0.150091, y: -0.100061, z: 0.983596 },
+        Vec3f { x: 0.150091, y: -0.100061, z: 0.983596 },
+        Vec3f { x: 0.044146, y:  0.095315, z: 0.994468 },
+        Vec3f { x: 0.261356, y:  0.050902, z: 0.963899 },
+        Vec3f { x: 0.119275, y: -0.009004, z: 0.992820 },
+        Vec3f { x: 0.148195, y: -0.094445, z: 0.984438 },
+        Vec3f { x: 0.148195, y: -0.094445, z: 0.984438 },
+        Vec3f { x: 0.169191, y: -0.078145, z: 0.982480 },
+        Vec3f { x: 0.123155, y: -0.149752, z: 0.981023 },
+        Vec3f { x: 0.280660, y:  0.124050, z: 0.951757 },
+    ]
+    let exp_tk: [f32; 30] = [
+        295.0, 295.0, 295.0, 295.0, 295.0,
+        295.0, 295.0, 295.0, 295.0, 295.0,
+        295.0, 295.0, 295.0, 295.0, 295.0,
+        295.0, 295.0, 308.0, 295.0, 295.0,
+        295.0, 295.0, 295.0, 295.0, 295.0,
+        295.0, 295.0, 288.0, 308.0, 295.0,
+    ]
+
+    for id in 0..30 {
+        let m = lib.get(id.to_u32())
+        let e = sierra_evaluate_surface_material(m, world, local, geom, normal, tangent, uv, attrs, state, zero4, 0.0)
+        assert approx_v3(e.albedo, exp_alb[id], 1e-4)
+        assert approx_f32(e.nir_reflectance, exp_nir[id], 1e-4)
+        assert approx_f32(e.roughness, exp_rough[id], 1e-4)
+        assert approx_v3(e.bump_normal, exp_bn[id], 1e-4)
+        assert approx_f32(e.thermal_k, exp_tk[id], 1e-4)
+    }
+
+    // Check metallic & coat on key conductors/foliage/painted wood
+    let steel = sierra_evaluate_surface_material(lib.get(SIERRA_BUILTIN_GALVANIZED_STEEL), world, local, geom, normal, tangent, uv, attrs, state, zero4, 0.0)
+    assert approx_f32(steel.metallic, 0.94, 1e-6)
+    assert approx_f32(steel.anisotropy, 0.42, 1e-6)
+    let live = sierra_evaluate_surface_material(lib.get(SIERRA_BUILTIN_PONDEROSA_NEEDLE_LIVE), world, local, geom, normal, tangent, uv, attrs, state, zero4, 0.0)
+    assert approx_f32(live.coat_weight, 0.098, 1e-5)
+    assert approx_f32(live.ior, 1.3, 1e-6)
+    let dark_wood = sierra_evaluate_surface_material(lib.get(SIERRA_BUILTIN_DARK_PAINTED_WOOD), world, local, geom, normal, tangent, uv, attrs, state, zero4, 0.0)
+    assert approx_f32(dark_wood.coat_weight, 0.11, 1e-5)
+}
+
+// ============================================================================
+// 5. Exact 1:1 C++ Differential Parity — ALL 24 MicroDetailType Cases (0..23)
+// ============================================================================
+
+test "sierra_all_24_micro_details_cpp_differential_parity" {
+    let lib = SierraMaterialLibrary.default_library()
+    let world = Vec3f { x: 12.34, y: -7.89, z: 3.21 }
+    let local = Vec3f { x: 1.23, y: -0.45, z: 2.10 }
+    let geom = v3f_norm(Vec3f { x: 0.18, y: -0.12, z: 0.976 })
+    let normal = v3f_norm(Vec3f { x: 0.15, y: -0.10, z: 0.983 })
+    let tangent = v3f_norm(Vec3f { x: 0.98, y: 0.12, z: -0.16 })
+    let wall_geom = v3f_norm(Vec3f { x: 0.82, y: 0.57, z: 0.02 })
+    let wall_tan = v3f_norm(Vec3f { x: -0.57, y: 0.82, z: 0.0 })
+    let uv = Vec2f { x: 0.37, y: 0.63 }
+    let attrs_rich = SierraSurfaceAttrs {
+        curvature: -0.35,
+        ao: 0.62,
+        height_above_ground: 0.28,
+        sky_exposure: 0.78,
+        drip_factor: 0.45,
+        moisture: 0.68,
+        color_jitter: -0.32,
+        wear: 0.41,
+    }
+    let state = sierra_instance_state_default(0u32)
+    let zero4 = Vec4f { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+
+    let exp_alb: [Vec3f; 24] = [
+        Vec3f { x: 0.141607, y: 0.122133, z: 0.102042 },
+        Vec3f { x: 0.089180, y: 0.075752, z: 0.058936 },
+        Vec3f { x: 0.145261, y: 0.125632, z: 0.105438 },
+        Vec3f { x: 0.105015, y: 0.096620, z: 0.071670 },
+        Vec3f { x: 0.159603, y: 0.142897, z: 0.122102 },
+        Vec3f { x: 0.156338, y: 0.134872, z: 0.113257 },
+        Vec3f { x: 0.083501, y: 0.092630, z: 0.047799 },
+        Vec3f { x: 0.078704, y: 0.083870, z: 0.040939 },
+        Vec3f { x: 0.151810, y: 0.131095, z: 0.110061 },
+        Vec3f { x: 0.191904, y: 0.105082, z: 0.066825 },
+        Vec3f { x: 0.115279, y: 0.094064, z: 0.070333 },
+        Vec3f { x: 0.105680, y: 0.081450, z: 0.057474 },
+        Vec3f { x: 0.260000, y: 0.210000, z: 0.170000 },
+        Vec3f { x: 0.118642, y: 0.104950, z: 0.090246 },
+        Vec3f { x: 0.122741, y: 0.106846, z: 0.090673 },
+        Vec3f { x: 0.135502, y: 0.117557, z: 0.098745 },
+        Vec3f { x: 0.145537, y: 0.125862, z: 0.105633 },
+        Vec3f { x: 0.149528, y: 0.129191, z: 0.108450 },
+        Vec3f { x: 0.159488, y: 0.137500, z: 0.115480 },
+        Vec3f { x: 0.138430, y: 0.115978, z: 0.095039 },
+        Vec3f { x: 0.141800, y: 0.122745, z: 0.102996 },
+        Vec3f { x: 0.146715, y: 0.126845, z: 0.106465 },
+        Vec3f { x: 0.170295, y: 0.194251, z: 0.179035 },
+        Vec3f { x: 0.260000, y: 0.210000, z: 0.170000 },
+    ]
+    let exp_nir: [f32; 24] = [
+        0.168442, 0.097157, 0.173013, 0.130862, 0.192413, 0.187996,
+        0.304358, 0.268495, 0.181872, 0.181872, 0.123727, 0.106037,
+        0.340000, 0.140428, 0.142552, 0.159973, 0.173387, 0.178785,
+        0.192257, 0.163774, 0.168333, 0.174980, 0.180081, 0.340000,
+    ]
+    let exp_rough: [f32; 24] = [
+        0.501551, 0.506470, 0.506470, 0.955548, 0.492317, 0.492317,
+        0.620978, 0.691651, 0.505736, 0.585212, 0.635299, 0.587135,
+        0.050000, 0.512358, 0.488643, 0.505681, 0.522545, 0.528325,
+        0.466732, 0.498893, 0.506661, 0.488814, 0.522292, 0.050000,
+    ]
+    let exp_bn: [Vec3f; 24] = [
+        Vec3f { x: 0.150091, y: -0.100061, z:  0.983596 },
+        Vec3f { x: 0.444603, y:  0.031815, z:  0.895163 },
+        Vec3f { x: 0.229441, y: -0.135956, z:  0.963781 },
+        Vec3f { x: 0.134164, y: -0.079425, z:  0.987771 },
+        Vec3f { x: 0.219694, y:  0.206054, z:  0.953560 },
+        Vec3f { x: 0.219694, y:  0.206054, z:  0.953560 },
+        Vec3f { x: 0.183519, y: -0.075682, z:  0.980098 },
+        Vec3f { x: 0.155818, y: -0.105217, z:  0.982166 },
+        Vec3f { x: 0.157648, y: -0.112276, z:  0.981092 },
+        Vec3f { x: 0.157648, y: -0.112276, z:  0.981092 },
+        Vec3f { x: 0.157422, y: -0.150638, z:  0.975975 },
+        Vec3f { x: 0.415916, y: -0.158871, z:  0.895419 },
+        Vec3f { x: 0.258607, y: -0.264891, z:  0.928954 },
+        Vec3f { x: 0.127456, y: -0.062782, z:  0.989855 },
+        Vec3f { x: 0.141666, y: -0.116707, z:  0.983011 },
+        Vec3f { x: 0.146140, y: -0.104466, z:  0.983733 },
+        Vec3f { x: 0.821121, y:  0.569313, z: -0.040529 },
+        Vec3f { x: 0.751255, y:  0.659888, z:  0.012777 },
+        Vec3f { x: 0.164850, y: -0.074001, z:  0.983539 },
+        Vec3f { x: 0.769812, y:  0.636980, z: -0.040570 },
+        Vec3f { x: 0.751255, y:  0.659888, z:  0.012777 },
+        Vec3f { x: 0.156015, y: -0.104554, z:  0.982206 },
+        Vec3f { x: 0.769812, y:  0.636980, z: -0.040570 },
+        Vec3f { x: 0.385330, y: -0.207045, z:  0.899252 },
+    ]
+    let exp_cw: [f32; 24] = [
+        0.38686, 0.38594, 0.38594, 0.00000, 0.38594, 0.38594,
+        0.38594, 0.05954, 0.38594, 0.38594, 0.05954, 0.05954,
+        0.00000, 0.38594, 0.38594, 0.38594, 0.38594, 0.38594,
+        0.38594, 0.38594, 0.38594, 0.38594, 0.38594, 0.00104,
+    ]
+
+    for m_idx in 0..24 {
+        let m = m_idx.to_u32()
+        let pm = lib.get(0u32)
+        pm.micro_detail = m
+        pm.bump_strength = 0.28
+        pm.bump_scale = 12.0
+        pm.reflectance = SierraSpectrum12.from_rgb_and_nir(Vec3f { x: 0.26, y: 0.21, z: 0.17 }, 0.34)
+        pm.roughness = 0.74
+        let g = geom
+        let n = normal
+        let t = tangent
+        let u = uv
+        let sa = attrs_rich
+        if m == SIERRA_MICRO_WATER_RIPPLE || m == SIERRA_MICRO_WATER_FLOW {
+            pm.mat_class = SIERRA_MAT_CLASS_WATER
+            pm.transmittance = SierraSpectrum12.from_rgb_and_nir(Vec3f { x: 0.5, y: 0.7, z: 0.75 }, 0.02)
+            pm.ior = 1.333
+            pm.roughness = 0.05
+            u = Vec2f { x: 1.35, y: -0.62 }
+            sa.height_above_ground = 0.18
+            sa.wear = 0.65
+        } else if m == SIERRA_MICRO_CLAPBOARD_SIDING || m == SIERRA_MICRO_CEDAR_SHAKE ||
+                  m == SIERRA_MICRO_BOARD_AND_BATTEN || m == SIERRA_MICRO_STONE_VENEER ||
+                  m == SIERRA_MICRO_RUNNING_BOND_BRICK {
+            g = wall_geom
+            n = wall_geom
+            t = wall_tan
+        }
+        let e = sierra_evaluate_surface_material(pm, world, local, g, n, t, u, sa, state, zero4, 0.0)
+        assert approx_v3(e.albedo, exp_alb[m_idx], 1e-4)
+        assert approx_f32(e.nir_reflectance, exp_nir[m_idx], 1e-4)
+        assert approx_f32(e.roughness, exp_rough[m_idx], 1e-4)
+        assert approx_v3(e.bump_normal, exp_bn[m_idx], 1e-4)
+        assert approx_f32(e.coat_weight, exp_cw[m_idx], 1e-4)
+    }
+}
+
+// ============================================================================
+// 6. Scorch, Glowing Embers, Ash, Snow, Name Flags, Edge Cases, & Textures
+// ============================================================================
+
+test "sierra_weathering_burn_ember_snow_specials_and_textures" {
+    let lib = SierraMaterialLibrary.default_library()
+    let world = Vec3f { x: 12.34, y: -7.89, z: 3.21 }
+    let local = Vec3f { x: 1.23, y: -0.45, z: 2.10 }
+    let geom = v3f_norm(Vec3f { x: 0.18, y: -0.12, z: 0.976 })
+    let normal = v3f_norm(Vec3f { x: 0.15, y: -0.10, z: 0.983 })
+    let tangent = v3f_norm(Vec3f { x: 0.98, y: 0.12, z: -0.16 })
+    let uv = Vec2f { x: 0.37, y: 0.63 }
+    let attrs_base = sierra_surface_attrs_default()
+    let attrs_rich = SierraSurfaceAttrs {
+        curvature: -0.35, ao: 0.62, height_above_ground: 0.28, sky_exposure: 0.78,
+        drip_factor: 0.45, moisture: 0.68, color_jitter: -0.32, wear: 0.41,
+    }
+    let state_base = sierra_instance_state_default(0u32)
+    let state_rich = SierraInstanceState {
+        instance_id: 0u32, part_override: 0u32, material_override: 0u32,
+        tint_scale: Vec3f { x: 0.92, y: 1.04, z: 0.88 }, nir_scale: 1.07,
+        weathering: 0.55, moisture: 0.90, scorch: 0.0, snow: 0.0, char_temp_k: 0.0,
+    }
+    let zero4 = Vec4f { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+    let measured = Vec4f { x: 0.25, y: 0.22, z: 0.18, w: 0.31 }
+
+    // Active glowing ember (vertical bark, blackbody HDR RGB + strong 850 nm NIR)
+    let sa_ember = sierra_surface_attrs_default()
+    sa_ember.ao = 0.4
+    sa_ember.curvature = -0.3
+    let st_ember = sierra_instance_state_default(0u32)
+    st_ember.scorch = 0.92
+    st_ember.char_temp_k = 1550.0
+    let pos_ember = Vec3f { x: 19.0 * 0.13, y: -19.0 * 0.09, z: 0.5 }
+    let em = sierra_evaluate_surface_material(
+        lib.get(SIERRA_BUILTIN_PONDEROSA_BARK_OUTER), pos_ember, pos_ember,
+        Vec3f { x: 1.0, y: 0.0, z: 0.0 }, Vec3f { x: 1.0, y: 0.0, z: 0.0 }, Vec3f { x: 0.0, y: 1.0, z: 0.0 },
+        Vec2f { x: 0.5, y: 0.5 }, sa_ember, st_ember, zero4, 0.0,
+    )
+    assert approx_v3(em.albedo, Vec3f { x: 0.011146, y: 0.010449, z: 0.009753 }, 1e-4)
+    assert approx_v3(em.emission, Vec3f { x: 12.311706, y: 1.586058, z: 0.0 }, 1e-3)
+    assert approx_f32(em.nir_emission, 255.215958, 1e-2)
+    assert approx_f32(em.thermal_k, 1452.4224, 1e-2)
+    assert approx_v3(em.bump_normal, Vec3f { x: 0.789420, y: 0.247400, z: -0.561791 }, 1e-4)
+
+    // Horizontal surface under severe burn accumulates pale ash & masks emission
+    let ash = sierra_evaluate_surface_material(
+        lib.get(SIERRA_BUILTIN_PONDEROSA_BARK_OUTER), pos_ember, pos_ember,
+        Vec3f { x: 0.0, y: 0.0, z: 1.0 }, Vec3f { x: 0.0, y: 0.0, z: 1.0 }, Vec3f { x: 1.0, y: 0.0, z: 0.0 },
+        Vec2f { x: 0.5, y: 0.5 }, sa_ember, st_ember, zero4, 0.0,
+    )
+    assert approx_v3(ash.albedo, Vec3f { x: 0.46, y: 0.44, z: 0.41 }, 1e-4)
+    assert approx_f32(ash.nir_reflectance, 0.43, 1e-4)
+    assert approx_f32(ash.nir_emission, 0.0, 1e-6)
+
+    // Snow accumulation + snow relief + thermal cooling toward 271 K
+    let st_snow = sierra_instance_state_default(0u32)
+    st_snow.snow = 0.65
+    st_snow.moisture = 0.45
+    let sn = sierra_evaluate_surface_material(
+        lib.get(SIERRA_BUILTIN_PONDEROSA_BARK_OUTER), world, local, geom, normal, tangent, uv, attrs_rich, st_snow, zero4, 0.0,
+    )
+    assert approx_v3(sn.albedo, Vec3f { x: 0.478916, y: 0.486192, z: 0.499916 }, 1e-4)
+    assert approx_f32(sn.nir_reflectance, 0.411718, 1e-4)
+    assert approx_f32(sn.roughness, 0.678855, 1e-4)
+    assert approx_f32(sn.thermal_k, 282.8320, 1e-3)
+
+    // Special name-flag paths: road_paint, solar_panel, meadow/ground turf, park/ground non-bed lawn
+    let rp = lib.get(0u32)
+    rp.flags = sierra_material_flags_from_name("road_paint")
+    let e_rp = sierra_evaluate_surface_material(rp, world, local, geom, normal, tangent, uv, attrs_base, state_base, zero4, 0.0)
+    assert approx_v3(e_rp.albedo, Vec3f { x: 0.172800, y: 0.172800, z: 0.172800 }, 1e-4)
+
+    let sp = lib.get(SIERRA_BUILTIN_GALVANIZED_STEEL)
+    sp.flags = sierra_material_flags_from_name("solar_panel")
+    let e_sp = sierra_evaluate_surface_material(sp, world, local, geom, normal, tangent, uv, attrs_rich, state_rich, zero4, 0.0)
+    assert approx_v3(e_sp.albedo, Vec3f { x: 0.249051, y: 0.229963, z: 0.196892 }, 1e-4)
+    assert approx_f32(e_sp.roughness, 0.436065, 1e-4)
+
+    let turf = lib.get(SIERRA_BUILTIN_MOSS_LICHEN)
+    turf.flags = sierra_material_flags_from_name("meadow/ground")
+    let e_turf = sierra_evaluate_surface_material(turf, world, local, geom, normal, tangent, uv, attrs_rich, state_base, zero4, 0.0)
+    assert approx_v3(e_turf.albedo, Vec3f { x: 0.061580, y: 0.060441, z: 0.035786 }, 1e-4)
+    assert approx_f32(e_turf.nir_reflectance, 0.156425, 1e-4)
+
+    let lawn_nobed = lib.get(SIERRA_BUILTIN_CAST_CONCRETE)
+    lawn_nobed.flags = sierra_material_flags_from_name("park/ground")
+    let e_lawn = sierra_evaluate_surface_material(lawn_nobed, world, local, geom, normal, tangent, uv, attrs_base, state_base, zero4, 0.0)
+    assert approx_v3(e_lawn.albedo, Vec3f { x: 0.320970, y: 0.308531, z: 0.273200 }, 1e-4)
+    assert approx_v3(e_lawn.bump_normal, Vec3f { x: 0.082411, y: 0.053220, z: 0.995176 }, 1e-4)
+
+    // Large world coordinates (>32768 -> local fallback), high-elevation soil (>128m wrap),
+    // vertical wall runoff, asphalt edge raveling, deep fast WaterFlow
+    let e_large = sierra_evaluate_surface_material(
+        lib.get(1u32), Vec3f { x: 50000.0, y: -40000.0, z: 1850.0 }, Vec3f { x: 1.2, y: 2.3, z: 0.4 },
+        geom, normal, tangent, Vec2f { x: 0.3, y: 0.6 }, attrs_base, state_base, zero4, 0.0,
+    )
+    assert approx_v3(e_large.albedo, Vec3f { x: 0.173934, y: 0.079130, z: 0.035237 }, 1e-4)
+    assert approx_v3(e_large.bump_normal, Vec3f { x: 0.461916, y: 0.045422, z: 0.885760 }, 1e-4)
+
+    let e_elev = sierra_evaluate_surface_material(
+        lib.get(SIERRA_BUILTIN_SIERRA_SOIL), Vec3f { x: 12.3, y: -7.8, z: 1897.4 }, Vec3f { x: 1.2, y: 2.3, z: 0.4 },
+        geom, normal, tangent, Vec2f { x: 0.3, y: 0.6 }, attrs_base, state_base, zero4, 0.0,
+    )
+    assert approx_v3(e_elev.albedo, Vec3f { x: 0.089087, y: 0.060085, z: 0.035215 }, 1e-4)
+    assert approx_v3(e_elev.bump_normal, Vec3f { x: -0.056136, y: -0.045450, z: 0.997388 }, 1e-4)
+
+    let wall_n = v3f_norm(Vec3f { x: 0.92, y: 0.39, z: 0.05 })
+    let st_wet = sierra_instance_state_default(0u32)
+    st_wet.moisture = 0.65
+    let sa_wall = sierra_surface_attrs_default()
+    sa_wall.height_above_ground = 0.4
+    let e_wall = sierra_evaluate_surface_material(
+        lib.get(SIERRA_BUILTIN_WEATHERED_RED_BRICK), Vec3f { x: 5.2, y: -3.1, z: 1.4 }, Vec3f { x: 0.5, y: 0.2, z: 1.4 },
+        wall_n, wall_n, Vec3f { x: 0.0, y: 0.0, z: 1.0 }, Vec2f { x: 0.2, y: 0.3 }, sa_wall, st_wet, zero4, 0.0,
+    )
+    assert approx_f32(e_wall.coat_weight, 0.116770, 1e-4)
+    assert approx_f32(e_wall.coat_roughness, 0.447674, 1e-4)
+
+    let e_ravel = sierra_evaluate_surface_material(
+        lib.get(SIERRA_BUILTIN_ASPHALT_WEATHERED), Vec3f { x: 8.1, y: 4.7, z: 0.1 }, Vec3f { x: 8.1, y: 4.7, z: 0.1 },
+        geom, normal, tangent, Vec2f { x: 0.93, y: 1.0 }, attrs_base, state_base, zero4, 0.0,
+    )
+    assert approx_v3(e_ravel.albedo, Vec3f { x: 0.056519, y: 0.051891, z: 0.046345 }, 1e-4)
+    assert approx_f32(e_ravel.roughness, 0.902899, 1e-4)
+
+    let wf = lib.get(SIERRA_BUILTIN_SHALLOW_WATER)
+    wf.micro_detail = SIERRA_MICRO_WATER_FLOW
+    let sa_wf = sierra_surface_attrs_default()
+    sa_wf.height_above_ground = 0.45
+    sa_wf.wear = 0.85
+    let e_wf = sierra_evaluate_surface_material(
+        wf, Vec3f { x: 3.14, y: -2.71, z: 0.0 }, Vec3f { x: 3.14, y: -2.71, z: 0.0 },
+        Vec3f { x: 0.0, y: 0.0, z: 1.0 }, Vec3f { x: 0.0, y: 0.0, z: 1.0 }, Vec3f { x: 1.0, y: 0.0, z: 0.0 },
+        Vec2f { x: 2.4, y: -1.1 }, sa_wf, state_base, zero4, 0.0,
+    )
+    assert approx_f32(e_wf.coat_weight, 0.231135, 1e-4)
+    assert approx_f32(e_wf.coat_roughness, 0.601041, 1e-4)
+    assert approx_v3(e_wf.bump_normal, Vec3f { x: -0.300493, y: 0.067747, z: 0.951375 }, 1e-4)
+
+    // Full PBR TextureSample & albedo-only ThinFoliage NIR estimate
+    let ts_full = SierraTextureSample {
+        albedo: Vec3f { x: 0.42, y: 0.31, z: 0.24 },
+        tangent_normal: v3f_norm(Vec3f { x: 0.25, y: -0.18, z: 0.95 }),
+        emission: Vec3f { x: 0.15, y: 0.05, z: 0.02 },
+        nir: 0.44, roughness: 0.38, metallic: 0.25, ao: 0.75, opacity: 1.0,
+        has_albedo: true, has_nir: true, has_normal: true,
+        has_roughness: true, has_metallic: true, has_ao: true, has_emission: true,
+    }
+    let e_tex = sierra_evaluate_surface_material_with_tex(
+        lib.get(SIERRA_BUILTIN_CAST_CONCRETE), world, local, geom, normal, tangent, uv, attrs_rich, state_base, measured, 0.25, ts_full,
+    )
+    assert approx_v3(e_tex.albedo, Vec3f { x: 0.102034, y: 0.106089, z: 0.058208 }, 1e-4)
+    assert approx_f32(e_tex.nir_reflectance, 0.318751, 1e-4)
+    assert approx_f32(e_tex.roughness, 0.355268, 1e-4)
+    assert approx_v3(e_tex.bump_normal, Vec3f { x: 0.381344, y: -0.240560, z: 0.892585 }, 1e-4)
+    assert approx_f32(e_tex.nir_emission, 0.034547, 1e-4)
+
+    let ts_leaf = sierra_texture_sample_none()
+    ts_leaf.albedo = Vec3f { x: 0.09, y: 0.22, z: 0.06 }
+    ts_leaf.has_albedo = true
+    let e_leaf = sierra_evaluate_surface_material_with_tex(
+        lib.get(SIERRA_BUILTIN_PONDEROSA_NEEDLE_LIVE), Vec3f { x: 2.0, y: 3.0, z: 4.0 }, Vec3f { x: 0.1, y: 0.2, z: 0.3 },
+        geom, normal, tangent, Vec2f { x: 0.4, y: 0.7 }, attrs_base, state_base, zero4, 0.0, ts_leaf,
+    )
+    assert approx_v3(e_leaf.albedo, Vec3f { x: 0.100379, y: 0.225097, z: 0.055621 }, 1e-4)
+    assert approx_f32(e_leaf.nir_reflectance, 0.420340, 1e-4)
+
+    // SierraImageTexture Repeat / Clamp / Mirror bilinear parity + sRGB round-trip
+    let pixels: Vec<Vec4f> = Vec.with_capacity(4)
+    pixels.push(Vec4f { x: 1.0, y: 0.0, z: 0.0, w: 1.0 })
+    pixels.push(Vec4f { x: 0.0, y: 1.0, z: 0.0, w: 0.5 })
+    pixels.push(Vec4f { x: 0.0, y: 0.0, z: 1.0, w: 0.25 })
+    pixels.push(Vec4f { x: 1.0, y: 1.0, z: 0.0, w: 0.75 })
+    let img = SierraImageTexture { width: 2, height: 2, pixels: pixels }
+    let r_rep = img.sample(Vec2f { x: 1.35, y: -0.20 }, SIERRA_WRAP_REPEAT, SIERRA_WRAP_REPEAT)
+    assert approx_v3(Vec3f { x: r_rep.x, y: r_rep.y, z: r_rep.z }, Vec3f { x: 0.26, y: 0.20, z: 0.72 }, 1e-4)
+    assert approx_f32(r_rep.w, 0.405, 1e-4)
+    let r_clp = img.sample(Vec2f { x: 1.35, y: -0.20 }, SIERRA_WRAP_CLAMP, SIERRA_WRAP_CLAMP)
+    assert approx_v3(Vec3f { x: r_clp.x, y: r_clp.y, z: r_clp.z }, Vec3f { x: 0.0, y: 1.0, z: 0.0 }, 1e-4)
+    assert approx_f32(r_clp.w, 0.5, 1e-4)
+    let r_mir = img.sample(Vec2f { x: 1.35, y: -0.20 }, SIERRA_WRAP_MIRROR, SIERRA_WRAP_MIRROR)
+    assert approx_v3(Vec3f { x: r_mir.x, y: r_mir.y, z: r_mir.z }, Vec3f { x: 0.20, y: 0.80, z: 0.0 }, 1e-4)
+    assert approx_f32(r_mir.w, 0.60, 1e-4)
+    assert approx_f32(sierra_linear_to_srgb(sierra_srgb_to_linear(0.5)), 0.5, 1e-5)
+    assert approx_f32(sierra_linear_to_srgb(sierra_srgb_to_linear(0.02)), 0.02, 1e-5)
+}
+
+// ============================================================================
+// 7. Zero Heap Allocations (`@budget(max_heap_allocs: 0)`) Verification
+// ============================================================================
+
+test "sierra_evaluate_surface_material_zero_heap_allocs" {
+    let lib = SierraMaterialLibrary.default_library()
+    let world = Vec3f { x: 12.34, y: -7.89, z: 3.21 }
+    let local = Vec3f { x: 1.23, y: -0.45, z: 2.10 }
+    let geom = v3f_norm(Vec3f { x: 0.18, y: -0.12, z: 0.976 })
+    let normal = v3f_norm(Vec3f { x: 0.15, y: -0.10, z: 0.983 })
+    let tangent = v3f_norm(Vec3f { x: 0.98, y: 0.12, z: -0.16 })
+    let uv = Vec2f { x: 0.37, y: 0.63 }
+    let attrs = SierraSurfaceAttrs {
+        curvature: -0.25, ao: 0.7, height_above_ground: 0.35, sky_exposure: 0.85,
+        drip_factor: 0.3, moisture: 0.5, color_jitter: 0.15, wear: 0.4,
+    }
+    let state = sierra_instance_state_default(7u32)
+    state.weathering = 0.4
+    state.moisture = 0.88
+    state.scorch = 0.5
+    state.char_temp_k = 1200.0
+    state.snow = 0.25
+    let measured = Vec4f { x: 0.2, y: 0.18, z: 0.15, w: 0.28 }
+    let tex = sierra_texture_sample_none()
+
+    // Execute across all 30 builtin materials strictly inside `@budget(max_heap_allocs: 0)`
+    for id in 0..30 {
+        let m = lib.get(id.to_u32())
+        let e = zero_alloc_eval_material(m, world, local, geom, normal, tangent, uv, attrs, state, measured, 0.2)
+        assert e.roughness >= 0.012 && e.roughness <= 1.0
+        assert e.albedo.x >= 0.0 && e.albedo.x <= 1.0
+    }
+    let e_tex = zero_alloc_eval_material_tex(lib.get(10u32), world, local, geom, normal, tangent, uv, attrs, state, measured, 0.2, tex)
+    assert e_tex.thermal_k >= 270.0
+    let ns = zero_alloc_noise_suite(world)
+    assert ns.w >= 0.0
+}

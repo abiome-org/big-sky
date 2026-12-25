@@ -1,0 +1,672 @@
+namespace optics
+
+// ============================================================================
+// Exact 1:1 Port of BigSky C++20 Microfacet BSDF, Kulla-Conty Albedo LUT,
+// Dielectric / ThinGlass Interface, Water Foam, & Terrain Event Deposits
+//
+// Reference:
+//   - `src/render/bsdf.hpp` (lines 1-225)
+//   - `src/render/renderer.cpp` (`show_foam`, lines 173-182)
+//   - `src/render/scene.hpp` (`combine`, `wheel_tracks`, `deposits`, lines 21-101)
+//   - `include/sierra/rng.hpp` (`Seed::child(index)`, `Rng::{disk,cosine_hemisphere,normal,chance}`)
+// ============================================================================
+
+// ============================================================================
+// Exact C++ `sierra::Seed` & `sierra::Rng` Helpers (Bit-Exact Parity)
+// ============================================================================
+
+/// Exact C++ `sierra::Seed::child(uint64_t index)` (`include/sierra/rng.hpp:40-42`).
+@overflow(wrap)
+@inline
+pub fn sierra_seed_child_u64(parent: u64, index: u64) -> u64 {
+    core.splitmix64(parent ^ core.splitmix64(index + 0x9e3779b97f4a7c15u64))
+}
+
+/// Exact C++ `sierra::Rng::chance(probability)` (`include/sierra/rng.hpp:75`).
+@inline
+pub fn sierra_rng_chance(mut rng: core.Rng, probability: f32) -> bool {
+    atmo.sierra_rng_uniform(mut rng) < probability
+}
+
+/// Exact C++ `sierra::Rng::normal(0, 1)` (`include/sierra/rng.hpp:78-83`).
+@inline
+pub fn sierra_rng_normal(mut rng: core.Rng) -> f32 {
+    let u1 = std.f32.max(atmo.sierra_rng_uniform(mut rng), 1e-7f32)
+    let u2 = atmo.sierra_rng_uniform(mut rng)
+    std.f32.sqrt(-2.0f32 * std.f32.ln(u1)) * std.f32.cos(core.SIERRA_TWO_PI * u2)
+}
+
+/// Exact C++ `sierra::Rng::disk()` (`include/sierra/rng.hpp:85-89`).
+@inline
+pub fn sierra_rng_disk(mut rng: core.Rng) -> core.Vec2f {
+    let r = std.f32.sqrt(atmo.sierra_rng_uniform(mut rng))
+    let a = core.SIERRA_TWO_PI * atmo.sierra_rng_uniform(mut rng)
+    core.Vec2f { x: r * std.f32.cos(a), y: r * std.f32.sin(a) }
+}
+
+/// Exact C++ `sierra::Rng::cosine_hemisphere()` (`include/sierra/rng.hpp:97-101`).
+@inline
+pub fn sierra_rng_cosine_hemisphere(mut rng: core.Rng) -> core.Vec3f {
+    let d = sierra_rng_disk(mut rng)
+    let z = std.f32.sqrt(std.f32.max(0.0f32, 1.0f32 - d.x * d.x - d.y * d.y))
+    core.Vec3f { x: d.x, y: d.y, z: z }
+}
+
+// ============================================================================
+// Scalar / Vector Math Helpers (`src/render/bsdf.hpp` & `include/sierra/math.hpp`)
+// ============================================================================
+
+@inline
+pub fn sierra_square(x: f32) -> f32 {
+    x * x
+}
+
+@inline
+pub fn sierra_fifth(x: f32) -> f32 {
+    x * sierra_square(sierra_square(x))
+}
+
+@inline
+pub fn sierra_smith_g1(cosine: f32, alpha: f32) -> f32 {
+    let a2 = sierra_square(alpha)
+    2.0f32 * cosine / (cosine + std.f32.sqrt(a2 + (1.0f32 - a2) * sierra_square(cosine)))
+}
+
+@inline
+pub fn sierra_pow_v(v: core.Vec3f, p: f32) -> core.Vec3f {
+    core.Vec3f {
+        x: std.f32.pow(std.f32.max(v.x, 0.0f32), p),
+        y: std.f32.pow(std.f32.max(v.y, 0.0f32), p),
+        z: std.f32.pow(std.f32.max(v.z, 0.0f32), p),
+    }
+}
+
+/// Heitz's visible GGX normal sampling in a frame stretched to unit roughness.
+/// Exact 1:1 port of `sierra::render::visible_normal` (`src/render/bsdf.hpp:15-21`).
+pub fn sierra_visible_normal(view: core.Vec3f, alpha: core.Vec2f, disk: core.Vec2f) -> core.Vec3f {
+    let v = core.v3f_norm(core.Vec3f {
+        x: view.x * alpha.x,
+        y: view.y * alpha.y,
+        z: view.z,
+    })
+    let x = if v.z < 0.999999f32 {
+        core.v3f_norm(core.Vec3f { x: -v.y, y: v.x, z: 0.0f32 })
+    } else {
+        core.Vec3f { x: 1.0f32, y: 0.0f32, z: 0.0f32 }
+    }
+    let y = core.lerp_f32(
+        std.f32.sqrt(std.f32.max(0.0f32, 1.0f32 - sierra_square(disk.x))),
+        disk.y,
+        0.5f32 * (1.0f32 + v.z),
+    )
+    let vx = core.v3f_cross(v, x)
+    let vz = std.f32.sqrt(std.f32.max(0.0f32, 1.0f32 - sierra_square(disk.x) - sierra_square(y)))
+    let h = core.v3f_add(
+        core.v3f_add(core.v3f_scale(x, disk.x), core.v3f_scale(vx, y)),
+        core.v3f_scale(v, vz),
+    )
+    core.v3f_norm(core.Vec3f {
+        x: h.x * alpha.x,
+        y: h.y * alpha.y,
+        z: std.f32.max(0.0f32, h.z),
+    })
+}
+
+// ============================================================================
+// Kulla-Conty Directional & Hemispherical Average Albedo LUT (33x33)
+// Exact 1:1 port of `sierra::render::DirectionalAlbedo` (`src/render/bsdf.hpp:25-54`)
+// ============================================================================
+
+priv const DIR_ALBEDO_N: u64 = 32u64
+priv const DIR_ALBEDO_STRIDE: u64 = 33u64
+
+@derive(Copy)
+pub struct DirectionalAlbedo {
+    pub e: [f32; 1089]
+    pub avg: [f32; 33]
+}
+
+/// Build the 33x33 directional and cosine-weighted average albedo table of a white GGX reflector.
+pub fn DirectionalAlbedo.build() -> DirectionalAlbedo {
+    let e: [f32; 1089] = [0.0f32; 1089]
+    let avg: [f32; 33] = [0.0f32; 33]
+    let nf = DIR_ALBEDO_N.to_f32()
+    let j: u64 = 0u64
+    while j <= DIR_ALBEDO_N {
+        let alpha = std.f32.max(0.001f32, j.to_f32() / nf)
+        let alpha2 = core.Vec2f { x: alpha, y: alpha }
+        let row_base = j * DIR_ALBEDO_STRIDE
+        let i: u64 = 0u64
+        while i <= DIR_ALBEDO_N {
+            let z = std.f32.max(0.001f32, i.to_f32() / nf)
+            let v = core.Vec3f { x: std.f32.sqrt(1.0f32 - z * z), y: 0.0f32, z: z }
+            let acc: f32 = 0.0f32
+            let k: u64 = 0u64
+            while k < 512u64 {
+                let kf = k.to_f32()
+                let r = std.f32.sqrt((kf + 0.5f32) / 512.0f32)
+                let a = kf * 2.39996323f32
+                let disk = core.Vec2f { x: r * std.f32.cos(a), y: r * std.f32.sin(a) }
+                let h = sierra_visible_normal(v, alpha2, disk)
+                let nl = 2.0f32 * core.v3f_dot(v, h) * h.z - z
+                if nl > 0.0f32 {
+                    acc += sierra_smith_g1(nl, alpha) / 512.0f32
+                }
+                k += 1u64
+            }
+            e[row_base + i] = acc
+            let w_end: f32 = if i == DIR_ALBEDO_N { 1.0f32 } else { 2.0f32 }
+            avg[j] += acc * z * w_end / nf
+            i += 1u64
+        }
+        j += 1u64
+    }
+    DirectionalAlbedo { e: e, avg: avg }
+}
+
+@inline
+pub fn DirectionalAlbedo.get(lut: DirectionalAlbedo, alpha: f32, z: f32) -> f32 {
+    let nf = DIR_ALBEDO_N.to_f32()
+    let x = core.saturate_f32(z) * nf
+    let y = core.saturate_f32(alpha) * nf
+    let i = std.num.min(DIR_ALBEDO_N - 1u64, std.f32.floor(x).to_u64())
+    let j = std.num.min(DIR_ALBEDO_N - 1u64, std.f32.floor(y).to_u64())
+    let fx = x - i.to_f32()
+    let fy = y - j.to_f32()
+    let r0 = j * DIR_ALBEDO_STRIDE
+    let r1 = (j + 1u64) * DIR_ALBEDO_STRIDE
+    core.lerp_f32(
+        core.lerp_f32(lut.e[r0 + i], lut.e[r0 + i + 1u64], fx),
+        core.lerp_f32(lut.e[r1 + i], lut.e[r1 + i + 1u64], fx),
+        fy,
+    )
+}
+
+@inline
+pub fn DirectionalAlbedo.average(lut: DirectionalAlbedo, alpha: f32) -> f32 {
+    let y = core.saturate_f32(alpha) * DIR_ALBEDO_N.to_f32()
+    let j = std.num.min(DIR_ALBEDO_N - 1u64, std.f32.floor(y).to_u64())
+    core.lerp_f32(lut.avg[j], lut.avg[j + 1u64], y - j.to_f32())
+}
+
+// ============================================================================
+// Anisotropic GGX + Kulla-Conty + Waxy Coat + Reciprocal Diffuse / ThinFoliage BSDF
+// Exact 1:1 port of `sierra::render::Bsdf` (`src/render/bsdf.hpp:56-173`)
+// ============================================================================
+
+@derive(Copy, Show, Default)
+pub struct SierraScatter {
+    pub dir: core.Vec3f
+    pub weight: atmo.SierraLight
+    pub pdf: f32
+}
+
+@derive(Copy)
+priv struct GgxLobe {
+    pub value: atmo.SierraLight
+    pub pdf: f32
+}
+
+@inline
+priv fn ggx_masking(w: core.Vec3f, a: core.Vec2f) -> f32 {
+    2.0f32 * w.z / (
+        w.z + std.f32.sqrt(
+            sierra_square(a.x * w.x) + sierra_square(a.y * w.y) + sierra_square(w.z),
+        )
+    )
+}
+
+@inline
+priv fn ggx_lobe(
+    v: core.Vec3f,
+    a: core.Vec2f,
+    base: atmo.SierraLight,
+    h: core.Vec3f,
+    vh: f32,
+    l: core.Vec3f,
+) -> GgxLobe {
+    let denom_inner = sierra_square(h.x / a.x) + sierra_square(h.y / a.y) + sierra_square(h.z)
+    let d = core.SIERRA_INV_PI / (a.x * a.y * sierra_square(denom_inner))
+    let pdf = d * ggx_masking(v, a) / (4.0f32 * v.z)
+    let one = atmo.sierra_light_splat(1.0f32)
+    let fresnel = atmo.sierra_light_add(
+        base,
+        atmo.sierra_light_scale(atmo.sierra_light_sub(one, base), sierra_fifth(1.0f32 - vh)),
+    )
+    GgxLobe {
+        value: atmo.sierra_light_scale(fresnel, pdf * ggx_masking(l, a)),
+        pdf: pdf,
+    }
+}
+
+@derive(Copy)
+pub struct SierraBsdf {
+    pub frame: core.SierraBasis
+    pub v: core.Vec3f
+    pub ng: core.Vec3f
+    pub f0: atmo.SierraLight
+    pub diffuse: atmo.SierraLight
+    pub through: atmo.SierraLight
+    pub compensation: atmo.SierraLight
+    pub axes: core.Vec2f
+    pub alpha: f32
+    pub coat_alpha: f32
+    pub coat: f32
+    pub dielectric: f32
+    pub subsurface: f32
+    pub p_coat: f32
+    pub p_spec: f32
+    pub p_trans: f32
+}
+
+/// Construct the local BSDF at a surface hit (`src/render/bsdf.hpp:85-128`).
+pub fn SierraBsdf.new(
+    s: core.SierraEvaluatedSurface,
+    geom_normal: core.Vec3f,
+    view: core.Vec3f,
+    energy: DirectionalAlbedo,
+) -> SierraBsdf {
+    let frame = core.SierraBasis.from_normal(s.bump_normal)
+    let subsurface = core.saturate_f32(s.subsurface)
+    let stretch = core.clamp_f32(s.anisotropy, -1.0f32, 1.0f32)
+    if stretch != 0.0f32 {
+        let t = core.v3f_sub(s.tangent, core.v3f_scale(frame.normal, core.v3f_dot(s.tangent, frame.normal)))
+        if core.v3f_len_sq(t) > 1e-10f32 {
+            frame.tangent = core.v3f_norm(t)
+            frame.bitangent = core.v3f_cross(frame.normal, frame.tangent)
+        }
+    }
+    let v = frame.to_local(view)
+    v.z = std.f32.max(v.z, 1e-5f32)
+    let metal = core.saturate_f32(s.metallic)
+    let dielectric = sierra_square((s.ior - 1.0f32) / (s.ior + 1.0f32))
+    let color = atmo.sierra_light(s.albedo, s.nir_reflectance)
+    let raw_alpha = core.clamp_f32(sierra_square(s.roughness), 0.001f32, 1.0f32)
+    let aspect = std.f32.sqrt(1.0f32 - 0.84f32 * std.f32.abs(stretch))
+    let ax = std.f32.min(1.0f32, raw_alpha / aspect)
+    let ay = raw_alpha * aspect
+    let axes = if stretch < 0.0f32 {
+        core.Vec2f { x: ay, y: ax }
+    } else {
+        core.Vec2f { x: ax, y: ay }
+    }
+    let coat_alpha = core.clamp_f32(sierra_square(s.coat_roughness), 0.001f32, 1.0f32)
+    let coat = core.saturate_f32(s.coat_weight)
+    let f0 = atmo.sierra_light_add(
+        atmo.sierra_light_splat(dielectric * (1.0f32 - metal)),
+        atmo.sierra_light_scale(color, metal),
+    )
+    let diffuse = atmo.sierra_light_scale(color, 1.0f32 - metal)
+    let through = if s.mat_class == core.SIERRA_MAT_CLASS_THIN_FOLIAGE {
+        atmo.sierra_light(s.transmittance, s.nir_transmittance)
+    } else {
+        atmo.sierra_light_zero()
+    }
+
+    // Kulla-Conty multiple scattering with the Schlick hemispherical mean.
+    let alpha = std.f32.min(axes.x, axes.y)
+    let avg = energy.average(alpha)
+    let one = atmo.sierra_light_splat(1.0f32)
+    let favg = atmo.sierra_light_add(
+        f0,
+        atmo.sierra_light_scale(atmo.sierra_light_sub(one, f0), 1.0f32 / 21.0f32),
+    )
+    let favg2_avg = atmo.sierra_light_scale(atmo.sierra_light_mul(favg, favg), avg)
+    let denom = atmo.sierra_light_sub(one, atmo.sierra_light_scale(favg, 1.0f32 - avg))
+    let scale = (1.0f32 - energy.get(alpha, v.z)) * (1.0f32 - std.f32.abs(stretch))
+        / std.f32.max(1e-5f32, 1.0f32 - avg)
+    let compensation = atmo.sierra_light_scale(atmo.sierra_light_div(favg2_avg, denom), scale)
+
+    let p_coat = 0.18f32 * coat
+    let p_spec = (1.0f32 - p_coat) * core.lerp_f32(0.24f32, 0.85f32, metal)
+    let diff_peak = atmo.sierra_light_peak(diffuse)
+    let through_peak = atmo.sierra_light_peak(through)
+    let p_trans = (1.0f32 - p_coat - p_spec) * through_peak / std.f32.max(1e-6f32, diff_peak + through_peak)
+
+    SierraBsdf {
+        frame: frame,
+        v: v,
+        ng: geom_normal,
+        f0: f0,
+        diffuse: diffuse,
+        through: through,
+        compensation: compensation,
+        axes: axes,
+        alpha: alpha,
+        coat_alpha: coat_alpha,
+        coat: coat,
+        dielectric: dielectric,
+        subsurface: subsurface,
+        p_coat: p_coat,
+        p_spec: p_spec,
+        p_trans: p_trans,
+    }
+}
+
+/// Returns `f * |N.L|`, including the probability density of the full mixture (`src/render/bsdf.hpp:131-158`).
+pub fn SierraBsdf.evaluate(bsdf: SierraBsdf, dir: core.Vec3f, energy: DirectionalAlbedo) -> SierraScatter {
+    let l = bsdf.frame.to_local(dir)
+    if l.z * core.v3f_dot(dir, bsdf.ng) <= 0.0f32 {
+        return SierraScatter.default()
+    }
+    let nl = std.f32.abs(l.z)
+    let cos_pdf = nl * core.SIERRA_INV_PI
+    let grazing = sierra_fifth(1.0f32 - core.saturate_f32(std.f32.min(nl, bsdf.v.z)))
+    let fc = 0.04f32 + 0.96f32 * grazing
+    let base = (1.0f32 - bsdf.coat * fc) * (1.0f32 - bsdf.dielectric) * (1.0f32 - grazing)
+    let lateral = bsdf.v.x * l.x + bsdf.v.y * l.y
+    let wrap = (bsdf.v.z - 2.0f32 / 3.0f32) * (nl - 2.0f32 / 3.0f32)
+    let signed_lat = if l.z < 0.0f32 { -lateral } else { lateral }
+    let phase = 1.0f32 + bsdf.subsurface * (signed_lat - wrap) * 0.68f32
+    if l.z < 0.0f32 {
+        return SierraScatter {
+            dir: dir,
+            weight: atmo.sierra_light_scale(bsdf.through, cos_pdf * base * phase),
+            pdf: bsdf.p_trans * cos_pdf,
+        }
+    }
+    let h = core.v3f_norm(core.v3f_add(bsdf.v, l))
+    let vh = core.saturate_f32(core.v3f_dot(bsdf.v, h))
+    let spec = ggx_lobe(bsdf.v, bsdf.axes, bsdf.f0, h, vh, l)
+    let multi = atmo.sierra_light_scale(bsdf.compensation, 1.0f32 - energy.get(bsdf.alpha, nl))
+    let spec_plus_multi = atmo.sierra_light_add(spec.value, atmo.sierra_light_scale(multi, cos_pdf))
+    let value = atmo.sierra_light_add(
+        atmo.sierra_light_scale(spec_plus_multi, 1.0f32 - bsdf.coat * fc),
+        atmo.sierra_light_scale(bsdf.diffuse, base * cos_pdf * phase),
+    )
+    let pdf = bsdf.p_spec * spec.pdf + (1.0f32 - bsdf.p_spec - bsdf.p_coat - bsdf.p_trans) * cos_pdf
+    if bsdf.coat > 0.0f32 {
+        let wax = ggx_lobe(
+            bsdf.v,
+            core.Vec2f { x: bsdf.coat_alpha, y: bsdf.coat_alpha },
+            atmo.sierra_light_splat(0.04f32),
+            h,
+            vh,
+            l,
+        )
+        value = atmo.sierra_light_add(value, atmo.sierra_light_scale(wax.value, bsdf.coat))
+        pdf += wax.pdf * bsdf.p_coat
+    }
+    SierraScatter { dir: dir, weight: value, pdf: pdf }
+}
+
+/// Importance-sample the mixture BSDF (`src/render/bsdf.hpp:160-172`).
+pub fn SierraBsdf.sample(bsdf: SierraBsdf, mut rng: core.Rng, energy: DirectionalAlbedo) -> SierraScatter {
+    let u = atmo.sierra_rng_uniform(mut rng)
+    let l = if u < bsdf.p_coat + bsdf.p_spec {
+        let lobe_alpha = if u < bsdf.p_coat {
+            core.Vec2f { x: bsdf.coat_alpha, y: bsdf.coat_alpha }
+        } else {
+            bsdf.axes
+        }
+        let d = sierra_rng_disk(mut rng)
+        let h = sierra_visible_normal(bsdf.v, lobe_alpha, d)
+        let reflected = core.v3f_sub(core.v3f_scale(h, 2.0f32 * core.v3f_dot(h, bsdf.v)), bsdf.v)
+        if reflected.z <= 0.0f32 {
+            return SierraScatter.default()
+        }
+        reflected
+    } else {
+        let hemi = sierra_rng_cosine_hemisphere(mut rng)
+        if u < bsdf.p_coat + bsdf.p_spec + bsdf.p_trans {
+            core.Vec3f { x: hemi.x, y: hemi.y, z: -hemi.z }
+        } else {
+            hemi
+        }
+    }
+    let result = bsdf.evaluate(bsdf.frame.to_world(l), energy)
+    if result.pdf > 0.0f32 {
+        result.weight = atmo.sierra_light_scale(result.weight, 1.0f32 / result.pdf)
+    } else {
+        result.weight = atmo.sierra_light_zero()
+    }
+    result
+}
+
+// ============================================================================
+// Dielectric / ThinGlass / Water Boundary Interface (`src/render/bsdf.hpp:175-223`)
+// ============================================================================
+
+@derive(Copy, Show)
+pub struct SierraInterface {
+    pub reflection: f32
+    pub reflected: core.Vec3f
+    pub transmitted: core.Vec3f
+    pub filter: atmo.SierraLight
+    pub reflection_filter: atmo.SierraLight
+}
+
+@inline
+pub fn sierra_transmission(unit: atmo.SierraLight, distance: f32) -> atmo.SierraLight {
+    atmo.SierraLight {
+        rgb: sierra_pow_v(unit.rgb, distance),
+        nir: std.f32.pow(std.f32.max(unit.nir, 0.0f32), distance),
+    }
+}
+
+/// Exact Fresnel dielectric interface (`src/render/bsdf.hpp:189-199`).
+/// `eta` is incident IOR divided by transmitted IOR.
+pub fn sierra_dielectric(n: core.Vec3f, view: core.Vec3f, eta: f32) -> SierraInterface {
+    let ci = core.saturate_f32(core.v3f_dot(n, view))
+    let ct2 = 1.0f32 - sierra_square(eta) * (1.0f32 - ci * ci)
+    let refl = core.v3f_sub(core.v3f_scale(n, 2.0f32 * ci), view)
+    let one = atmo.sierra_light_splat(1.0f32)
+    if ct2 <= 0.0f32 {
+        return SierraInterface {
+            reflection: 1.0f32,
+            reflected: refl,
+            transmitted: core.vec3f_zero(),
+            filter: one,
+            reflection_filter: one,
+        }
+    }
+    let ct = std.f32.sqrt(ct2)
+    let r_s = (eta * ci - ct) / (eta * ci + ct)
+    let r_p = (ci - eta * ct) / (ci + eta * ct)
+    let f = 0.5f32 * (sierra_square(r_s) + sierra_square(r_p))
+    let trans = core.v3f_sub(core.v3f_scale(n, eta * ci - ct), core.v3f_scale(view, eta))
+    SierraInterface {
+        reflection: f,
+        reflected: refl,
+        transmitted: trans,
+        filter: atmo.sierra_light_splat(sierra_square(eta)),
+        reflection_filter: one,
+    }
+}
+
+/// Exact Water / ThinGlass interface with internal pane reflection series (`src/render/bsdf.hpp:201-223`).
+pub fn sierra_interface(
+    s: core.SierraEvaluatedSurface,
+    geom_normal: core.Vec3f,
+    inside: bool,
+    view: core.Vec3f,
+) -> SierraInterface {
+    let glass = s.mat_class == core.SIERRA_MAT_CLASS_THIN_GLASS
+    let n = if core.v3f_dot(s.bump_normal, view) > 0.0f32 { s.bump_normal } else { geom_normal }
+    let eta = if !glass && inside { s.ior } else { 1.0f32 / s.ior }
+    let result = sierra_dielectric(n, view, eta)
+    let f = result.reflection
+    if !glass || f >= 1.0f32 {
+        return result
+    }
+    let ct = -core.v3f_dot(n, result.transmitted)
+    let t = sierra_transmission(atmo.sierra_light(s.transmittance, s.nir_transmittance), 1.0f32 / ct)
+    let one = atmo.sierra_light_splat(1.0f32)
+    let t2 = atmo.sierra_light_mul(t, t)
+    let series = atmo.sierra_light_div(t, atmo.sierra_light_sub(one, atmo.sierra_light_scale(t2, sierra_square(f))))
+    result.reflection = 2.0f32 * f / (1.0f32 + f)
+    let inner = atmo.sierra_light_add(
+        one,
+        atmo.sierra_light_scale(atmo.sierra_light_mul(series, t), sierra_square(1.0f32 - f)),
+    )
+    result.reflection_filter = atmo.sierra_light_scale(inner, 0.5f32 * (1.0f32 + f))
+    result.transmitted = core.v3f_neg(view)
+    result.filter = atmo.sierra_light_scale(series, 1.0f32 - sierra_square(f))
+    result
+}
+
+// ============================================================================
+// Water Foam, InstanceState Combine, Wheel Tracks, & Terrain Event Deposits
+// Exact 1:1 port of `renderer.cpp:173-182` & `scene.hpp:21-101`
+// ============================================================================
+
+/// Convert a foam-selected water hit into a glistening bubble film (`src/render/renderer.cpp:173-182`).
+pub fn sierra_show_foam(mut s: core.SierraEvaluatedSurface) {
+    s.mat_class = core.SIERRA_MAT_CLASS_OPAQUE_DIELECTRIC
+    s.albedo = core.v3f_scale(core.Vec3f { x: 1.0f32, y: 0.992f32, z: 0.968f32 }, s.coat_roughness)
+    s.nir_reflectance = 0.62f32 * s.coat_roughness
+    s.transmittance = core.vec3f_zero()
+    s.nir_transmittance = 0.0f32
+    s.coat_weight = 0.0f32
+    s.subsurface = 0.0f32
+    s.roughness = 0.42f32
+}
+
+/// Combine parent and child `SierraInstanceState` (`src/render/scene.hpp:21-34`).
+pub fn sierra_combine_instance_state(
+    base_in: core.SierraInstanceState,
+    child: core.SierraInstanceState,
+) -> core.SierraInstanceState {
+    let base = base_in
+    if child.instance_id != 0u32 { base.instance_id = child.instance_id }
+    if child.part_override != 0u32 { base.part_override = child.part_override }
+    if child.material_override != 0u32 { base.material_override = child.material_override }
+    base.tint_scale = core.v3f_mul(base.tint_scale, child.tint_scale)
+    base.nir_scale *= child.nir_scale
+    base.weathering = core.saturate_f32(base.weathering + child.weathering)
+    base.moisture = core.saturate_f32(base.moisture + child.moisture)
+    base.scorch = core.saturate_f32(base.scorch + child.scorch)
+    base.snow = core.saturate_f32(base.snow + child.snow)
+    base.char_temp_k = std.f32.max(base.char_temp_k, child.char_temp_k)
+    base
+}
+
+/// Snow wheel-track mask on paved road lanes (`src/render/scene.hpp:36-42`).
+pub fn sierra_wheel_tracks(uv: core.Vec2f, world: core.Vec3f, depth: f32) -> f32 {
+    if uv.y < 0.5f32 || depth <= 0.0f32 || depth >= 0.14f32 {
+        return 0.0f32
+    }
+    let u = uv.x + 0.027f32 * core.gradient_noise(core.v3f_scale(world, 0.37f32))
+    let distance = std.f32.min(std.f32.abs(u - 0.46f32), std.f32.abs(u - 0.74f32))
+    let grit = core.gradient_noise(core.v3f_scale(world, 27.0f32))
+    (1.0f32 - core.smoothstep_f32(0.034f32, 0.086f32, distance + 0.033f32 * grit))
+        * core.smoothstep_f32(0.0f32, 0.01f32, depth)
+        * (1.0f32 - core.smoothstep_f32(0.085f32, 0.14f32, depth))
+}
+
+priv fn deposit_cover(
+    mut s: core.SierraEvaluatedSurface,
+    amount: f32,
+    rgb: core.Vec3f,
+    nir: f32,
+    roughness: f32,
+    temperature: f32,
+) {
+    let f = core.saturate_f32(amount)
+    s.albedo = core.v3f_lerp(s.albedo, rgb, f)
+    s.nir_reflectance = core.lerp_f32(s.nir_reflectance, nir, f)
+    s.roughness = core.lerp_f32(s.roughness, roughness, f)
+    s.coat_weight *= 1.0f32 - f
+    s.metallic *= 1.0f32 - f
+    s.transmittance = core.v3f_scale(s.transmittance, 1.0f32 - f)
+    s.nir_transmittance *= 1.0f32 - f
+    s.emission = core.v3f_scale(s.emission, 1.0f32 - f)
+    s.nir_emission *= 1.0f32 - f
+    s.thermal_k = core.lerp_f32(s.thermal_k, temperature, f)
+}
+
+/// Apply wildfire soot/char/ash, debris, hail, and road-salt deposits to an evaluated surface
+/// (`src/render/scene.hpp:44-101`). Expects pre-sampled field scalars from `BsEmbreeHit`.
+pub fn sierra_deposits(
+    mut s: core.SierraEvaluatedSurface,
+    world: core.Vec3f,
+    uv: core.Vec2f,
+    paving: bool,
+    track: f32,
+    burn: f32,
+    ash_in: f32,
+    debris: f32,
+    hail: f32,
+    snow: f32,
+) {
+    if s.mat_class == core.SIERRA_MAT_CLASS_WATER || s.mat_class == core.SIERRA_MAT_CLASS_THIN_GLASS {
+        return
+    }
+    if track <= 0.0f32 && burn <= 0.0f32 && ash_in <= 0.0f32 && debris <= 0.0f32 && hail <= 0.0f32 {
+        return
+    }
+    let ash = ash_in
+    if track > 0.0f32 {
+        let salt = core.smoothstep_f32(0.32f32, 0.56f32, core.gradient_noise(core.v3f_scale(world, 55.0f32)))
+        deposit_cover(mut s, track * salt, core.Vec3f { x: 0.36f32, y: 0.33f32, z: 0.28f32 }, 0.32f32, 0.72f32, 273.0f32)
+    }
+    if paving && burn > 0.0f32 {
+        let edge = if uv.y > 0.5f32 { core.smoothstep_f32(0.68f32, 0.99f32, uv.x) } else { 0.5f32 }
+        let soot = core.smoothstep_f32(0.08f32, 0.65f32, burn) * (1.0f32 - snow)
+        deposit_cover(
+            mut s,
+            soot * (0.48f32 + 0.46f32 * edge),
+            core.Vec3f { x: 0.023f32, y: 0.021f32, z: 0.019f32 },
+            0.026f32,
+            0.94f32,
+            295.0f32,
+        )
+        ash = std.f32.max(ash, soot * (0.05f32 + 0.34f32 * edge))
+    } else if burn > 0.04f32 {
+        let carbon = core.clamp_f32(0.024f32 + 0.024f32 * core.fbm(core.v3f_scale(world, 1.7f32), 3i32), 0.018f32, 0.032f32)
+        let f = core.smoothstep_f32(0.04f32, 0.42f32, burn) * (1.0f32 - snow)
+        s.albedo = core.v3f_lerp(s.albedo, core.v3f_scale(core.Vec3f { x: 1.0f32, y: 0.94f32, z: 0.89f32 }, carbon), f)
+        s.nir_reflectance = core.lerp_f32(s.nir_reflectance, carbon, f)
+        s.roughness = core.lerp_f32(s.roughness, 0.95f32, f)
+        s.coat_weight *= 1.0f32 - f
+        s.transmittance = core.v3f_scale(s.transmittance, 1.0f32 - f)
+        s.nir_transmittance *= 1.0f32 - f
+    }
+    if ash > 0.0f32 && snow < 1.0f32 {
+        let wind = core.Vec3f {
+            x: 0.8f32 * world.x + 0.6f32 * world.y,
+            y: 0.8f32 * world.y - 0.6f32 * world.x,
+            z: world.z,
+        }
+        let eddy = core.fbm(core.v3f_scale(world, 0.92f32), 3i32)
+        let drifted_pos = core.v3f_add(
+            core.v3f_mul(wind, core.Vec3f { x: 0.48f32, y: 2.3f32, z: 1.0f32 }),
+            core.vec3f_splat(eddy),
+        )
+        let drift = core.fbm(drifted_pos, 4i32)
+            + 0.52f32 * eddy
+            + 0.21f32 * core.gradient_noise(core.v3f_scale(world, 16.0f32))
+        let powder = core.smoothstep_f32(0.3f32, 0.73f32, ash + drift) * core.saturate_f32(ash * 6.0f32)
+        deposit_cover(
+            mut s,
+            powder * (1.0f32 - snow),
+            core.Vec3f { x: 0.46f32, y: 0.44f32, z: 0.41f32 },
+            0.43f32,
+            0.95f32,
+            295.0f32,
+        )
+    }
+    if debris > 0.0f32 {
+        let debris_amt = debris * (1.0f32 + 2.0f32 * core.fbm(core.v3f_mul(world, core.Vec3f { x: 8.0f32, y: 25.0f32, z: 9.0f32 }), 3i32))
+        deposit_cover(
+            mut s,
+            debris_amt,
+            core.Vec3f { x: 0.088f32, y: 0.052f32, z: 0.026f32 },
+            0.12f32,
+            0.88f32,
+            291.0f32,
+        )
+    }
+    if hail > 0.0f32 {
+        let radius = 0.6f32 * std.f32.sqrt(core.saturate_f32(hail))
+        let d = core.worley_noise(core.v3f_scale(world, 46.0f32)).x
+        deposit_cover(
+            mut s,
+            1.0f32 - core.smoothstep_f32(radius, radius + 0.06f32, d),
+            core.Vec3f { x: 0.77f32, y: 0.82f32, z: 0.87f32 },
+            0.65f32,
+            0.28f32,
+            273.0f32,
+        )
+    }
+}

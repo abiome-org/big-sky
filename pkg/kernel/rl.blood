@@ -1,0 +1,1345 @@
+namespace kernel
+
+// ============================================================================
+// Vectorized `@derive(std.SoA)` Batched RL / Evaluation Pool
+//
+// Supports 3 physically coupled domains at multi-million env-steps/sec:
+//   - `RL_DOMAIN_ORBITAL` (0): LEO stationkeeping (Hill/CW + J2/drag) & nadir pointing + fuel
+//   - `RL_DOMAIN_FLIGHT`  (1): 6-DoF cruise altitude/heading/speed hold under turbulent wind gusts
+//   - `RL_DOMAIN_RACING`  (2): High-speed banked circuit cornering + Pacejka tire grip & thermals
+//
+// Features:
+//   - Contiguous `@derive(std.SoA)` state/obs/diagnostics shards (8-wide AVX2 `std.simd.f32x8`)
+//   - Multi-core work-stealing `step_par` via `std.tasks.par_for_chunks_mut` (`PoolTasks`)
+//   - Strictly zero-allocation `step` proven with `@budget(max_heap_allocs: 0)`
+//   - O(1) zero-alloc counterfactual `fork_env` with deterministic RNG seeding
+//   - Compile-time `@derive(core.SimSpace)` schema reflection on obs/action/diagnostics/config
+// ============================================================================
+
+pub const RL_DOMAIN_ORBITAL: u32 = 0u32
+pub const RL_DOMAIN_FLIGHT: u32 = 1u32
+pub const RL_DOMAIN_RACING: u32 = 2u32
+
+pub const RL_OBS_DIM: u64 = 8u64
+pub const RL_ACT_DIM: u64 = 4u64
+priv const RL_DEFAULT_SHARD_SIZE: u64 = 256u64
+
+/// Continuous 8-dim RL observation contract (`@derive(std.SoA, core.SimSpace)`).
+@repr(C)
+@derive(Copy, Show, Default, std.SoA, core.SimSpace, abi.C)
+pub struct RlObs {
+    pub pos_err: f32
+    pub vel_err: f32
+    pub att_err: f32
+    pub rate_err: f32
+    pub resource_frac: f32
+    pub hazard_metric: f32
+    pub progress: f32
+    pub step_frac: f32
+}
+
+/// Continuous 4-dim RL action contract (`@derive(std.SoA, core.SimSpace)`).
+@repr(C)
+@derive(Copy, Show, Default, std.SoA, core.SimSpace, abi.C)
+pub struct RlAction {
+    pub ctrl_0: f32
+    pub ctrl_1: f32
+    pub ctrl_2: f32
+    pub ctrl_3: f32
+}
+
+/// Structured per-environment physical diagnostics (`@derive(std.SoA, core.SimSpace)`).
+@repr(C)
+@derive(Copy, Show, Default, std.SoA, core.SimSpace, abi.C)
+pub struct RlDiagnostics {
+    pub primary_err: f32
+    pub heading_or_nadir_err: f32
+    pub speed_mps: f32
+    pub resource_level: f32
+    pub stability_metric: f32
+    pub episode_return: f32
+    pub violation_count: u32
+    pub steps_completed: u32
+}
+
+/// Typed RL pool configuration (`@derive(core.SimSpace)`).
+@repr(C)
+@derive(Copy, Show, Default, core.SimSpace, abi.C)
+pub struct RlConfig {
+    pub domain: u32
+    pub n_envs: u32
+    pub max_steps: u32
+    pub dt_s: f32
+    pub disturbance_scale: f32
+    pub w_pos: f32
+    pub w_att: f32
+    pub w_fuel: f32
+}
+
+/// Full vectorized physical environment state stored as contiguous `@derive(std.SoA)` columns.
+@repr(C)
+@derive(Copy, Show, Default, std.SoA, abi.C)
+pub struct RlEnvState {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub vx: f32
+    pub vy: f32
+    pub vz: f32
+    pub att_0: f32
+    pub att_1: f32
+    pub att_2: f32
+    pub rate_0: f32
+    pub rate_1: f32
+    pub resource: f32
+    pub disturb_0: f32
+    pub disturb_1: f32
+    pub target_0: f32
+    pub target_1: f32
+    pub ep_return: f32
+    pub step_count: u32
+    pub violation_count: u32
+    pub rng_state: u64
+}
+
+/// Contiguous SoA shard owned by `RlPool` for lock-free multi-core SIMD stepping.
+pub struct RlShard {
+    pub offset: u64
+    pub count: u64
+    pub states: RlEnvState.SoA
+    pub obs: RlObs.SoA
+    pub diagnostics: RlDiagnostics.SoA
+    pub rewards: Vec<f32>
+    pub dones: Vec<u8>
+    pub obs_flat: Vec<f32>
+}
+
+/// Vectorized SoA batched RL/Evaluation pool supporting Orbital, Flight, and Racing domains.
+pub struct RlPool {
+    pub config: RlConfig
+    pub n_envs: u64
+    pub shard_size: u64
+    pub shards: Vec<RlShard>
+}
+
+/// Construct default calibrated `RlConfig` for one of the 3 BigSky RL domains.
+pub fn rl_config_default(domain: u32, n_envs: u64) -> RlConfig {
+    if domain == RL_DOMAIN_ORBITAL {
+        return RlConfig {
+            domain: RL_DOMAIN_ORBITAL,
+            n_envs: n_envs.to_u32(),
+            max_steps: 256u32,
+            dt_s: 2.0f32,
+            disturbance_scale: 1.0f32,
+            w_pos: 1.0f32,
+            w_att: 1.5f32,
+            w_fuel: 0.25f32,
+        }
+    }
+    if domain == RL_DOMAIN_FLIGHT {
+        return RlConfig {
+            domain: RL_DOMAIN_FLIGHT,
+            n_envs: n_envs.to_u32(),
+            max_steps: 256u32,
+            dt_s: 0.05f32,
+            disturbance_scale: 1.0f32,
+            w_pos: 1.0f32,
+            w_att: 1.2f32,
+            w_fuel: 0.15f32,
+        }
+    }
+    RlConfig {
+        domain: RL_DOMAIN_RACING,
+        n_envs: n_envs.to_u32(),
+        max_steps: 256u32,
+        dt_s: 0.02f32,
+        disturbance_scale: 1.0f32,
+        w_pos: 1.2f32,
+        w_att: 0.8f32,
+        w_fuel: 0.10f32,
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn fast_next_u64(mut st: u64) -> u64 {
+    st = st + 0x9e3779b97f4a7c15u64
+    core.splitmix64(st)
+}
+
+@inline
+priv fn fast_signed_f32(mut st: u64) -> f32 {
+    let bits = fast_next_u64(mut st) >> 40u64
+    bits.to_f32() * (2.0f32 / 16777216.0f32) - 1.0f32
+}
+
+/// Fast branchless SIMD `f32x8` sine approximation (exact parity with scalar `fast_sin_scalar`).
+@inline
+priv fn fast_sin_f32x8(x_in: simd<f32, 8>) -> simd<f32, 8> {
+    let inv_tau = std.simd.f32x8.splat(0.15915494f32)
+    let tau = std.simd.f32x8.splat(core.TAU_F32)
+    let half = std.simd.f32x8.splat(0.5f32)
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let q_f = x_in * inv_tau
+    let q_bias = std.simd.f32x8.select(q_f >= zero, q_f + half, q_f - half)
+    let q = std.simd.i32x8.to_f32(std.simd.f32x8.to_i32(q_bias))
+    let xc = std.simd.f32x8.clamp(x_in - q * tau, -core.PI_F32, core.PI_F32)
+    let y = std.simd.f32x8.splat(1.2732395f32) * xc
+        - std.simd.f32x8.splat(0.40528473f32) * xc * std.simd.f32x8.abs(xc)
+    std.simd.f32x8.splat(0.225f32) * (y * std.simd.f32x8.abs(y) - y) + y
+}
+
+@inline
+priv fn fast_sin_scalar(x_in: f32) -> f32 {
+    let q_f = x_in * 0.15915494f32
+    let q_bias = if q_f >= 0.0f32 { q_f + 0.5f32 } else { q_f - 0.5f32 }
+    let q = q_bias.to_i32().to_f32()
+    let xc = core.clamp_f32(x_in - q * core.TAU_F32, -core.PI_F32, core.PI_F32)
+    let y = 1.2732395f32 * xc - 0.40528473f32 * xc * std.f32.abs(xc)
+    0.225f32 * (y * std.f32.abs(y) - y) + y
+}
+
+/// Fast SIMD `f32x8` Pacejka-shaped tire curve: smooth saturation peaking near |slip|=0.16..0.22.
+@inline
+priv fn fast_pacejka_f32x8(slip: simd<f32, 8>) -> simd<f32, 8> {
+    let bx = std.simd.f32x8.splat(6.8f32) * slip
+    let ax = std.simd.f32x8.abs(bx)
+    // Rational saturation curve approximating D * sin(C * atan(B * x))
+    let sat = bx / (std.simd.f32x8.splat(1.0f32) + ax)
+    let peak = std.simd.f32x8.splat(1.28f32) * sat * (std.simd.f32x8.splat(1.18f32) - std.simd.f32x8.splat(0.18f32) * sat * sat)
+    peak
+}
+
+@inline
+priv fn fast_pacejka_scalar(slip: f32) -> f32 {
+    let bx = 6.8f32 * slip
+    let sat = bx / (1.0f32 + std.f32.abs(bx))
+    1.28f32 * sat * (1.18f32 - 0.18f32 * sat * sat)
+}
+
+/// Initialize a fresh domain-specific `RlEnvState` deterministically from `seed_in`.
+priv fn init_env_state(domain: u32, dist_scale: f32, seed_in: u64) -> RlEnvState {
+    let r = core.splitmix64(seed_in ^ 0x243f6a8885a308d3u64)
+    let j0 = fast_signed_f32(mut r)
+    let j1 = fast_signed_f32(mut r)
+    let j2 = fast_signed_f32(mut r)
+    let j3 = fast_signed_f32(mut r)
+    let j4 = fast_signed_f32(mut r)
+    let j5 = fast_signed_f32(mut r)
+
+    if domain == RL_DOMAIN_ORBITAL {
+        return RlEnvState {
+            x: j0 * 45.0f32,
+            y: j1 * 120.0f32,
+            z: j2 * 30.0f32,
+            vx: j3 * 0.15f32,
+            vy: j4 * 0.20f32,
+            vz: j5 * 0.10f32,
+            att_0: j0 * 0.12f32,
+            att_1: j1 * 0.10f32,
+            att_2: j2 * 0.08f32,
+            rate_0: j3 * 0.008f32,
+            rate_1: j4 * 0.008f32,
+            resource: 20.0f32,
+            disturb_0: -0.00045f32 * dist_scale * (1.0f32 + 0.25f32 * j5),
+            disturb_1: 0.00018f32 * dist_scale * j2,
+            target_0: 500000.0f32,
+            target_1: 0.0f32,
+            ep_return: 0.0f32,
+            step_count: 0u32,
+            violation_count: 0u32,
+            rng_state: r,
+        }
+    }
+
+    if domain == RL_DOMAIN_FLIGHT {
+        return RlEnvState {
+            x: 0.0f32,
+            y: j0 * 40.0f32,
+            z: 1500.0f32 + j1 * 90.0f32,
+            vx: 62.0f32 + j2 * 6.0f32,
+            vy: j3 * 2.5f32,
+            vz: j4 * 1.2f32,
+            att_0: j1 * 0.05f32,
+            att_1: j2 * 0.12f32,
+            att_2: j0 * 0.22f32,
+            rate_0: 0.0f32,
+            rate_1: 0.0f32,
+            resource: 140.0f32,
+            disturb_0: j3 * 6.5f32 * dist_scale,
+            disturb_1: j4 * 4.5f32 * dist_scale,
+            target_0: 1500.0f32,
+            target_1: 0.0f32,
+            ep_return: 0.0f32,
+            step_count: 0u32,
+            violation_count: 0u32,
+            rng_state: r,
+        }
+    }
+
+    // RL_DOMAIN_RACING: 2400 m banked circuit, init rolling ~48 m/s
+    RlEnvState {
+        x: (j0 + 1.0f32) * 1200.0f32,
+        y: j1 * 2.4f32,
+        z: 0.0f32,
+        vx: 48.0f32 + j2 * 4.0f32,
+        vy: j3 * 0.6f32,
+        vz: j4 * 0.08f32,
+        att_0: j1 * 0.06f32,
+        att_1: 0.0f32,
+        att_2: 350.0f32 + j5 * 10.0f32,
+        rate_0: 0.0f32,
+        rate_1: 0.0f32,
+        resource: 1.0f32,
+        disturb_0: 0.008f32 * dist_scale,
+        disturb_1: 0.12f32,
+        target_0: 62.0f32,
+        target_1: 7.5f32,
+        ep_return: 0.0f32,
+        step_count: 0u32,
+        violation_count: 0u32,
+        rng_state: r,
+    }
+}
+
+priv fn write_state_to_shard(mut shard: RlShard, local_idx: u64, st: RlEnvState) {
+    let sv = shard.states.view_of_mut()
+    sv.x[local_idx] = st.x
+    sv.y[local_idx] = st.y
+    sv.z[local_idx] = st.z
+    sv.vx[local_idx] = st.vx
+    sv.vy[local_idx] = st.vy
+    sv.vz[local_idx] = st.vz
+    sv.att_0[local_idx] = st.att_0
+    sv.att_1[local_idx] = st.att_1
+    sv.att_2[local_idx] = st.att_2
+    sv.rate_0[local_idx] = st.rate_0
+    sv.rate_1[local_idx] = st.rate_1
+    sv.resource[local_idx] = st.resource
+    sv.disturb_0[local_idx] = st.disturb_0
+    sv.disturb_1[local_idx] = st.disturb_1
+    sv.target_0[local_idx] = st.target_0
+    sv.target_1[local_idx] = st.target_1
+    sv.ep_return[local_idx] = st.ep_return
+    sv.step_count[local_idx] = st.step_count
+    sv.violation_count[local_idx] = st.violation_count
+    sv.rng_state[local_idx] = st.rng_state
+}
+
+priv fn read_state_from_shard(shard: RlShard, local_idx: u64) -> RlEnvState {
+    let sv = shard.states.view_of()
+    RlEnvState {
+        x: sv.x[local_idx],
+        y: sv.y[local_idx],
+        z: sv.z[local_idx],
+        vx: sv.vx[local_idx],
+        vy: sv.vy[local_idx],
+        vz: sv.vz[local_idx],
+        att_0: sv.att_0[local_idx],
+        att_1: sv.att_1[local_idx],
+        att_2: sv.att_2[local_idx],
+        rate_0: sv.rate_0[local_idx],
+        rate_1: sv.rate_1[local_idx],
+        resource: sv.resource[local_idx],
+        disturb_0: sv.disturb_0[local_idx],
+        disturb_1: sv.disturb_1[local_idx],
+        target_0: sv.target_0[local_idx],
+        target_1: sv.target_1[local_idx],
+        ep_return: sv.ep_return[local_idx],
+        step_count: sv.step_count[local_idx],
+        violation_count: sv.violation_count[local_idx],
+        rng_state: sv.rng_state[local_idx],
+    }
+}
+
+/// Create a vectorized `RlPool` with `n_envs` parallel environments for `domain`.
+pub fn RlPool.new(domain: u32, n_envs: u64, seed: u64) -> RlPool {
+    RlPool.with_config(rl_config_default(domain, n_envs), seed)
+}
+
+/// Create a vectorized `RlPool` from an explicit `RlConfig`.
+pub fn RlPool.with_config(config: RlConfig, seed: u64) -> RlPool {
+    let n_envs = config.n_envs.to_u64()
+    let shard_size = RL_DEFAULT_SHARD_SIZE
+    let n_shards = if n_envs == 0u64 { 0u64 } else { (n_envs + shard_size - 1u64) / shard_size }
+    let shards: Vec<RlShard> = Vec.with_capacity(n_shards)
+
+    let s_idx: u64 = 0u64
+    while s_idx < n_shards {
+        let offset = s_idx * shard_size
+        let rem = n_envs - offset
+        let count = if rem < shard_size { rem } else { shard_size }
+        let states = RlEnvState.SoA.with_capacity(count)
+        let obs = RlObs.SoA.with_capacity(count)
+        let diagnostics = RlDiagnostics.SoA.with_capacity(count)
+        let rewards: Vec<f32> = Vec.filled(count, 0.0f32)
+        let dones: Vec<u8> = Vec.filled(count, 0u8)
+        let obs_flat: Vec<f32> = Vec.filled(count * RL_OBS_DIM, 0.0f32)
+
+        for local in 0..count {
+            let env_seed = core.splitmix64(seed ^ core.splitmix64((offset + local) + 0x9e3779b97f4a7c15u64))
+            let st = init_env_state(config.domain, config.disturbance_scale, env_seed)
+            states.push(st)
+            obs.push(RlObs.default())
+            diagnostics.push(RlDiagnostics.default())
+        }
+        shards.push(RlShard {
+            offset: offset,
+            count: count,
+            states: move states,
+            obs: move obs,
+            diagnostics: move diagnostics,
+            rewards: move rewards,
+            dones: move dones,
+            obs_flat: move obs_flat,
+        })
+        s_idx += 1u64
+    }
+
+    RlPool {
+        config: config,
+        n_envs: n_envs,
+        shard_size: shard_size,
+        shards: move shards,
+    }
+}
+
+@inline
+priv fn load_act_lane(actions: [f32], global_env: u64, ch: u64) -> f32 {
+    let idx = global_env * RL_ACT_DIM + ch
+    if idx < actions.len() {
+        core.clamp_f32(actions[idx], -1.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+}
+
+@inline
+priv fn load_act8(actions: [f32], global_base: u64, ch: u64) -> simd<f32, 8> {
+    let last_idx = (global_base + 7u64) * RL_ACT_DIM + ch
+    if last_idx < actions.len() {
+        let b = global_base * RL_ACT_DIM + ch
+        let v = std.simd.f32x8.from_array([
+            actions[b],
+            actions[b + 4u64],
+            actions[b + 8u64],
+            actions[b + 12u64],
+            actions[b + 16u64],
+            actions[b + 20u64],
+            actions[b + 24u64],
+            actions[b + 28u64],
+        ])
+        return std.simd.f32x8.clamp(v, -1.0f32, 1.0f32)
+    }
+    std.simd.f32x8.from_array([
+        load_act_lane(actions, global_base, ch),
+        load_act_lane(actions, global_base + 1u64, ch),
+        load_act_lane(actions, global_base + 2u64, ch),
+        load_act_lane(actions, global_base + 3u64, ch),
+        load_act_lane(actions, global_base + 4u64, ch),
+        load_act_lane(actions, global_base + 5u64, ch),
+        load_act_lane(actions, global_base + 6u64, ch),
+        load_act_lane(actions, global_base + 7u64, ch),
+    ])
+}
+
+/// Write 8-env SIMD observations into both `obs` (SoA) and `obs_flat` (`[count * 8]`).
+@inline
+priv fn store_obs8(
+    mut obs: RlObs.SoA,
+    mut obs_flat: [f32],
+    i: u64,
+    o0: simd<f32, 8>,
+    o1: simd<f32, 8>,
+    o2: simd<f32, 8>,
+    o3: simd<f32, 8>,
+    o4: simd<f32, 8>,
+    o5: simd<f32, 8>,
+    o6: simd<f32, 8>,
+    o7: simd<f32, 8>,
+) {
+    let ov = obs.view_of_mut()
+    std.simd.f32x8.store_slice(o0, mut ov.pos_err, i)
+    std.simd.f32x8.store_slice(o1, mut ov.vel_err, i)
+    std.simd.f32x8.store_slice(o2, mut ov.att_err, i)
+    std.simd.f32x8.store_slice(o3, mut ov.rate_err, i)
+    std.simd.f32x8.store_slice(o4, mut ov.resource_frac, i)
+    std.simd.f32x8.store_slice(o5, mut ov.hazard_metric, i)
+    std.simd.f32x8.store_slice(o6, mut ov.progress, i)
+    std.simd.f32x8.store_slice(o7, mut ov.step_frac, i)
+
+    let a0 = std.simd.f32x8.to_array(o0)
+    let a1 = std.simd.f32x8.to_array(o1)
+    let a2 = std.simd.f32x8.to_array(o2)
+    let a3 = std.simd.f32x8.to_array(o3)
+    let a4 = std.simd.f32x8.to_array(o4)
+    let a5 = std.simd.f32x8.to_array(o5)
+    let a6 = std.simd.f32x8.to_array(o6)
+    let a7 = std.simd.f32x8.to_array(o7)
+    let k: u64 = 0u64
+    while k < 8u64 {
+        let fb = (i + k) * RL_OBS_DIM
+        obs_flat[fb] = a0[k]
+        obs_flat[fb + 1u64] = a1[k]
+        obs_flat[fb + 2u64] = a2[k]
+        obs_flat[fb + 3u64] = a3[k]
+        obs_flat[fb + 4u64] = a4[k]
+        obs_flat[fb + 5u64] = a5[k]
+        obs_flat[fb + 6u64] = a6[k]
+        obs_flat[fb + 7u64] = a7[k]
+        k += 1u64
+    }
+}
+
+priv fn write_state_to_soa(mut states: RlEnvState.SoA, idx: u64, st: RlEnvState) {
+    let sv = states.view_of_mut()
+    sv.x[idx] = st.x
+    sv.y[idx] = st.y
+    sv.z[idx] = st.z
+    sv.vx[idx] = st.vx
+    sv.vy[idx] = st.vy
+    sv.vz[idx] = st.vz
+    sv.att_0[idx] = st.att_0
+    sv.att_1[idx] = st.att_1
+    sv.att_2[idx] = st.att_2
+    sv.rate_0[idx] = st.rate_0
+    sv.rate_1[idx] = st.rate_1
+    sv.resource[idx] = st.resource
+    sv.disturb_0[idx] = st.disturb_0
+    sv.disturb_1[idx] = st.disturb_1
+    sv.target_0[idx] = st.target_0
+    sv.target_1[idx] = st.target_1
+    sv.ep_return[idx] = st.ep_return
+    sv.step_count[idx] = st.step_count
+    sv.violation_count[idx] = st.violation_count
+    sv.rng_state[idx] = st.rng_state
+}
+
+priv fn reset_done_slots(mut states: RlEnvState.SoA, dones: [u8], cfg: RlConfig) {
+    let n = dones.len()
+    let idx: u64 = 0u64
+    while idx < n {
+        if dones[idx] == 1u8 {
+            let cur_rng = states.view_of().rng_state[idx]
+            let next_seed = fast_next_u64(mut cur_rng)
+            let rst = init_env_state(cfg.domain, cfg.disturbance_scale, next_seed)
+            write_state_to_soa(mut states, idx, rst)
+        }
+        idx += 1u64
+    }
+}
+
+/// SIMD `f32x8` + tail step over disjoint SoA shard buffers with ZERO heap allocations!
+/// Returns `true` if any environment completed its episode and needs an in-place reset.
+priv fn step_shard_parts(
+    offset: u64,
+    n: u64,
+    mut states: RlEnvState.SoA,
+    mut obs: RlObs.SoA,
+    mut diagnostics: RlDiagnostics.SoA,
+    mut rewards: [f32],
+    mut dones: [u8],
+    mut obs_flat: [f32],
+    cfg: RlConfig,
+    actions: [f32],
+) -> bool {
+    let dt = cfg.dt_s
+    let dt_v = std.simd.f32x8.splat(dt)
+    let zero_v = std.simd.f32x8.splat(0.0f32)
+    let one_v = std.simd.f32x8.splat(1.0f32)
+    let inv_max_steps = 1.0f32 / (cfg.max_steps.to_f32() + 1.0f32)
+    let w_pos_v = std.simd.f32x8.splat(cfg.w_pos)
+    let w_att_v = std.simd.f32x8.splat(cfg.w_att)
+    let w_fuel_v = std.simd.f32x8.splat(cfg.w_fuel)
+
+    let sv = states.view_of_mut()
+    let dv = diagnostics.view_of_mut()
+    let any_done = false
+
+    let i: u64 = 0u64
+    if cfg.domain == RL_DOMAIN_ORBITAL {
+        // Clohessy-Wiltshire Hill relative stationkeeping + nadir attitude + Isp fuel burn
+        let n_orb: f32 = 0.0011068f32
+        let n2 = std.simd.f32x8.splat(n_orb * n_orb)
+        let three_n2 = std.simd.f32x8.splat(3.0f32 * n_orb * n_orb)
+        let two_n = std.simd.f32x8.splat(2.0f32 * n_orb)
+        let thrust_max = std.simd.f32x8.splat(0.18f32)
+        let rw_gain = std.simd.f32x8.splat(0.025f32)
+        let rw_damp = std.simd.f32x8.splat(0.18f32)
+        let fuel_burn = std.simd.f32x8.splat(0.015f32 * dt)
+        let inv_20 = std.simd.f32x8.splat(0.05f32)
+
+        while i + 8u64 <= n {
+            let g_base = offset + i
+            let u0 = load_act8(actions, g_base, 0u64)
+            let u1 = load_act8(actions, g_base, 1u64)
+            let u2 = load_act8(actions, g_base, 2u64)
+            let u3 = load_act8(actions, g_base, 3u64)
+
+            let x = std.simd.f32x8.load_slice(sv.x, i)
+            let y = std.simd.f32x8.load_slice(sv.y, i)
+            let z = std.simd.f32x8.load_slice(sv.z, i)
+            let vx = std.simd.f32x8.load_slice(sv.vx, i)
+            let vy = std.simd.f32x8.load_slice(sv.vy, i)
+            let vz = std.simd.f32x8.load_slice(sv.vz, i)
+            let att0 = std.simd.f32x8.load_slice(sv.att_0, i)
+            let att1 = std.simd.f32x8.load_slice(sv.att_1, i)
+            let r0 = std.simd.f32x8.load_slice(sv.rate_0, i)
+            let r1 = std.simd.f32x8.load_slice(sv.rate_1, i)
+            let fuel = std.simd.f32x8.load_slice(sv.resource, i)
+            let d_drag = std.simd.f32x8.load_slice(sv.disturb_0, i)
+            let d_srp = std.simd.f32x8.load_slice(sv.disturb_1, i)
+
+            let has_fuel = fuel > zero_v
+            let f_scale = std.simd.f32x8.select(has_fuel, thrust_max, zero_v)
+            let ux = u0 * f_scale
+            let uy = u1 * f_scale
+            let uz = u2 * f_scale
+
+            // Hill/CW accelerations
+            let ax = three_n2 * x + two_n * vy + ux
+            let ay = zero_v - two_n * vx + uy + d_drag
+            let az = zero_v - n2 * z + uz
+
+            let vx_n = std.simd.f32x8.fma(ax, dt_v, vx)
+            let vy_n = std.simd.f32x8.fma(ay, dt_v, vy)
+            let vz_n = std.simd.f32x8.fma(az, dt_v, vz)
+            let x_n = std.simd.f32x8.fma(vx_n, dt_v, x)
+            let y_n = std.simd.f32x8.fma(vy_n, dt_v, y)
+            let z_n = std.simd.f32x8.fma(vz_n, dt_v, z)
+
+            // Nadir attitude dynamics
+            let alpha0 = zero_v - three_n2 * att0 + rw_gain * u3 - rw_damp * r0 + d_srp
+            let alpha1 = zero_v - three_n2 * att1 - rw_damp * r1
+            let r0_n = std.simd.f32x8.fma(alpha0, dt_v, r0)
+            let r1_n = std.simd.f32x8.fma(alpha1, dt_v, r1)
+            let att0_n = std.simd.f32x8.clamp(std.simd.f32x8.fma(r0_n, dt_v, att0), -3.14f32, 3.14f32)
+            let att1_n = std.simd.f32x8.clamp(std.simd.f32x8.fma(r1_n, dt_v, att1), -3.14f32, 3.14f32)
+
+            let u_mag = std.simd.f32x8.sqrt(u0 * u0 + u1 * u1 + u2 * u2 + std.simd.f32x8.splat(1e-8f32))
+            let fuel_n = std.simd.f32x8.max(zero_v, fuel - u_mag * fuel_burn)
+
+            let pos_err = std.simd.f32x8.sqrt(x_n * x_n + y_n * y_n + z_n * z_n)
+            let vel_err = std.simd.f32x8.sqrt(vx_n * vx_n + vy_n * vy_n + vz_n * vz_n)
+            let att_err = std.simd.f32x8.sqrt(att0_n * att0_n + att1_n * att1_n)
+            let rate_err = std.simd.f32x8.sqrt(r0_n * r0_n + r1_n * r1_n)
+
+            let lock_mask = (pos_err < std.simd.f32x8.splat(15.0f32))
+            let lock_bonus = std.simd.f32x8.select(lock_mask, std.simd.f32x8.splat(0.5f32), zero_v)
+            let rew = one_v + lock_bonus
+                - w_pos_v * (pos_err * std.simd.f32x8.splat(0.01f32))
+                - w_att_v * att_err
+                - w_fuel_v * u_mag
+
+            std.simd.f32x8.store_slice(x_n, mut sv.x, i)
+            std.simd.f32x8.store_slice(y_n, mut sv.y, i)
+            std.simd.f32x8.store_slice(z_n, mut sv.z, i)
+            std.simd.f32x8.store_slice(vx_n, mut sv.vx, i)
+            std.simd.f32x8.store_slice(vy_n, mut sv.vy, i)
+            std.simd.f32x8.store_slice(vz_n, mut sv.vz, i)
+            std.simd.f32x8.store_slice(att0_n, mut sv.att_0, i)
+            std.simd.f32x8.store_slice(att1_n, mut sv.att_1, i)
+            std.simd.f32x8.store_slice(r0_n, mut sv.rate_0, i)
+            std.simd.f32x8.store_slice(r1_n, mut sv.rate_1, i)
+            std.simd.f32x8.store_slice(fuel_n, mut sv.resource, i)
+            std.simd.f32x8.store_slice(rew, mut rewards, i)
+
+            std.simd.f32x8.store_slice(pos_err, mut dv.primary_err, i)
+            std.simd.f32x8.store_slice(att_err, mut dv.heading_or_nadir_err, i)
+            std.simd.f32x8.store_slice(vel_err, mut dv.speed_mps, i)
+            std.simd.f32x8.store_slice(fuel_n, mut dv.resource_level, i)
+            std.simd.f32x8.store_slice(one_v / (one_v + att_err), mut dv.stability_metric, i)
+
+            let step_frac_arr: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            let pe_arr = std.simd.f32x8.to_array(pos_err)
+            let rew_arr = std.simd.f32x8.to_array(rew)
+            let k: u64 = 0u64
+            while k < 8u64 {
+                let idx = i + k
+                sv.ep_return[idx] += rew_arr[k]
+                sv.step_count[idx] += 1u32
+                let out_of_box = pe_arr[k] > 800.0f32
+                if out_of_box {
+                    sv.violation_count[idx] += 1u32
+                }
+                dv.episode_return[idx] = sv.ep_return[idx]
+                dv.violation_count[idx] = sv.violation_count[idx]
+                dv.steps_completed[idx] = sv.step_count[idx]
+                step_frac_arr[k] = sv.step_count[idx].to_f32() * inv_max_steps
+                let done_b = sv.step_count[idx] >= cfg.max_steps || out_of_box
+                dones[idx] = if done_b { 1u8 } else { 0u8 }
+                if done_b {
+                    any_done = true
+                }
+                k += 1u64
+            }
+
+            store_obs8(
+                mut obs, mut obs_flat, i,
+                pos_err * std.simd.f32x8.splat(0.01f32),
+                vel_err,
+                att_err,
+                rate_err * std.simd.f32x8.splat(10.0f32),
+                fuel_n * inv_20,
+                u_mag,
+                lock_bonus,
+                std.simd.f32x8.from_array(step_frac_arr),
+            )
+            i += 8u64
+        }
+    } else if cfg.domain == RL_DOMAIN_FLIGHT {
+        // 6-DoF aerodynamic cruise altitude/heading/speed hold under turbulent wind gusts
+        let g_v = std.simd.f32x8.splat(9.80665f32)
+        let tgt_alt = std.simd.f32x8.splat(1500.0f32)
+        let tgt_spd = std.simd.f32x8.splat(62.0f32)
+        let inv_140 = std.simd.f32x8.splat(1.0f32 / 140.0f32)
+        let gust_amp = std.simd.f32x8.splat(3.5f32 * cfg.disturbance_scale)
+
+        while i + 8u64 <= n {
+            let g_base = offset + i
+            let u_ail = load_act8(actions, g_base, 0u64)
+            let u_elv = load_act8(actions, g_base, 1u64)
+            let u_rud = load_act8(actions, g_base, 2u64)
+            let u_thr_raw = load_act8(actions, g_base, 3u64)
+            let u_thr = std.simd.f32x8.clamp(std.simd.f32x8.splat(0.5f32) * (u_thr_raw + one_v), 0.0f32, 1.0f32)
+
+            let x = std.simd.f32x8.load_slice(sv.x, i)
+            let y = std.simd.f32x8.load_slice(sv.y, i)
+            let z = std.simd.f32x8.load_slice(sv.z, i)
+            let spd = std.simd.f32x8.load_slice(sv.vx, i)
+            let pitch = std.simd.f32x8.load_slice(sv.att_0, i)
+            let bank = std.simd.f32x8.load_slice(sv.att_1, i)
+            let hdg = std.simd.f32x8.load_slice(sv.att_2, i)
+            let q_rate = std.simd.f32x8.load_slice(sv.rate_0, i)
+            let p_rate = std.simd.f32x8.load_slice(sv.rate_1, i)
+            let fuel = std.simd.f32x8.load_slice(sv.resource, i)
+            let wx = std.simd.f32x8.load_slice(sv.disturb_0, i)
+            let wy = std.simd.f32x8.load_slice(sv.disturb_1, i)
+
+            // Smooth deterministic gust wave
+            let wave = fast_sin_f32x8(x * std.simd.f32x8.splat(0.0025f32) + y * std.simd.f32x8.splat(0.002f32))
+            let wz_gust = wave * gust_amp * std.simd.f32x8.splat(0.35f32)
+
+            // Rotational aero stability + control derivatives
+            let dp = (std.simd.f32x8.splat(2.8f32) * u_ail - std.simd.f32x8.splat(2.4f32) * p_rate - std.simd.f32x8.splat(0.6f32) * bank)
+            let dq = (std.simd.f32x8.splat(2.2f32) * u_elv - std.simd.f32x8.splat(2.6f32) * q_rate - std.simd.f32x8.splat(0.9f32) * pitch)
+            let p_n = std.simd.f32x8.fma(dp, dt_v, p_rate)
+            let q_n = std.simd.f32x8.fma(dq, dt_v, q_rate)
+            let bank_n = std.simd.f32x8.clamp(std.simd.f32x8.fma(p_n, dt_v, bank), -1.45f32, 1.45f32)
+            let pitch_n = std.simd.f32x8.clamp(std.simd.f32x8.fma(q_n, dt_v, pitch), -0.65f32, 0.65f32)
+
+            // Air density lapse, thrust, drag, and flight-path kinematics
+            let rho_ratio = std.simd.f32x8.clamp(one_v - z * std.simd.f32x8.splat(0.000082f32), 0.25f32, 1.05f32)
+            let has_fuel = fuel > zero_v
+            let thrust_acc = std.simd.f32x8.select(has_fuel, u_thr * std.simd.f32x8.splat(3.6f32) * rho_ratio, zero_v)
+            let drag_acc = std.simd.f32x8.splat(0.00048f32) * rho_ratio * spd * spd
+            let a_long = thrust_acc - drag_acc - g_v * fast_sin_f32x8(pitch_n)
+            let spd_n = std.simd.f32x8.clamp(std.simd.f32x8.fma(a_long, dt_v, spd), 18.0f32, 115.0f32)
+
+            let climb = spd_n * fast_sin_f32x8(pitch_n) + wz_gust
+            let z_n = std.simd.f32x8.max(zero_v, std.simd.f32x8.fma(climb, dt_v, z))
+
+            // Coordinated turn heading rate + rudder trim
+            let turn_rate = (g_v * fast_sin_f32x8(bank_n)) / std.simd.f32x8.max(spd_n, std.simd.f32x8.splat(20.0f32))
+                + std.simd.f32x8.splat(0.35f32) * u_rud
+            let hdg_n = std.simd.f32x8.clamp(std.simd.f32x8.fma(turn_rate, dt_v, hdg), -3.14f32, 3.14f32)
+            let sin_h = fast_sin_f32x8(hdg_n)
+            let cos_h = fast_sin_f32x8(hdg_n + std.simd.f32x8.splat(1.5707964f32))
+            let x_n = std.simd.f32x8.fma(spd_n * cos_h + wx, dt_v, x)
+            let y_n = std.simd.f32x8.fma(spd_n * sin_h + wy, dt_v, y)
+            let fuel_n = std.simd.f32x8.max(zero_v, fuel - u_thr * std.simd.f32x8.splat(0.065f32 * dt))
+
+            let alt_err = std.simd.f32x8.abs(z_n - tgt_alt)
+            let spd_err = std.simd.f32x8.abs(spd_n - tgt_spd)
+            let hdg_err = std.simd.f32x8.abs(hdg_n)
+            let rate_err = std.simd.f32x8.sqrt(p_n * p_n + q_n * q_n)
+            let g_load = one_v + std.simd.f32x8.abs(bank_n) * std.simd.f32x8.splat(0.8f32) + std.simd.f32x8.abs(q_n) * std.simd.f32x8.splat(0.5f32)
+
+            let rew = one_v
+                - w_pos_v * (alt_err * std.simd.f32x8.splat(0.005f32) + spd_err * std.simd.f32x8.splat(0.02f32))
+                - w_att_v * (hdg_err + std.simd.f32x8.abs(bank_n) * std.simd.f32x8.splat(0.4f32))
+                - w_fuel_v * u_thr
+
+            std.simd.f32x8.store_slice(x_n, mut sv.x, i)
+            std.simd.f32x8.store_slice(y_n, mut sv.y, i)
+            std.simd.f32x8.store_slice(z_n, mut sv.z, i)
+            std.simd.f32x8.store_slice(spd_n, mut sv.vx, i)
+            std.simd.f32x8.store_slice(climb, mut sv.vy, i)
+            std.simd.f32x8.store_slice(pitch_n, mut sv.att_0, i)
+            std.simd.f32x8.store_slice(bank_n, mut sv.att_1, i)
+            std.simd.f32x8.store_slice(hdg_n, mut sv.att_2, i)
+            std.simd.f32x8.store_slice(q_n, mut sv.rate_0, i)
+            std.simd.f32x8.store_slice(p_n, mut sv.rate_1, i)
+            std.simd.f32x8.store_slice(fuel_n, mut sv.resource, i)
+            std.simd.f32x8.store_slice(rew, mut rewards, i)
+
+            std.simd.f32x8.store_slice(alt_err, mut dv.primary_err, i)
+            std.simd.f32x8.store_slice(hdg_err, mut dv.heading_or_nadir_err, i)
+            std.simd.f32x8.store_slice(spd_n, mut dv.speed_mps, i)
+            std.simd.f32x8.store_slice(fuel_n, mut dv.resource_level, i)
+            std.simd.f32x8.store_slice(g_load, mut dv.stability_metric, i)
+
+            let step_frac_arr: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            let z_arr = std.simd.f32x8.to_array(z_n)
+            let spd_arr = std.simd.f32x8.to_array(spd_n)
+            let b_arr = std.simd.f32x8.to_array(bank_n)
+            let rew_arr = std.simd.f32x8.to_array(rew)
+            let k: u64 = 0u64
+            while k < 8u64 {
+                let idx = i + k
+                sv.ep_return[idx] += rew_arr[k]
+                sv.step_count[idx] += 1u32
+                let crashed = z_arr[k] < 60.0f32 || spd_arr[k] < 24.0f32 || std.f32.abs(b_arr[k]) > 1.35f32
+                if crashed {
+                    sv.violation_count[idx] += 1u32
+                }
+                dv.episode_return[idx] = sv.ep_return[idx]
+                dv.violation_count[idx] = sv.violation_count[idx]
+                dv.steps_completed[idx] = sv.step_count[idx]
+                step_frac_arr[k] = sv.step_count[idx].to_f32() * inv_max_steps
+                let done_b = sv.step_count[idx] >= cfg.max_steps || crashed
+                dones[idx] = if done_b { 1u8 } else { 0u8 }
+                if done_b {
+                    any_done = true
+                }
+                k += 1u64
+            }
+
+            store_obs8(
+                mut obs, mut obs_flat, i,
+                (z_n - tgt_alt) * std.simd.f32x8.splat(0.002f32),
+                (spd_n - tgt_spd) * std.simd.f32x8.splat(0.05f32),
+                hdg_n,
+                rate_err,
+                fuel_n * inv_140,
+                std.simd.f32x8.abs(bank_n),
+                x_n * std.simd.f32x8.splat(0.0002f32),
+                std.simd.f32x8.from_array(step_frac_arr),
+            )
+            i += 8u64
+        }
+    } else {
+        // RL_DOMAIN_RACING: High-speed banked cornering + Pacejka tire grip & thermal window
+        let half_w = std.simd.f32x8.splat(7.5f32)
+        let kerb_w = std.simd.f32x8.splat(6.2f32)
+        let g_v = std.simd.f32x8.splat(9.80665f32)
+        let inv_450 = std.simd.f32x8.splat(1.0f32 / 450.0f32)
+        let track_k_scale = std.simd.f32x8.splat(0.011f32 * cfg.disturbance_scale)
+
+        while i + 8u64 <= n {
+            let g_base = offset + i
+            let u_steer = load_act8(actions, g_base, 0u64)
+            let u_thr = std.simd.f32x8.clamp(std.simd.f32x8.splat(0.5f32) * (load_act8(actions, g_base, 1u64) + one_v), 0.0f32, 1.0f32)
+            let u_brk = std.simd.f32x8.clamp(std.simd.f32x8.splat(0.5f32) * (load_act8(actions, g_base, 2u64) + one_v), 0.0f32, 1.0f32)
+
+            let s_m = std.simd.f32x8.load_slice(sv.x, i)
+            let lat_y = std.simd.f32x8.load_slice(sv.y, i)
+            let vx = std.simd.f32x8.load_slice(sv.vx, i)
+            let vy = std.simd.f32x8.load_slice(sv.vy, i)
+            let yaw_r = std.simd.f32x8.load_slice(sv.vz, i)
+            let e_psi = std.simd.f32x8.load_slice(sv.att_0, i)
+            let tire_t = std.simd.f32x8.load_slice(sv.att_2, i)
+
+            // Smooth 2400 m circuit curvature kappa(s) and corner banking beta(s)
+            let track_phase = s_m * std.simd.f32x8.splat(core.TAU_F32 / 2400.0f32)
+            let kappa = track_k_scale * (fast_sin_f32x8(track_phase * std.simd.f32x8.splat(2.0f32))
+                + std.simd.f32x8.splat(0.45f32) * fast_sin_f32x8(track_phase * std.simd.f32x8.splat(5.0f32)))
+            let bank = kappa * std.simd.f32x8.splat(16.0f32)
+
+            // Tire thermal grip window (peak ~365 K) + off-track penalty + aero downforce
+            let abs_y = std.simd.f32x8.abs(lat_y)
+            let off_track = abs_y > half_w
+            let on_kerb = abs_y > kerb_w
+            let t_diff = (tire_t - std.simd.f32x8.splat(365.0f32)) * std.simd.f32x8.splat(0.0105f32)
+            let temp_grip = std.simd.f32x8.clamp(one_v - std.simd.f32x8.splat(0.16f32) * t_diff * t_diff, 0.72f32, 1.04f32)
+            let surf_mu = std.simd.f32x8.select(off_track, std.simd.f32x8.splat(0.55f32), one_v) * temp_grip
+            let downforce_g = one_v + std.simd.f32x8.splat(0.00095f32) * vx * vx
+
+            // Front & rear slip angles + Pacejka lateral acceleration
+            let steer_rad = u_steer * std.simd.f32x8.splat(0.40f32)
+            let v_safe = std.simd.f32x8.max(vx, std.simd.f32x8.splat(6.0f32))
+            let alpha_f = steer_rad - (vy + std.simd.f32x8.splat(1.32f32) * yaw_r) / v_safe
+            let alpha_r = zero_v - (vy - std.simd.f32x8.splat(1.40f32) * yaw_r) / v_safe
+            let fy_f = g_v * downforce_g * surf_mu * fast_pacejka_f32x8(alpha_f)
+            let fy_r = g_v * downforce_g * surf_mu * fast_pacejka_f32x8(alpha_r)
+
+            // Longitudinal acceleration (engine drive - braking - aero drag)
+            let a_long = u_thr * std.simd.f32x8.splat(9.5f32) * surf_mu
+                - u_brk * std.simd.f32x8.splat(16.0f32) * surf_mu
+                - std.simd.f32x8.splat(0.00038f32) * vx * vx
+            let a_lat = std.simd.f32x8.splat(0.5f32) * (fy_f + fy_r) + g_v * bank - vx * yaw_r
+            let a_yaw = std.simd.f32x8.splat(0.95f32) * (fy_f - fy_r) - std.simd.f32x8.splat(1.2f32) * yaw_r
+
+            let vx_n = std.simd.f32x8.clamp(std.simd.f32x8.fma(a_long, dt_v, vx), 4.0f32, 92.0f32)
+            let vy_n = std.simd.f32x8.clamp(std.simd.f32x8.fma(a_lat, dt_v, vy), -18.0f32, 18.0f32)
+            let yaw_n = std.simd.f32x8.clamp(std.simd.f32x8.fma(a_yaw, dt_v, yaw_r), -2.5f32, 2.5f32)
+
+            let ds = vx_n * dt_v
+            let s_n = s_m + ds
+            let e_psi_n = std.simd.f32x8.clamp(e_psi + (yaw_n - kappa * vx_n) * dt_v, -1.55f32, 1.55f32)
+            let d_lat = vx_n * fast_sin_f32x8(e_psi_n) + vy_n
+            let lat_n = std.simd.f32x8.clamp(std.simd.f32x8.fma(d_lat, dt_v, lat_y), -16.0f32, 16.0f32)
+
+            // Tire thermal evolution (heating under slip & braking, convective cooling)
+            let slip_heat = (std.simd.f32x8.abs(alpha_f) + std.simd.f32x8.abs(alpha_r)) * vx_n * std.simd.f32x8.splat(0.35f32)
+                + u_brk * std.simd.f32x8.splat(12.0f32)
+            let cool = (tire_t - std.simd.f32x8.splat(295.0f32)) * std.simd.f32x8.splat(0.08f32)
+            let tire_t_n = std.simd.f32x8.clamp(tire_t + (slip_heat - cool) * dt_v, 295.0f32, 445.0f32)
+
+            let off_pen = std.simd.f32x8.select(off_track, std.simd.f32x8.splat(1.5f32), zero_v)
+            let kerb_pen = std.simd.f32x8.select(on_kerb, std.simd.f32x8.splat(0.15f32), zero_v)
+            let rew = ds * std.simd.f32x8.splat(0.6f32)
+                - w_pos_v * (std.simd.f32x8.abs(lat_n) * std.simd.f32x8.splat(0.08f32))
+                - w_att_v * std.simd.f32x8.abs(e_psi_n)
+                - off_pen - kerb_pen
+
+            std.simd.f32x8.store_slice(s_n, mut sv.x, i)
+            std.simd.f32x8.store_slice(lat_n, mut sv.y, i)
+            std.simd.f32x8.store_slice(vx_n, mut sv.vx, i)
+            std.simd.f32x8.store_slice(vy_n, mut sv.vy, i)
+            std.simd.f32x8.store_slice(yaw_n, mut sv.vz, i)
+            std.simd.f32x8.store_slice(e_psi_n, mut sv.att_0, i)
+            std.simd.f32x8.store_slice(tire_t_n, mut sv.att_2, i)
+            std.simd.f32x8.store_slice(alpha_f, mut sv.rate_0, i)
+            std.simd.f32x8.store_slice(alpha_r, mut sv.rate_1, i)
+            std.simd.f32x8.store_slice(surf_mu, mut sv.resource, i)
+            std.simd.f32x8.store_slice(kappa, mut sv.disturb_0, i)
+            std.simd.f32x8.store_slice(bank, mut sv.disturb_1, i)
+            std.simd.f32x8.store_slice(rew, mut rewards, i)
+
+            std.simd.f32x8.store_slice(std.simd.f32x8.abs(lat_n), mut dv.primary_err, i)
+            std.simd.f32x8.store_slice(std.simd.f32x8.abs(e_psi_n), mut dv.heading_or_nadir_err, i)
+            std.simd.f32x8.store_slice(vx_n, mut dv.speed_mps, i)
+            std.simd.f32x8.store_slice(tire_t_n, mut dv.resource_level, i)
+            std.simd.f32x8.store_slice(surf_mu, mut dv.stability_metric, i)
+
+            let step_frac_arr: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            let lat_arr = std.simd.f32x8.to_array(lat_n)
+            let rew_arr = std.simd.f32x8.to_array(rew)
+            let k: u64 = 0u64
+            while k < 8u64 {
+                let idx = i + k
+                sv.ep_return[idx] += rew_arr[k]
+                sv.step_count[idx] += 1u32
+                let severe_off = std.f32.abs(lat_arr[k]) > 14.5f32
+                if std.f32.abs(lat_arr[k]) > 7.5f32 {
+                    sv.violation_count[idx] += 1u32
+                }
+                dv.episode_return[idx] = sv.ep_return[idx]
+                dv.violation_count[idx] = sv.violation_count[idx]
+                dv.steps_completed[idx] = sv.step_count[idx]
+                step_frac_arr[k] = sv.step_count[idx].to_f32() * inv_max_steps
+                let done_b = sv.step_count[idx] >= cfg.max_steps || severe_off
+                dones[idx] = if done_b { 1u8 } else { 0u8 }
+                if done_b {
+                    any_done = true
+                }
+                k += 1u64
+            }
+
+            store_obs8(
+                mut obs, mut obs_flat, i,
+                lat_n * std.simd.f32x8.splat(1.0f32 / 7.5f32),
+                (vx_n - std.simd.f32x8.splat(62.0f32)) * std.simd.f32x8.splat(0.02f32),
+                e_psi_n,
+                yaw_n,
+                tire_t_n * inv_450,
+                kappa * std.simd.f32x8.splat(50.0f32),
+                s_n * std.simd.f32x8.splat(1.0f32 / 2400.0f32),
+                std.simd.f32x8.from_array(step_frac_arr),
+            )
+            i += 8u64
+        }
+    }
+
+    // Scalar tail for non-multiple-of-8 shard counts (exact parity with SIMD path)
+    let ov = obs.view_of_mut()
+    while i < n {
+        let g = offset + i
+        let u0 = load_act_lane(actions, g, 0u64)
+        let u1 = load_act_lane(actions, g, 1u64)
+        let u2 = load_act_lane(actions, g, 2u64)
+        let u3 = load_act_lane(actions, g, 3u64)
+
+        let rew: f32 = 0.0f32
+        let violated = false
+        let o0: f32 = 0.0f32
+        let o1: f32 = 0.0f32
+        let o2: f32 = 0.0f32
+        let o3: f32 = 0.0f32
+        let o4: f32 = 0.0f32
+        let o5: f32 = 0.0f32
+        let o6: f32 = 0.0f32
+
+        if cfg.domain == RL_DOMAIN_ORBITAL {
+            let n_orb: f32 = 0.0011068f32
+            let n2 = n_orb * n_orb
+            let f_scale: f32 = if sv.resource[i] > 0.0f32 { 0.18f32 } else { 0.0f32 }
+            let ax = 3.0f32 * n2 * sv.x[i] + 2.0f32 * n_orb * sv.vy[i] + u0 * f_scale
+            let ay = -2.0f32 * n_orb * sv.vx[i] + u1 * f_scale + sv.disturb_0[i]
+            let az = -n2 * sv.z[i] + u2 * f_scale
+            sv.vx[i] += ax * dt
+            sv.vy[i] += ay * dt
+            sv.vz[i] += az * dt
+            sv.x[i] += sv.vx[i] * dt
+            sv.y[i] += sv.vy[i] * dt
+            sv.z[i] += sv.vz[i] * dt
+            sv.rate_0[i] += (-3.0f32 * n2 * sv.att_0[i] + 0.025f32 * u3 - 0.18f32 * sv.rate_0[i] + sv.disturb_1[i]) * dt
+            sv.rate_1[i] += (-3.0f32 * n2 * sv.att_1[i] - 0.18f32 * sv.rate_1[i]) * dt
+            sv.att_0[i] = core.clamp_f32(sv.att_0[i] + sv.rate_0[i] * dt, -3.14f32, 3.14f32)
+            sv.att_1[i] = core.clamp_f32(sv.att_1[i] + sv.rate_1[i] * dt, -3.14f32, 3.14f32)
+            let u_mag = core.safe_sqrt_f32(u0 * u0 + u1 * u1 + u2 * u2 + 1e-8f32)
+            sv.resource[i] = std.f32.max(0.0f32, sv.resource[i] - u_mag * 0.015f32 * dt)
+            let pos_err = core.safe_sqrt_f32(sv.x[i] * sv.x[i] + sv.y[i] * sv.y[i] + sv.z[i] * sv.z[i])
+            let vel_err = core.safe_sqrt_f32(sv.vx[i] * sv.vx[i] + sv.vy[i] * sv.vy[i] + sv.vz[i] * sv.vz[i])
+            let att_err = core.safe_sqrt_f32(sv.att_0[i] * sv.att_0[i] + sv.att_1[i] * sv.att_1[i])
+            let rate_err = core.safe_sqrt_f32(sv.rate_0[i] * sv.rate_0[i] + sv.rate_1[i] * sv.rate_1[i])
+            let lock_b: f32 = if pos_err < 15.0f32 { 0.5f32 } else { 0.0f32 }
+            rew = 1.0f32 + lock_b - cfg.w_pos * pos_err * 0.01f32 - cfg.w_att * att_err - cfg.w_fuel * u_mag
+            violated = pos_err > 800.0f32
+            dv.primary_err[i] = pos_err
+            dv.heading_or_nadir_err[i] = att_err
+            dv.speed_mps[i] = vel_err
+            dv.resource_level[i] = sv.resource[i]
+            dv.stability_metric[i] = 1.0f32 / (1.0f32 + att_err)
+            o0 = pos_err * 0.01f32
+            o1 = vel_err
+            o2 = att_err
+            o3 = rate_err * 10.0f32
+            o4 = sv.resource[i] * 0.05f32
+            o5 = u_mag
+            o6 = lock_b
+        } else if cfg.domain == RL_DOMAIN_FLIGHT {
+            let u_thr = core.clamp_f32(0.5f32 * (u3 + 1.0f32), 0.0f32, 1.0f32)
+            let wave = fast_sin_scalar(sv.x[i] * 0.0025f32 + sv.y[i] * 0.002f32)
+            let wz_g = wave * 3.5f32 * cfg.disturbance_scale * 0.35f32
+            sv.rate_1[i] += (2.8f32 * u0 - 2.4f32 * sv.rate_1[i] - 0.6f32 * sv.att_1[i]) * dt
+            sv.rate_0[i] += (2.2f32 * u1 - 2.6f32 * sv.rate_0[i] - 0.9f32 * sv.att_0[i]) * dt
+            sv.att_1[i] = core.clamp_f32(sv.att_1[i] + sv.rate_1[i] * dt, -1.45f32, 1.45f32)
+            sv.att_0[i] = core.clamp_f32(sv.att_0[i] + sv.rate_0[i] * dt, -0.65f32, 0.65f32)
+            let rho_r = core.clamp_f32(1.0f32 - sv.z[i] * 0.000082f32, 0.25f32, 1.05f32)
+            let thr_a: f32 = if sv.resource[i] > 0.0f32 { u_thr * 3.6f32 * rho_r } else { 0.0f32 }
+            let drg_a = 0.00048f32 * rho_r * sv.vx[i] * sv.vx[i]
+            let a_l = thr_a - drg_a - 9.80665f32 * fast_sin_scalar(sv.att_0[i])
+            sv.vx[i] = core.clamp_f32(sv.vx[i] + a_l * dt, 18.0f32, 115.0f32)
+            let climb = sv.vx[i] * fast_sin_scalar(sv.att_0[i]) + wz_g
+            sv.vy[i] = climb
+            sv.z[i] = std.f32.max(0.0f32, sv.z[i] + climb * dt)
+            let tr = (9.80665f32 * fast_sin_scalar(sv.att_1[i])) / std.f32.max(sv.vx[i], 20.0f32) + 0.35f32 * u2
+            sv.att_2[i] = core.clamp_f32(sv.att_2[i] + tr * dt, -3.14f32, 3.14f32)
+            sv.x[i] += (sv.vx[i] * fast_sin_scalar(sv.att_2[i] + 1.5707964f32) + sv.disturb_0[i]) * dt
+            sv.y[i] += (sv.vx[i] * fast_sin_scalar(sv.att_2[i]) + sv.disturb_1[i]) * dt
+            sv.resource[i] = std.f32.max(0.0f32, sv.resource[i] - u_thr * 0.065f32 * dt)
+            let alt_err = std.f32.abs(sv.z[i] - 1500.0f32)
+            let spd_err = std.f32.abs(sv.vx[i] - 62.0f32)
+            let hdg_err = std.f32.abs(sv.att_2[i])
+            rew = 1.0f32 - cfg.w_pos * (alt_err * 0.005f32 + spd_err * 0.02f32)
+                - cfg.w_att * (hdg_err + std.f32.abs(sv.att_1[i]) * 0.4f32) - cfg.w_fuel * u_thr
+            violated = sv.z[i] < 60.0f32 || sv.vx[i] < 24.0f32 || std.f32.abs(sv.att_1[i]) > 1.35f32
+            dv.primary_err[i] = alt_err
+            dv.heading_or_nadir_err[i] = hdg_err
+            dv.speed_mps[i] = sv.vx[i]
+            dv.resource_level[i] = sv.resource[i]
+            dv.stability_metric[i] = 1.0f32 + std.f32.abs(sv.att_1[i]) * 0.8f32
+            o0 = (sv.z[i] - 1500.0f32) * 0.002f32
+            o1 = (sv.vx[i] - 62.0f32) * 0.05f32
+            o2 = sv.att_2[i]
+            o3 = core.safe_sqrt_f32(sv.rate_0[i] * sv.rate_0[i] + sv.rate_1[i] * sv.rate_1[i])
+            o4 = sv.resource[i] / 140.0f32
+            o5 = std.f32.abs(sv.att_1[i])
+            o6 = sv.x[i] * 0.0002f32
+        } else {
+            let u_thr = core.clamp_f32(0.5f32 * (u1 + 1.0f32), 0.0f32, 1.0f32)
+            let u_brk = core.clamp_f32(0.5f32 * (u2 + 1.0f32), 0.0f32, 1.0f32)
+            let ph = sv.x[i] * (core.TAU_F32 / 2400.0f32)
+            let kappa = 0.011f32 * cfg.disturbance_scale * (fast_sin_scalar(ph * 2.0f32) + 0.45f32 * fast_sin_scalar(ph * 5.0f32))
+            let bank = kappa * 16.0f32
+            let off_t = std.f32.abs(sv.y[i]) > 7.5f32
+            let on_k = std.f32.abs(sv.y[i]) > 6.2f32
+            let td = (sv.att_2[i] - 365.0f32) * 0.0105f32
+            let tg = core.clamp_f32(1.0f32 - 0.16f32 * td * td, 0.72f32, 1.04f32)
+            let smu = (if off_t { 0.55f32 } else { 1.0f32 }) * tg
+            let df_g = 1.0f32 + 0.00095f32 * sv.vx[i] * sv.vx[i]
+            let st_rad = u0 * 0.40f32
+            let vs = std.f32.max(sv.vx[i], 6.0f32)
+            let af = st_rad - (sv.vy[i] + 1.32f32 * sv.vz[i]) / vs
+            let ar = -(sv.vy[i] - 1.40f32 * sv.vz[i]) / vs
+            let fyf = 9.80665f32 * df_g * smu * fast_pacejka_scalar(af)
+            let fyr = 9.80665f32 * df_g * smu * fast_pacejka_scalar(ar)
+            let al = u_thr * 9.5f32 * smu - u_brk * 16.0f32 * smu - 0.00038f32 * sv.vx[i] * sv.vx[i]
+            let alat = 0.5f32 * (fyf + fyr) + 9.80665f32 * bank - sv.vx[i] * sv.vz[i]
+            let ayaw = 0.95f32 * (fyf - fyr) - 1.2f32 * sv.vz[i]
+            sv.vx[i] = core.clamp_f32(sv.vx[i] + al * dt, 4.0f32, 92.0f32)
+            sv.vy[i] = core.clamp_f32(sv.vy[i] + alat * dt, -18.0f32, 18.0f32)
+            sv.vz[i] = core.clamp_f32(sv.vz[i] + ayaw * dt, -2.5f32, 2.5f32)
+            let ds = sv.vx[i] * dt
+            sv.x[i] += ds
+            sv.att_0[i] = core.clamp_f32(sv.att_0[i] + (sv.vz[i] - kappa * sv.vx[i]) * dt, -1.55f32, 1.55f32)
+            sv.y[i] = core.clamp_f32(sv.y[i] + (sv.vx[i] * fast_sin_scalar(sv.att_0[i]) + sv.vy[i]) * dt, -16.0f32, 16.0f32)
+            let sheat = (std.f32.abs(af) + std.f32.abs(ar)) * sv.vx[i] * 0.35f32 + u_brk * 12.0f32
+            let cool = (sv.att_2[i] - 295.0f32) * 0.08f32
+            sv.att_2[i] = core.clamp_f32(sv.att_2[i] + (sheat - cool) * dt, 295.0f32, 445.0f32)
+            sv.rate_0[i] = af
+            sv.rate_1[i] = ar
+            sv.resource[i] = smu
+            sv.disturb_0[i] = kappa
+            sv.disturb_1[i] = bank
+            let open_p: f32 = if off_t { 1.5f32 } else { 0.0f32 }
+            let kerb_p: f32 = if on_k { 0.15f32 } else { 0.0f32 }
+            rew = ds * 0.6f32 - cfg.w_pos * std.f32.abs(sv.y[i]) * 0.08f32 - cfg.w_att * std.f32.abs(sv.att_0[i]) - open_p - kerb_p
+            violated = std.f32.abs(sv.y[i]) > 14.5f32
+            dv.primary_err[i] = std.f32.abs(sv.y[i])
+            dv.heading_or_nadir_err[i] = std.f32.abs(sv.att_0[i])
+            dv.speed_mps[i] = sv.vx[i]
+            dv.resource_level[i] = sv.att_2[i]
+            dv.stability_metric[i] = smu
+            o0 = sv.y[i] / 7.5f32
+            o1 = (sv.vx[i] - 62.0f32) * 0.02f32
+            o2 = sv.att_0[i]
+            o3 = sv.vz[i]
+            o4 = sv.att_2[i] / 450.0f32
+            o5 = kappa * 50.0f32
+            o6 = sv.x[i] / 2400.0f32
+        }
+
+        rewards[i] = rew
+        sv.ep_return[i] += rew
+        sv.step_count[i] += 1u32
+        if violated {
+            sv.violation_count[i] += 1u32
+        }
+        dv.episode_return[i] = sv.ep_return[i]
+        dv.violation_count[i] = sv.violation_count[i]
+        dv.steps_completed[i] = sv.step_count[i]
+        let o7 = sv.step_count[i].to_f32() * inv_max_steps
+
+        ov.pos_err[i] = o0
+        ov.vel_err[i] = o1
+        ov.att_err[i] = o2
+        ov.rate_err[i] = o3
+        ov.resource_frac[i] = o4
+        ov.hazard_metric[i] = o5
+        ov.progress[i] = o6
+        ov.step_frac[i] = o7
+        let fb = i * RL_OBS_DIM
+        obs_flat[fb] = o0
+        obs_flat[fb + 1u64] = o1
+        obs_flat[fb + 2u64] = o2
+        obs_flat[fb + 3u64] = o3
+        obs_flat[fb + 4u64] = o4
+        obs_flat[fb + 5u64] = o5
+        obs_flat[fb + 6u64] = o6
+        obs_flat[fb + 7u64] = o7
+
+        let done_b = sv.step_count[i] >= cfg.max_steps || violated
+        dones[i] = if done_b { 1u8 } else { 0u8 }
+        if done_b {
+            any_done = true
+        }
+        i += 1u64
+    }
+    any_done
+}
+
+priv fn step_shard_zero_alloc(mut shard: RlShard, cfg: RlConfig, actions: [f32]) {
+    let any_done = step_shard_parts(
+        shard.offset,
+        shard.count,
+        mut shard.states,
+        mut shard.obs,
+        mut shard.diagnostics,
+        mut shard.rewards,
+        mut shard.dones,
+        mut shard.obs_flat,
+        cfg,
+        actions,
+    )
+    if any_done {
+        reset_done_slots(mut shard.states, shard.dones.view_of(), cfg)
+    }
+}
+
+priv fn gather_shard_outputs(pool: RlPool, mut rewards_out: [f32], mut dones_out: [u8]) {
+    let n_shards = pool.shards.len()
+    let s: u64 = 0u64
+    while s < n_shards {
+        let base = pool.shards[s].offset
+        let cnt = pool.shards[s].count
+        let k: u64 = 0u64
+        while k + 8u64 <= cnt && base + k + 8u64 <= rewards_out.len() {
+            let rv = std.simd.f32x8.load_slice(pool.shards[s].rewards.view_of(), k)
+            std.simd.f32x8.store_slice(rv, mut rewards_out, base + k)
+            k += 8u64
+        }
+        while k < cnt && base + k < rewards_out.len() {
+            rewards_out[base + k] = pool.shards[s].rewards[k]
+            k += 1u64
+        }
+        let d: u64 = 0u64
+        while d < cnt && base + d < dones_out.len() {
+            dones_out[base + d] = pool.shards[s].dones[d]
+            d += 1u64
+        }
+        s += 1u64
+    }
+}
+
+/// Step all `n_envs` environments via 8-wide SIMD with strictly ZERO heap allocations!
+/// Safe inside `@budget(max_heap_allocs: 0)` hot loops.
+pub fn RlPool.step(
+    mut pool: RlPool,
+    actions: [f32],
+    mut rewards_out: [f32],
+    mut dones_out: [u8],
+) {
+    let cfg = pool.config
+    let n_shards = pool.shards.len()
+    let s: u64 = 0u64
+    while s < n_shards {
+        step_shard_zero_alloc(mut pool.shards[s], cfg, actions)
+        s += 1u64
+    }
+    gather_shard_outputs(pool, mut rewards_out, mut dones_out)
+}
+
+/// Parallel multi-core SIMD step distributing `RlShard`s across `std.tasks.Tasks` (`PoolTasks`).
+pub fn RlPool.step_par(
+    mut pool: RlPool,
+    actions: [f32],
+    mut rewards_out: [f32],
+    mut dones_out: [u8],
+) needs { std.tasks.Tasks } {
+    let cfg = pool.config
+    if pool.shards.len() <= 1u64 {
+        pool.step(actions, mut rewards_out, mut dones_out)
+        return
+    }
+    std.tasks.par_for_chunks_mut(mut pool.shards, 1u64, { _, mut chunk =>
+        let k: u64 = 0u64
+        while k < chunk.len() {
+            step_shard_zero_alloc(mut chunk[k], cfg, actions)
+            k += 1u64
+        }
+    })
+    gather_shard_outputs(pool, mut rewards_out, mut dones_out)
+}
+
+/// O(1) zero-allocation counterfactual per-env fork: copies exact physical state & diagnostics
+/// from `src_env` into `dst_env` and assigns a fresh deterministic `rng_state` from `new_seed`.
+pub fn RlPool.fork_env(mut pool: RlPool, src_env: u64, dst_env: u64, new_seed: u64) -> bool {
+    if src_env >= pool.n_envs || dst_env >= pool.n_envs {
+        return false
+    }
+    let src_s = src_env / pool.shard_size
+    let src_l = src_env - src_s * pool.shard_size
+    let dst_s = dst_env / pool.shard_size
+    let dst_l = dst_env - dst_s * pool.shard_size
+
+    let st = read_state_from_shard(pool.shards[src_s], src_l)
+    st.rng_state = core.splitmix64(new_seed ^ 0x517cc1b727220a95u64)
+    write_state_to_shard(mut pool.shards[dst_s], dst_l, st)
+
+    let obs = pool.get_obs(src_env)
+    let ov = pool.shards[dst_s].obs.view_of_mut()
+    ov.pos_err[dst_l] = obs.pos_err
+    ov.vel_err[dst_l] = obs.vel_err
+    ov.att_err[dst_l] = obs.att_err
+    ov.rate_err[dst_l] = obs.rate_err
+    ov.resource_frac[dst_l] = obs.resource_frac
+    ov.hazard_metric[dst_l] = obs.hazard_metric
+    ov.progress[dst_l] = obs.progress
+    ov.step_frac[dst_l] = obs.step_frac
+
+    let diag = pool.get_diagnostics(src_env)
+    let dv = pool.shards[dst_s].diagnostics.view_of_mut()
+    dv.primary_err[dst_l] = diag.primary_err
+    dv.heading_or_nadir_err[dst_l] = diag.heading_or_nadir_err
+    dv.speed_mps[dst_l] = diag.speed_mps
+    dv.resource_level[dst_l] = diag.resource_level
+    dv.stability_metric[dst_l] = diag.stability_metric
+    dv.episode_return[dst_l] = diag.episode_return
+    dv.violation_count[dst_l] = diag.violation_count
+    dv.steps_completed[dst_l] = diag.steps_completed
+    true
+}
+
+/// O(1) zero-allocation deterministic reset of a single environment slot.
+pub fn RlPool.reset_env(mut pool: RlPool, env_idx: u64, seed: u64) -> bool {
+    if env_idx >= pool.n_envs {
+        return false
+    }
+    let s = env_idx / pool.shard_size
+    let l = env_idx - s * pool.shard_size
+    let st = init_env_state(pool.config.domain, pool.config.disturbance_scale, seed)
+    write_state_to_shard(mut pool.shards[s], l, st)
+    pool.shards[s].rewards[l] = 0.0f32
+    pool.shards[s].dones[l] = 0u8
+    true
+}
+
+/// Read the latest `RlObs` for environment `env_idx`.
+pub fn RlPool.get_obs(pool: RlPool, env_idx: u64) -> RlObs {
+    if env_idx >= pool.n_envs {
+        return RlObs.default()
+    }
+    let s = env_idx / pool.shard_size
+    let l = env_idx - s * pool.shard_size
+    let ov = pool.shards[s].obs.view_of()
+    RlObs {
+        pos_err: ov.pos_err[l],
+        vel_err: ov.vel_err[l],
+        att_err: ov.att_err[l],
+        rate_err: ov.rate_err[l],
+        resource_frac: ov.resource_frac[l],
+        hazard_metric: ov.hazard_metric[l],
+        progress: ov.progress[l],
+        step_frac: ov.step_frac[l],
+    }
+}
+
+/// Read the latest `RlDiagnostics` for environment `env_idx`.
+pub fn RlPool.get_diagnostics(pool: RlPool, env_idx: u64) -> RlDiagnostics {
+    if env_idx >= pool.n_envs {
+        return RlDiagnostics.default()
+    }
+    let s = env_idx / pool.shard_size
+    let l = env_idx - s * pool.shard_size
+    let dv = pool.shards[s].diagnostics.view_of()
+    RlDiagnostics {
+        primary_err: dv.primary_err[l],
+        heading_or_nadir_err: dv.heading_or_nadir_err[l],
+        speed_mps: dv.speed_mps[l],
+        resource_level: dv.resource_level[l],
+        stability_metric: dv.stability_metric[l],
+        episode_return: dv.episode_return[l],
+        violation_count: dv.violation_count[l],
+        steps_completed: dv.steps_completed[l],
+    }
+}
+
+/// Read the full physical `RlEnvState` for environment `env_idx`.
+pub fn RlPool.get_state(pool: RlPool, env_idx: u64) -> RlEnvState {
+    if env_idx >= pool.n_envs {
+        return RlEnvState.default()
+    }
+    let s = env_idx / pool.shard_size
+    let l = env_idx - s * pool.shard_size
+    read_state_from_shard(pool.shards[s], l)
+}
+
+/// Copy flattened `[n_envs * 8]` observations into `out` with zero heap allocations.
+pub fn RlPool.copy_obs_flat(pool: RlPool, mut out: [f32]) {
+    let n_shards = pool.shards.len()
+    let s: u64 = 0u64
+    while s < n_shards {
+        let base = pool.shards[s].offset * RL_OBS_DIM
+        let flat = pool.shards[s].obs_flat.view_of()
+        let len = flat.len()
+        let k: u64 = 0u64
+        while k < len && base + k < out.len() {
+            out[base + k] = flat[k]
+            k += 1u64
+        }
+        s += 1u64
+    }
+}

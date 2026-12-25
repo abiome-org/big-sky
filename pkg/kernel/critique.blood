@@ -1,0 +1,340 @@
+namespace kernel
+
+// ============================================================================
+// Layer E — Structured Physical, Optical, & Radiometric Self-Critique
+//
+// Evaluates rendered multispectral/thermal frames and coupled physics states
+// to detect geometry interpenetration, framing/occlusion failures, optical
+// saturation, SNR degradation, motion blur, water-volume drift, orbital energy
+// drift, and NaN/Inf corruption.
+// ============================================================================
+
+pub const CRITIQUE_METRIC_COUNT: u64 = 14u64
+
+/// Structured Layer E self-critique diagnostics (`@repr(C)` for direct C-ABI & Python export).
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct CritiqueReport {
+    pub ground_clearance_m: f32
+    pub interpenetration_count: u32
+    pub target_coverage_frac: f32
+    pub target_occlusion_frac: f32
+    pub gsd_m: f32
+    pub solar_elevation_deg: f32
+    pub water_glint_angle_deg: f32
+    pub clipped_pixel_frac: f32
+    pub mean_snr_db: f32
+    pub motion_blur_px: f32
+    pub water_volume_rel_err: f32
+    pub orbital_energy_rel_err: f32
+    pub nan_inf_count: u32
+    pub overall_valid: bool
+}
+
+priv fn count_non_finite_f32(xs: [f32]) -> u32 {
+    let bad: u32 = 0u32
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if !std.f32.is_finite(xs[i]) {
+            bad += 1u32
+        }
+        i += 1u64
+    }
+    bad
+}
+
+priv fn compute_water_volume_rel_err(s: Session) -> f32 {
+    if s.initial_water_vol <= 1.0e-6 {
+        return 0.0f32
+    }
+    let cur = s.hydro.total_water_volume()
+    if !std.f64.is_finite(cur) {
+        return 1.0f32
+    }
+    (std.f64.abs(cur - s.initial_water_vol) / s.initial_water_vol).to_f32()
+}
+
+priv fn compute_orbital_energy_rel_err(s: Session) -> f32 {
+    let e0 = s.initial_orbital_energy
+    if std.f64.abs(e0) <= 1.0e-6 {
+        return 0.0f32
+    }
+    let cur = physics.specific_orbital_energy(s.orbital)
+    if !std.f64.is_finite(cur) {
+        return 1.0f32
+    }
+    (std.f64.abs(cur - e0) / std.f64.abs(e0)).to_f32()
+}
+
+priv fn compute_ground_clearance_and_interpenetration(s: Session, cam: optics.CameraSpec) -> (f32, u32) {
+    let interpen: u32 = 0u32
+    let clearance: f32 = 0.0f32
+
+    if s.domain == DOMAIN_FLIGHT {
+        let gx = s.flight.pos_enu.x.to_f32()
+        let gy = s.flight.pos_enu.y.to_f32()
+        let gz = s.terrain.height_at(gx, gy)
+        clearance = s.flight.pos_enu.z.to_f32() - gz
+        if clearance < -0.5f32 {
+            interpen += 1u32
+        }
+    } else if s.domain == DOMAIN_RACING {
+        let rx = s.racing.pos_enu.x
+        let ry = s.racing.pos_enu.y
+        let rz = s.racing.pos_enu.z.to_f32()
+        let surf_z = match s.corridor {
+            .Some(corr) => corr.query(rx, ry).center_z.to_f32()
+            .None => s.terrain.height_at(rx.to_f32(), ry.to_f32())
+        }
+        clearance = rz - surf_z
+        if clearance < -0.75f32 {
+            interpen += 1u32
+        }
+    } else {
+        let cx = cam.pos_enu.x.to_f32()
+        let cy = cam.pos_enu.y.to_f32()
+        let gz = s.terrain.height_at(cx, cy)
+        clearance = cam.pos_enu.z.to_f32() - gz
+        if clearance < -0.25f32 {
+            interpen += 1u32
+        }
+    }
+
+    // Check vehicle / aircraft / building placements against local terrain floor
+    let n_inst = s.scene.instances.len()
+    let check_n = std.num.min(n_inst, 256u64)
+    let i: u64 = 0u64
+    while i < check_n {
+        let inst = s.scene.instances[i]
+        let sem = inst.sem_override
+        if (inst.flags & world.INST_FLAG_HIDDEN) == 0u32
+            && (sem == core.SEM_VEHICLE || sem == core.SEM_AIRCRAFT)
+        {
+            let p = s.scene.inst_world_pos[i]
+            let gz = s.terrain.height_at(p.x.to_f32(), p.y.to_f32())
+            if p.z.to_f32() < gz - 2.5f32 {
+                interpen += 1u32
+            }
+        }
+        i += 1u64
+    }
+
+    (clearance, interpen)
+}
+
+priv fn compute_water_glint_angle_deg(sun_dir: core.Vec3f, cam: optics.CameraSpec) -> f32 {
+    let to_cam = core.v3d_sub(cam.pos_enu, cam.look_at_enu)
+    let dist = core.v3d_len(to_cam)
+    let view_to_cam = if dist > 1.0e-6 {
+        core.v3d_to_f(core.v3d_scale(to_cam, 1.0 / dist))
+    } else {
+        core.vec3f(0.0f32, 0.0f32, 1.0f32)
+    }
+    let sd = core.v3f_norm(sun_dir)
+    // Specular reflection of incoming sun ray (-sd) across horizontal water normal (0, 0, 1)
+    let r_sun = core.v3f_norm(core.vec3f(-sd.x, -sd.y, sd.z))
+    let cos_g = core.clamp_f32(core.v3f_dot(view_to_cam, r_sun), -1.0f32, 1.0f32)
+    std.f32.acos(cos_g) * core.RAD_TO_DEG_F32
+}
+
+priv fn compute_motion_blur_px(cam: optics.CameraSpec, basis: optics.CameraBasis) -> f32 {
+    let exp_s = std.f32.max(0.0f32, cam.exposure_s)
+    if exp_s <= 0.0f32 {
+        return 0.0f32
+    }
+    let lin_speed = core.v3f_len(cam.vel_enu)
+    let ang_speed = core.v3f_len(cam.ang_vel_rad_s)
+    let gsd = std.f32.max(1.0e-4f32, basis.gsd_m)
+    let lin_px = (lin_speed * exp_s) / gsd
+    let rot_px = (ang_speed * exp_s) * basis.focal_px
+    lin_px + rot_px
+}
+
+/// Evaluate structured physical, optical, and radiometric self-critique diagnostics
+/// over a rendered frame, detector output, camera spec, and live simulation session.
+pub fn evaluate_critique(
+    s: Session,
+    frame: optics.RenderFrame,
+    out: optics.SensorOutput,
+    cam: optics.CameraSpec,
+) -> CritiqueReport {
+    let basis = optics.camera_basis(cam)
+    let (clearance, interpen) = compute_ground_clearance_and_interpenetration(s, cam)
+
+    // Target geometry coverage & cloud obscuration across rendered frame
+    let npix = frame.depth.len()
+    let hit_count: u64 = 0u64
+    let cloud_occ_sum: f64 = 0.0
+    let i: u64 = 0u64
+    while i < npix {
+        let d = frame.depth[i]
+        if d > 0.0f32 && d < 1.0e20f32 && std.f32.is_finite(d) {
+            hit_count += 1u64
+        }
+        if i < frame.cloud_trans.len() {
+            let ct = core.saturate_f32(frame.cloud_trans[i])
+            cloud_occ_sum += (1.0 - ct.to_f64())
+        }
+        i += 1u64
+    }
+    let coverage: f32 = if npix > 0u64 {
+        hit_count.to_f32() / npix.to_f32()
+    } else {
+        0.0f32
+    }
+
+    // Pose-box occlusion ratio across non-terrain targets in frustum (combined with cloud obscuration)
+    let boxes = optics.extract_pose_boxes(s.scene, cam, frame)
+    let target_boxes: u64 = 0u64
+    let occluded_boxes: u64 = 0u64
+    let bi: u64 = 0u64
+    while bi < boxes.len() {
+        let sid = boxes[bi].sem_id
+        if sid != core.SEM_TERRAIN_GROUND
+            && sid != core.SEM_TERRAIN_ROCK
+            && sid != core.SEM_TERRAIN_GRASS
+            && sid != core.SEM_WATER_SURFACE
+        {
+            target_boxes += 1u64
+            if boxes[bi].occluded != 0u32 {
+                occluded_boxes += 1u64
+            }
+        }
+        bi += 1u64
+    }
+    let box_occ: f32 = if target_boxes > 0u64 {
+        occluded_boxes.to_f32() / target_boxes.to_f32()
+    } else {
+        0.0f32
+    }
+    let cloud_occ: f32 = if npix > 0u64 {
+        (cloud_occ_sum / npix.to_f64()).to_f32()
+    } else {
+        0.0f32
+    }
+    let occlusion = core.saturate_f32(std.f32.max(box_occ, cloud_occ))
+
+    let gsd = if frame.gsd_m > 0.0f32 { frame.gsd_m } else { basis.gsd_m }
+    let solar_elev = s.sun_elev_deg
+    let glint_deg = compute_water_glint_angle_deg(s.sun_dir, cam)
+    let clipped = out.clipped_fraction
+    let snr_db = out.mean_snr_db
+    let blur_px = compute_motion_blur_px(cam, basis)
+    let water_err = compute_water_volume_rel_err(s)
+    let orb_err = compute_orbital_energy_rel_err(s)
+
+    let nan_cnt: u32 = count_non_finite_f32(frame.rgb_hdr.view_of())
+        + count_non_finite_f32(frame.nir_850.view_of())
+        + count_non_finite_f32(frame.lwir_temp_k.view_of())
+        + count_non_finite_f32(frame.depth.view_of())
+        + count_non_finite_f32(out.rgb_display.view_of())
+        + count_non_finite_f32(out.ndvi.view_of())
+
+    let valid = nan_cnt == 0u32
+        && interpen == 0u32
+        && water_err < 0.05f32
+        && orb_err < 0.05f32
+        && clipped < 0.50f32
+        && std.f32.is_finite(gsd)
+        && std.f32.is_finite(snr_db)
+
+    CritiqueReport {
+        ground_clearance_m: clearance,
+        interpenetration_count: interpen,
+        target_coverage_frac: coverage,
+        target_occlusion_frac: occlusion,
+        gsd_m: gsd,
+        solar_elevation_deg: solar_elev,
+        water_glint_angle_deg: glint_deg,
+        clipped_pixel_frac: clipped,
+        mean_snr_db: snr_db,
+        motion_blur_px: blur_px,
+        water_volume_rel_err: water_err,
+        orbital_energy_rel_err: orb_err,
+        nan_inf_count: nan_cnt,
+        overall_valid: valid,
+    }
+}
+
+/// Evaluate live session-level critique (updating cached render diagnostics with fresh
+/// physics invariants, or evaluating baseline geometry/physics invariants if no frame rendered yet).
+pub fn evaluate_session_critique(s: Session) -> CritiqueReport {
+    let water_err = compute_water_volume_rel_err(s)
+    let orb_err = compute_orbital_energy_rel_err(s)
+    if s.has_rendered {
+        let rep = s.last_critique
+        rep.water_volume_rel_err = water_err
+        rep.orbital_energy_rel_err = orb_err
+        rep.solar_elevation_deg = s.sun_elev_deg
+        rep.overall_valid = rep.nan_inf_count == 0u32
+            && rep.interpenetration_count == 0u32
+            && water_err < 0.05f32
+            && orb_err < 0.05f32
+            && rep.clipped_pixel_frac < 0.50f32
+        return rep
+    }
+    let cam = s.last_cam
+    let (clearance, interpen) = compute_ground_clearance_and_interpenetration(s, cam)
+    let glint_deg = compute_water_glint_angle_deg(s.sun_dir, cam)
+    let valid = interpen == 0u32 && water_err < 0.05f32 && orb_err < 0.05f32
+    CritiqueReport {
+        ground_clearance_m: clearance,
+        interpenetration_count: interpen,
+        target_coverage_frac: 0.0f32,
+        target_occlusion_frac: 0.0f32,
+        gsd_m: s.last_gsd_m,
+        solar_elevation_deg: s.sun_elev_deg,
+        water_glint_angle_deg: glint_deg,
+        clipped_pixel_frac: s.last_clipped_frac,
+        mean_snr_db: s.last_snr_db,
+        motion_blur_px: 0.0f32,
+        water_volume_rel_err: water_err,
+        orbital_energy_rel_err: orb_err,
+        nan_inf_count: 0u32,
+        overall_valid: valid,
+    }
+}
+
+/// Serialize `CritiqueReport` to clean JSON.
+pub fn CritiqueReport.to_json(c: CritiqueReport) -> str {
+    let w = std.json.Writer.with_capacity(512u64)
+    w.object { mut jw =>
+        jw.field_f32("ground_clearance_m", c.ground_clearance_m)
+        jw.field_u64("interpenetration_count", c.interpenetration_count.to_u64())
+        jw.field_f32("target_coverage_frac", c.target_coverage_frac)
+        jw.field_f32("target_occlusion_frac", c.target_occlusion_frac)
+        jw.field_f32("gsd_m", c.gsd_m)
+        jw.field_f32("solar_elevation_deg", c.solar_elevation_deg)
+        jw.field_f32("water_glint_angle_deg", c.water_glint_angle_deg)
+        jw.field_f32("clipped_pixel_frac", c.clipped_pixel_frac)
+        jw.field_f32("mean_snr_db", c.mean_snr_db)
+        jw.field_f32("motion_blur_px", c.motion_blur_px)
+        jw.field_f32("water_volume_rel_err", c.water_volume_rel_err)
+        jw.field_f32("orbital_energy_rel_err", c.orbital_energy_rel_err)
+        jw.field_u64("nan_inf_count", c.nan_inf_count.to_u64())
+        jw.field_bool("overall_valid", c.overall_valid)
+    }
+    std.json.Writer.finish(move w)
+}
+
+/// Write all 14 `CritiqueReport` metrics into a caller-owned `f32` buffer (`len >= 14`).
+pub fn CritiqueReport.write_metrics_f32(c: CritiqueReport, mut out: [f32]) -> i32 {
+    if out.len() < CRITIQUE_METRIC_COUNT {
+        return -2i32
+    }
+    out[0] = c.ground_clearance_m
+    out[1] = c.interpenetration_count.to_f32()
+    out[2] = c.target_coverage_frac
+    out[3] = c.target_occlusion_frac
+    out[4] = c.gsd_m
+    out[5] = c.solar_elevation_deg
+    out[6] = c.water_glint_angle_deg
+    out[7] = c.clipped_pixel_frac
+    out[8] = c.mean_snr_db
+    out[9] = c.motion_blur_px
+    out[10] = c.water_volume_rel_err
+    out[11] = c.orbital_energy_rel_err
+    out[12] = c.nan_inf_count.to_f32()
+    out[13] = if c.overall_valid { 1.0f32 } else { 0.0f32 }
+    0i32
+}

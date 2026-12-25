@@ -1,0 +1,1024 @@
+namespace kernel
+
+// ============================================================================
+// BigSky Exact 1:1 Photoreal Path-Tracer CLI Commands (`render-sierra`, `render-tile`)
+//
+// Matches `src/cli/main.cpp` (`sierra_render`) and `src/cli/sierra_tile.cpp`
+// (`sierra_tile`) 1:1 using pure-Blood `pkg/optics/sierra_renderer.blood`,
+// `pkg/core/sierra_material.blood`, `pkg/atmo/sierra_{sky,clouds}.blood`, and
+// the zero-loss Embree 4.4.0 + Intel OIDN 2.3.3 CUDA bridge.
+// ============================================================================
+
+priv fn parse_f32_or(s: str, fb: f32) -> f32 {
+    let v = std.num.parse_f64(s) catch {
+        Malformed { .. } => return fb
+    }
+    v.to_f32()
+}
+
+priv fn parse_f64_or(s: str, fb: f64) -> f64 {
+    std.num.parse_f64(s) catch {
+        Malformed { .. } => fb
+    }
+}
+
+priv fn parse_u64_or(s: str, fb: u64) -> u64 {
+    std.num.parse_u64(s) catch {
+        Malformed { .. } => fb
+        std.Overflow { .. } => fb
+    }
+}
+
+priv fn split_csv(text: str) -> Vec<str> {
+    let parts = text.split(",")
+    let out: Vec<str> = Vec.new()
+    for p in parts {
+        let t = p.trim()
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    out
+}
+
+priv fn apply_contrast_grade(hdr: [core.Vec3f], ev: f32, contrast: f32) -> Vec<core.Vec3f> {
+    let n = hdr.len()
+    let grey = 0.18f32 * std.f32.exp2(-ev)
+    let out: Vec<core.Vec3f> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let c = core.v3f_max(hdr[i], core.vec3f_zero())
+        let scaled = core.v3f_scale(c, 1.0f32 / grey)
+        out.push(core.v3f_scale(optics.sierra_pow_v(scaled, contrast), grey))
+        i += 1u64
+    }
+    out
+}
+
+priv fn atmo_preset_to_i32(p: atmo.SierraAtmoPreset) -> i32 {
+    match p {
+        .LegacyDefault => 0i32
+        .AlpineClear => 1i32
+        .SierraRural => 2i32
+        .ValleyInversion => 3i32
+        .WildfireSmoke => 4i32
+        .PartlyCloudyCirrus => 5i32
+        .MorningValleyFog => 6i32
+        .MarineHaze => 7i32
+        .GoldenCumulus => 8i32
+    }
+}
+
+priv fn parse_wave_optics_arg(s: str, default_preset: i32) -> i32 {
+    if s == "off" || s == "none" { return GPU_WAVE_PRESET_OFF }
+    if s == "dslr" || s == "street" { return GPU_WAVE_PRESET_STREET_DSLR }
+    if s == "aerial" || s == "oblique" { return GPU_WAVE_PRESET_OBLIQUE_AERIAL }
+    if s == "orbital" || s == "wv3" || s == "worldview3" { return GPU_WAVE_PRESET_ORBITAL_WV3 }
+    if s == "drone" { return GPU_WAVE_PRESET_DRONE }
+    default_preset
+}
+
+priv fn color_profile_to_wave_u32(name: str, orbital: bool) -> u32 {
+    if name == "maxar" { return 1u32 }
+    if name == "maxar-pan" || name == "maxarpan" { return 2u32 }
+    if name == "agx" { return 3u32 }
+    if name == "cir" { return 4u32 }
+    if name == "ndvi" { return 5u32 }
+    if orbital { 0u32 } else { 3u32 }
+}
+
+/// CLI handler for `bigsky render-sierra ...` (1:1 parity with `sierra_render`, plus `--gpu` / `--ultra`).
+pub fn run_render_sierra_cmd(
+    args: [str],
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, EmbreeBridge, CudaBridge } fails { std.sys.IoError } {
+    let asset_path = ""
+    let out_dir = "renders"
+    let views_str = ""
+    let width: u32 = 1280u32
+    let height: u32 = 720u32
+    let spp: u32 = 96u32
+    let max_bounces: u32 = 6u32
+    let seed: u64 = 1337u64
+    let atmo_preset_name = ""
+    let has_sun_elev = false
+    let sun_elev_deg: f32 = 24.0f32
+    let has_sun_azim = false
+    let sun_azim_deg: f32 = 135.0f32
+    let has_turbidity = false
+    let turbidity: f32 = 2.4f32
+    let has_exposure = false
+    let exposure_ev: f32 = 0.0f32
+    let contrast: f32 = 1.0f32
+    let vfov_override: f32 = 0.0f32
+    let aperture: f32 = 0.0f32
+    let focus_dist: f32 = 0.0f32
+    let vignette = false
+    let orthographic = false
+    let gsd_meters: f32 = 0.0f32
+    let sensor_alt_m: f64 = 0.0
+    let with_terrain = true
+    let sat_profile = false
+    let color_profile_name = "natural"
+    let toa = false
+    let render_nir = false
+    let render_aovs = false
+    let render_thermal = false
+    let denoise = true
+    let use_cuda_oidn = true
+    let use_gpu = false
+    let use_ultra = false
+    let use_restir = false
+    let wave_optics_arg = ""
+    let ultra_puddles: f32 = -1.0f32
+    let ultra_mist: f32 = -1.0f32
+    let ultra_cshadows: f32 = -1.0f32
+    let ultra_season: f32 = -1.0f32
+    let params_kv = ""
+    let has_env = false
+    let env7: [f32; 7] = [0.5f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.5f32]
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--asset" && i + 1u64 < args.len() {
+            asset_path = args[i + 1u64]
+            i += 2u64
+        } else if a == "--out" && i + 1u64 < args.len() {
+            out_dir = args[i + 1u64]
+            i += 2u64
+        } else if a == "--views" && i + 1u64 < args.len() {
+            views_str = args[i + 1u64]
+            i += 2u64
+        } else if a == "--width" && i + 1u64 < args.len() {
+            width = parse_u32_or(args[i + 1u64], 1280u32)
+            i += 2u64
+        } else if a == "--height" && i + 1u64 < args.len() {
+            height = parse_u32_or(args[i + 1u64], 720u32)
+            i += 2u64
+        } else if a == "--spp" && i + 1u64 < args.len() {
+            spp = parse_u32_or(args[i + 1u64], 96u32)
+            i += 2u64
+        } else if a == "--bounces" && i + 1u64 < args.len() {
+            max_bounces = parse_u32_or(args[i + 1u64], 6u32)
+            i += 2u64
+        } else if a == "--seed" && i + 1u64 < args.len() {
+            seed = parse_u64_or(args[i + 1u64], 1337u64)
+            i += 2u64
+        } else if a == "--atmo-preset" && i + 1u64 < args.len() {
+            atmo_preset_name = args[i + 1u64]
+            i += 2u64
+        } else if a == "--sun-elev" && i + 1u64 < args.len() {
+            has_sun_elev = true
+            sun_elev_deg = parse_f32_or(args[i + 1u64], 24.0f32)
+            i += 2u64
+        } else if a == "--sun-azim" && i + 1u64 < args.len() {
+            has_sun_azim = true
+            sun_azim_deg = parse_f32_or(args[i + 1u64], 135.0f32)
+            i += 2u64
+        } else if a == "--turbidity" && i + 1u64 < args.len() {
+            has_turbidity = true
+            turbidity = parse_f32_or(args[i + 1u64], 2.4f32)
+            i += 2u64
+        } else if a == "--exposure" && i + 1u64 < args.len() {
+            has_exposure = true
+            exposure_ev = parse_f32_or(args[i + 1u64], 0.0f32)
+            i += 2u64
+        } else if a == "--contrast" && i + 1u64 < args.len() {
+            contrast = parse_f32_or(args[i + 1u64], 1.0f32)
+            i += 2u64
+        } else if a == "--vfov" && i + 1u64 < args.len() {
+            vfov_override = parse_f32_or(args[i + 1u64], 38.0f32)
+            i += 2u64
+        } else if a == "--aperture" && i + 1u64 < args.len() {
+            aperture = parse_f32_or(args[i + 1u64], 0.0f32)
+            i += 2u64
+        } else if a == "--focus" && i + 1u64 < args.len() {
+            focus_dist = parse_f32_or(args[i + 1u64], 0.0f32)
+            i += 2u64
+        } else if a == "--gsd" && i + 1u64 < args.len() {
+            orthographic = true
+            gsd_meters = parse_f32_or(args[i + 1u64], 0.0f32)
+            i += 2u64
+        } else if a == "--altitude" && i + 1u64 < args.len() {
+            sensor_alt_m = parse_f64_or(args[i + 1u64], 0.0)
+            i += 2u64
+        } else if a == "--color-profile" && i + 1u64 < args.len() {
+            color_profile_name = args[i + 1u64]
+            i += 2u64
+        } else if a == "--param" && i + 1u64 < args.len() {
+            if !params_kv.is_empty() {
+                params_kv.push(";")
+            }
+            params_kv.push(args[i + 1u64])
+            i += 2u64
+        } else if a == "--env" && i + 1u64 < args.len() {
+            has_env = true
+            let entries = split_csv(args[i + 1u64])
+            for e in entries {
+                let kv = e.split("=")
+                if kv.len() == 2u64 {
+                    let k = kv[0].trim()
+                    let v = parse_f32_or(kv[1].trim(), 0.0f32)
+                    if k == "age" { env7[0] = v }
+                    else if k == "moisture" { env7[1] = v }
+                    else if k == "weathering" { env7[2] = v }
+                    else if k == "burn" { env7[3] = v }
+                    else if k == "wind" { env7[4] = v }
+                    else if k == "snow" { env7[5] = v }
+                    else if k == "season" { env7[6] = v }
+                }
+            }
+            i += 2u64
+        } else if a == "--ortho" {
+            orthographic = true
+            i += 1u64
+        } else if a == "--vignette" {
+            vignette = true
+            i += 1u64
+        } else if a == "--no-terrain" {
+            with_terrain = false
+            i += 1u64
+        } else if a == "--sat-profile" {
+            sat_profile = true
+            render_nir = true
+            i += 1u64
+        } else if a == "--toa" {
+            toa = true
+            i += 1u64
+        } else if a == "--nir" {
+            render_nir = true
+            i += 1u64
+        } else if a == "--aovs" {
+            render_aovs = true
+            i += 1u64
+        } else if a == "--thermal" {
+            render_thermal = true
+            i += 1u64
+        } else if a == "--no-denoise" {
+            denoise = false
+            i += 1u64
+        } else if a == "--cpu-oidn" {
+            use_cuda_oidn = false
+            i += 1u64
+        } else if a == "--gpu" {
+            use_gpu = true
+            i += 1u64
+        } else if a == "--ultra" {
+            use_gpu = true
+            use_ultra = true
+            use_restir = true
+            i += 1u64
+        } else if a == "--restir" {
+            use_gpu = true
+            use_restir = true
+            i += 1u64
+        } else if a == "--wave-optics" && i + 1u64 < args.len() {
+            wave_optics_arg = args[i + 1u64]
+            i += 2u64
+        } else if a == "--puddles" && i + 1u64 < args.len() {
+            ultra_puddles = parse_f32_or(args[i + 1u64], 0.34f32)
+            i += 2u64
+        } else if a == "--mist" && i + 1u64 < args.len() {
+            ultra_mist = parse_f32_or(args[i + 1u64], 0.55f32)
+            i += 2u64
+        } else if a == "--cloud-shadows" && i + 1u64 < args.len() {
+            ultra_cshadows = parse_f32_or(args[i + 1u64], 0.82f32)
+            i += 2u64
+        } else if a == "--season" && i + 1u64 < args.len() {
+            ultra_season = parse_f32_or(args[i + 1u64], 0.16f32)
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+
+    if asset_path.is_empty() {
+        std.sys.Stdio.eprintln("render-sierra: --asset FILE.so is required")
+        return 2u8
+    }
+    if !embree_available() {
+        std.sys.Stdio.eprintln("render-sierra: Embree/Scene bridge unavailable: ${embree_last_error()}")
+        return 1u8
+    }
+
+    let t0 = std.sys.Clock.now()
+    let path_bytes: [u8] = asset_path
+    let kv_bytes: [u8] = params_kv
+    let empty_env: Vec<f32> = []
+    let scene_h = if has_env {
+        EmbreeBridge.load_asset(path_bytes, seed, kv_bytes, env7, if with_terrain { 1i32 } else { 0i32 })
+    } else {
+        EmbreeBridge.load_asset(path_bytes, seed, kv_bytes, empty_env.view_of(), if with_terrain { 1i32 } else { 0i32 })
+    }
+    if scene_h == 0u64 {
+        std.sys.Stdio.eprintln("render-sierra: failed to load asset '${asset_path}': ${embree_last_error()}")
+        return 1u8
+    }
+    defer EmbreeBridge.sierra_scene_free(scene_h)
+
+    let stats = embree_get_scene_stats(scene_h)
+    let mats = embree_copy_materials(scene_h)
+    let t_load = std.sys.Clock.now()
+    std.sys.Stdio.write_out(
+        "Loaded ${asset_path}: ${stats.unique_tris} unique tris (${stats.virtual_tris} virtual), ${stats.unique_curves} unique curves (${stats.virtual_curves} virtual), ${stats.instances} instances, ${mats.len()} materials (${elapsed_ms(t0, t_load)} ms)\n",
+    )?
+
+    // Resolve atmosphere & sun spec matching src/cli/main.cpp:212-223
+    let sky_spec = atmo.SierraSunSkySpec.default_spec()
+    let atmo_preset_id: i32 = 0i32
+    if !atmo_preset_name.is_empty() {
+        let preset = atmo.sierra_parse_atmosphere_preset(atmo_preset_name) catch {
+            NotFound { .. } => {
+                std.sys.Stdio.eprintln("render-sierra: unknown --atmo-preset '${atmo_preset_name}'")
+                return 2u8
+            }
+        }
+        atmo_preset_id = atmo_preset_to_i32(preset)
+        sky_spec.atmosphere = atmo.sierra_make_atmosphere_preset(preset)
+        if !has_sun_elev && preset == .GoldenCumulus {
+            sky_spec.sun_elevation_deg = 6.0f32
+        }
+    }
+    if has_sun_elev { sky_spec.sun_elevation_deg = sun_elev_deg }
+    if has_sun_azim { sky_spec.sun_azimuth_deg = sun_azim_deg }
+    if has_turbidity { sky_spec.turbidity = turbidity }
+
+    let views: Vec<str> = if views_str.is_empty() {
+        let v: Vec<str> = Vec.new()
+        v.push(if orthographic { "nadir" } else { "hero" })
+        v
+    } else if views_str == "all" {
+        let v: Vec<str> = Vec.new()
+        v.push("hero")
+        v.push("closeup")
+        v.push("oblique")
+        v.push("nadir")
+        v
+    } else {
+        split_csv(views_str)
+    }
+
+    let sat_spec = optics.SierraSatSensorSpec.default_spec()
+    sat_spec.seed = seed
+    sat_spec.dra = !toa
+    sat_spec.color_profile = optics.sierra_parse_color_profile(color_profile_name) catch {
+        NotFound { .. } => .Natural
+    }
+
+    std.sys.Fs.make_dir_all(out_dir)?
+
+    let options = optics.SierraRenderOptions.default_options()
+    options.spp = spp
+    options.max_bounces = max_bounces
+    options.denoise = denoise
+    options.use_cuda_oidn = use_cuda_oidn
+    options.render_nir = render_nir
+    options.render_aovs = render_aovs
+    options.render_thermal = render_thermal
+    options.seed = seed
+
+    if use_gpu && CudaBridge.sierra_ready() == 1i32 {
+        for view in views {
+            let .Some(cam) = embree_default_camera(scene_h, view, width, height, vfov_override, false) else {
+                std.sys.Stdio.eprintln("render-sierra: failed to frame view '${view}': ${embree_last_error()}")
+                return 1u8
+            }
+            if orthographic {
+                cam.orthographic = true
+                cam.gsd_meters = gsd_meters
+            }
+            cam.aperture_radius = aperture
+            cam.focus_dist = focus_dist
+            cam.vignette = vignette
+            cam.sensor_altitude_m = sensor_alt_m
+            cam.has_exposure_ev = has_exposure
+            cam.exposure_ev = exposure_ev
+
+            let proj = optics.SierraProjection.new(cam)
+            let anc3: [f64; 3] = [proj.anchor.x, proj.anchor.y, proj.anchor.z]
+            let gpu_h = CudaBridge.sierra_upload_from_scene(scene_h, 0i32, anc3)
+            if gpu_h == 0u64 {
+                std.sys.Stdio.eprintln("render-sierra: GPU upload failed")
+                return 1u8
+            }
+            defer CudaBridge.sierra_free(gpu_h)
+
+            let sflags: u32 = GPU_SIERRA_FLAG_WAVEFRONT
+            if cam.orthographic { sflags |= GPU_SIERRA_FLAG_ORTHOGRAPHIC }
+            if cam.vignette { sflags |= GPU_SIERRA_FLAG_VIGNETTE }
+            if use_restir { sflags |= GPU_SIERRA_FLAG_RESTIR_DI | GPU_SIERRA_FLAG_RESTIR_GI }
+            if use_ultra { sflags |= GPU_SIERRA_FLAG_REALISM_ULTRA }
+
+            let def_wave = if use_ultra {
+                if view == "nadir" || view == "orbital" { GPU_WAVE_PRESET_ORBITAL_WV3 }
+                else if view == "oblique" { GPU_WAVE_PRESET_OBLIQUE_AERIAL }
+                else { GPU_WAVE_PRESET_STREET_DSLR }
+            } else {
+                GPU_WAVE_PRESET_OFF
+            }
+            let wave_p = if !wave_optics_arg.is_empty() { parse_wave_optics_arg(wave_optics_arg, def_wave) } else { def_wave }
+
+            let vp = GpuSierraViewParams {
+                width: width,
+                height: height,
+                spp: spp,
+                max_bounces: max_bounces,
+                seed: seed,
+                cam_pos: cam.position,
+                cam_look: cam.look_at,
+                anchor: proj.anchor,
+                cam_up: cam.up,
+                vfov_deg: cam.vfov_deg,
+                gsd_meters: cam.gsd_meters,
+                aperture_radius: cam.aperture_radius,
+                focus_dist: cam.focus_dist,
+                pad_focus: 0u32,
+                sensor_altitude_m: cam.sensor_altitude_m,
+                atmo_preset: atmo_preset_id,
+                has_sun_elev: if has_sun_elev { 1i32 } else { 0i32 },
+                sun_elev_deg: sky_spec.sun_elevation_deg,
+                has_sun_azim: if has_sun_azim { 1i32 } else { 0i32 },
+                sun_azim_deg: sky_spec.sun_azimuth_deg,
+                has_turbidity: if has_turbidity { 1i32 } else { 0i32 },
+                turbidity: sky_spec.turbidity,
+                site_elevation_m: sky_spec.atmosphere.site_elevation_m,
+                datum_z_m: sky_spec.atmosphere.datum_z_m,
+                sierra_flags: sflags,
+                use_ultra: if use_ultra { 1i32 } else { 0i32 },
+                wave_optics_preset: wave_p,
+                wave_color_profile: color_profile_to_wave_u32(color_profile_name, cam.orthographic),
+                use_oidn: if denoise { 1i32 } else { 0i32 },
+                has_exposure_ev: if cam.has_exposure_ev { 1i32 } else { 0i32 },
+                exposure_ev: cam.exposure_ev,
+                contrast: contrast,
+                ultra_time_s: 12.0f32,
+                ultra_puddle_wetness: ultra_puddles,
+                ultra_cloud_shadows: ultra_cshadows,
+                ultra_valley_mist: ultra_mist,
+                ultra_foliage_season: ultra_season,
+                pad0: 0u32,
+            }
+            let vp_arr: [GpuSierraViewParams; 1] = [vp]
+            let npix = width.to_u64() * height.to_u64()
+            let rgb_hdr: Vec<f32> = Vec.filled(npix * 3u64, 0.0f32)
+            let nir_buf: Vec<f32> = Vec.filled(npix, 0.0f32)
+            let dep_buf: Vec<f32> = Vec.filled(npix, 0.0f32)
+            let srgb_u8: Vec<u8> = Vec.filled(npix * 3u64, 0u8)
+            let stats8: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+            let rc = CudaBridge.sierra_render_view(
+                gpu_h, vp_arr, mut rgb_hdr, mut nir_buf, mut dep_buf, mut srgb_u8, mut stats8,
+            )
+            if rc != 0i32 {
+                std.sys.Stdio.eprintln("render-sierra: GPU render failed (rc=${rc})")
+                return 1u8
+            }
+
+            let base_png = std.path.join(out_dir, "${view}.png")
+            optics.save_png_rgb8(base_png, width, height, srgb_u8.view_of())?
+
+            let mrays = stats8[5] / std.f64.max(1.0, stats8[2] * 1000.0)
+            let vram_mib = stats8[6] / (1024.0 * 1024.0)
+            let tag = if use_ultra { "RTX-ULTRA" } else { "RTX-1to1" }
+            std.sys.Stdio.write_out(
+                "[${tag}] ${base_png} ${width}x${height} @ ${spp} spp | bvh ${stats8[0]} ms | sky ${stats8[1]} ms | trace ${stats8[2]} ms (${mrays} Mray/s) | oidn ${stats8[3]} ms | optics ${stats8[4]} ms | vram ${vram_mib} MiB | ev=${stats8[7]}\n",
+            )?
+        }
+        return 0u8
+    }
+
+    provide { SierraRayBridge.Live } {
+        for view in views {
+            let .Some(cam) = embree_default_camera(scene_h, view, width, height, vfov_override, false) else {
+                std.sys.Stdio.eprintln("render-sierra: failed to frame view '${view}': ${embree_last_error()}")
+                return 1u8
+            }
+            if orthographic {
+                cam.orthographic = true
+                cam.gsd_meters = gsd_meters
+            }
+            cam.aperture_radius = aperture
+            cam.focus_dist = focus_dist
+            cam.vignette = vignette
+            cam.sensor_altitude_m = sensor_alt_m
+            cam.has_exposure_ev = has_exposure
+            cam.exposure_ev = exposure_ev
+
+            let proj = optics.SierraProjection.new(cam)
+            let tb0 = std.sys.Clock.now()
+            let embree_h = EmbreeBridge.scene_from_sierra_handle(
+                0u64,
+                scene_h,
+                proj.anchor.x,
+                proj.anchor.y,
+                proj.anchor.z,
+                0i32,
+            )
+            if embree_h == 0u64 {
+                std.sys.Stdio.eprintln("render-sierra: Embree scene build failed: ${embree_last_error()}")
+                return 1u8
+            }
+            defer EmbreeBridge.scene_free(embree_h)
+
+            let (root_bounds, back_bounds) = embree_get_bounds(embree_h)
+            let (root_inst, child_inst) = embree_get_counts(embree_h)
+            let tb1 = std.sys.Clock.now()
+
+            let res = optics.sierra_render_scene(
+                embree_h,
+                root_bounds,
+                back_bounds,
+                root_inst,
+                child_inst,
+                mats.view_of(),
+                sky_spec,
+                cam,
+                options,
+            )
+            let tb2 = std.sys.Clock.now()
+
+            let ev = if cam.has_exposure_ev {
+                cam.exposure_ev
+            } else {
+                optics.sierra_meter_exposure(res.denoised_hdr.view_of(), 0.0f32)
+            }
+
+            let base_png = std.path.join(out_dir, "${view}.png")
+            if contrast != 1.0f32 {
+                let graded = apply_contrast_grade(res.denoised_hdr.view_of(), ev, contrast)
+                optics.sierra_save_beauty_png(base_png, graded.view_of(), res.width, res.height, ev)?
+            } else {
+                optics.sierra_save_beauty_png(base_png, res.denoised_hdr.view_of(), res.width, res.height, ev)?
+            }
+
+            if sat_profile {
+                let sat_img = optics.sierra_apply_satellite_sensor(res, sat_spec)
+                optics.sierra_save_satellite_rgb_png(std.path.join(out_dir, "${view}_sat_rgb.png"), sat_img)?
+                optics.sierra_save_satellite_cir_png(std.path.join(out_dir, "${view}_sat_cir.png"), sat_img)?
+                optics.sierra_save_satellite_ndvi_png(std.path.join(out_dir, "${view}_ndvi.png"), sat_img)?
+            }
+            if render_nir {
+                optics.sierra_save_nir_falsecolor_png(
+                    std.path.join(out_dir, "${view}_nir.png"),
+                    res.denoised_hdr.view_of(),
+                    res.nir_850.view_of(),
+                    res.width,
+                    res.height,
+                    ev,
+                )?
+            }
+            if render_aovs {
+                optics.sierra_save_albedo_png(std.path.join(out_dir, "${view}_albedo.png"), res.albedo.view_of(), res.width, res.height)?
+                optics.sierra_save_normal_png(std.path.join(out_dir, "${view}_normal.png"), res.normal.view_of(), res.width, res.height)?
+                let far = if cam.orthographic {
+                    let mx: f32 = 1.0f32
+                    for d in res.depth {
+                        if d > mx { mx = d }
+                    }
+                    mx
+                } else {
+                    2.0f32 * core.v3d_len(core.v3d_sub(cam.position, cam.look_at)).to_f32()
+                }
+                optics.sierra_save_depth_png(std.path.join(out_dir, "${view}_depth.png"), res.depth.view_of(), res.width, res.height, far)?
+                optics.sierra_save_part_id_png(std.path.join(out_dir, "${view}_part_id.png"), res.part_id.view_of(), res.width, res.height)?
+            }
+            if render_thermal && !res.thermal_k.is_empty() {
+                optics.sierra_save_thermal_png(
+                    std.path.join(out_dir, "${view}_thermal.png"),
+                    res.thermal_k.view_of(),
+                    res.width,
+                    res.height,
+                    285.0f32,
+                    1200.0f32,
+                )?
+            }
+
+            let oidn_dev = if !denoise {
+                "off"
+            } else if EmbreeBridge.oidn_last_used_cuda() == 1i32 {
+                "OIDN-CUDA"
+            } else {
+                "OIDN-CPU"
+            }
+            let total_ms = elapsed_ms(tb1, tb2)
+            let mrays = res.total_rays.to_f64() / std.f64.max(1.0, total_ms * 1000.0)
+            std.sys.Stdio.write_out(
+                "${base_png} ${res.width}x${res.height} @ ${spp} spp | bvh ${elapsed_ms(tb0, tb1)} ms | render+${oidn_dev} ${total_ms} ms | ${res.total_rays} rays (${mrays} Mray/s) | ev=${ev}\n",
+            )?
+        }
+    }
+    0u8
+}
+
+/// CLI handler for `bigsky render-tile ...` (1:1 parity with `sierra_tile`, plus `--gpu` / `--ultra`).
+pub fn run_render_tile_cmd(
+    args: [str],
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, EmbreeBridge, CudaBridge } fails { std.sys.IoError } {
+    let tile_path = ""
+    let knowledge_dir = ""
+    let out_dir = "renders_tile"
+    let views_str = "orbital"
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let spp: u32 = 16u32
+    let gsd_override: f32 = 0.0f32
+    let has_alt = false
+    let alt_override: f64 = 0.0
+    let seed: u64 = 42u64
+    let atmo_preset_name = "rural"
+    let has_sun_elev = false
+    let sun_elev_deg: f32 = 38.0f32
+    let has_sun_azim = false
+    let sun_azim_deg: f32 = 135.0f32
+    let has_exposure = false
+    let exposure_ev: f32 = 0.0f32
+    let sensor_profile_name = "naip"
+    let color_profile_name = "natural"
+    let denoise = true
+    let use_cuda_oidn = true
+    let render_thermal = false
+    let use_gpu = false
+    let use_ultra = false
+    let use_restir = false
+    let wave_optics_arg = ""
+    let ultra_puddles: f32 = -1.0f32
+    let ultra_mist: f32 = -1.0f32
+    let ultra_cshadows: f32 = -1.0f32
+    let ultra_season: f32 = -1.0f32
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--tile" && i + 1u64 < args.len() {
+            tile_path = args[i + 1u64]
+            i += 2u64
+        } else if a == "--knowledge" && i + 1u64 < args.len() {
+            knowledge_dir = args[i + 1u64]
+            i += 2u64
+        } else if a == "--out" && i + 1u64 < args.len() {
+            out_dir = args[i + 1u64]
+            i += 2u64
+        } else if a == "--views" && i + 1u64 < args.len() {
+            views_str = args[i + 1u64]
+            i += 2u64
+        } else if a == "--width" && i + 1u64 < args.len() {
+            width = parse_u32_or(args[i + 1u64], 512u32)
+            i += 2u64
+        } else if a == "--height" && i + 1u64 < args.len() {
+            height = parse_u32_or(args[i + 1u64], 512u32)
+            i += 2u64
+        } else if a == "--spp" && i + 1u64 < args.len() {
+            spp = parse_u32_or(args[i + 1u64], 16u32)
+            i += 2u64
+        } else if a == "--gsd" && i + 1u64 < args.len() {
+            gsd_override = parse_f32_or(args[i + 1u64], 0.3f32)
+            i += 2u64
+        } else if a == "--altitude" && i + 1u64 < args.len() {
+            has_alt = true
+            alt_override = parse_f64_or(args[i + 1u64], 617000.0)
+            i += 2u64
+        } else if a == "--seed" && i + 1u64 < args.len() {
+            seed = parse_u64_or(args[i + 1u64], 42u64)
+            i += 2u64
+        } else if a == "--atmo-preset" && i + 1u64 < args.len() {
+            atmo_preset_name = args[i + 1u64]
+            i += 2u64
+        } else if a == "--sun-elev" && i + 1u64 < args.len() {
+            has_sun_elev = true
+            sun_elev_deg = parse_f32_or(args[i + 1u64], 38.0f32)
+            i += 2u64
+        } else if a == "--sun-azim" && i + 1u64 < args.len() {
+            has_sun_azim = true
+            sun_azim_deg = parse_f32_or(args[i + 1u64], 135.0f32)
+            i += 2u64
+        } else if a == "--exposure" && i + 1u64 < args.len() {
+            has_exposure = true
+            exposure_ev = parse_f32_or(args[i + 1u64], 0.0f32)
+            i += 2u64
+        } else if a == "--sensor-profile" && i + 1u64 < args.len() {
+            sensor_profile_name = args[i + 1u64]
+            i += 2u64
+        } else if a == "--color-profile" && i + 1u64 < args.len() {
+            color_profile_name = args[i + 1u64]
+            i += 2u64
+        } else if a == "--no-denoise" {
+            denoise = false
+            i += 1u64
+        } else if a == "--cpu-oidn" {
+            use_cuda_oidn = false
+            i += 1u64
+        } else if a == "--thermal" {
+            render_thermal = true
+            i += 1u64
+        } else if a == "--gpu" {
+            use_gpu = true
+            i += 1u64
+        } else if a == "--ultra" {
+            use_gpu = true
+            use_ultra = true
+            use_restir = true
+            i += 1u64
+        } else if a == "--restir" {
+            use_gpu = true
+            use_restir = true
+            i += 1u64
+        } else if a == "--wave-optics" && i + 1u64 < args.len() {
+            wave_optics_arg = args[i + 1u64]
+            i += 2u64
+        } else if a == "--puddles" && i + 1u64 < args.len() {
+            ultra_puddles = parse_f32_or(args[i + 1u64], 0.34f32)
+            i += 2u64
+        } else if a == "--mist" && i + 1u64 < args.len() {
+            ultra_mist = parse_f32_or(args[i + 1u64], 0.55f32)
+            i += 2u64
+        } else if a == "--cloud-shadows" && i + 1u64 < args.len() {
+            ultra_cshadows = parse_f32_or(args[i + 1u64], 0.82f32)
+            i += 2u64
+        } else if a == "--season" && i + 1u64 < args.len() {
+            ultra_season = parse_f32_or(args[i + 1u64], 0.16f32)
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+
+    if tile_path.is_empty() {
+        std.sys.Stdio.eprintln("render-tile: --tile FILE.json is required")
+        return 2u8
+    }
+    if !embree_available() {
+        std.sys.Stdio.eprintln("render-tile: Embree/Scene bridge unavailable: ${embree_last_error()}")
+        return 1u8
+    }
+
+    let t0 = std.sys.Clock.now()
+    let tile_bytes: [u8] = tile_path
+    let know_bytes: [u8] = knowledge_dir
+    let scene_h = EmbreeBridge.load_tile(tile_bytes, know_bytes)
+    if scene_h == 0u64 {
+        std.sys.Stdio.eprintln("render-tile: failed to compile tile '${tile_path}': ${embree_last_error()}")
+        return 1u8
+    }
+    defer EmbreeBridge.sierra_scene_free(scene_h)
+
+    let mats = embree_copy_materials(scene_h)
+    let stats = embree_get_scene_stats(scene_h)
+    let t_load = std.sys.Clock.now()
+    std.sys.Stdio.write_out(
+        "Compiled tile ${tile_path}: ${stats.unique_tris} unique tris (${stats.virtual_tris} virtual), ${stats.instances} instances, ${mats.len()} materials (${elapsed_ms(t0, t_load)} ms)\n",
+    )?
+
+    let preset = atmo.sierra_parse_atmosphere_preset(atmo_preset_name) catch {
+        NotFound { .. } => .SierraRural
+    }
+    let sky_spec = atmo.SierraSunSkySpec.default_spec()
+    sky_spec.atmosphere = atmo.sierra_make_atmosphere_preset(preset)
+    if has_sun_elev {
+        sky_spec.sun_elevation_deg = sun_elev_deg
+    } else if preset == .GoldenCumulus {
+        sky_spec.sun_elevation_deg = 6.0f32
+    } else {
+        sky_spec.sun_elevation_deg = 38.0f32
+    }
+    if has_sun_azim { sky_spec.sun_azimuth_deg = sun_azim_deg }
+
+    let sprof = optics.sierra_parse_sensor_profile(sensor_profile_name) catch {
+        NotFound { .. } => .Naip
+    }
+    let sat_spec = optics.SierraSatSensorSpec.for_profile(sprof)
+    sat_spec.seed = seed
+    sat_spec.color_profile = optics.sierra_parse_color_profile(color_profile_name) catch {
+        NotFound { .. } => .Natural
+    }
+
+    let views = split_csv(views_str)
+    std.sys.Fs.make_dir_all(out_dir)?
+
+    let w_req = if width > 0u32 { width } else { 512u32 }
+    let h_req = if height > 0u32 { height } else { 512u32 }
+
+    if use_gpu && CudaBridge.sierra_ready() == 1i32 {
+        // Upload full CompiledTile once to GPU OptiX RT cores (anchor at first view's look_at)
+        let first_view = if views.len() > 0u64 { views[0] } else { "orbital" }
+        let .Some(cam0) = embree_default_camera(scene_h, first_view, w_req, h_req, 0.0f32, true) else {
+            std.sys.Stdio.eprintln("render-tile: failed to frame view '${first_view}': ${embree_last_error()}")
+            return 1u8
+        }
+        let tile_anchor = cam0.look_at
+        let anc3: [f64; 3] = [tile_anchor.x, tile_anchor.y, tile_anchor.z]
+        let t_up0 = std.sys.Clock.now()
+        let gpu_h = CudaBridge.sierra_upload_from_scene(scene_h, 1i32, anc3)
+        if gpu_h == 0u64 {
+            std.sys.Stdio.eprintln("render-tile: GPU tile upload failed")
+            return 1u8
+        }
+        defer CudaBridge.sierra_free(gpu_h)
+        let t_up1 = std.sys.Clock.now()
+        std.sys.Stdio.write_out("Uploaded CompiledTile to GPU OptiX RT cores (${elapsed_ms(t_up0, t_up1)} ms)\n")?
+
+        let preset_id = atmo_preset_to_i32(preset)
+        for view in views {
+            let .Some(cam) = embree_default_camera(scene_h, view, w_req, h_req, 0.0f32, true) else {
+                std.sys.Stdio.eprintln("render-tile: failed to frame view '${view}': ${embree_last_error()}")
+                return 1u8
+            }
+            if gsd_override > 0.0f32 && cam.orthographic {
+                cam.gsd_meters = gsd_override
+            }
+            if has_alt && cam.orthographic {
+                cam.sensor_altitude_m = alt_override
+                cam.position.z = alt_override
+            }
+            let orbital = view == "orbital" || view == "nadir"
+            if !orbital {
+                cam.has_exposure_ev = has_exposure
+                cam.exposure_ev = exposure_ev
+            }
+
+            let sflags: u32 = GPU_SIERRA_FLAG_WAVEFRONT
+            if cam.orthographic { sflags |= GPU_SIERRA_FLAG_ORTHOGRAPHIC }
+            if use_restir { sflags |= GPU_SIERRA_FLAG_RESTIR_DI | GPU_SIERRA_FLAG_RESTIR_GI }
+            if use_ultra { sflags |= GPU_SIERRA_FLAG_REALISM_ULTRA }
+
+            let def_wave = if use_ultra {
+                if orbital { GPU_WAVE_PRESET_ORBITAL_WV3 }
+                else if view == "oblique" { GPU_WAVE_PRESET_OBLIQUE_AERIAL }
+                else { GPU_WAVE_PRESET_STREET_DSLR }
+            } else {
+                GPU_WAVE_PRESET_OFF
+            }
+            let wave_p = if !wave_optics_arg.is_empty() { parse_wave_optics_arg(wave_optics_arg, def_wave) } else { def_wave }
+
+            let vp = GpuSierraViewParams {
+                width: w_req,
+                height: h_req,
+                spp: spp,
+                max_bounces: 4u32,
+                seed: seed,
+                cam_pos: cam.position,
+                cam_look: cam.look_at,
+                anchor: tile_anchor,
+                cam_up: cam.up,
+                vfov_deg: cam.vfov_deg,
+                gsd_meters: cam.gsd_meters,
+                aperture_radius: cam.aperture_radius,
+                focus_dist: cam.focus_dist,
+                pad_focus: 0u32,
+                sensor_altitude_m: cam.sensor_altitude_m,
+                atmo_preset: preset_id,
+                has_sun_elev: 1i32,
+                sun_elev_deg: sky_spec.sun_elevation_deg,
+                has_sun_azim: if has_sun_azim { 1i32 } else { 0i32 },
+                sun_azim_deg: sky_spec.sun_azimuth_deg,
+                has_turbidity: 0i32,
+                turbidity: sky_spec.turbidity,
+                site_elevation_m: if !orbital || cam.look_at.z != 0.0 { cam.look_at.z.to_f32() } else { 0.0f32 },
+                datum_z_m: if !orbital || cam.look_at.z != 0.0 { cam.look_at.z } else { 0.0 },
+                sierra_flags: sflags,
+                use_ultra: if use_ultra { 1i32 } else { 0i32 },
+                wave_optics_preset: wave_p,
+                wave_color_profile: color_profile_to_wave_u32(color_profile_name, orbital),
+                use_oidn: if denoise { 1i32 } else { 0i32 },
+                has_exposure_ev: if !orbital && cam.has_exposure_ev { 1i32 } else { 0i32 },
+                exposure_ev: cam.exposure_ev,
+                contrast: 1.0f32,
+                ultra_time_s: 12.0f32,
+                ultra_puddle_wetness: ultra_puddles,
+                ultra_cloud_shadows: ultra_cshadows,
+                ultra_valley_mist: ultra_mist,
+                ultra_foliage_season: ultra_season,
+                pad0: 0u32,
+            }
+            let vp_arr: [GpuSierraViewParams; 1] = [vp]
+            let npix = w_req.to_u64() * h_req.to_u64()
+            let rgb_hdr: Vec<f32> = Vec.filled(npix * 3u64, 0.0f32)
+            let nir_buf: Vec<f32> = Vec.filled(npix, 0.0f32)
+            let dep_buf: Vec<f32> = Vec.filled(npix, 0.0f32)
+            let srgb_u8: Vec<u8> = Vec.filled(npix * 3u64, 0u8)
+            let stats8: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+            let rc = CudaBridge.sierra_render_view(
+                gpu_h, vp_arr, mut rgb_hdr, mut nir_buf, mut dep_buf, mut srgb_u8, mut stats8,
+            )
+            if rc != 0i32 {
+                std.sys.Stdio.eprintln("render-tile: GPU render failed for '${view}' (rc=${rc})")
+                return 1u8
+            }
+
+            let rgb_path = std.path.join(out_dir, "${view}_rgb.png")
+            optics.save_png_rgb8(rgb_path, w_req, h_req, srgb_u8.view_of())?
+
+            let mrays = stats8[5] / std.f64.max(1.0, stats8[2] * 1000.0)
+            let vram_mib = stats8[6] / (1024.0 * 1024.0)
+            let tag = if use_ultra { "RTX-ULTRA" } else { "RTX-1to1" }
+            std.sys.Stdio.write_out(
+                "[${tag}] ${rgb_path} ${w_req}x${h_req} @ ${spp} spp | sky ${stats8[1]} ms | trace ${stats8[2]} ms (${mrays} Mray/s) | oidn ${stats8[3]} ms | optics ${stats8[4]} ms | vram ${vram_mib} MiB | ev=${stats8[7]}\n",
+            )?
+        }
+        return 0u8
+    }
+
+    provide { SierraRayBridge.Live } {
+        for view in views {
+            let .Some(cam) = embree_default_camera(scene_h, view, w_req, h_req, 0.0f32, true) else {
+                std.sys.Stdio.eprintln("render-tile: failed to frame view '${view}': ${embree_last_error()}")
+                return 1u8
+            }
+            if gsd_override > 0.0f32 && cam.orthographic {
+                cam.gsd_meters = gsd_override
+            }
+            if has_alt && cam.orthographic {
+                cam.sensor_altitude_m = alt_override
+                cam.position.z = alt_override
+            }
+            let orbital = view == "orbital" || view == "nadir"
+            if !orbital {
+                cam.has_exposure_ev = has_exposure
+                cam.exposure_ev = exposure_ev
+            }
+
+            let view_sky = sky_spec
+            if !orbital || cam.look_at.z != 0.0 {
+                view_sky.atmosphere.site_elevation_m = cam.look_at.z.to_f32()
+                view_sky.atmosphere.datum_z_m = cam.look_at.z
+            }
+
+            let proj = optics.SierraProjection.new(cam)
+            let tb0 = std.sys.Clock.now()
+            let embree_h = EmbreeBridge.scene_from_sierra_handle(
+                0u64,
+                scene_h,
+                proj.anchor.x,
+                proj.anchor.y,
+                proj.anchor.z,
+                0i32,
+            )
+            if embree_h == 0u64 {
+                std.sys.Stdio.eprintln("render-tile: Embree scene build failed: ${embree_last_error()}")
+                return 1u8
+            }
+            defer EmbreeBridge.scene_free(embree_h)
+
+            let (root_bounds, back_bounds) = embree_get_bounds(embree_h)
+            let (root_inst, child_inst) = embree_get_counts(embree_h)
+            let tb1 = std.sys.Clock.now()
+
+            let options = optics.SierraRenderOptions.default_options()
+            options.spp = spp
+            options.max_bounces = 4u32
+            options.denoise = denoise
+            options.use_cuda_oidn = use_cuda_oidn
+            options.render_nir = orbital
+            options.render_thermal = render_thermal
+            options.seed = seed
+
+            let res = optics.sierra_render_scene(
+                embree_h,
+                root_bounds,
+                back_bounds,
+                root_inst,
+                child_inst,
+                mats.view_of(),
+                view_sky,
+                cam,
+                options,
+            )
+            let tb2 = std.sys.Clock.now()
+
+            let rgb_path = std.path.join(out_dir, "${view}_rgb.png")
+            if orbital {
+                let bands = optics.sierra_apply_satellite_sensor(res, sat_spec)
+                optics.sierra_save_satellite_rgb_png(rgb_path, bands)?
+                optics.sierra_save_satellite_cir_png(std.path.join(out_dir, "orbital_cir.png"), bands)?
+                optics.sierra_save_satellite_ndvi_png(std.path.join(out_dir, "orbital_ndvi.png"), bands)?
+            } else {
+                let panel_lum = core.sierra_luminance(core.Vec3f {
+                    x: res.panel_radiance.x,
+                    y: res.panel_radiance.y,
+                    z: res.panel_radiance.z,
+                })
+                let ev = if cam.has_exposure_ev {
+                    cam.exposure_ev
+                } else {
+                    optics.sierra_meter_exposure(res.denoised_hdr.view_of(), panel_lum)
+                }
+                optics.sierra_save_beauty_png(rgb_path, res.denoised_hdr.view_of(), res.width, res.height, ev)?
+            }
+            if render_thermal && !res.thermal_k.is_empty() {
+                optics.sierra_save_thermal_png(
+                    std.path.join(out_dir, "${view}_thermal.png"),
+                    res.thermal_k.view_of(),
+                    res.width,
+                    res.height,
+                    285.0f32,
+                    1200.0f32,
+                )?
+            }
+
+            std.sys.Stdio.write_out(
+                "${rgb_path} ${res.width}x${res.height} @ ${spp} spp | ${res.root_instances} placements | bvh ${elapsed_ms(tb0, tb1)} ms | render ${elapsed_ms(tb1, tb2)} ms\n",
+            )?
+        }
+    }
+    0u8
+}

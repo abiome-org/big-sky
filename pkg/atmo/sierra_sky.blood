@@ -1,0 +1,2735 @@
+namespace atmo
+
+// ============================================================================
+// BigSky Exact 1:1 Port — Photoreal C++20 Atmosphere (`sierra::render::Sky`)
+//
+// Line-by-line port of:
+//   - `include/sierra/atmosphere.hpp` & `src/core/atmosphere.cpp`
+//   - `include/sierra/material.hpp` (`Spectrum12`) & `src/core/material.cpp`
+//   - `src/core/math.cpp` (`fbm` for patchy valley fog)
+//   - `include/sierra/rng.hpp` (`Seed` / `Rng` exact bit parity)
+//   - `src/render/sky.hpp` & `src/render/atmosphere.cpp` (902 LOC)
+// ============================================================================
+
+pub const SIERRA_EARTH_RADIUS_M: f64 = 6371000.0
+pub const SIERRA_TOP_ASL_M: f32 = 80000.0
+pub const SIERRA_SPEC12_BANDS: u64 = 12
+pub const SIERRA_TRANSMISSION_ANGLES: u64 = 128
+pub const SIERRA_MS_ANGLES: u64 = 32
+pub const SIERRA_MS_RINGS: u64 = 16
+pub const SIERRA_MS_AZIMUTHS: u64 = 24
+priv const SIERRA_INV_PI_F32: f32 = 0.31830988618379067154
+
+pub const SIERRA_SPEC12_WAVELENGTHS_NM: [f32; 12] = [
+    400.0, 440.0, 480.0, 520.0, 560.0, 600.0,
+    640.0, 680.0, 720.0, 780.0, 850.0, 950.0,
+]
+
+// Mean SCIAMACHY FM v4.1 cross sections at 223 K (Chehade et al.,
+// doi:10.5194/amt-6-3055-2013), in 10^-21 cm^2/molecule, binned between band midpoints.
+pub const SIERRA_OZONE: [f32; 12] = [
+    0.0121, 0.1369, 0.6475, 2.0810, 4.0933, 4.8436,
+    3.1201, 1.4471, 0.5815, 0.2592, 0.0963, 0.0203,
+]
+
+// ============================================================================
+// Exact C++ `sierra::Seed`, `sierra::Rng`, & `sierra::Basis` Parity Helpers
+// ============================================================================
+
+@overflow(wrap)
+@inline
+pub fn sierra_fnv1a_64(s: str) -> u64 {
+    let bytes: [u8] = s
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0
+    while i < bytes.len() {
+        h = (h ^ bytes[i].to_u64()) * 1099511628211u64
+        i += 1
+    }
+    h
+}
+
+@overflow(wrap)
+@inline
+pub fn sierra_seed_from_u64(v: u64) -> u64 {
+    core.splitmix64(v ^ 0x243f6a8885a308d3u64)
+}
+
+@overflow(wrap)
+@inline
+pub fn sierra_seed_child_tag(parent: u64, tag: str, index: u64) -> u64 {
+    let h = sierra_fnv1a_64(tag)
+    core.splitmix64(parent ^ core.splitmix64(h) ^ core.splitmix64(index * 0xd6e8feb86659fd93u64))
+}
+
+@inline
+pub fn sierra_rng_from_seed(seed_val: u64) -> core.Rng {
+    core.Rng { state: if seed_val != 0u64 { seed_val } else { 0x853c49e6748fea9bu64 } }
+}
+
+@inline
+pub fn sierra_rng_from_u64(seed: u64) -> core.Rng {
+    sierra_rng_from_seed(sierra_seed_from_u64(seed))
+}
+
+/// Exact C++ `sierra::Rng::next_u64()` (adds increment once, then mixes).
+@overflow(wrap)
+@inline
+pub fn sierra_rng_next_u64(mut rng: core.Rng) -> u64 {
+    rng.state = rng.state + 0x9e3779b97f4a7c15u64
+    let z = rng.state
+    z = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31u64)
+}
+
+/// Exact C++ `sierra::Rng::uniform()` in `[0, 1)`.
+@inline
+pub fn sierra_rng_uniform(mut rng: core.Rng) -> f32 {
+    let bits = sierra_rng_next_u64(mut rng) >> 40u64
+    (bits.to_f64() * (1.0 / 16777216.0)).to_f32()
+}
+
+/// Exact C++ `sierra::Rng::range(lo, hi)`.
+@inline
+pub fn sierra_rng_range(mut rng: core.Rng, lo: f32, hi: f32) -> f32 {
+    lo + (hi - lo) * sierra_rng_uniform(mut rng)
+}
+
+/// Exact C++ `sierra::Basis` (Duff et al. 2017 branchless ONB using `copysign`).
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct SierraBasis {
+    pub tangent: core.Vec3f
+    pub bitangent: core.Vec3f
+    pub normal: core.Vec3f
+}
+
+@inline
+pub fn SierraBasis.from_normal(n: core.Vec3f) -> SierraBasis {
+    let normal = core.v3f_norm(n)
+    let sign = std.f32.copysign(1.0f32, normal.z)
+    let a = -1.0f32 / (sign + normal.z)
+    let bb = normal.x * normal.y * a
+    let tangent = core.vec3f(1.0f32 + sign * normal.x * normal.x * a, sign * bb, -sign * normal.x)
+    let bitangent = core.vec3f(bb, sign + normal.y * normal.y * a, -normal.y)
+    SierraBasis { tangent: tangent, bitangent: bitangent, normal: normal }
+}
+
+@inline
+pub fn SierraBasis.to_world(b: SierraBasis, local: core.Vec3f) -> core.Vec3f {
+    core.v3f_add(
+        core.v3f_add(core.v3f_scale(b.tangent, local.x), core.v3f_scale(b.bitangent, local.y)),
+        core.v3f_scale(b.normal, local.z),
+    )
+}
+
+@inline
+pub fn SierraBasis.to_local(b: SierraBasis, world: core.Vec3f) -> core.Vec3f {
+    core.vec3f(core.v3f_dot(world, b.tangent), core.v3f_dot(world, b.bitangent), core.v3f_dot(world, b.normal))
+}
+
+// ============================================================================
+// Exact C++ `sierra::Spectrum12` (12-band VIS + NIR, exact CIE 1931 2° D65)
+// ============================================================================
+
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct SierraSpectrum12 {
+    pub v: [f32; 12]
+}
+
+@inline
+pub fn sierra_spec12_zero() -> SierraSpectrum12 {
+    SierraSpectrum12 { v: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
+}
+
+@inline
+pub fn sierra_spec12_splat(c: f32) -> SierraSpectrum12 {
+    SierraSpectrum12 { v: [c, c, c, c, c, c, c, c, c, c, c, c] }
+}
+
+@inline
+pub fn sierra_spec12_default_albedo() -> SierraSpectrum12 {
+    SierraSpectrum12 {
+        v: [0.06, 0.06, 0.08, 0.11, 0.14, 0.13, 0.12, 0.11, 0.21, 0.32, 0.34, 0.32],
+    }
+}
+
+@inline
+pub fn sierra_spec12_mix(a: SierraSpectrum12, b: SierraSpectrum12, t: f32) -> SierraSpectrum12 {
+    let s = sierra_spec12_zero()
+    for i in 0..12 {
+        s.v[i] = core.lerp_f32(a.v[i], b.v[i], t)
+    }
+    s
+}
+
+/// Exact `Spectrum12::to_linear_srgb()` from `src/core/material.cpp` (unclamped D65 CIE 1931 2°).
+@inline
+pub fn SierraSpectrum12.to_linear_srgb(s: SierraSpectrum12) -> core.Vec3f {
+    let wr: [f32; 9] = [
+        0.012472708, 0.048370738, -0.128685397,
+        -0.286279231, 0.170124721, 0.719679735,
+        0.401119378, 0.059897253, 0.003300092,
+    ]
+    let wg: [f32; 9] = [
+        -0.011259867, -0.057334767, 0.100532764,
+        0.458833811, 0.452236842, 0.090383275,
+        -0.026883815, -0.006151320, -0.000356922,
+    ]
+    let wb: [f32; 9] = [
+        0.083036423, 0.599642301, 0.402114240,
+        0.002912323, -0.056764304, -0.025718451,
+        -0.004756043, -0.000444277, -0.000022213,
+    ]
+    let r: f32 = 0.0
+    let g: f32 = 0.0
+    let bl: f32 = 0.0
+    for i in 0..9 {
+        let vi = s.v[i]
+        r += wr[i] * vi
+        g += wg[i] * vi
+        bl += wb[i] * vi
+    }
+    core.vec3f(r, g, bl)
+}
+
+@inline
+pub fn SierraSpectrum12.nir_850nm(s: SierraSpectrum12) -> f32 {
+    s.v[10]
+}
+
+/// Exact `Spectrum12::from_rgb_and_nir()` from `src/core/material.cpp`.
+pub fn SierraSpectrum12.from_rgb_and_nir(rgb: core.Vec3f, nir: f32) -> SierraSpectrum12 {
+    let br: [f32; 9] = [
+        0.01509843, 0.04515741, -0.010627,
+        -0.06505665, 0.0072778, 0.70779799,
+        1.00572068, 1.00662645, 1.00035512,
+    ]
+    let bg: [f32; 9] = [
+        -0.02504749, -0.08101878, 0.27875603,
+        1.0452165, 1.02584687, 0.24931394,
+        -0.03445984, -0.0133245, -0.00016429,
+    ]
+    let bb: [f32; 9] = [
+        1.00994906, 1.03586137, 0.73187097,
+        0.01984015, -0.03312467, 0.04288807,
+        0.02873916, 0.00669805, -0.00019083,
+    ]
+    let s = sierra_spec12_zero()
+    for i in 0..9 {
+        s.v[i] = core.saturate_f32(br[i] * rgb.x + bg[i] * rgb.y + bb[i] * rgb.z)
+    }
+    let snir = core.saturate_f32(nir)
+    s.v[9] = core.lerp_f32(s.v[8], snir, core.smoothstep_f32(720.0, 850.0, 780.0))
+    s.v[10] = snir
+    s.v[11] = snir
+    s
+}
+
+// ============================================================================
+// Exact C++ `sierra::render::Light`, `CloudGuide`, & `SierraSensorMeta`
+// ============================================================================
+
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct SierraLight {
+    pub rgb: core.Vec3f
+    pub nir: f32
+}
+
+@inline
+pub fn sierra_light(rgb: core.Vec3f, nir: f32) -> SierraLight {
+    SierraLight { rgb: rgb, nir: nir }
+}
+
+@inline
+pub fn sierra_light_splat(v: f32) -> SierraLight {
+    SierraLight { rgb: core.vec3f_splat(v), nir: v }
+}
+
+@inline
+pub fn sierra_light_zero() -> SierraLight {
+    SierraLight { rgb: core.vec3f_zero(), nir: 0.0 }
+}
+
+@inline
+pub fn sierra_light_add(a: SierraLight, b: SierraLight) -> SierraLight {
+    SierraLight { rgb: core.v3f_add(a.rgb, b.rgb), nir: a.nir + b.nir }
+}
+
+@inline
+pub fn sierra_light_sub(a: SierraLight, b: SierraLight) -> SierraLight {
+    SierraLight { rgb: core.v3f_sub(a.rgb, b.rgb), nir: a.nir - b.nir }
+}
+
+@inline
+pub fn sierra_light_mul(a: SierraLight, b: SierraLight) -> SierraLight {
+    SierraLight { rgb: core.v3f_mul(a.rgb, b.rgb), nir: a.nir * b.nir }
+}
+
+@inline
+pub fn sierra_light_div(a: SierraLight, b: SierraLight) -> SierraLight {
+    SierraLight {
+        rgb: core.vec3f(a.rgb.x / b.rgb.x, a.rgb.y / b.rgb.y, a.rgb.z / b.rgb.z),
+        nir: a.nir / b.nir,
+    }
+}
+
+@inline
+pub fn sierra_light_scale(a: SierraLight, s: f32) -> SierraLight {
+    SierraLight { rgb: core.v3f_scale(a.rgb, s), nir: a.nir * s }
+}
+
+@inline
+pub fn sierra_light_peak(a: SierraLight) -> f32 {
+    let m = std.f32.max(a.rgb.x, std.f32.max(a.rgb.y, a.rgb.z))
+    std.f32.max(m, a.nir)
+}
+
+@inline
+pub fn sierra_light_attenuation(depth: SierraLight) -> SierraLight {
+    SierraLight {
+        rgb: core.vec3f(std.f32.exp(-depth.rgb.x), std.f32.exp(-depth.rgb.y), std.f32.exp(-depth.rgb.z)),
+        nir: std.f32.exp(-depth.nir),
+    }
+}
+
+@inline
+pub fn sierra_light_pan(bands: SierraLight) -> f32 {
+    core.v3f_dot(bands.rgb, core.vec3f(0.25, 0.35, 0.25)) + 0.15 * bands.nir
+}
+
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct SierraCloudGuide {
+    pub albedo: core.Vec3f
+    pub normal: core.Vec3f
+    pub opacity: f32
+}
+
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct SierraSensorMeta {
+    pub rgb_to_reflectance: core.Vec3f
+    pub nir_to_reflectance: f32
+    pub path_rgb: core.Vec3f
+    pub path_nir: f32
+    pub panel_radiance: core.Vec4f
+    pub adjacency_rgb: core.Vec3f
+    pub adjacency_nir: f32
+    pub adjacency_sigma_pixels: f32
+    pub gsd_m: f32
+}
+
+// ============================================================================
+// Exact C++ `sierra::AtmospherePreset`, `AtmosphereSpec`, & `SunSkySpec`
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum SierraAtmoPreset {
+    LegacyDefault,
+    AlpineClear,
+    SierraRural,
+    ValleyInversion,
+    WildfireSmoke,
+    PartlyCloudyCirrus,
+    MorningValleyFog,
+    MarineHaze,
+    GoldenCumulus,
+}
+
+/// Exact 1:1 mirror of `sierra::AtmosphereSpec` (`include/sierra/atmosphere.hpp`).
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct SierraAtmoSpec {
+    pub legacy_turbidity: bool
+    pub site_elevation_m: f32
+    pub datum_z_m: f64
+    pub surface_albedo: SierraSpectrum12
+    pub ozone_du: f32
+    pub pwv_g_cm2: f32
+
+    pub pbl_height_m: f32
+    pub pbl_aod_550: f32
+    pub angstrom_alpha: f32
+    pub ssa_550: f32
+    pub ssa_spectral_slope: f32
+    pub g_forward: f32
+    pub g_back: f32
+    pub forward_weight: f32
+
+    pub tropo_aod_550: f32
+    pub tropo_scale_height_m: f32
+    pub strato_aod_550: f32
+
+    pub lofted_aod_550: f32
+    pub lofted_altitude_m: f32
+    pub lofted_thickness_m: f32
+    pub lofted_angstrom: f32
+    pub lofted_ssa_550: f32
+    pub lofted_g_forward: f32
+
+    pub fog_extinction_550: f32
+    pub fog_top_z_m: f32
+    pub fog_falloff_m: f32
+    pub fog_g_forward: f32
+    pub fog_patchiness: f32
+
+    pub cirrus_od: f32
+    pub cirrus_altitude_m: f32
+    pub cirrus_coverage: f32
+    pub cirrus_scale_m: f32
+    pub cumulus_coverage: f32
+    pub cumulus_altitude_m: f32
+    pub cumulus_thickness_m: f32
+    pub cumulus_scale_m: f32
+    pub cumulus_od: f32
+    pub cloud_seed: u64
+    pub cloud_wind_x_m: f32
+    pub cloud_wind_y_m: f32
+
+    pub adjacency_strength: f32
+    pub adjacency_radius_m: f32
+}
+
+pub fn SierraAtmoSpec.default_spec() -> SierraAtmoSpec {
+    SierraAtmoSpec {
+        legacy_turbidity: false,
+        site_elevation_m: 0.0,
+        datum_z_m: 0.0,
+        surface_albedo: sierra_spec12_default_albedo(),
+        ozone_du: 300.0,
+        pwv_g_cm2: 1.4,
+
+        pbl_height_m: 1600.0,
+        pbl_aod_550: 0.10,
+        angstrom_alpha: 1.35,
+        ssa_550: 0.93,
+        ssa_spectral_slope: 0.0,
+        g_forward: 0.76,
+        g_back: -0.28,
+        forward_weight: 0.94,
+
+        tropo_aod_550: 0.015,
+        tropo_scale_height_m: 3500.0,
+        strato_aod_550: 0.005,
+
+        lofted_aod_550: 0.0,
+        lofted_altitude_m: 2800.0,
+        lofted_thickness_m: 1200.0,
+        lofted_angstrom: 1.9,
+        lofted_ssa_550: 0.84,
+        lofted_g_forward: 0.68,
+
+        fog_extinction_550: 0.0,
+        fog_top_z_m: 12.0,
+        fog_falloff_m: 6.0,
+        fog_g_forward: 0.84,
+        fog_patchiness: 0.0,
+
+        cirrus_od: 0.0,
+        cirrus_altitude_m: 10500.0,
+        cirrus_coverage: 0.65,
+        cirrus_scale_m: 1400.0,
+        cumulus_coverage: 0.0,
+        cumulus_altitude_m: 1600.0,
+        cumulus_thickness_m: 900.0,
+        cumulus_scale_m: 220.0,
+        cumulus_od: 45.0,
+        cloud_seed: 42u64,
+        cloud_wind_x_m: 0.0,
+        cloud_wind_y_m: 0.0,
+
+        adjacency_strength: 0.0,
+        adjacency_radius_m: 30.0,
+    }
+}
+
+@inline
+pub fn SierraAtmoSpec.has_clouds(p: SierraAtmoSpec) -> bool {
+    (p.cumulus_coverage > 0.0 && p.cumulus_od > 0.0) || (p.cirrus_coverage > 0.0 && p.cirrus_od > 0.0)
+}
+
+/// Exact validation checks from `src/render/atmosphere.cpp::validate()`.
+pub fn SierraAtmoSpec.validate(p: SierraAtmoSpec) -> bool {
+    let nonneg: [f32; 10] = [
+        p.pbl_aod_550, p.tropo_aod_550, p.strato_aod_550, p.lofted_aod_550, p.ozone_du,
+        p.pwv_g_cm2, p.fog_extinction_550, p.cirrus_od, p.cumulus_od, p.adjacency_radius_m,
+    ]
+    for i in 0..10 {
+        if !std.f32.is_finite(nonneg[i]) || nonneg[i] < 0.0 {
+            return false
+        }
+    }
+    let pos: [f32; 8] = [
+        p.pbl_height_m, p.tropo_scale_height_m, p.lofted_thickness_m, p.fog_falloff_m,
+        p.fog_top_z_m, p.cumulus_scale_m, p.cirrus_scale_m, p.cirrus_altitude_m,
+    ]
+    for i in 0..8 {
+        if !std.f32.is_finite(pos[i]) || pos[i] <= 0.0 {
+            return false
+        }
+    }
+    let gs: [f32; 4] = [p.g_forward, p.g_back, p.lofted_g_forward, p.fog_g_forward]
+    for i in 0..4 {
+        if !(std.f32.abs(gs[i]) < 1.0) {
+            return false
+        }
+    }
+    let unit: [f32; 7] = [
+        p.ssa_550, p.lofted_ssa_550, p.forward_weight, p.cirrus_coverage,
+        p.cumulus_coverage, p.fog_patchiness, p.adjacency_strength,
+    ]
+    for i in 0..7 {
+        if !(unit[i] >= 0.0 && unit[i] <= 1.0) {
+            return false
+        }
+    }
+    if !std.f32.is_finite(p.cumulus_altitude_m) || p.cumulus_altitude_m < 0.0 {
+        return false
+    }
+    if !std.f32.is_finite(p.cumulus_thickness_m) || p.cumulus_thickness_m < 0.0 {
+        return false
+    }
+    if !std.f32.is_finite(p.cloud_wind_x_m) || !std.f32.is_finite(p.cloud_wind_y_m) {
+        return false
+    }
+    for i in 0..12 {
+        let v = p.surface_albedo.v[i]
+        if !(v >= 0.0 && v <= 1.0) {
+            return false
+        }
+    }
+    if !(p.site_elevation_m >= -500.0 && p.site_elevation_m < SIERRA_TOP_ASL_M) {
+        return false
+    }
+    if !std.f64.is_finite(p.datum_z_m) {
+        return false
+    }
+    if !std.f32.is_finite(p.lofted_altitude_m) || p.lofted_altitude_m < 0.0 {
+        return false
+    }
+    if !std.f32.is_finite(p.ssa_spectral_slope) {
+        return false
+    }
+    if !(std.f32.abs(p.angstrom_alpha) <= 6.0 && std.f32.abs(p.lofted_angstrom) <= 6.0) {
+        return false
+    }
+    true
+}
+
+/// Exact 1:1 mirror of `sierra::SunSkySpec` (`include/sierra/renderer.hpp`).
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct SierraSunSkySpec {
+    pub sun_elevation_deg: f32
+    pub sun_azimuth_deg: f32
+    pub turbidity: f32
+    pub sun_intensity: f32
+    pub sky_intensity: f32
+    pub haze_density: f32
+    pub sun_angular_radius_deg: f32
+    pub atmosphere: SierraAtmoSpec
+}
+
+pub fn SierraSunSkySpec.default_spec() -> SierraSunSkySpec {
+    let atmo = SierraAtmoSpec.default_spec()
+    atmo.legacy_turbidity = true
+    SierraSunSkySpec {
+        sun_elevation_deg: 24.0,
+        sun_azimuth_deg: 135.0,
+        turbidity: 2.4,
+        sun_intensity: 1.0,
+        sky_intensity: 1.0,
+        haze_density: 0.00035,
+        sun_angular_radius_deg: 0.35,
+        atmosphere: atmo,
+    }
+}
+
+priv fn normalize_preset_key(name: str) -> str {
+    let bytes: [u8] = name
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c != 45u8 && c != 95u8 {
+            let lc = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+            out.push_byte(lc)
+        }
+        i += 1
+    }
+    out.to_str() catch { Malformed { .. } => name.clone() }
+}
+
+/// Exact 1:1 port of `sierra::atmosphere_preset(name)` (`src/core/atmosphere.cpp`).
+pub fn sierra_parse_atmosphere_preset(name: str) -> SierraAtmoPreset fails { NotFound } {
+    let key = normalize_preset_key(name)
+    if key == "legacy" || key == "legacydefault" {
+        return .LegacyDefault
+    }
+    if key == "alpine" || key == "alpineclear" {
+        return .AlpineClear
+    }
+    if key == "rural" || key == "sierrarural" {
+        return .SierraRural
+    }
+    if key == "inversion" || key == "valleyinversion" {
+        return .ValleyInversion
+    }
+    if key == "smoke" || key == "wildfiresmoke" {
+        return .WildfireSmoke
+    }
+    if key == "cloudy" || key == "partlycloudycirrus" {
+        return .PartlyCloudyCirrus
+    }
+    if key == "fog" || key == "morningvalleyfog" {
+        return .MorningValleyFog
+    }
+    if key == "marine" || key == "marinehaze" {
+        return .MarineHaze
+    }
+    if key == "golden" || key == "goldencumulus" {
+        return .GoldenCumulus
+    }
+    // Friendly aliases for legacy cloud genus names
+    if key == "humilis" || key == "cumulushumilis" || key == "mediocris" || key == "cumulusmediocris" || key == "sc" || key == "stratocumulus" || key == "ac" || key == "altocumulus" || key == "wave" || key == "lenticularis" || key == "uncinus" || key == "cirrusuncinus" || key == "fibratus" || key == "cirrusfibratus" {
+        return .PartlyCloudyCirrus
+    }
+    if key == "congestus" || key == "cumuluscongestus" || key == "incus" || key == "cumulonimbusincus" {
+        return .GoldenCumulus
+    }
+    fail NotFound {}
+}
+
+/// Exact 1:1 port of `sierra::make_atmosphere_preset(preset)` (`src/core/atmosphere.cpp`).
+pub fn sierra_make_atmosphere_preset(preset: SierraAtmoPreset) -> SierraAtmoSpec {
+    let p = SierraAtmoSpec.default_spec()
+    p.site_elevation_m = 900.0
+    p.adjacency_strength = 0.28
+    match preset {
+        .LegacyDefault => {
+            let leg = SierraAtmoSpec.default_spec()
+            leg.legacy_turbidity = true
+            return leg
+        }
+        .SierraRural => {}
+        .AlpineClear => {
+            p.site_elevation_m = 1800.0
+            p.pbl_aod_550 = 0.02
+            p.pwv_g_cm2 = 0.6
+            p.adjacency_strength = 0.12
+        }
+        .ValleyInversion => {
+            p.site_elevation_m = 200.0
+            p.pbl_height_m = 1350.0
+            p.pbl_aod_550 = 0.36
+            p.angstrom_alpha = 1.3
+            p.ssa_550 = 0.91
+            p.pwv_g_cm2 = 2.6
+            p.adjacency_strength = 0.68
+            p.adjacency_radius_m = 45.0
+        }
+        .WildfireSmoke => {
+            p.pbl_aod_550 = 0.33
+            p.lofted_aod_550 = 0.80
+            p.angstrom_alpha = p.lofted_angstrom
+            p.ssa_550 = p.lofted_ssa_550
+            p.ssa_spectral_slope = 1.15
+            p.g_forward = p.lofted_g_forward
+            p.adjacency_strength = 0.48
+            p.adjacency_radius_m = 65.0
+        }
+        .PartlyCloudyCirrus => {
+            p.cumulus_coverage = 0.40
+            p.cumulus_altitude_m = 1600.0
+            p.cumulus_thickness_m = 900.0
+            p.cumulus_scale_m = 220.0
+            p.cumulus_od = 45.0
+            p.cirrus_od = 0.14
+        }
+        .GoldenCumulus => {
+            p.cumulus_coverage = 0.38
+            p.cumulus_altitude_m = 1900.0
+            p.cumulus_thickness_m = 1600.0
+            p.cumulus_scale_m = 360.0
+            p.cumulus_od = 90.0
+            p.cirrus_od = 0.10
+            p.pbl_aod_550 = 0.055
+        }
+        .MorningValleyFog => {
+            p.pbl_aod_550 = 0.045
+            p.fog_extinction_550 = 0.014
+            p.fog_patchiness = 0.78
+        }
+        .MarineHaze => {
+            p.site_elevation_m = 20.0
+            p.pbl_height_m = 850.0
+            p.pbl_aod_550 = 0.23
+            p.angstrom_alpha = 0.4
+            p.ssa_550 = 0.98
+            p.g_forward = 0.81
+            p.pwv_g_cm2 = 3.4
+        }
+    }
+    p
+}
+
+/// Resolve any of the 9 core atmosphere presets or cloud-regime aliases by name.
+pub fn sierra_atmo_preset_by_name(name: str) -> SierraAtmoSpec {
+    let preset = sierra_parse_atmosphere_preset(name) catch { NotFound { .. } => .SierraRural }
+    sierra_make_atmosphere_preset(preset)
+}
+
+// ============================================================================
+// Exact Atmospheric Physics Primitives (`src/render/atmosphere.cpp`)
+// ============================================================================
+
+/// Hydrostatic pressure ratio at geometric altitude (U.S. Standard Atmosphere 1976).
+pub fn sierra_pressure(altitude: f64) -> f64 {
+    let base: [f64; 7] = [0.0, 11000.0, 20000.0, 32000.0, 47000.0, 51000.0, 71000.0]
+    let kelvin: [f64; 7] = [288.15, 216.65, 216.65, 228.65, 270.65, 270.65, 214.65]
+    let pascal: [f64; 7] = [101325.0, 22632.06, 5474.889, 868.0187, 110.9063, 66.93887, 3.95642]
+    let lapse: [f64; 7] = [-0.0065, 0.0, 0.001, 0.0028, 0.0, -0.0028, -0.002]
+    let g_over_r: f64 = 9.80665 / 287.05287
+    let h = altitude * 6356766.0 / (6356766.0 + altitude)
+    let i: u64 = 0
+    while i < 6 && h >= base[i + 1] {
+        i += 1
+    }
+    let dh = (h - base[i]) / kelvin[i]
+    let factor = if lapse[i] != 0.0 {
+        std.f64.pow(1.0 + lapse[i] * dh, -g_over_r / lapse[i])
+    } else {
+        std.f64.exp(-g_over_r * dh)
+    }
+    (pascal[i] / 101325.0) * factor
+}
+
+/// Bodhaine et al. (1999), eq. 30, for a sea-level vertical column.
+@inline
+pub fn sierra_rayleigh_depth(nm: f32) -> f32 {
+    let x = nm * nm * 1e-6f32
+    0.0021520f32 * (1.0455996f32 - 341.29061f32 / x - 0.90230850f32 * x)
+        / (1.0f32 + 0.0027059889f32 / x - 85.968563f32 * x)
+}
+
+/// Fit -log(mean transmission) to PWV^b over 0.5-4.5 cm using Bird & Riordan SPECTRL2 eq. 2-8.
+pub fn sierra_water_depth(pwv: f32) -> SierraSpectrum12 {
+    let t = sierra_spec12_zero()
+    if pwv <= 0.0 {
+        return t
+    }
+    let a: [f32; 7] = [0.00590, 0.0, 0.00178, 0.03717, 0.01014, 0.03549, 0.20519]
+    let b: [f32; 7] = [0.69, 1.0, 0.84, 0.56, 0.58, 0.54, 0.50]
+    for i in 5..12 {
+        t.v[i] = a[i - 5] * std.f32.pow(pwv, b[i - 5])
+    }
+    t
+}
+
+/// Exact Gaussian column fraction over `[a, b]` centered at `center` with std `sigma`.
+@inline
+pub fn sierra_gaussian_column(a: f64, b: f64, center: f64, sigma: f64) -> f64 {
+    let scale = 1.0 / (std.f64.sqrt(2.0) * sigma)
+    0.5 * (std.f64.erf((b - center) * scale) - std.f64.erf((a - center) * scale))
+}
+
+/// Integral of a well-mixed layer, with a symmetric smoothstep inversion.
+@inline
+pub fn sierra_capped_column(z: f64, height: f64, width: f64) -> f64 {
+    let t = core.clamp_f64((z - height + width) / (2.0 * width), 0.0, 1.0)
+    std.f64.min(z, height - width) + 2.0 * width * (t - t * t * t * (1.0 - 0.5 * t))
+}
+
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct SierraMedium {
+    pub extinction: SierraSpectrum12
+    pub rayleigh: SierraSpectrum12
+    pub aerosol: SierraSpectrum12
+    pub lofted: SierraSpectrum12
+}
+
+pub fn sierra_medium_zero() -> SierraMedium {
+    SierraMedium {
+        extinction: sierra_spec12_zero(),
+        rayleigh: sierra_spec12_zero(),
+        aerosol: sierra_spec12_zero(),
+        lofted: sierra_spec12_zero(),
+    }
+}
+
+priv fn sierra_albedo_spectral(w: f32, slope: f32, nm: f32) -> f32 {
+    if w == 0.0 || w == 1.0 || slope == 0.0 {
+        return w
+    }
+    let exponent = -0.55f32 * slope / (w * (1.0f32 - w))
+    w / (w + (1.0f32 - w) * std.f32.pow(nm / 550.0f32, exponent))
+}
+
+/// Store exact vertical integrals per shell `[a, b]` (1:1 port of `medium()`).
+pub fn sierra_medium(sky: SierraSunSkySpec, a: f64, b: f64) -> SierraMedium {
+    let p = sky.atmosphere
+    let h = p.site_elevation_m.to_f64()
+    let dr = sierra_pressure(h + a) - sierra_pressure(h + b)
+    let o3 = sierra_gaussian_column(h + a, h + b, 24000.0, 6370.0) * p.ozone_du.to_f64() * 2.687e-5
+    let water = sierra_water_depth(p.pwv_g_cm2)
+    let cap = p.pbl_height_m.to_f64()
+    let pbl = (sierra_capped_column(b, cap, cap * 0.12) - sierra_capped_column(a, cap, cap * 0.12)) / cap
+    let exp_tropo = std.f64.exp(-a / p.tropo_scale_height_m.to_f64()) - std.f64.exp(-b / p.tropo_scale_height_m.to_f64())
+    let exp_water = std.f64.exp(-a / 2100.0) - std.f64.exp(-b / 2100.0)
+    let exp_leg_r = std.f64.exp(-a / 8000.0) - std.f64.exp(-b / 8000.0)
+    let exp_leg_a = std.f64.exp(-a / 1200.0) - std.f64.exp(-b / 1200.0)
+    let background = p.tropo_aod_550.to_f64() * exp_tropo
+        + p.strato_aod_550.to_f64() * sierra_gaussian_column(h + a, h + b, 20000.0, 3200.0)
+    let half = 0.5 * p.lofted_thickness_m.to_f64()
+    let base = std.f64.max(0.0, p.lofted_altitude_m.to_f64() - half)
+    let top_l = p.lofted_altitude_m.to_f64() + half
+    let slab = std.f64.max(0.0, std.f64.min(b, top_l) - std.f64.max(a, base)) / (top_l - base)
+    let inv_dz = 1.0 / (b - a)
+    let m = sierra_medium_zero()
+    for i in 0..12 {
+        let nm = SIERRA_SPEC12_WAVELENGTHS_NM[i]
+        let r = dr * sierra_rayleigh_depth(nm).to_f64()
+        let gas = o3 * SIERRA_OZONE[i].to_f64() + water.v[i].to_f64() * exp_water
+        let aerosol = (pbl * p.pbl_aod_550.to_f64() + background) * std.f32.pow(nm / 550.0f32, -p.angstrom_alpha).to_f64()
+        let lofted = slab * p.lofted_aod_550.to_f64() * std.f32.pow(nm / 550.0f32, -p.lofted_angstrom).to_f64()
+        let ssa = sierra_albedo_spectral(p.ssa_550, p.ssa_spectral_slope, nm)
+        if p.legacy_turbidity {
+            let beta = sierra_rayleigh_depth(nm) / 0.008f32
+            let ratio = std.f32.pow(nm / 600.0f32, -0.8f32)
+            if i == 1 {
+                beta = 33.1f32
+                ratio = 1.26f32
+            } else if i == 4 {
+                beta = 13.5f32
+                ratio = 1.12f32
+            } else if i == 5 {
+                beta = 5.8f32
+                ratio = 1.0f32
+            } else if i == 10 {
+                beta = 1.8f32
+                ratio = 0.75f32
+            }
+            r = beta.to_f64() * 0.008 * exp_leg_r
+            aerosol = ratio.to_f64() * 0.0192 * std.f32.max(0.0f32, sky.turbidity - 1.0f32).to_f64() * exp_leg_a
+            ssa = 0.9f32
+            gas = 0.0
+            lofted = 0.0
+        }
+        m.extinction.v[i] = ((r + gas + aerosol + lofted) * inv_dz).to_f32()
+        m.rayleigh.v[i] = (r * inv_dz).to_f32()
+        m.aerosol.v[i] = (ssa.to_f64() * aerosol * inv_dz).to_f32()
+        m.lofted.v[i] = (sierra_albedo_spectral(p.lofted_ssa_550, p.ssa_spectral_slope, nm).to_f64() * lofted * inv_dz).to_f32()
+    }
+    m
+}
+
+@inline
+pub fn sierra_hg(g: f32, mu: f32) -> f32 {
+    let d = (1.0f32 - g) * (1.0f32 - g) + 2.0f32 * g * (1.0f32 - mu)
+    (1.0f32 - g * g) / (4.0f32 * core.PI_F32 * d * std.f32.sqrt(d))
+}
+
+@inline
+pub fn sierra_phase(p: SierraAtmoSpec, cosine: f32) -> core.Vec3f {
+    let mu = core.clamp_f32(cosine, -1.0, 1.0)
+    let ray = 3.0f32 * (1.0f32 + mu * mu) / (16.0f32 * core.PI_F32)
+    let aer = if p.legacy_turbidity {
+        sierra_hg(0.76f32, mu)
+    } else {
+        core.lerp_f32(sierra_hg(p.g_back, mu), sierra_hg(p.g_forward, mu), p.forward_weight)
+    }
+    let lof = core.lerp_f32(sierra_hg(p.g_back, mu), sierra_hg(p.lofted_g_forward, mu), p.forward_weight)
+    core.vec3f(ray, aer, lof)
+}
+
+@inline
+pub fn sierra_path_length(beta: f32, length: f32) -> (f32, f32) {
+    let tau = beta * length
+    if tau < 0.001f32 {
+        let fraction = 1.0f32 - 0.5f32 * tau
+        let trans = 1.0f32 - tau * fraction
+        return (length * fraction, trans)
+    }
+    let trans = std.f32.exp(-tau)
+    ((1.0f32 - trans) / beta, trans)
+}
+
+@inline
+pub fn sierra_solar_cosine(j: i32) -> f32 {
+    let denom = if j < 10i32 { 10.0f32 } else { (SIERRA_MS_ANGLES.to_i32() - 10i32).to_f32() }
+    let u = (j.to_f32() - 10.0f32) / denom
+    let scale = if u < 0.0f32 { 0.25f32 } else { 1.0f32 }
+    u * std.f32.abs(u) * scale
+}
+
+// ============================================================================
+// Exact C++ `src/core/math.cpp` 3D Gradient Noise & FBM (for `fog_patch`)
+// ============================================================================
+
+@overflow(wrap)
+@inline
+priv fn sierra_math_mix32(x_in: u32) -> u32 {
+    let x = ((x_in >> 16u32) ^ x_in) * 0x45d9f3bu32
+    x = ((x >> 16u32) ^ x) * 0x45d9f3bu32
+    (x >> 16u32) ^ x
+}
+
+@overflow(wrap)
+@inline
+priv fn sierra_math_lattice(x: u32, y: u32, z: u32) -> u32 {
+    sierra_math_mix32(x * 0x8da6b343u32 + y * 0xd8163841u32 + z * 0xcb1ab31fu32 + 0x976ab375u32)
+}
+
+@inline
+priv fn sierra_math_fade(t: f32) -> f32 {
+    t * t * t * (t * (6.0f32 * t - 15.0f32) + 10.0f32)
+}
+
+@overflow(wrap)
+priv fn sierra_math_grad_sample(cx: u32, cy: u32, cz: u32, fx: f32, fy: f32, fz: f32, dx: u32, dy: u32, dz: u32) -> f32 {
+    let h = sierra_math_lattice(cx + dx, cy + dy, cz + dz) % 12u32
+    let rx = fx - dx.to_f32()
+    let ry = fy - dy.to_f32()
+    let rz = fz - dz.to_f32()
+    if h == 0u32 { return rx + ry }
+    if h == 1u32 { return rx - ry }
+    if h == 2u32 { return -rx + ry }
+    if h == 3u32 { return -rx - ry }
+    if h == 4u32 { return rx + rz }
+    if h == 5u32 { return rx - rz }
+    if h == 6u32 { return -rx + rz }
+    if h == 7u32 { return -rx - rz }
+    if h == 8u32 { return ry + rz }
+    if h == 9u32 { return ry - rz }
+    if h == 10u32 { return -ry + rz }
+    -ry - rz
+}
+
+@overflow(wrap)
+priv fn sierra_gradient_noise3(p: core.Vec3f) -> f32 {
+    let bx = std.f32.floor(p.x)
+    let by = std.f32.floor(p.y)
+    let bz = std.f32.floor(p.z)
+    let cx = std.i64.cast_unsigned(bx.to_i64()).to_u32()
+    let cy = std.i64.cast_unsigned(by.to_i64()).to_u32()
+    let cz = std.i64.cast_unsigned(bz.to_i64()).to_u32()
+    let fx = p.x - bx
+    let fy = p.y - by
+    let fz = p.z - bz
+    let u = sierra_math_fade(fx)
+    let v = sierra_math_fade(fy)
+    let w = sierra_math_fade(fz)
+    let p000 = sierra_math_grad_sample(cx, cy, cz, fx, fy, fz, 0u32, 0u32, 0u32)
+    let p100 = sierra_math_grad_sample(cx, cy, cz, fx, fy, fz, 1u32, 0u32, 0u32)
+    let p010 = sierra_math_grad_sample(cx, cy, cz, fx, fy, fz, 0u32, 1u32, 0u32)
+    let p110 = sierra_math_grad_sample(cx, cy, cz, fx, fy, fz, 1u32, 1u32, 0u32)
+    let p001 = sierra_math_grad_sample(cx, cy, cz, fx, fy, fz, 0u32, 0u32, 1u32)
+    let p101 = sierra_math_grad_sample(cx, cy, cz, fx, fy, fz, 1u32, 0u32, 1u32)
+    let p011 = sierra_math_grad_sample(cx, cy, cz, fx, fy, fz, 0u32, 1u32, 1u32)
+    let p111 = sierra_math_grad_sample(cx, cy, cz, fx, fy, fz, 1u32, 1u32, 1u32)
+    let plane0 = core.lerp_f32(core.lerp_f32(p000, p100, u), core.lerp_f32(p010, p110, u), v)
+    let plane1 = core.lerp_f32(core.lerp_f32(p001, p101, u), core.lerp_f32(p011, p111, u), v)
+    core.lerp_f32(plane0, plane1, w)
+}
+
+/// Exact `sierra::fbm(p, octaves, 2.02f, 0.5f)` from `src/core/math.cpp`.
+pub fn sierra_fbm3(p_in: core.Vec3f, octaves: i32) -> f32 {
+    let p = p_in
+    let sum: f32 = 0.0
+    let weight: f32 = 1.0
+    let total: f32 = 0.0
+    let lac: f32 = 2.02
+    let gain: f32 = 0.5
+    let i: i32 = 0
+    while i < octaves {
+        let n = sierra_gradient_noise3(p)
+        sum += weight * n
+        total += std.f32.abs(weight)
+        weight *= gain
+        p = core.vec3f(
+            (0.8f32 * p.y - 0.6f32 * p.z) * lac + 13.7f32,
+            (0.6f32 * p.y + 0.8f32 * p.z) * lac + 5.3f32,
+            p.x * lac + 9.2f32,
+        )
+        i += 1i32
+    }
+    if total > 0.0 { sum / total } else { 0.0 }
+}
+
+// ============================================================================
+// Exact `Node`, `Column`, `View`, & `SierraSky` Structures
+// ============================================================================
+
+@derive(Copy)
+priv struct SierraInterval {
+    pub i: u64
+    pub f: f32
+}
+
+@inline
+priv fn sierra_interval(t: f32, last: u64) -> SierraInterval {
+    let ti = if t <= 0.0f32 { 0u64 } else { t.to_u64() }
+    let i = if ti >= last { last - 1 } else { ti }
+    SierraInterval { i: i, f: t - i.to_f32() }
+}
+
+@derive(Copy)
+pub struct SierraNode {
+    pub z: f32
+    pub horizon: f32
+    pub above: SierraMedium
+    pub transmission: [SierraSpectrum12; 129]
+    pub ms: [SierraSpectrum12; 33]
+    pub sunlight: SierraSpectrum12
+    pub diffuse: SierraSpectrum12
+    pub direct: SierraLight
+}
+
+priv fn sierra_node_zero() -> SierraNode {
+    let z12 = sierra_spec12_zero()
+    SierraNode {
+        z: 0.0,
+        horizon: 0.0,
+        above: sierra_medium_zero(),
+        transmission: [z12; 129],
+        ms: [z12; 33],
+        sunlight: z12,
+        diffuse: z12,
+        direct: sierra_light_zero(),
+    }
+}
+
+@inline
+pub fn SierraNode.to_sun(n: SierraNode, mu: f32) -> SierraSpectrum12 {
+    if mu < n.horizon {
+        return sierra_spec12_zero()
+    }
+    let u = std.f32.sqrt(core.saturate_f32((mu - n.horizon) / (1.0f32 - n.horizon)))
+    let iv = sierra_interval(u * SIERRA_TRANSMISSION_ANGLES.to_f32(), SIERRA_TRANSMISSION_ANGLES)
+    sierra_spec12_mix(n.transmission[iv.i], n.transmission[iv.i + 1], iv.f)
+}
+
+@inline
+pub fn SierraNode.multiple(n: SierraNode, mu: f32) -> SierraSpectrum12 {
+    if mu < -0.25f32 {
+        return sierra_spec12_zero()
+    }
+    let u = if mu < 0.0f32 {
+        10.0f32 - 20.0f32 * std.f32.sqrt(-mu)
+    } else {
+        10.0f32 + (SIERRA_MS_ANGLES.to_f32() - 10.0f32) * std.f32.sqrt(core.saturate_f32(mu))
+    }
+    let iv = sierra_interval(std.f32.max(0.0f32, u), SIERRA_MS_ANGLES)
+    sierra_spec12_mix(n.ms[iv.i], n.ms[iv.i + 1], iv.f)
+}
+
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct SierraColumn {
+    pub rayleigh: SierraLight
+    pub aerosol: SierraLight
+    pub lofted: SierraLight
+    pub multiple: SierraLight
+    pub transmission: SierraLight
+}
+
+@inline
+pub fn SierraColumn.radiance(c: SierraColumn, ph: core.Vec3f) -> SierraLight {
+    sierra_light_add(
+        sierra_light_add(sierra_light_scale(c.rayleigh, ph.x), sierra_light_scale(c.aerosol, ph.y)),
+        sierra_light_add(sierra_light_scale(c.lofted, ph.z), c.multiple),
+    )
+}
+
+pub struct SierraView {
+    pub angles: u64
+    pub azimuths: u64
+    pub rows: u64
+    pub data: Vec<SierraColumn>
+}
+
+priv fn sierra_view_empty() -> SierraView {
+    SierraView { angles: 0, azimuths: 1, rows: 0, data: [] }
+}
+
+@inline
+priv fn SierraView.offset(v: SierraView, height: u64, angle: u64, az: u64) -> u64 {
+    (height * (v.angles + 1) + angle) * v.azimuths + az
+}
+
+/// Exact 1:1 port of `sierra::render::Sky` + `Sky::Transport`.
+pub struct SierraSky {
+    pub spec: SierraSunSkySpec
+    pub anchor: core.Vec3d
+    pub sun: core.Vec3f
+    pub radius: f64
+    pub top: f32
+    pub sensor_z: f32
+    pub grid: Vec<SierraNode>
+    pub sky_view: SierraView
+    pub sensor_view: SierraView
+    pub below_cloud_view: SierraView
+    pub below_cloud_z: f32
+    pub source: SierraLight
+    pub sky_scale: f32
+    pub sun_frame: SierraBasis
+    pub cone: f32
+    pub pdf: f32
+    pub air: SierraLight
+    pub clouds: Option<SierraClouds>
+}
+
+// ============================================================================
+// Internal Transport & LUT Builders (Serial & Parallel via `par_for_chunks_mut`)
+// ============================================================================
+
+@inline
+priv fn sierra_project(p: SierraAtmoSpec, s: SierraSpectrum12) -> SierraLight {
+    let rgb = if p.legacy_turbidity {
+        core.vec3f(s.v[5], s.v[4], s.v[1])
+    } else {
+        s.to_linear_srgb()
+    }
+    SierraLight { rgb: rgb, nir: s.nir_850nm() }
+}
+
+@inline
+priv fn sierra_illuminate(p: SierraAtmoSpec, source: SierraLight, s: SierraSpectrum12) -> SierraLight {
+    sierra_light_mul(sierra_project(p, s), source)
+}
+
+@inline
+priv fn sierra_height_lookup(grid: [SierraNode], z: f32) -> SierraInterval {
+    let n = grid.len()
+    // Exact std::upper_bound equivalent: first index where z < grid[idx].z
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if z < grid[mid].z {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    let raw_i = if lo == 0 { 0u64 } else { lo - 1 }
+    let last_i = n - 2
+    let i = if raw_i > last_i { last_i } else { raw_i }
+    let f = core.saturate_f32((z - grid[i].z) / (grid[i + 1].z - grid[i].z))
+    SierraInterval { i: i, f: f }
+}
+
+priv fn sort_unique_f32(mut xs: Vec<f32>) -> Vec<f32> {
+    let n = xs.len()
+    let i: u64 = 1
+    while i < n {
+        let key = xs[i]
+        let j = i
+        while j > 0 && xs[j - 1] > key {
+            xs[j] = xs[j - 1]
+            j -= 1
+        }
+        xs[j] = key
+        i += 1
+    }
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let k: u64 = 0
+    while k < n {
+        if out.is_empty() || xs[k] != out[out.len() - 1] {
+            out.push(xs[k])
+        }
+        k += 1
+    }
+    out
+}
+
+priv fn build_grid_nodes(spec: SierraSunSkySpec, radius: f64, top: f32, sensor_z: f32) -> Vec<SierraNode> {
+    let p = spec.atmosphere
+    let raw: Vec<f32> = Vec.with_capacity(96)
+    raw.push(0.0f32)
+    raw.push(top)
+    let j: u64 = 1
+    while j < 64 {
+        let z = (top * j.to_f32() * j.to_f32()) / 4096.0f32
+        if z > 0.0f32 && z < top {
+            raw.push(z)
+        }
+        j += 1
+    }
+    let pbl_fracs: [f32; 5] = [0.88, 0.94, 1.0, 1.06, 1.12]
+    for k in 0..5 {
+        let z = p.pbl_height_m * pbl_fracs[k]
+        if z > 0.0f32 && z < top {
+            raw.push(z)
+        }
+    }
+    if p.lofted_aod_550 > 0.0f32 {
+        let li: i32 = -4i32
+        while li <= 4i32 {
+            let z = p.lofted_altitude_m + p.lofted_thickness_m * li.to_f32() / 8.0f32
+            if z > 0.0f32 && z < top {
+                raw.push(z)
+            }
+            li += 1i32
+        }
+    }
+    if p.fog_extinction_550 > 0.0f32 {
+        if p.fog_top_z_m > 0.0f32 && p.fog_top_z_m < top {
+            raw.push(p.fog_top_z_m)
+        }
+    }
+    if sensor_z > 0.0f32 && sensor_z < top {
+        raw.push(sensor_z)
+    }
+    let heights = sort_unique_f32(mut raw)
+    let n = heights.len()
+    let grid: Vec<SierraNode> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let node = sierra_node_zero()
+        node.z = heights[i]
+        let r = radius + node.z.to_f64()
+        node.horizon = (-std.f64.sqrt(node.z.to_f64() * (r + radius)) / r).to_f32()
+        if i + 1 < n {
+            node.above = sierra_medium(spec, node.z.to_f64(), heights[i + 1].to_f64())
+        }
+        grid.push(node)
+        i += 1
+    }
+    grid
+}
+
+/// Compute transmission optical depth along spherical chord from node `start` at cosine `mu`.
+priv fn compute_transmission_spectrum(
+    grid: [SierraNode],
+    radius: f64,
+    start: u64,
+    mu: f64,
+) -> SierraSpectrum12 {
+    let n = grid.len()
+    let r = radius + grid[start].z.to_f64()
+    let x = r * mu
+    let impact2 = r * r - x * x
+    let horizon = grid[start].horizon.to_f64()
+    let depth = sierra_spec12_zero()
+    let j = start
+    while x < 0.0 && j > 0 {
+        let lower = radius + grid[j - 1].z.to_f64()
+        let d = lower * lower - impact2
+        if j == 1 && mu >= horizon {
+            d = -1.0
+        }
+        if d < 0.0 {
+            let ds = (-2.0 * x).to_f32()
+            let ext = grid[j - 1].above.extinction
+            for b in 0..12 {
+                depth.v[b] += ds * ext.v[b]
+            }
+            x = -x
+            break
+        }
+        let y = -std.f64.sqrt(d)
+        j -= 1
+        let ds = (y - x).to_f32()
+        let ext = grid[j].above.extinction
+        for b in 0..12 {
+            depth.v[b] += ds * ext.v[b]
+        }
+        x = y
+    }
+    if x >= 0.0 {
+        while j + 1 < n {
+            let upper = radius + grid[j + 1].z.to_f64()
+            let y = std.f64.sqrt(upper * upper - impact2)
+            let ds = (y - x).to_f32()
+            let ext = grid[j].above.extinction
+            for b in 0..12 {
+                depth.v[b] += ds * ext.v[b]
+            }
+            x = y
+            j += 1
+        }
+    }
+    let tr = sierra_spec12_zero()
+    for b in 0..12 {
+        tr.v[b] = std.f32.exp(-depth.v[b])
+    }
+    tr
+}
+
+/// Exact Hillaire (2020) multiple scattering entry at `(node_i, angle_j)`.
+priv fn compute_multiple_entry(
+    grid: [SierraNode],
+    p: SierraAtmoSpec,
+    radius: f64,
+    node_i: u64,
+    angle_j: u64,
+) -> SierraSpectrum12 {
+    let n = grid.len()
+    let mu_s = sierra_solar_cosine(angle_j.to_i32())
+    let second = sierra_spec12_zero()
+    let retained = sierra_spec12_zero()
+    let r = radius + grid[node_i].z.to_f64()
+    let horizon = grid[node_i].horizon.to_f64()
+    let a: u64 = 0
+    while a < SIERRA_MS_RINGS {
+        let mu = (2.0f32 * a.to_f32() + 1.0f32) / SIERRA_MS_RINGS.to_f32() - 1.0f32
+        let radial = std.f32.sqrt((1.0f32 - mu * mu) * (1.0f32 - mu_s * mu_s))
+        let ph = core.vec3f_zero()
+        let k: u64 = 0
+        while k < SIERRA_MS_AZIMUTHS {
+            let angle = core.TAU_F32 * (k.to_f32() + 0.5f32) / SIERRA_MS_AZIMUTHS.to_f32()
+            ph = core.v3f_add(ph, sierra_phase(p, mu * mu_s + radial * std.f32.cos(angle)))
+            k += 1
+        }
+        ph = core.v3f_scale(ph, 1.0f32 / SIERRA_MS_AZIMUTHS.to_f32())
+
+        let throughput = sierra_spec12_splat(1.0f32)
+        let mu_d = mu.to_f64()
+        let x = r * mu_d
+        let begin = x
+        let impact2 = r * r - x * x
+        let j = node_i
+        let ground: f64 = -1.0
+
+        while x < 0.0 && j > 0 {
+            let lower = radius + grid[j - 1].z.to_f64()
+            let d = lower * lower - impact2
+            if j == 1 && mu_d >= horizon {
+                d = -1.0
+            }
+            if d < 0.0 {
+                let sh = j - 1
+                let ds = (-2.0 * x).to_f32()
+                let midpoint = -begin
+                let z_mid = 0.5 * (grid[sh].z.to_f64() + grid[sh + 1].z.to_f64())
+                let local = (mu_s.to_f64() * (r + midpoint * mu_d) / (radius + z_mid)).to_f32()
+                let solar = sierra_spec12_mix(grid[sh].to_sun(local), grid[sh + 1].to_sun(local), 0.5f32)
+                let m = grid[sh].above
+                for b in 0..12 {
+                    let (pl, t) = sierra_path_length(m.extinction.v[b], ds)
+                    let w = throughput.v[b] * pl
+                    let rs = m.rayleigh.v[b]
+                    let as_ = m.aerosol.v[b]
+                    let ls = m.lofted.v[b]
+                    second.v[b] += w * solar.v[b] * (rs * ph.x + as_ * ph.y + ls * ph.z)
+                    retained.v[b] += w * (rs + as_ + ls)
+                    throughput.v[b] *= t
+                }
+                x = -x
+                break
+            }
+            let y = -std.f64.sqrt(d)
+            j -= 1
+            let ds = (y - x).to_f32()
+            let midpoint = 0.5 * (x + y) - begin
+            let z_mid = 0.5 * (grid[j].z.to_f64() + grid[j + 1].z.to_f64())
+            let local = (mu_s.to_f64() * (r + midpoint * mu_d) / (radius + z_mid)).to_f32()
+            let solar = sierra_spec12_mix(grid[j].to_sun(local), grid[j + 1].to_sun(local), 0.5f32)
+            let m = grid[j].above
+            for b in 0..12 {
+                let (pl, t) = sierra_path_length(m.extinction.v[b], ds)
+                let w = throughput.v[b] * pl
+                let rs = m.rayleigh.v[b]
+                let as_ = m.aerosol.v[b]
+                let ls = m.lofted.v[b]
+                second.v[b] += w * solar.v[b] * (rs * ph.x + as_ * ph.y + ls * ph.z)
+                retained.v[b] += w * (rs + as_ + ls)
+                throughput.v[b] *= t
+            }
+            x = y
+        }
+        if x < 0.0 {
+            ground = x - begin
+        } else {
+            while j + 1 < n {
+                let upper = radius + grid[j + 1].z.to_f64()
+                let y = std.f64.sqrt(upper * upper - impact2)
+                let ds = (y - x).to_f32()
+                let midpoint = 0.5 * (x + y) - begin
+                let z_mid = 0.5 * (grid[j].z.to_f64() + grid[j + 1].z.to_f64())
+                let local = (mu_s.to_f64() * (r + midpoint * mu_d) / (radius + z_mid)).to_f32()
+                let solar = sierra_spec12_mix(grid[j].to_sun(local), grid[j + 1].to_sun(local), 0.5f32)
+                let m = grid[j].above
+                for b in 0..12 {
+                    let (pl, t) = sierra_path_length(m.extinction.v[b], ds)
+                    let w = throughput.v[b] * pl
+                    let rs = m.rayleigh.v[b]
+                    let as_ = m.aerosol.v[b]
+                    let ls = m.lofted.v[b]
+                    second.v[b] += w * solar.v[b] * (rs * ph.x + as_ * ph.y + ls * ph.z)
+                    retained.v[b] += w * (rs + as_ + ls)
+                    throughput.v[b] *= t
+                }
+                x = y
+                j += 1
+            }
+        }
+        if ground >= 0.0 {
+            let cosine_s = std.f32.max(0.0f32, (mu_s.to_f64() * (r + ground * mu_d) / radius).to_f32())
+            let solar = grid[0].to_sun(cosine_s)
+            for b in 0..12 {
+                let w = throughput.v[b] * p.surface_albedo.v[b]
+                second.v[b] += w * solar.v[b] * cosine_s * SIERRA_INV_PI_F32
+                retained.v[b] += w
+            }
+        }
+        a += 1
+    }
+    let out = sierra_spec12_zero()
+    let rings_f = SIERRA_MS_RINGS.to_f32()
+    for b in 0..12 {
+        out.v[b] = second.v[b] / std.f32.max(0.001f32 * rings_f, rings_f - retained.v[b])
+    }
+    out
+}
+
+/// Exact `Transport::build_column` from `src/render/atmosphere.cpp`.
+priv fn build_column_entry(
+    grid: [SierraNode],
+    p: SierraAtmoSpec,
+    sun: core.Vec3f,
+    radius: f64,
+    sensor_z: f32,
+    source: SierraLight,
+    sky_scale: f32,
+    start: u64,
+    mu: f32,
+    alignment: f32,
+    upward: bool,
+    limit_z: f64,
+) -> SierraColumn {
+    if !upward && limit_z > 0.0 && grid[start].z.to_f64() >= limit_z {
+        return SierraColumn {
+            rayleigh: sierra_light_zero(),
+            aerosol: sierra_light_zero(),
+            lofted: sierra_light_zero(),
+            multiple: sierra_light_zero(),
+            transmission: sierra_light_splat(1.0f32),
+        }
+    }
+    let n = grid.len()
+    let trans = sierra_spec12_splat(1.0f32)
+    let first: i64 = if upward { n.to_i64() - 2i64 } else { start.to_i64() }
+    while upward && first >= start.to_i64() && grid[first.to_u64()].z >= sensor_z {
+        first -= 1i64
+    }
+    let base = radius + grid[start].z.to_f64()
+    let mu_d = mu.to_f64()
+    let impact2 = base * base * (1.0 - mu_d * mu_d)
+    let t: f64 = if first < start.to_i64() || !upward {
+        0.0
+    } else {
+        let idx = (first + 1i64).to_u64()
+        if idx == start {
+            0.0
+        } else {
+            let rr = radius + grid[idx].z.to_f64()
+            std.f64.sqrt(rr * rr - impact2) - base * mu_d
+        }
+    }
+    let j = first
+    let ray = sierra_spec12_zero()
+    let aerosol = sierra_spec12_zero()
+    let lofted = sierra_spec12_zero()
+    let ms = sierra_spec12_zero()
+    let start_i = start.to_i64()
+    let last_i = n.to_i64() - 1i64
+
+    while j >= start_i && j < last_i {
+        let ju = j.to_u64()
+        let lo = grid[ju]
+        let hi = grid[ju + 1]
+        if !upward && limit_z > 0.0 && lo.z.to_f64() >= limit_z {
+            break
+        }
+        let clamp_top = !upward && limit_z > 0.0 && hi.z.to_f64() > limit_z
+        let upper_z = if clamp_top { limit_z } else { hi.z.to_f64() }
+        let end: f64 = if clamp_top {
+            let rr = radius + upper_z
+            std.f64.max(t, std.f64.sqrt(rr * rr - impact2) - base * mu_d)
+        } else {
+            let target_idx = if upward { ju } else { ju + 1 }
+            if target_idx == start {
+                0.0
+            } else {
+                let rr = radius + grid[target_idx].z.to_f64()
+                std.f64.sqrt(rr * rr - impact2) - base * mu_d
+            }
+        }
+        let ds = std.f64.abs(end - t).to_f32()
+        let local = ((base * sun.z.to_f64() + 0.5 * (t + end) * alignment.to_f64()) / (radius + 0.5 * (lo.z.to_f64() + upper_z))).to_f32()
+        let mid_frac = if clamp_top {
+            (0.5 * (upper_z - lo.z.to_f64()) / std.f64.max(1e-3, (hi.z - lo.z).to_f64())).to_f32()
+        } else {
+            0.5f32
+        }
+        let solar = sierra_spec12_mix(lo.to_sun(local), hi.to_sun(local), mid_frac)
+        let diffuse = sierra_spec12_mix(lo.multiple(local), hi.multiple(local), mid_frac)
+        let m = lo.above
+        for b in 0..12 {
+            let (pl, att) = sierra_path_length(m.extinction.v[b], ds)
+            let w = trans.v[b] * pl
+            let direct = w * solar.v[b]
+            ray.v[b] += direct * m.rayleigh.v[b]
+            aerosol.v[b] += direct * m.aerosol.v[b]
+            lofted.v[b] += direct * m.lofted.v[b]
+            ms.v[b] += w * diffuse.v[b] * (m.rayleigh.v[b] + m.aerosol.v[b] + m.lofted.v[b])
+            trans.v[b] *= att
+        }
+        if clamp_top {
+            break
+        }
+        j += if upward { -1i64 } else { 1i64 }
+        t = end
+    }
+    let tr = sierra_project(p, trans)
+    SierraColumn {
+        rayleigh: sierra_light_scale(sierra_illuminate(p, source, ray), sky_scale),
+        aerosol: sierra_light_scale(sierra_illuminate(p, source, aerosol), sky_scale),
+        lofted: sierra_light_scale(sierra_illuminate(p, source, lofted), sky_scale),
+        multiple: sierra_light_scale(sierra_illuminate(p, source, ms), sky_scale),
+        transmission: SierraLight {
+            rgb: core.vec3f(core.clamp_f32(tr.rgb.x, 0.0, 1.0), core.clamp_f32(tr.rgb.y, 0.0, 1.0), core.clamp_f32(tr.rgb.z, 0.0, 1.0)),
+            nir: tr.nir,
+        },
+    }
+}
+
+priv fn compute_view_entry(
+    grid: [SierraNode],
+    p: SierraAtmoSpec,
+    sun: core.Vec3f,
+    radius: f64,
+    sensor_z: f32,
+    source: SierraLight,
+    sky_scale: f32,
+    angles: u64,
+    azimuths: u64,
+    upward: bool,
+    eye: core.Vec3f,
+    limit_z: f64,
+    index: u64,
+) -> SierraColumn {
+    let az = index % azimuths
+    let row_angle = index / azimuths
+    let i = row_angle / (angles + 1)
+    let j = row_angle % (angles + 1)
+    let u = if angles > 0 { j.to_f32() / angles.to_f32() } else { 0.0f32 }
+    let mu = if angles > 0 { u * u } else { core.saturate_f32(eye.z) }
+    let alignment = if upward { core.v3f_dot(eye, sun) } else { mu * sun.z }
+    if azimuths > 1 {
+        let az_term = 2.0f32 * az.to_f32() / (azimuths - 1).to_f32() - 1.0f32
+        alignment += std.f32.sqrt((1.0f32 - mu * mu) * (1.0f32 - sun.z * sun.z)) * az_term
+    }
+    build_column_entry(grid, p, sun, radius, sensor_z, source, sky_scale, i, mu, alignment, upward, limit_z)
+}
+
+priv fn build_view_serial(
+    grid: [SierraNode],
+    p: SierraAtmoSpec,
+    sun: core.Vec3f,
+    radius: f64,
+    sensor_z: f32,
+    source: SierraLight,
+    sky_scale: f32,
+    angles: u64,
+    azimuths: u64,
+    upward: bool,
+    eye: core.Vec3f,
+    rows: u64,
+    limit_z: f64,
+) -> SierraView {
+    let total = rows * (angles + 1) * azimuths
+    let data: Vec<SierraColumn> = Vec.with_capacity(total)
+    let idx: u64 = 0
+    while idx < total {
+        data.push(compute_view_entry(grid, p, sun, radius, sensor_z, source, sky_scale, angles, azimuths, upward, eye, limit_z, idx))
+        idx += 1
+    }
+    SierraView { angles: angles, azimuths: azimuths, rows: rows, data: move data }
+}
+
+priv fn build_view_par(
+    grid: [SierraNode],
+    p: SierraAtmoSpec,
+    sun: core.Vec3f,
+    radius: f64,
+    sensor_z: f32,
+    source: SierraLight,
+    sky_scale: f32,
+    angles: u64,
+    azimuths: u64,
+    upward: bool,
+    eye: core.Vec3f,
+    rows: u64,
+    limit_z: f64,
+) -> SierraView needs { std.tasks.Tasks } {
+    let total = rows * (angles + 1) * azimuths
+    let data: Vec<SierraColumn> = Vec.with_capacity(total)
+    let zcol = SierraColumn.default()
+    let k: u64 = 0
+    while k < total {
+        data.push(zcol)
+        k += 1
+    }
+    let chunk_len = if total >= 128 { std.num.max(8u64, total / 128) } else { 1u64 }
+    std.tasks.par_for_chunks_mut(mut data, chunk_len, { chunk_idx, mut chunk =>
+        let base_idx = chunk_idx * chunk_len
+        let local_i: u64 = 0
+        while local_i < chunk.len() {
+            chunk[local_i] = compute_view_entry(
+                grid, p, sun, radius, sensor_z, source, sky_scale,
+                angles, azimuths, upward, eye, limit_z, base_idx + local_i,
+            )
+            local_i += 1
+        }
+    })
+    SierraView { angles: angles, azimuths: azimuths, rows: rows, data: move data }
+}
+
+priv fn compute_cloud_lighting(
+    grid: [SierraNode],
+    p: SierraAtmoSpec,
+    sun: core.Vec3f,
+    radius: f64,
+    sensor_z: f32,
+    source: SierraLight,
+    sky_scale: f32,
+    anchor: core.Vec3d,
+    below_cloud_z: f32,
+    mid_cloud_z: f32,
+) -> (SierraLight, SierraLight) {
+    let hi = sierra_height_lookup(grid, mid_cloud_z)
+    let sun_at_cloud = sierra_light_add(
+        sierra_light_scale(grid[hi.i].direct, 1.0f32 - hi.f),
+        sierra_light_scale(grid[hi.i + 1].direct, hi.f),
+    )
+    sun_at_cloud.rgb = core.v3f_max(sun_at_cloud.rgb, core.vec3f_zero())
+    let fog_tr = sierra_fog_to_sun(p, sun, core.vec3d(anchor.x, anchor.y, mid_cloud_z.to_f64()))
+    sun_at_cloud = sierra_light_scale(sun_at_cloud, fog_tr)
+
+    let hc = sierra_height_lookup(grid, below_cloud_z)
+    let sky_at_cloud = sierra_light_zero()
+    let k_hemi: u64 = 32
+    let k: u64 = 0
+    while k < k_hemi {
+        let mu = (k.to_f32() + 0.5f32) / k_hemi.to_f32()
+        let sin_t = std.f32.sqrt(std.f32.max(0.0f32, 1.0f32 - mu * mu))
+        let phi = k.to_f32() * 2.39996323f32
+        let d = core.vec3f(sin_t * std.f32.cos(phi), sin_t * std.f32.sin(phi), mu)
+        let align = core.v3f_dot(d, sun)
+        let ph = sierra_phase(p, align)
+        let c0 = build_column_entry(grid, p, sun, radius, sensor_z, source, sky_scale, hc.i, mu, align, false, -1.0)
+        let c1 = build_column_entry(grid, p, sun, radius, sensor_z, source, sky_scale, hc.i + 1, mu, align, false, -1.0)
+        let r0 = c0.radiance(ph)
+        let r1 = c1.radiance(ph)
+        let r = sierra_light_add(sierra_light_scale(r0, 1.0f32 - hc.f), sierra_light_scale(r1, hc.f))
+        let clamped = SierraLight {
+            rgb: core.v3f_max(r.rgb, core.vec3f_zero()),
+            nir: std.f32.max(0.0f32, r.nir),
+        }
+        sky_at_cloud = sierra_light_add(sky_at_cloud, sierra_light_scale(clamped, 1.0f32 / k_hemi.to_f32()))
+        k += 1
+    }
+    (sun_at_cloud, sky_at_cloud)
+}
+
+priv fn finalize_sky_struct(
+    spec: SierraSunSkySpec,
+    anchor: core.Vec3d,
+    sun: core.Vec3f,
+    radius: f64,
+    top: f32,
+    sensor_z: f32,
+    move grid: Vec<SierraNode>,
+    move sky_view: SierraView,
+    move sensor_view: SierraView,
+    move below_cloud_view: SierraView,
+    below_cloud_z: f32,
+    source: SierraLight,
+    sun_frame: SierraBasis,
+    cone: f32,
+    pdf: f32,
+    move clouds: Option<SierraClouds>,
+) -> SierraSky {
+    let has_cloud_obj = clouds.is_some()
+    let out = SierraSky {
+        spec: spec,
+        anchor: anchor,
+        sun: sun,
+        radius: radius,
+        top: top,
+        sensor_z: sensor_z,
+        grid: move grid,
+        sky_view: move sky_view,
+        sensor_view: move sensor_view,
+        below_cloud_view: move below_cloud_view,
+        below_cloud_z: below_cloud_z,
+        source: source,
+        sky_scale: spec.sky_intensity,
+        sun_frame: sun_frame,
+        cone: cone,
+        pdf: pdf,
+        air: sierra_light_zero(),
+        clouds: move clouds,
+    }
+    if spec.atmosphere.legacy_turbidity && !has_cloud_obj {
+        out.air = out.dome_det(core.vec3f_zero(), core.v3f_norm(core.vec3f(-sun.y, sun.x, 0.08f32)), false)
+    }
+    out
+}
+
+/// Parallel `SierraSky` builder with explicit sensor look direction (`eye = normalize(cam_pos - look_at)`)
+/// and camera height `cam_z_m` for ground cameras.
+pub fn SierraSky.build_with_eye(
+    spec: SierraSunSkySpec,
+    sensor_altitude_m: f64,
+    orthographic: bool,
+    sensor_eye_dir: core.Vec3f,
+    cam_z_m: f64,
+    bounds: core.Aabbf,
+    anchor_in: core.Vec3d,
+    move clouds_in: Option<SierraClouds>,
+) -> SierraSky needs { std.tasks.Tasks } {
+    let p = spec.atmosphere
+    let el = spec.sun_elevation_deg * core.DEG_TO_RAD_F32
+    let az = spec.sun_azimuth_deg * core.DEG_TO_RAD_F32
+    let sun = core.vec3f(std.f32.cos(el) * std.f32.cos(az), std.f32.cos(el) * std.f32.sin(az), std.f32.sin(el))
+    let sun_frame = SierraBasis.from_normal(sun)
+    let s_ang = std.f32.sin(0.5f32 * core.clamp_f32(spec.sun_angular_radius_deg, 0.001f32, 89.0f32) * core.DEG_TO_RAD_F32)
+    let cone = 2.0f32 * s_ang * s_ang
+    let pdf = 1.0f32 / (core.TAU_F32 * cone)
+    let source = SierraLight {
+        rgb: if p.legacy_turbidity { core.vec3f(5.8, 5.75, 5.6) } else { core.vec3f_splat(5.75) },
+        nir: 4.35,
+    }
+    let anchor = core.vec3d(anchor_in.x, anchor_in.y, anchor_in.z - p.datum_z_m)
+    let radius = SIERRA_EARTH_RADIUS_M + p.site_elevation_m.to_f64()
+    let top = SIERRA_TOP_ASL_M - p.site_elevation_m
+    let sensor_z = std.f32.min(top, (sensor_altitude_m - p.site_elevation_m.to_f64()).to_f32())
+
+    let grid = build_grid_nodes(spec, radius, top, sensor_z)
+    let n = grid.len()
+
+    // 1. Parallel transmission LUT across all altitude nodes (n * 129)
+    let trans_stride = SIERRA_TRANSMISSION_ANGLES + 1
+    let trans_buf: Vec<SierraSpectrum12> = Vec.with_capacity(n * trans_stride)
+    let z12 = sierra_spec12_zero()
+    let k: u64 = 0
+    while k < n * trans_stride {
+        trans_buf.push(z12)
+        k += 1
+    }
+    std.tasks.par_for_chunks_mut(mut trans_buf, trans_stride, { node_i, mut row =>
+        let hor = grid[node_i].horizon.to_f64()
+        let j: u64 = 0
+        while j <= SIERRA_TRANSMISSION_ANGLES {
+            let u = j.to_f64() / SIERRA_TRANSMISSION_ANGLES.to_f64()
+            let mu = hor + (1.0 - hor) * u * u
+            row[j] = compute_transmission_spectrum(grid, radius, node_i, mu)
+            j += 1
+        }
+    })
+    let ni: u64 = 0
+    while ni < n {
+        let base = ni * trans_stride
+        let j: u64 = 0
+        while j <= SIERRA_TRANSMISSION_ANGLES {
+            grid[ni].transmission[j] = trans_buf[base + j]
+            j += 1
+        }
+        grid[ni].sunlight = grid[ni].to_sun(sun.z)
+        grid[ni].direct = sierra_light_scale(sierra_illuminate(p, source, grid[ni].sunlight), spec.sun_intensity)
+        ni += 1
+    }
+
+    // 2. Parallel Hillaire multiple-scattering LUT across all (node, solar_angle) pairs
+    let ms_stride = SIERRA_MS_ANGLES + 1
+    let ms_total = n * ms_stride
+    let ms_buf: Vec<SierraSpectrum12> = Vec.with_capacity(ms_total)
+    k = 0
+    while k < ms_total {
+        ms_buf.push(z12)
+        k += 1
+    }
+    let ms_chunk = if ms_total >= 128 { std.num.max(8u64, ms_total / 128) } else { 1u64 }
+    std.tasks.par_for_chunks_mut(mut ms_buf, ms_chunk, { chunk_idx, mut chunk =>
+        let base = chunk_idx * ms_chunk
+        let li: u64 = 0
+        while li < chunk.len() {
+            let idx = base + li
+            chunk[li] = compute_multiple_entry(grid, p, radius, idx / ms_stride, idx % ms_stride)
+            li += 1
+        }
+    })
+    ni = 0
+    while ni < n {
+        let base = ni * ms_stride
+        let j: u64 = 0
+        while j <= SIERRA_MS_ANGLES {
+            grid[ni].ms[j] = ms_buf[base + j]
+            j += 1
+        }
+        grid[ni].diffuse = grid[ni].multiple(sun.z)
+        ni += 1
+    }
+
+    // 3. Parallel sky, sensor, and below-cloud column view tables
+    let bounds_valid = bounds.min.x <= bounds.max.x && bounds.min.y <= bounds.max.y && bounds.min.z <= bounds.max.z
+    let z_max = anchor.z.to_f32() + std.f32.max(0.0f32, if bounds_valid { bounds.max.z } else { 0.0f32 })
+    if sensor_altitude_m <= 0.0 {
+        z_max = std.f32.max(z_max, (cam_z_m - p.datum_z_m).to_f32())
+    }
+    if p.fog_extinction_550 > 0.0f32 {
+        z_max = std.f32.max(z_max, p.fog_top_z_m)
+    }
+    let rows = sierra_height_lookup(grid, z_max).i + 2
+    let sky_angles: u64 = 96
+    let sky_azimuths: u64 = if sun.z < 0.22f32 { 9u64 } else { 1u64 }
+    let sky_view = build_view_par(
+        grid, p, sun, radius, sensor_z, source, spec.sky_intensity,
+        sky_angles, sky_azimuths, false, core.vec3f_zero(), rows, -1.0,
+    )
+    let sensor_view = if sensor_altitude_m > 0.0 {
+        let s_angles: u64 = if orthographic { 0u64 } else { 64u64 }
+        build_view_par(
+            grid, p, sun, radius, sensor_z, source, spec.sky_intensity,
+            s_angles, 1u64, true, core.v3f_norm(sensor_eye_dir), rows, -1.0,
+        )
+    } else {
+        sierra_view_empty()
+    }
+
+    let below_cloud_z: f32 = 0.0
+    let below_cloud_view = sierra_view_empty()
+    let final_clouds: Option<SierraClouds> = match move clouds_in {
+        .Some(c) => {
+            let has_cum = c.has_cumulus
+            below_cloud_z = if has_cum { c.base_z } else { std.f32.max(0.0f32, c.cirrus_z - 250.0f32) }
+            if below_cloud_z > 0.0f32 {
+                below_cloud_view = build_view_par(
+                    grid, p, sun, radius, sensor_z, source, spec.sky_intensity,
+                    sky_angles, sky_azimuths, false, core.vec3f_zero(), rows, below_cloud_z.to_f64(),
+                )
+            }
+            .Some(move c)
+        }
+        .None => {
+            if p.has_clouds() {
+                let has_cum = p.cumulus_coverage > 0.0f32 && p.cumulus_od > 0.0f32
+                let cum_base = if p.cumulus_altitude_m > 0.0f32 { p.cumulus_altitude_m } else { 1600.0f32 }
+                let cum_thick = if p.cumulus_thickness_m > 0.0f32 {
+                    p.cumulus_thickness_m
+                } else {
+                    std.f32.max(450.0f32, 3.2f32 * p.cumulus_scale_m)
+                }
+                below_cloud_z = if has_cum { cum_base } else { std.f32.max(0.0f32, p.cirrus_altitude_m - 250.0f32) }
+                if below_cloud_z > 0.0f32 {
+                    below_cloud_view = build_view_par(
+                        grid, p, sun, radius, sensor_z, source, spec.sky_intensity,
+                        sky_angles, sky_azimuths, false, core.vec3f_zero(), rows, below_cloud_z.to_f64(),
+                    )
+                }
+                let mid_cloud_z = if has_cum { cum_base + 0.45f32 * cum_thick } else { p.cirrus_altitude_m }
+                let (sun_at_cloud, sky_at_cloud) = compute_cloud_lighting(
+                    grid, p, sun, radius, sensor_z, source, spec.sky_intensity,
+                    anchor, below_cloud_z, mid_cloud_z,
+                )
+                let built = SierraClouds.build(
+                    p, anchor, sun,
+                    sun_at_cloud.rgb, sun_at_cloud.nir,
+                    sky_at_cloud.rgb, sky_at_cloud.nir,
+                )
+                .Some(move built)
+            } else {
+                .None
+            }
+        }
+    }
+
+    finalize_sky_struct(
+        spec, anchor, sun, radius, top, sensor_z,
+        move grid, move sky_view, move sensor_view, move below_cloud_view, below_cloud_z,
+        source, sun_frame, cone, pdf, move final_clouds,
+    )
+}
+
+/// Parallel `SierraSky` builder across all CPU threads (`std.tasks.Tasks`).
+pub fn SierraSky.build(
+    spec: SierraSunSkySpec,
+    sensor_altitude_m: f64,
+    orthographic: bool,
+    bounds: core.Aabbf,
+    anchor: core.Vec3d,
+    move clouds: Option<SierraClouds>,
+) -> SierraSky needs { std.tasks.Tasks } {
+    SierraSky.build_with_eye(
+        spec, sensor_altitude_m, orthographic,
+        core.vec3f(0.0, 0.0, 1.0), 0.0,
+        bounds, anchor, move clouds,
+    )
+}
+
+/// Serial `SierraSky` builder with explicit sensor eye direction and camera height.
+pub fn SierraSky.build_serial_with_eye(
+    spec: SierraSunSkySpec,
+    sensor_altitude_m: f64,
+    orthographic: bool,
+    sensor_eye_dir: core.Vec3f,
+    cam_z_m: f64,
+    bounds: core.Aabbf,
+    anchor_in: core.Vec3d,
+    move clouds_in: Option<SierraClouds>,
+) -> SierraSky {
+    let p = spec.atmosphere
+    let el = spec.sun_elevation_deg * core.DEG_TO_RAD_F32
+    let az = spec.sun_azimuth_deg * core.DEG_TO_RAD_F32
+    let sun = core.vec3f(std.f32.cos(el) * std.f32.cos(az), std.f32.cos(el) * std.f32.sin(az), std.f32.sin(el))
+    let sun_frame = SierraBasis.from_normal(sun)
+    let s_ang = std.f32.sin(0.5f32 * core.clamp_f32(spec.sun_angular_radius_deg, 0.001f32, 89.0f32) * core.DEG_TO_RAD_F32)
+    let cone = 2.0f32 * s_ang * s_ang
+    let pdf = 1.0f32 / (core.TAU_F32 * cone)
+    let source = SierraLight {
+        rgb: if p.legacy_turbidity { core.vec3f(5.8, 5.75, 5.6) } else { core.vec3f_splat(5.75) },
+        nir: 4.35,
+    }
+    let anchor = core.vec3d(anchor_in.x, anchor_in.y, anchor_in.z - p.datum_z_m)
+    let radius = SIERRA_EARTH_RADIUS_M + p.site_elevation_m.to_f64()
+    let top = SIERRA_TOP_ASL_M - p.site_elevation_m
+    let sensor_z = std.f32.min(top, (sensor_altitude_m - p.site_elevation_m.to_f64()).to_f32())
+
+    let grid = build_grid_nodes(spec, radius, top, sensor_z)
+    let n = grid.len()
+
+    let ni: u64 = 0
+    while ni < n {
+        let hor = grid[ni].horizon.to_f64()
+        let j: u64 = 0
+        while j <= SIERRA_TRANSMISSION_ANGLES {
+            let u = j.to_f64() / SIERRA_TRANSMISSION_ANGLES.to_f64()
+            let mu = hor + (1.0 - hor) * u * u
+            grid[ni].transmission[j] = compute_transmission_spectrum(grid, radius, ni, mu)
+            j += 1
+        }
+        grid[ni].sunlight = grid[ni].to_sun(sun.z)
+        grid[ni].direct = sierra_light_scale(sierra_illuminate(p, source, grid[ni].sunlight), spec.sun_intensity)
+        ni += 1
+    }
+
+    ni = 0
+    while ni < n {
+        let j: u64 = 0
+        while j <= SIERRA_MS_ANGLES {
+            grid[ni].ms[j] = compute_multiple_entry(grid, p, radius, ni, j)
+            j += 1
+        }
+        grid[ni].diffuse = grid[ni].multiple(sun.z)
+        ni += 1
+    }
+
+    let bounds_valid = bounds.min.x <= bounds.max.x && bounds.min.y <= bounds.max.y && bounds.min.z <= bounds.max.z
+    let z_max = anchor.z.to_f32() + std.f32.max(0.0f32, if bounds_valid { bounds.max.z } else { 0.0f32 })
+    if sensor_altitude_m <= 0.0 {
+        z_max = std.f32.max(z_max, (cam_z_m - p.datum_z_m).to_f32())
+    }
+    if p.fog_extinction_550 > 0.0f32 {
+        z_max = std.f32.max(z_max, p.fog_top_z_m)
+    }
+    let rows = sierra_height_lookup(grid, z_max).i + 2
+    let sky_angles: u64 = 96
+    let sky_azimuths: u64 = if sun.z < 0.22f32 { 9u64 } else { 1u64 }
+    let sky_view = build_view_serial(
+        grid, p, sun, radius, sensor_z, source, spec.sky_intensity,
+        sky_angles, sky_azimuths, false, core.vec3f_zero(), rows, -1.0,
+    )
+    let sensor_view = if sensor_altitude_m > 0.0 {
+        let s_angles: u64 = if orthographic { 0u64 } else { 64u64 }
+        build_view_serial(
+            grid, p, sun, radius, sensor_z, source, spec.sky_intensity,
+            s_angles, 1u64, true, core.v3f_norm(sensor_eye_dir), rows, -1.0,
+        )
+    } else {
+        sierra_view_empty()
+    }
+
+    let below_cloud_z: f32 = 0.0
+    let below_cloud_view = sierra_view_empty()
+    let final_clouds: Option<SierraClouds> = match move clouds_in {
+        .Some(c) => {
+            let has_cum = c.has_cumulus
+            below_cloud_z = if has_cum { c.base_z } else { std.f32.max(0.0f32, c.cirrus_z - 250.0f32) }
+            if below_cloud_z > 0.0f32 {
+                below_cloud_view = build_view_serial(
+                    grid, p, sun, radius, sensor_z, source, spec.sky_intensity,
+                    sky_angles, sky_azimuths, false, core.vec3f_zero(), rows, below_cloud_z.to_f64(),
+                )
+            }
+            .Some(move c)
+        }
+        .None => {
+            if p.has_clouds() {
+                let has_cum = p.cumulus_coverage > 0.0f32 && p.cumulus_od > 0.0f32
+                let cum_base = if p.cumulus_altitude_m > 0.0f32 { p.cumulus_altitude_m } else { 1600.0f32 }
+                let cum_thick = if p.cumulus_thickness_m > 0.0f32 {
+                    p.cumulus_thickness_m
+                } else {
+                    std.f32.max(450.0f32, 3.2f32 * p.cumulus_scale_m)
+                }
+                below_cloud_z = if has_cum { cum_base } else { std.f32.max(0.0f32, p.cirrus_altitude_m - 250.0f32) }
+                if below_cloud_z > 0.0f32 {
+                    below_cloud_view = build_view_serial(
+                        grid, p, sun, radius, sensor_z, source, spec.sky_intensity,
+                        sky_angles, sky_azimuths, false, core.vec3f_zero(), rows, below_cloud_z.to_f64(),
+                    )
+                }
+                let mid_cloud_z = if has_cum { cum_base + 0.45f32 * cum_thick } else { p.cirrus_altitude_m }
+                let (sun_at_cloud, sky_at_cloud) = compute_cloud_lighting(
+                    grid, p, sun, radius, sensor_z, source, spec.sky_intensity,
+                    anchor, below_cloud_z, mid_cloud_z,
+                )
+                let built = SierraClouds.build_serial(
+                    p, anchor, sun,
+                    sun_at_cloud.rgb, sun_at_cloud.nir,
+                    sky_at_cloud.rgb, sky_at_cloud.nir,
+                )
+                .Some(move built)
+            } else {
+                .None
+            }
+        }
+    }
+
+    finalize_sky_struct(
+        spec, anchor, sun, radius, top, sensor_z,
+        move grid, move sky_view, move sensor_view, move below_cloud_view, below_cloud_z,
+        source, sun_frame, cone, pdf, move final_clouds,
+    )
+}
+
+/// Serial fallback `SierraSky` builder (requires no `Tasks` service).
+pub fn SierraSky.build_serial(
+    spec: SierraSunSkySpec,
+    sensor_altitude_m: f64,
+    orthographic: bool,
+    bounds: core.Aabbf,
+    anchor: core.Vec3d,
+    move clouds: Option<SierraClouds>,
+) -> SierraSky {
+    SierraSky.build_serial_with_eye(
+        spec, sensor_altitude_m, orthographic,
+        core.vec3f(0.0, 0.0, 1.0), 0.0,
+        bounds, anchor, move clouds,
+    )
+}
+
+// ============================================================================
+// Internal Transport Evaluation Helpers (Zero-Allocation Hot Paths)
+// ============================================================================
+
+@inline
+priv fn sierra_fog_patch(p: SierraAtmoSpec, pos: core.Vec3d) -> f32 {
+    if p.fog_patchiness <= 0.0f32 {
+        return 1.0f32
+    }
+    let n = sierra_fbm3(core.vec3f((pos.x / 65.0).to_f32(), (pos.y / 65.0).to_f32(), 6.24f32), 3i32)
+    let pool = core.saturate_f32((-pos.z).to_f32() / p.fog_falloff_m)
+    core.lerp_f32(1.0f32, core.clamp_f32(1.0f32 + 2.8f32 * n + pool, 0.08f32, 2.5f32), p.fog_patchiness)
+}
+
+@inline
+priv fn sierra_fog_to_sun(p: SierraAtmoSpec, sun: core.Vec3f, pos: core.Vec3d) -> f32 {
+    if p.fog_extinction_550 <= 0.0f32 || pos.z >= p.fog_top_z_m.to_f64() {
+        return 1.0f32
+    }
+    let mu = std.f32.max(0.005f32, sun.z)
+    let h = p.fog_falloff_m
+    let z = std.f64.max(0.0, pos.z).to_f32()
+    let cut = std.f32.exp(-p.fog_top_z_m / h)
+    let column = (h * (std.f32.exp(-z / h) - cut) - (p.fog_top_z_m - z) * cut) / (1.0f32 - cut) + std.f64.max(0.0, -pos.z).to_f32()
+    let dist = 0.5 * std.f64.min(h.to_f64(), p.fog_top_z_m.to_f64() - pos.z) / mu.to_f64()
+    let mid = core.v3d_add(pos, core.v3d_scale(core.v3f_to_d(sun), dist))
+    std.f32.exp(-p.fog_extinction_550 * column * sierra_fog_patch(p, mid) / mu)
+}
+
+@inline
+priv fn sierra_fog_steps(p: SierraAtmoSpec, length: f64, dir: core.Vec3f) -> u64 {
+    let density = std.f32.abs(dir.z) * 2.0f32 / p.fog_falloff_m + (if p.fog_patchiness > 0.0f32 { 0.05f32 } else { 0.0f32 })
+    let s = core.clamp_f32(std.f64.ceil(length * density.to_f64()).to_f32(), 1.0f32, 128.0f32)
+    s.to_u64()
+}
+
+@inline
+priv fn sierra_fog_density(p: SierraAtmoSpec, pos: core.Vec3d, z: f32) -> f32 {
+    let cut = std.f32.exp(-p.fog_top_z_m / p.fog_falloff_m)
+    let rho = (std.f32.exp(-std.f32.max(0.0f32, z) / p.fog_falloff_m) - cut) / (1.0f32 - cut)
+    p.fog_extinction_550 * core.saturate_f32(rho) * sierra_fog_patch(p, pos)
+}
+
+priv fn sierra_view_segment_table(
+    sky: SierraSky,
+    view: SierraView,
+    pos: core.Vec3d,
+    dir: core.Vec3f,
+    upward: bool,
+    mut result: SierraLight,
+    mut weight: SierraLight,
+) {
+    let outward = if upward { core.v3f_neg(dir) } else { dir }
+    let mu = core.saturate_f32(outward.z)
+    let h = sierra_height_lookup(sky.grid, pos.z.to_f32())
+    if h.i + 1 >= view.rows {
+        h = SierraInterval { i: view.rows - 2, f: 1.0f32 }
+    }
+    let a = if view.angles > 0 {
+        sierra_interval(std.f32.sqrt(mu) * view.angles.to_f32(), view.angles)
+    } else {
+        SierraInterval { i: 0, f: 0.0f32 }
+    }
+    let az = SierraInterval { i: 0, f: 0.0f32 }
+    if view.azimuths > 1 {
+        let horizontal = std.f32.sqrt(std.f32.max(1e-12f32, (1.0f32 - mu * mu) * (1.0f32 - sky.sun.z * sky.sun.z)))
+        let cosine = (core.v3f_dot(dir, sky.sun) - mu * sky.sun.z) / horizontal
+        az = sierra_interval(core.saturate_f32(0.5f32 + 0.5f32 * cosine) * (view.azimuths - 1).to_f32(), view.azimuths - 1)
+    }
+    let ph = sierra_phase(sky.spec.atmosphere, core.v3f_dot(dir, sky.sun))
+    let path = sierra_light_zero()
+    let tr = sierra_light_zero()
+    let nx: u64 = if view.angles > 0 { 2 } else { 1 }
+    let nk: u64 = if view.azimuths > 1 { 2 } else { 1 }
+    let y: u64 = 0
+    while y < 2 {
+        let wy = if y == 1 { h.f } else { 1.0f32 - h.f }
+        let x: u64 = 0
+        while x < nx {
+            let wx = if x == 1 { a.f } else { 1.0f32 - a.f }
+            let k: u64 = 0
+            while k < nk {
+                let wk = if k == 1 { az.f } else { 1.0f32 - az.f }
+                let w = wy * wx * wk
+                let col = view.data[view.offset(h.i + y, a.i + x, az.i + k)]
+                path = sierra_light_add(path, sierra_light_scale(col.radiance(ph), w))
+                tr = sierra_light_add(tr, sierra_light_scale(col.transmission, w))
+                k += 1
+            }
+            x += 1
+        }
+        y += 1
+    }
+    let pos_path = SierraLight { rgb: core.v3f_max(path.rgb, core.vec3f_zero()), nir: path.nir }
+    result = sierra_light_add(result, sierra_light_mul(weight, pos_path))
+    weight = sierra_light_mul(weight, tr)
+}
+
+priv fn sierra_finite(
+    sky: SierraSky,
+    from_in: core.Vec3d,
+    dir: core.Vec3f,
+    length: f32,
+    mut result: SierraLight,
+    mut weight: SierraLight,
+) {
+    if length <= 0.0f32 {
+        return
+    }
+    let p = sky.spec.atmosphere
+    let tr = sierra_spec12_splat(1.0f32)
+    let path = sierra_spec12_zero()
+    let cos_s = core.v3f_dot(dir, sky.sun)
+    let ph = sierra_phase(p, cos_s)
+    let fog_phase = sierra_hg(p.fog_g_forward, core.clamp_f32(cos_s, -1.0f32, 1.0f32))
+    let from = from_in
+    let end = length.to_f64()
+    let top_d = sky.top.to_f64()
+    let dz = dir.z.to_f64()
+
+    if dz < 0.0 {
+        if from.z + end * dz >= top_d {
+            return
+        }
+        if from.z > top_d {
+            let skip = (top_d - from.z) / dz
+            from = core.v3d_add(from, core.v3d_scale(core.v3f_to_d(dir), skip))
+            end -= skip
+        }
+    } else if from.z >= top_d {
+        return
+    } else if dz > 0.0 {
+        end = std.f64.min(end, (top_d - from.z) / dz)
+    }
+
+    let n = sky.grid.len()
+    let t: f64 = 0.0
+    let j = sierra_height_lookup(sky.grid, from.z.to_f32()).i
+    if dz < 0.0 && j > 0 && from.z <= sky.grid[j].z.to_f64() {
+        j -= 1
+    }
+    while t < end {
+        let boundary = end
+        if dz > 0.0 && j + 2 < n {
+            boundary = std.f64.min(end, (sky.grid[j + 1].z.to_f64() - from.z) / dz)
+        }
+        if dz < 0.0 && j > 0 {
+            boundary = std.f64.min(end, (sky.grid[j].z.to_f64() - from.z) / dz)
+        }
+        let lo = sky.grid[j]
+        let hi = sky.grid[j + 1]
+        let m = lo.above
+        let has_fog = p.fog_extinction_550 > 0.0f32 && lo.z < p.fog_top_z_m
+        let steps: u64 = if has_fog { sierra_fog_steps(p, boundary - t, dir) } else { 1u64 }
+        let ds = ((boundary - t) / steps.to_f64()).to_f32()
+        let si: u64 = 0
+        while si < steps && ds > 0.0f32 {
+            let pos = core.v3d_add(from, core.v3d_scale(core.v3f_to_d(dir), t + (si.to_f64() + 0.5) * ds.to_f64()))
+            let f = core.saturate_f32(((pos.z - lo.z.to_f64()) / (hi.z.to_f64() - lo.z.to_f64())).to_f32())
+            let droplets = if has_fog { sierra_fog_density(p, pos, pos.z.to_f32()) } else { 0.0f32 }
+            let shadow = sierra_fog_to_sun(p, sky.sun, pos)
+            for b in 0..12 {
+                let (pl, att) = sierra_path_length(m.extinction.v[b] + droplets, ds)
+                let w = tr.v[b] * pl
+                let solar = core.lerp_f32(lo.sunlight.v[b], hi.sunlight.v[b], f) * shadow
+                let diffuse = core.lerp_f32(lo.diffuse.v[b], hi.diffuse.v[b], f)
+                let r = m.rayleigh.v[b]
+                let a = m.aerosol.v[b]
+                let l = m.lofted.v[b]
+                path.v[b] += w * (solar * (r * ph.x + a * ph.y + l * ph.z + droplets * fog_phase)
+                    + diffuse * (r + a + l + droplets))
+                tr.v[b] *= att
+            }
+            si += 1
+        }
+        t = boundary
+        if t >= end {
+            break
+        }
+        if dz > 0.0 {
+            j += 1
+        } else {
+            j -= 1
+        }
+    }
+    let radiance = sierra_illuminate(p, sky.source, path)
+    let clamped_rad = SierraLight { rgb: core.v3f_max(radiance.rgb, core.vec3f_zero()), nir: radiance.nir }
+    result = sierra_light_add(result, sierra_light_scale(sierra_light_mul(weight, clamped_rad), sky.sky_scale))
+    let transmission = sierra_project(p, tr)
+    let clamped_tr = SierraLight {
+        rgb: core.vec3f(
+            core.clamp_f32(transmission.rgb.x, 0.0, 1.0),
+            core.clamp_f32(transmission.rgb.y, 0.0, 1.0),
+            core.clamp_f32(transmission.rgb.z, 0.0, 1.0),
+        ),
+        nir: transmission.nir,
+    }
+    weight = sierra_light_mul(weight, clamped_tr)
+}
+
+priv fn sierra_clear_direct(sky: SierraSky, world: core.Vec3d) -> SierraLight {
+    let iv = sierra_height_lookup(sky.grid, world.z.to_f32())
+    let light = sierra_light_add(
+        sierra_light_scale(sky.grid[iv.i].direct, 1.0f32 - iv.f),
+        sierra_light_scale(sky.grid[iv.i + 1].direct, iv.f),
+    )
+    light.rgb = core.v3f_max(light.rgb, core.vec3f_zero())
+    sierra_light_scale(light, sierra_fog_to_sun(sky.spec.atmosphere, sky.sun, world))
+}
+
+priv fn sierra_clear_dome(sky: SierraSky, world_in: core.Vec3d, dir: core.Vec3f) -> SierraLight {
+    let p = sky.spec.atmosphere
+    let world = world_in
+    let result = sierra_light_zero()
+    let weight = sierra_light_splat(1.0f32)
+    if p.fog_extinction_550 > 0.0f32 && world.z < p.fog_top_z_m.to_f64() {
+        let distance = (p.fog_top_z_m.to_f64() - world.z) / std.f32.max(0.002f32, dir.z).to_f64()
+        sierra_finite(sky, world, dir, distance.to_f32(), mut result, mut weight)
+        world = core.v3d_add(world, core.v3d_scale(core.v3f_to_d(dir), distance))
+        world.z = p.fog_top_z_m.to_f64()
+    }
+    sierra_view_segment_table(sky, sky.sky_view, world, dir, false, mut result, mut weight)
+    let hor_fade = core.lerp_f32(0.42f32, 1.0f32, core.smoothstep_f32(-0.09f32, 0.02f32, dir.z))
+    sierra_light_scale(result, hor_fade)
+}
+
+priv fn sierra_below_cloud_dome(sky: SierraSky, world_in: core.Vec3d, dir: core.Vec3f) -> (SierraLight, SierraLight) {
+    let p = sky.spec.atmosphere
+    let world = world_in
+    let path = sierra_light_zero()
+    let tr = sierra_light_splat(1.0f32)
+    if sky.below_cloud_view.data.is_empty() || world.z >= sky.below_cloud_z.to_f64() {
+        return (path, tr)
+    }
+    let hor_fade = core.lerp_f32(0.42f32, 1.0f32, core.smoothstep_f32(-0.09f32, 0.02f32, dir.z))
+    if p.fog_extinction_550 > 0.0f32 && world.z < p.fog_top_z_m.to_f64() {
+        let target = std.f64.min(p.fog_top_z_m.to_f64(), sky.below_cloud_z.to_f64())
+        let distance = (target - world.z) / std.f32.max(0.002f32, dir.z).to_f64()
+        sierra_finite(sky, world, dir, distance.to_f32(), mut path, mut tr)
+        world = core.v3d_add(world, core.v3d_scale(core.v3f_to_d(dir), distance))
+        world.z = target
+        if world.z >= sky.below_cloud_z.to_f64() {
+            return (sierra_light_scale(path, hor_fade), tr)
+        }
+    }
+    sierra_view_segment_table(sky, sky.below_cloud_view, world, dir, false, mut path, mut tr)
+    (sierra_light_scale(path, hor_fade), tr)
+}
+
+priv fn sierra_clear_sensor_segment(
+    sky: SierraSky,
+    world: core.Vec3d,
+    dir: core.Vec3f,
+    mut result: SierraLight,
+    mut weight: SierraLight,
+) {
+    let p = sky.spec.atmosphere
+    let split = if p.fog_extinction_550 > 0.0f32 { p.fog_top_z_m.to_f64() } else { 0.0 }
+    let distance = std.f64.max(0.0, std.f64.min(sky.sensor_z.to_f64(), split) - world.z) / std.f32.max(0.002f32, -dir.z).to_f64()
+    let start = core.v3d_sub(world, core.v3d_scale(core.v3f_to_d(dir), distance))
+    if start.z < sky.sensor_z.to_f64() {
+        sierra_view_segment_table(sky, sky.sensor_view, start, dir, true, mut result, mut weight)
+    }
+    if distance > 0.0 {
+        sierra_finite(sky, start, dir, distance.to_f32(), mut result, mut weight)
+    }
+}
+
+priv fn sierra_hg_hemisphere(x: f32) -> f32 {
+    if std.f32.abs(x) < 1e-4f32 {
+        return 0.5f32
+    }
+    (1.0f32 + x) / (2.0f32 * x) * (1.0f32 - (1.0f32 - x) / std.f32.sqrt(1.0f32 + x * x))
+}
+
+priv fn sierra_adjacency(sky: SierraSky, dir: core.Vec3f) -> SierraLight {
+    let p = sky.spec.atmosphere
+    if p.adjacency_strength == 0.0f32 || sky.sensor_z <= 0.0f32 {
+        return sierra_light_zero()
+    }
+    let a = core.lerp_f32(sierra_hg_hemisphere(p.g_back), sierra_hg_hemisphere(p.g_forward), p.forward_weight)
+    let l = core.lerp_f32(sierra_hg_hemisphere(p.g_back), sierra_hg_hemisphere(p.lofted_g_forward), p.forward_weight)
+    let depth = sierra_spec12_zero()
+    let back = sierra_spec12_zero()
+    let z = std.f64.max(0.0, sky.anchor.z).to_f32()
+    let r = sky.radius + z.to_f64()
+    let mu = core.saturate_f32(-dir.z).to_f64()
+    let impact2 = r * r * (1.0 - mu * mu)
+    let x = r * mu
+    let i = sierra_height_lookup(sky.grid, z).i
+    let n = sky.grid.len()
+    while i + 1 < n && sky.grid[i].z < sky.sensor_z {
+        let m = sky.grid[i].above
+        let upper = sky.radius + sky.grid[i + 1].z.to_f64()
+        let y = std.f64.sqrt(upper * upper - impact2)
+        let ds = (y - x).to_f32()
+        for b in 0..12 {
+            let forward_scatter = 0.5f32 * m.rayleigh.v[b] + a * m.aerosol.v[b] + l * m.lofted.v[b]
+            depth.v[b] += ds * forward_scatter
+            back.v[b] += ds * (m.rayleigh.v[b] + m.aerosol.v[b] + m.lofted.v[b] - forward_scatter)
+        }
+        x = y
+        i += 1
+    }
+    for b in 0..12 {
+        let returned = (1.0f32 - std.f32.exp(-back.v[b])) * p.surface_albedo.v[b]
+        depth.v[b] = p.adjacency_strength * (1.0f32 - std.f32.exp(-depth.v[b]) * (1.0f32 - returned))
+    }
+    let fraction = sierra_project(p, depth)
+    SierraLight {
+        rgb: core.vec3f(
+            core.clamp_f32(fraction.rgb.x, 0.0, 1.0),
+            core.clamp_f32(fraction.rgb.y, 0.0, 1.0),
+            core.clamp_f32(fraction.rgb.z, 0.0, 1.0),
+        ),
+        nir: fraction.nir,
+    }
+}
+
+// ============================================================================
+// Public `SierraSky` Methods (Exact 1:1 Mirror of `sierra::render::Sky`)
+// ============================================================================
+
+/// Clear-column transmittance at height `z` (m above site) and cosine `mu`.
+pub fn SierraSky.transmittance(sky: SierraSky, z: f32, mu: f32) -> SierraSpectrum12 {
+    let iv = sierra_height_lookup(sky.grid, z)
+    sierra_spec12_mix(sky.grid[iv.i].to_sun(mu), sky.grid[iv.i + 1].to_sun(mu), iv.f)
+}
+
+/// Clear-column multiple scattering at height `z` (m above site) and solar cosine `mu_s`.
+pub fn SierraSky.multiple_scattering(sky: SierraSky, z: f32, mu_s: f32) -> SierraSpectrum12 {
+    let iv = sierra_height_lookup(sky.grid, z)
+    sierra_spec12_mix(sky.grid[iv.i].multiple(mu_s), sky.grid[iv.i + 1].multiple(mu_s), iv.f)
+}
+
+/// Direct solar radiance at rebased position `pos` along `dir`.
+pub fn SierraSky.direct(sky: SierraSky, pos: core.Vec3f, dir: core.Vec3f, _cached: bool, _disk: bool) -> SierraLight {
+    let world = core.v3d_add(sky.anchor, core.v3f_to_d(pos))
+    let light = sierra_clear_direct(sky, world)
+    match sky.clouds {
+        .Some(c) => {
+            let tr = c.cloud_direct(core.vec3f(pos.x, pos.y, world.z.to_f32()), dir)
+            sierra_light_scale(light, tr)
+        }
+        .None => light
+    }
+}
+
+/// Sky dome radiance at rebased position `pos` along `dir` (with stochastic cloud walk when `use_clouds`).
+pub fn SierraSky.dome(
+    sky: SierraSky,
+    pos: core.Vec3f,
+    dir: core.Vec3f,
+    mut rng: core.Rng,
+    _diffuse: bool,
+    use_clouds: bool,
+) -> SierraLight {
+    let world = core.v3d_add(sky.anchor, core.v3f_to_d(pos))
+    let clear = sierra_clear_dome(sky, world, dir)
+    if !use_clouds {
+        return clear
+    }
+    match sky.clouds {
+        .Some(c) => {
+            let cv = c.cloud_volume(core.vec3f(pos.x, pos.y, world.z.to_f32()), dir, std.f32.INFINITY, mut rng)
+            if !sky.below_cloud_view.data.is_empty() && world.z < sky.below_cloud_z.to_f64() && dir.z > -0.02f32 {
+                let (near_path, near_tr) = sierra_below_cloud_dome(sky, world, dir)
+                let far_rgb = core.v3f_max(core.v3f_sub(clear.rgb, near_path.rgb), core.vec3f_zero())
+                let far_nir = std.f32.max(0.0f32, clear.nir - near_path.nir)
+                return SierraLight {
+                    rgb: core.v3f_add(near_path.rgb, core.v3f_add(core.v3f_mul(near_tr.rgb, cv.rgb), core.v3f_mul(far_rgb, cv.tr_rgb))),
+                    nir: near_path.nir + near_tr.nir * cv.nir + far_nir * cv.tr_nir,
+                }
+            }
+            SierraLight {
+                rgb: core.v3f_add(cv.rgb, core.v3f_mul(clear.rgb, cv.tr_rgb)),
+                nir: cv.nir + clear.nir * cv.tr_nir,
+            }
+        }
+        .None => clear
+    }
+}
+
+/// Deterministic sky dome radiance (matches C++ `Sky::dome(pos, dir, nullptr, diffuse)`).
+pub fn SierraSky.dome_det(
+    sky: SierraSky,
+    pos: core.Vec3f,
+    dir: core.Vec3f,
+    use_clouds: bool,
+) -> SierraLight {
+    let world = core.v3d_add(sky.anchor, core.v3f_to_d(pos))
+    let clear = sierra_clear_dome(sky, world, dir)
+    if !use_clouds {
+        return clear
+    }
+    match sky.clouds {
+        .Some(c) => {
+            let cv = c.cloud_volume_det(core.vec3f(pos.x, pos.y, world.z.to_f32()), dir, std.f32.INFINITY)
+            if !sky.below_cloud_view.data.is_empty() && world.z < sky.below_cloud_z.to_f64() && dir.z > -0.02f32 {
+                let (near_path, near_tr) = sierra_below_cloud_dome(sky, world, dir)
+                let far_rgb = core.v3f_max(core.v3f_sub(clear.rgb, near_path.rgb), core.vec3f_zero())
+                let far_nir = std.f32.max(0.0f32, clear.nir - near_path.nir)
+                return SierraLight {
+                    rgb: core.v3f_add(near_path.rgb, core.v3f_add(core.v3f_mul(near_tr.rgb, cv.rgb), core.v3f_mul(far_rgb, cv.tr_rgb))),
+                    nir: near_path.nir + near_tr.nir * cv.nir + far_nir * cv.tr_nir,
+                }
+            }
+            SierraLight {
+                rgb: core.v3f_add(cv.rgb, core.v3f_mul(clear.rgb, cv.tr_rgb)),
+                nir: cv.nir + clear.nir * cv.tr_nir,
+            }
+        }
+        .None => clear
+    }
+}
+
+/// Finite atmospheric + cloud segment from `from` to `to` along `dir`.
+pub fn SierraSky.segment(
+    sky: SierraSky,
+    from: core.Vec3f,
+    to: core.Vec3f,
+    dir: core.Vec3f,
+    mut result: SierraLight,
+    mut weight: SierraLight,
+    mut rng: core.Rng,
+) {
+    let distance = core.v3f_dot(core.v3f_sub(to, from), dir)
+    if distance > 0.0f32 {
+        match sky.clouds {
+            .Some(c) => {
+                let cv = c.cloud_volume(
+                    core.vec3f(from.x, from.y, (from.z.to_f64() + sky.anchor.z).to_f32()),
+                    dir,
+                    distance,
+                    mut rng,
+                )
+                result = sierra_light_add(result, sierra_light_mul(weight, SierraLight { rgb: cv.rgb, nir: cv.nir }))
+                weight = sierra_light_mul(weight, SierraLight { rgb: cv.tr_rgb, nir: cv.tr_nir })
+            }
+            .None => {}
+        }
+    }
+    if !sky.spec.atmosphere.legacy_turbidity {
+        sierra_finite(sky, core.v3d_add(sky.anchor, core.v3f_to_d(from)), dir, distance, mut result, mut weight)
+    } else if sky.spec.haze_density > 0.0f32 && distance > 0.0f32 {
+        let depth = sierra_light_scale(SierraLight { rgb: core.vec3f(0.86, 1.0, 1.24), nir: 0.65 }, sky.spec.haze_density * distance)
+        let trans = sierra_light_attenuation(depth)
+        let haze_sky = sky.dome_det(from, dir, true)
+        let inscatter = sierra_light_add(sierra_light_scale(sky.air, 0.65f32), sierra_light_scale(haze_sky, 0.35f32))
+        result = sierra_light_add(result, sierra_light_mul(sierra_light_mul(weight, sierra_light_sub(sierra_light_splat(1.0f32), trans)), inscatter))
+        weight = sierra_light_mul(weight, trans)
+    }
+}
+
+/// Deterministic finite segment (matches C++ `Sky::segment(..., nullptr)`).
+pub fn SierraSky.segment_det(
+    sky: SierraSky,
+    from: core.Vec3f,
+    to: core.Vec3f,
+    dir: core.Vec3f,
+    mut result: SierraLight,
+    mut weight: SierraLight,
+) {
+    let distance = core.v3f_dot(core.v3f_sub(to, from), dir)
+    if distance > 0.0f32 {
+        match sky.clouds {
+            .Some(c) => {
+                let cv = c.cloud_volume_det(
+                    core.vec3f(from.x, from.y, (from.z.to_f64() + sky.anchor.z).to_f32()),
+                    dir,
+                    distance,
+                )
+                result = sierra_light_add(result, sierra_light_mul(weight, SierraLight { rgb: cv.rgb, nir: cv.nir }))
+                weight = sierra_light_mul(weight, SierraLight { rgb: cv.tr_rgb, nir: cv.tr_nir })
+            }
+            .None => {}
+        }
+    }
+    if !sky.spec.atmosphere.legacy_turbidity {
+        sierra_finite(sky, core.v3d_add(sky.anchor, core.v3f_to_d(from)), dir, distance, mut result, mut weight)
+    } else if sky.spec.haze_density > 0.0f32 && distance > 0.0f32 {
+        let depth = sierra_light_scale(SierraLight { rgb: core.vec3f(0.86, 1.0, 1.24), nir: 0.65 }, sky.spec.haze_density * distance)
+        let trans = sierra_light_attenuation(depth)
+        let haze_sky = sky.dome_det(from, dir, true)
+        let inscatter = sierra_light_add(sierra_light_scale(sky.air, 0.65f32), sierra_light_scale(haze_sky, 0.35f32))
+        result = sierra_light_add(result, sierra_light_mul(sierra_light_mul(weight, sierra_light_sub(sierra_light_splat(1.0f32), trans)), inscatter))
+        weight = sierra_light_mul(weight, trans)
+    }
+}
+
+/// Elevated/orbital sensor atmospheric + cloud transfer along sightline `dir` ending at `hit`.
+pub fn SierraSky.sensor_segment(
+    sky: SierraSky,
+    hit: core.Vec3f,
+    dir: core.Vec3f,
+    mut result: SierraLight,
+    mut weight: SierraLight,
+    mut rng: core.Rng,
+) {
+    let world = core.v3d_add(sky.anchor, core.v3f_to_d(hit))
+    if world.z >= sky.sensor_z.to_f64() {
+        return
+    }
+    match sky.clouds {
+        .Some(c) => {
+            let p = sky.spec.atmosphere
+            let cloud_z_raw = if p.cumulus_coverage > 0.0f32 && p.cumulus_od > 0.0f32 {
+                let cbase = if p.cumulus_altitude_m > 0.0f32 { p.cumulus_altitude_m } else { 1600.0f32 }
+                let cthick = if p.cumulus_thickness_m > 0.0f32 { p.cumulus_thickness_m } else { std.f32.max(450.0f32, 3.2f32 * p.cumulus_scale_m) }
+                cbase + 0.5f32 * cthick
+            } else {
+                p.cirrus_altitude_m
+            }
+            let cloud_z = core.clamp_f32(cloud_z_raw, world.z.to_f32(), sky.sensor_z)
+            let denom = std.f32.max(0.002f32, -dir.z).to_f64()
+            let d_all = (sky.sensor_z.to_f64() - world.z) / denom
+            let d_below = (cloud_z.to_f64() - world.z) / denom
+            let cloud_world = core.v3d_sub(world, core.v3d_scale(core.v3f_to_d(dir), d_below))
+            let above_path = sierra_light_zero()
+            let above_weight = sierra_light_splat(1.0f32)
+            let below_path = sierra_light_zero()
+            let below_weight = sierra_light_splat(1.0f32)
+            if cloud_world.z < sky.sensor_z.to_f64() {
+                sierra_clear_sensor_segment(sky, cloud_world, dir, mut above_path, mut above_weight)
+            }
+            if d_below > 0.0 {
+                sierra_finite(sky, cloud_world, dir, d_below.to_f32(), mut below_path, mut below_weight)
+            }
+            let start = core.vec3f(
+                (hit.x.to_f64() - dir.x.to_f64() * d_all).to_f32(),
+                (hit.y.to_f64() - dir.y.to_f64() * d_all).to_f32(),
+                sky.sensor_z,
+            )
+            let cv = c.cloud_volume(start, dir, d_all.to_f32(), mut rng)
+            let cloud_tr = SierraLight { rgb: cv.tr_rgb, nir: cv.tr_nir }
+            let cloud_rad = SierraLight { rgb: cv.rgb, nir: cv.nir }
+            let combined = sierra_light_add(
+                above_path,
+                sierra_light_mul(above_weight, sierra_light_add(cloud_rad, sierra_light_mul(cloud_tr, below_path))),
+            )
+            result = sierra_light_add(result, sierra_light_mul(weight, combined))
+            weight = sierra_light_mul(weight, sierra_light_mul(above_weight, sierra_light_mul(cloud_tr, below_weight)))
+            return
+        }
+        .None => {}
+    }
+    sierra_clear_sensor_segment(sky, world, dir, mut result, mut weight)
+}
+
+/// Deterministic elevated/orbital sensor segment (matches C++ `Sky::sensor_segment(..., nullptr)`).
+pub fn SierraSky.sensor_segment_det(
+    sky: SierraSky,
+    hit: core.Vec3f,
+    dir: core.Vec3f,
+    mut result: SierraLight,
+    mut weight: SierraLight,
+) {
+    let world = core.v3d_add(sky.anchor, core.v3f_to_d(hit))
+    if world.z >= sky.sensor_z.to_f64() {
+        return
+    }
+    match sky.clouds {
+        .Some(c) => {
+            let p = sky.spec.atmosphere
+            let cloud_z_raw = if p.cumulus_coverage > 0.0f32 && p.cumulus_od > 0.0f32 {
+                let cbase = if p.cumulus_altitude_m > 0.0f32 { p.cumulus_altitude_m } else { 1600.0f32 }
+                let cthick = if p.cumulus_thickness_m > 0.0f32 { p.cumulus_thickness_m } else { std.f32.max(450.0f32, 3.2f32 * p.cumulus_scale_m) }
+                cbase + 0.5f32 * cthick
+            } else {
+                p.cirrus_altitude_m
+            }
+            let cloud_z = core.clamp_f32(cloud_z_raw, world.z.to_f32(), sky.sensor_z)
+            let denom = std.f32.max(0.002f32, -dir.z).to_f64()
+            let d_all = (sky.sensor_z.to_f64() - world.z) / denom
+            let d_below = (cloud_z.to_f64() - world.z) / denom
+            let cloud_world = core.v3d_sub(world, core.v3d_scale(core.v3f_to_d(dir), d_below))
+            let above_path = sierra_light_zero()
+            let above_weight = sierra_light_splat(1.0f32)
+            let below_path = sierra_light_zero()
+            let below_weight = sierra_light_splat(1.0f32)
+            if cloud_world.z < sky.sensor_z.to_f64() {
+                sierra_clear_sensor_segment(sky, cloud_world, dir, mut above_path, mut above_weight)
+            }
+            if d_below > 0.0 {
+                sierra_finite(sky, cloud_world, dir, d_below.to_f32(), mut below_path, mut below_weight)
+            }
+            let start = core.vec3f(
+                (hit.x.to_f64() - dir.x.to_f64() * d_all).to_f32(),
+                (hit.y.to_f64() - dir.y.to_f64() * d_all).to_f32(),
+                sky.sensor_z,
+            )
+            let cv = c.cloud_volume_det(start, dir, d_all.to_f32())
+            let cloud_tr = SierraLight { rgb: cv.tr_rgb, nir: cv.tr_nir }
+            let cloud_rad = SierraLight { rgb: cv.rgb, nir: cv.nir }
+            let combined = sierra_light_add(
+                above_path,
+                sierra_light_mul(above_weight, sierra_light_add(cloud_rad, sierra_light_mul(cloud_tr, below_path))),
+            )
+            result = sierra_light_add(result, sierra_light_mul(weight, combined))
+            weight = sierra_light_mul(weight, sierra_light_mul(above_weight, sierra_light_mul(cloud_tr, below_weight)))
+            return
+        }
+        .None => {}
+    }
+    sierra_clear_sensor_segment(sky, world, dir, mut result, mut weight)
+}
+
+/// OIDN cloud auxiliary albedo/normal/opacity guide along ray `(eye, dir, distance)`.
+pub fn SierraSky.cloud_guide(sky: SierraSky, eye_in: core.Vec3f, dir: core.Vec3f, distance_in: f32) -> SierraCloudGuide {
+    match sky.clouds {
+        .Some(c) => {
+            let eye = core.vec3f(eye_in.x, eye_in.y, eye_in.z + sky.anchor.z.to_f32())
+            let distance = distance_in
+            if sky.sensor_z > 0.0f32 && dir.z < 0.0f32 && std.f32.is_finite(distance) {
+                let extra = (sky.sensor_z - eye.z) / (-dir.z)
+                distance += extra
+                eye = core.v3f_sub(eye, core.v3f_scale(dir, extra))
+            }
+            c.cloud_guide(eye, dir, distance)
+        }
+        .None => SierraCloudGuide.default()
+    }
+}
+
+/// Radiance of a white card lying in the open near `pos` (exact 128-sample incident meter).
+pub fn SierraSky.incident(sky: SierraSky, pos: core.Vec3f) -> SierraLight {
+    let samples: u64 = 128
+    let neighbourhood: f32 = 400.0
+    let rng = sierra_rng_from_u64(7u64)
+    let card = sierra_light_zero()
+    let i: u64 = 0
+    while i < samples {
+        let r2 = (i.to_f32() + 0.5f32) / samples.to_f32()
+        let phi = i.to_f32() * 2.39996323f32
+        let r_xy = std.f32.sqrt(r2)
+        let spot = core.v3f_add(pos, core.vec3f(std.f32.cos(phi * 1.7f32) * neighbourhood * r_xy, std.f32.sin(phi * 1.7f32) * neighbourhood * r_xy, 0.0f32))
+        let d = core.vec3f(r_xy * std.f32.cos(phi), r_xy * std.f32.sin(phi), std.f32.sqrt(1.0f32 - r2))
+        let sky_s = sky.dome(spot, d, mut rng, false, true)
+        card = sierra_light_add(card, sierra_light_scale(sky_s, 1.0f32 / samples.to_f32()))
+        if sky.sun.z > 0.0f32 {
+            let sun_s = sky.direct(spot, sky.sun, false, false)
+            card = sierra_light_add(card, sierra_light_scale(sun_s, sky.sun.z * SIERRA_INV_PI_F32 / samples.to_f32()))
+        }
+        i += 1
+    }
+    card
+}
+
+/// Exact satellite/aerial sensor calibration metadata (combining `Sky::sensor_metadata` + TOA reflectance factor).
+pub fn SierraSky.sensor_calibration(sky: SierraSky, dir: core.Vec3f, pitch: f32) -> SierraSensorMeta {
+    let path = sierra_light_zero()
+    let weight = sierra_light_splat(1.0f32)
+    if sky.anchor.z < sky.sensor_z.to_f64() {
+        sierra_clear_sensor_segment(sky, sky.anchor, dir, mut path, mut weight)
+    }
+    let panel = sierra_light_scale(sierra_clear_direct(sky, sky.anchor), std.f32.max(0.0f32, sky.sun.z) * SIERRA_INV_PI_F32)
+    let samples: u64 = 128
+    let i: u64 = 0
+    while i < samples {
+        let r2 = (i.to_f32() + 0.5f32) / samples.to_f32()
+        let phi = i.to_f32() * 2.39996323f32
+        let r_xy = std.f32.sqrt(r2)
+        let d = core.vec3f(r_xy * std.f32.cos(phi), r_xy * std.f32.sin(phi), std.f32.sqrt(1.0f32 - r2))
+        panel = sierra_light_add(panel, sierra_light_scale(sierra_clear_dome(sky, sky.anchor, d), 1.0f32 / samples.to_f32()))
+        i += 1
+    }
+    panel = sierra_light_mul(panel, weight)
+    let adj = sierra_adjacency(sky, dir)
+    let rgb_to_refl = core.vec3f_splat(1.0f32)
+    let nir_to_refl: f32 = 1.0
+    if sky.sun.z > 0.0f32 {
+        let factor = sierra_light_div(sierra_light_splat(core.PI_F32 / sky.sun.z), sky.source)
+        rgb_to_refl = factor.rgb
+        nir_to_refl = factor.nir
+    }
+    let sigma_px: f32 = if pitch > 0.0f32 { sky.spec.atmosphere.adjacency_radius_m / pitch } else { 0.0f32 }
+    SierraSensorMeta {
+        rgb_to_reflectance: rgb_to_refl,
+        nir_to_reflectance: nir_to_refl,
+        path_rgb: path.rgb,
+        path_nir: path.nir,
+        panel_radiance: core.vec4f(panel.rgb.x, panel.rgb.y, panel.rgb.z, panel.nir),
+        adjacency_rgb: adj.rgb,
+        adjacency_nir: adj.nir,
+        adjacency_sigma_pixels: sigma_px,
+        gsd_m: pitch,
+    }
+}
+
+/// Test whether unit direction `d` falls inside the solar disk cone.
+@inline
+pub fn SierraSky.on_disk(sky: SierraSky, d: core.Vec3f) -> bool {
+    d.z >= 0.0f32 && core.v3f_len_sq(core.v3f_sub(d, sky.sun)) <= 2.0f32 * sky.cone
+}
+
+/// Uniformly sample a world-space direction inside the solar disk cone.
+@inline
+pub fn SierraSky.sample_sun(sky: SierraSky, mut rng: core.Rng) -> core.Vec3f {
+    let u1 = sierra_rng_uniform(mut rng)
+    let u2 = sierra_rng_uniform(mut rng)
+    let t = sky.cone * u1
+    let r = std.f32.sqrt(t * (2.0f32 - t))
+    let phi = core.TAU_F32 * u2
+    sky.sun_frame.to_world(core.vec3f(r * std.f32.cos(phi), r * std.f32.sin(phi), 1.0f32 - t))
+}

@@ -1,0 +1,550 @@
+namespace physics
+
+// ============================================================================
+// 6-DoF Aerodynamic Flight Dynamics Solver
+//
+// Body frame convention (right-handed, Z-up matching BigSky ENU):
+//  +X_body = Forward (nose)
+//  +Y_body = Left (port wing)
+//  +Z_body = Up (dorsal)
+//  `att_q` maps body-frame vectors -> ENU world frame.
+//
+// Features:
+//  - Live 3D wind vector coupling from `core.AirSample`
+//  - Local air density & supercooled cloud liquid-water icing lift/drag penalties
+//  - Nonlinear post-stall lift/drag curve with smooth blending
+//  - Full 3-axis aerodynamic stability & control derivatives
+//  - Spring-damper runway/terrain landing-gear contact & braking friction
+//  - RK4 6-DoF translational + quaternion rotational integration (zero alloc)
+//  - Analytical steady level-flight trim solver (`flight_trim_level`)
+// ============================================================================
+
+@repr(C)
+@derive(Copy, Show, Default, core.DynamicsKernel, core.SimSpace, abi.C)
+pub struct FlightState {
+    pub pos_enu: core.Vec3d
+    pub vel_enu: core.Vec3d
+    pub att_q: core.Quatd
+    pub omega_body: core.Vec3d
+    pub fuel_kg: f64
+    pub throttle: f32
+    pub airspeed_mps: f32
+    pub aoa_rad: f32
+    pub sideslip_rad: f32
+    pub g_load: f32
+    pub on_ground: u32
+}
+
+@repr(C)
+@derive(Copy, Show, Default, core.SimSpace, abi.C)
+pub struct FlightControl {
+    pub aileron: f32
+    pub elevator: f32
+    pub rudder: f32
+    pub throttle: f32
+    pub flaps: f32
+    pub brake: f32
+}
+
+@repr(C)
+@derive(Copy, Show, Default, core.AssetSchema, abi.C)
+pub struct AeroConfig {
+    pub wing_area_m2: f64
+    pub wing_span_m: f64
+    pub mean_chord_m: f64
+    pub empty_mass_kg: f64
+    pub ixx_kg_m2: f64
+    pub iyy_kg_m2: f64
+    pub izz_kg_m2: f64
+    pub cl0: f64
+    pub cl_alpha: f64
+    pub cl_flap: f64
+    pub cl_max: f64
+    pub stall_alpha_rad: f64
+    pub cd0: f64
+    pub induced_k: f64
+    pub cy_beta: f64
+    pub cm0: f64
+    pub cm_alpha: f64
+    pub cm_q: f64
+    pub cm_de: f64
+    pub cl_beta: f64
+    pub cl_p: f64
+    pub cl_r: f64
+    pub cl_da: f64
+    pub cn_beta: f64
+    pub cn_r: f64
+    pub cn_dr: f64
+    pub max_thrust_n: f64
+    pub sfc_kg_per_ns: f64
+    pub gear_height_m: f64
+    pub gear_stiffness_n_m: f64
+    pub gear_damping_ns_m: f64
+    pub gear_mu_roll: f64
+    pub gear_mu_brake: f64
+}
+
+/// Calibrated Cessna-172-class single-engine general aviation aircraft parameters.
+pub fn AeroConfig.general_aviation() -> AeroConfig {
+    AeroConfig {
+        wing_area_m2: 16.2,
+        wing_span_m: 11.0,
+        mean_chord_m: 1.49,
+        empty_mass_kg: 920.0,
+        ixx_kg_m2: 1285.0,
+        iyy_kg_m2: 1825.0,
+        izz_kg_m2: 2667.0,
+        cl0: 0.31,
+        cl_alpha: 4.95,
+        cl_flap: 0.45,
+        cl_max: 1.55,
+        stall_alpha_rad: 0.275,
+        cd0: 0.032,
+        induced_k: 0.054,
+        cy_beta: -0.39,
+        cm0: 0.04,
+        cm_alpha: -0.89,
+        cm_q: -12.4,
+        cm_de: 1.28,
+        cl_beta: -0.09,
+        cl_p: -0.48,
+        cl_r: 0.08,
+        cl_da: 0.23,
+        cn_beta: 0.075,
+        cn_r: -0.095,
+        cn_dr: -0.065,
+        max_thrust_n: 3600.0,
+        sfc_kg_per_ns: 0.000018,
+        gear_height_m: 1.45,
+        gear_stiffness_n_m: 58000.0,
+        gear_damping_ns_m: 9500.0,
+        gear_mu_roll: 0.025,
+        gear_mu_brake: 0.55,
+    }
+}
+
+/// Calibrated twin-engine turboprop / ISR surveillance aircraft parameters.
+pub fn AeroConfig.isr_turboprop() -> AeroConfig {
+    AeroConfig {
+        wing_area_m2: 28.0,
+        wing_span_m: 16.6,
+        mean_chord_m: 1.72,
+        empty_mass_kg: 3400.0,
+        ixx_kg_m2: 12400.0,
+        iyy_kg_m2: 18600.0,
+        izz_kg_m2: 27900.0,
+        cl0: 0.28,
+        cl_alpha: 5.2,
+        cl_flap: 0.55,
+        cl_max: 1.68,
+        stall_alpha_rad: 0.28,
+        cd0: 0.026,
+        induced_k: 0.045,
+        cy_beta: -0.45,
+        cm0: 0.03,
+        cm_alpha: -1.05,
+        cm_q: -15.0,
+        cm_de: 1.35,
+        cl_beta: -0.10,
+        cl_p: -0.52,
+        cl_r: 0.09,
+        cl_da: 0.21,
+        cn_beta: 0.088,
+        cn_r: -0.11,
+        cn_dr: -0.075,
+        max_thrust_n: 14500.0,
+        sfc_kg_per_ns: 0.000016,
+        gear_height_m: 1.9,
+        gear_stiffness_n_m: 185000.0,
+        gear_damping_ns_m: 28000.0,
+        gear_mu_roll: 0.022,
+        gear_mu_brake: 0.60,
+    }
+}
+
+@derive(Copy)
+priv struct FlightDeriv {
+    pub dpos: core.Vec3d
+    pub dvel: core.Vec3d
+    pub dq: core.Quatd
+    pub domega: core.Vec3d
+    pub airspeed: f64
+    pub aoa: f64
+    pub sideslip: f64
+    pub g_load: f64
+    pub on_ground: u32
+}
+
+priv fn smooth_stall_blend(abs_alpha: f64, stall_alpha: f64) -> f64 {
+    let lo = stall_alpha * 0.85
+    let hi = stall_alpha * 1.35
+    if abs_alpha <= lo {
+        return 0.0
+    }
+    if abs_alpha >= hi {
+        return 1.0
+    }
+    let t = (abs_alpha - lo) / std.f64.max(1e-6, hi - lo)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn eval_flight_deriv(
+    pos: core.Vec3d,
+    vel: core.Vec3d,
+    att_q_in: core.Quatd,
+    omega: core.Vec3d,
+    fuel_kg: f64,
+    ctrl: FlightControl,
+    cfg: AeroConfig,
+    air: core.AirSample,
+    ground: core.SurfaceQuery,
+) -> FlightDeriv {
+    let att_q = core.quatd_norm(att_q_in)
+    let mass = std.f64.max(50.0, cfg.empty_mass_kg + std.f64.max(0.0, fuel_kg))
+
+    // Air-relative velocity in ENU and aircraft body frame (+X fwd, +Y left, +Z up)
+    let wind_enu = core.Vec3d {
+        x: air.wind_x.to_f64(),
+        y: air.wind_y.to_f64(),
+        z: air.wind_z.to_f64(),
+    }
+    let v_air_enu = core.v3d_sub(vel, wind_enu)
+    let q_inv = core.quatd_conj(att_q)
+    let v_b = core.quatd_rotate(q_inv, v_air_enu)
+
+    let airspeed = core.v3d_len(v_b)
+    let v_safe = std.f64.max(airspeed, 1.0)
+    let aoa = if airspeed > 0.5 { std.f64.atan2(-v_b.z, v_b.x) } else { 0.0 }
+    let sideslip = if airspeed > 0.5 {
+        std.f64.asin(core.clamp_f64(-v_b.y / v_safe, -1.0, 1.0))
+    } else {
+        0.0
+    }
+
+    let rho = if air.density_kg_m3 > 1e-4 {
+        air.density_kg_m3.to_f64()
+    } else {
+        isa_air_density_kg_m3(pos.z)
+    }
+    let qbar = 0.5 * rho * airspeed * airspeed
+
+    // Icing lift loss & drag penalty from supercooled cloud liquid water content
+    let lwc = std.f64.max(0.0, air.cloud_lwc_g_m3.to_f64())
+    let temp_k = if air.temperature_k > 100.0 { air.temperature_k.to_f64() } else { 288.15 }
+    let icing_rate = if temp_k < 273.15 { 0.28 } else { 0.06 }
+    let ice_fac = core.clamp_f64(lwc * icing_rate, 0.0, 0.55)
+
+    // Nonlinear attached + post-stall aerodynamics
+    let flaps = core.clamp_f64(ctrl.flaps.to_f64(), 0.0, 1.0)
+    let aileron = core.clamp_f64(ctrl.aileron.to_f64(), -1.0, 1.0)
+    let elevator = core.clamp_f64(ctrl.elevator.to_f64(), -1.0, 1.0)
+    let rudder = core.clamp_f64(ctrl.rudder.to_f64(), -1.0, 1.0)
+    let throttle = core.clamp_f64(ctrl.throttle.to_f64(), 0.0, 1.0)
+    let brake = core.clamp_f64(ctrl.brake.to_f64(), 0.0, 1.0)
+
+    let stall_w = smooth_stall_blend(std.f64.abs(aoa), cfg.stall_alpha_rad)
+    let cl_lin = core.clamp_f64(
+        cfg.cl0 + cfg.cl_alpha * aoa + cfg.cl_flap * flaps,
+        -cfg.cl_max,
+        cfg.cl_max + 0.35 * flaps,
+    )
+    let cl_post = 1.1 * std.f64.sin(2.0 * aoa)
+    let cl = core.lerp_f64(cl_lin, cl_post, stall_w) * (1.0 - 0.35 * ice_fac)
+
+    let sin_a = std.f64.sin(aoa)
+    let cos_a = std.f64.cos(aoa)
+    let cd_attached = cfg.cd0 + 0.045 * flaps * flaps + cfg.induced_k * cl * cl
+    let cd_post = 0.08 + 1.35 * sin_a * sin_a
+    let cd = core.lerp_f64(cd_attached, cd_post, stall_w) * (1.0 + 0.95 * ice_fac)
+
+    let cy = cfg.cy_beta * sideslip
+
+    let lift = qbar * cfg.wing_area_m2 * cl
+    let drag = qbar * cfg.wing_area_m2 * cd
+    let side = qbar * cfg.wing_area_m2 * cy
+
+    // Convert wind-axis aerodynamic forces into body frame (+X fwd, +Y left, +Z up)
+    let fx_aero = lift * sin_a - drag * cos_a
+    let fy_aero = -side
+    let fz_aero = lift * cos_a + drag * sin_a
+
+    // Propulsion thrust along +X body (scaled softly by air density ratio for prop/turbine lapse)
+    let rho_ratio = core.clamp_f64(rho / 1.225, 0.05, 1.15)
+    let thrust_n = if fuel_kg > 0.0 {
+        cfg.max_thrust_n * throttle * std.f64.pow(rho_ratio, 0.7)
+    } else {
+        0.0
+    }
+
+    let f_body = core.Vec3d {
+        x: fx_aero + thrust_n,
+        y: fy_aero,
+        z: fz_aero,
+    }
+
+    // Aerodynamic moments (dimensionless rates: p_hat = wx*b/(2V), q_noseup = -wy*c/(2V), r_hat = wz*b/(2V))
+    let inv_2v = 0.5 / v_safe
+    let p_hat = omega.x * cfg.wing_span_m * inv_2v
+    let q_noseup_hat = -omega.y * cfg.mean_chord_m * inv_2v
+    let r_hat = omega.z * cfg.wing_span_m * inv_2v
+
+    let eff = 1.0 - 0.65 * stall_w
+    let roll_coeff = cfg.cl_beta * sideslip + cfg.cl_p * p_hat + cfg.cl_r * r_hat + cfg.cl_da * aileron * eff
+    let pitch_coeff = cfg.cm0 + cfg.cm_alpha * aoa + cfg.cm_q * q_noseup_hat + cfg.cm_de * elevator * eff
+    let yaw_coeff = cfg.cn_beta * sideslip + cfg.cn_r * r_hat + cfg.cn_dr * rudder * eff
+
+    let tau_x = qbar * cfg.wing_area_m2 * cfg.wing_span_m * roll_coeff
+    // Nose-up pitch moment corresponds to negative rotation around +Y_left
+    let tau_y = -qbar * cfg.wing_area_m2 * cfg.mean_chord_m * pitch_coeff
+    let tau_z = qbar * cfg.wing_area_m2 * cfg.wing_span_m * yaw_coeff
+    let tau_body = core.Vec3d { x: tau_x, y: tau_y, z: tau_z }
+
+    // Rotate non-gravitational body forces to ENU and add gravity
+    let f_non_grav_enu = core.quatd_rotate(att_q, f_body)
+    let f_total_enu = core.Vec3d {
+        x: f_non_grav_enu.x,
+        y: f_non_grav_enu.y,
+        z: f_non_grav_enu.z - mass * core.GRAVITY_STD,
+    }
+
+    // Spring-damper landing gear / ground contact
+    let on_ground: u32 = 0u32
+    let gn_raw = core.Vec3d {
+        x: ground.normal_x.to_f64(),
+        y: ground.normal_y.to_f64(),
+        z: ground.normal_z.to_f64(),
+    }
+    let gn = if core.v3d_len_sq(gn_raw) > 0.25 {
+        core.v3d_norm(gn_raw)
+    } else {
+        core.vec3d(0.0, 0.0, 1.0)
+    }
+    let agl = pos.z - ground.height_m.to_f64()
+    if agl < cfg.gear_height_m {
+        on_ground = 1u32
+        let comp = cfg.gear_height_m - agl
+        let vn = core.v3d_dot(vel, gn)
+        let fn_mag = std.f64.max(0.0, cfg.gear_stiffness_n_m * comp - cfg.gear_damping_ns_m * vn)
+
+        // Tangent velocity along runway/terrain surface
+        let vt = core.v3d_sub(vel, core.v3d_scale(gn, vn))
+        let vt_mag = core.v3d_len(vt)
+        let grip = if ground.grip > 0.05 { ground.grip.to_f64() } else { 0.85 }
+        let mu_eff = (cfg.gear_mu_roll + cfg.gear_mu_brake * brake) * grip
+        let fric_scale = if vt_mag > 1e-4 {
+            -mu_eff * fn_mag * core.clamp_f64(vt_mag / 0.5, 0.0, 1.0) / vt_mag
+        } else {
+            0.0
+        }
+        let f_gear = core.Vec3d {
+            x: gn.x * fn_mag + vt.x * fric_scale,
+            y: gn.y * fn_mag + vt.y * fric_scale,
+            z: gn.z * fn_mag + vt.z * fric_scale,
+        }
+        f_total_enu = core.v3d_add(f_total_enu, f_gear)
+        f_non_grav_enu = core.v3d_add(f_non_grav_enu, f_gear)
+
+        // Gear attitude leveling spring + damping against ground normal
+        let gn_body = core.quatd_rotate(q_inv, gn)
+        let body_up = core.vec3d(0.0, 0.0, 1.0)
+        let align_err = core.v3d_cross(body_up, gn_body)
+        let k_align = 0.35 * cfg.gear_stiffness_n_m * std.f64.min(comp, 0.5)
+        let c_align = 0.25 * cfg.gear_damping_ns_m
+        tau_body = core.Vec3d {
+            x: tau_body.x + k_align * align_err.x - c_align * omega.x,
+            y: tau_body.y + k_align * align_err.y - c_align * omega.y,
+            z: tau_body.z - 0.15 * c_align * omega.z,
+        }
+    }
+
+    // Rigid-body Euler rotational equations: I * domega = tau - omega x (I * omega)
+    let ixx = std.f64.max(10.0, cfg.ixx_kg_m2)
+    let iyy = std.f64.max(10.0, cfg.iyy_kg_m2)
+    let izz = std.f64.max(10.0, cfg.izz_kg_m2)
+    let iw = core.Vec3d { x: ixx * omega.x, y: iyy * omega.y, z: izz * omega.z }
+    let gyro = core.v3d_cross(omega, iw)
+    let domega = core.Vec3d {
+        x: (tau_body.x - gyro.x) / ixx,
+        y: (tau_body.y - gyro.y) / iyy,
+        z: (tau_body.z - gyro.z) / izz,
+    }
+
+    // Specific load factor along body +Z axis (`g_load = 1.0` in steady 1G level flight)
+    let body_up_enu = core.quatd_rotate(att_q, core.vec3d(0.0, 0.0, 1.0))
+    let g_load = core.v3d_dot(f_non_grav_enu, body_up_enu) / (mass * core.GRAVITY_STD)
+
+    FlightDeriv {
+        dpos: vel,
+        dvel: core.v3d_scale(f_total_enu, 1.0 / mass),
+        dq: quatd_deriv_body(att_q, omega),
+        domega: domega,
+        airspeed: airspeed,
+        aoa: aoa,
+        sideslip: sideslip,
+        g_load: g_load,
+        on_ground: on_ground,
+    }
+}
+
+@inline
+priv fn quatd_add_scaled(q: core.Quatd, dq: core.Quatd, s: f64) -> core.Quatd {
+    core.quatd_norm(core.Quatd {
+        w: q.w + dq.w * s,
+        x: q.x + dq.x * s,
+        y: q.y + dq.y * s,
+        z: q.z + dq.z * s,
+    })
+}
+
+/// Step 6-DoF aerodynamic flight dynamics by `dt` seconds using RK4 integration (zero heap allocation).
+pub fn flight_step(
+    mut st: FlightState,
+    ctrl: FlightControl,
+    config: AeroConfig,
+    air: core.AirSample,
+    ground: core.SurfaceQuery,
+    dt: f64,
+) {
+    if dt <= 0.0 {
+        return
+    }
+    let half = 0.5 * dt
+
+    let k1 = eval_flight_deriv(
+        st.pos_enu, st.vel_enu, st.att_q, st.omega_body, st.fuel_kg, ctrl, config, air, ground,
+    )
+    let k2 = eval_flight_deriv(
+        core.v3d_add(st.pos_enu, core.v3d_scale(k1.dpos, half)),
+        core.v3d_add(st.vel_enu, core.v3d_scale(k1.dvel, half)),
+        quatd_add_scaled(st.att_q, k1.dq, half),
+        core.v3d_add(st.omega_body, core.v3d_scale(k1.domega, half)),
+        st.fuel_kg, ctrl, config, air, ground,
+    )
+    let k3 = eval_flight_deriv(
+        core.v3d_add(st.pos_enu, core.v3d_scale(k2.dpos, half)),
+        core.v3d_add(st.vel_enu, core.v3d_scale(k2.dvel, half)),
+        quatd_add_scaled(st.att_q, k2.dq, half),
+        core.v3d_add(st.omega_body, core.v3d_scale(k2.domega, half)),
+        st.fuel_kg, ctrl, config, air, ground,
+    )
+    let k4 = eval_flight_deriv(
+        core.v3d_add(st.pos_enu, core.v3d_scale(k3.dpos, dt)),
+        core.v3d_add(st.vel_enu, core.v3d_scale(k3.dvel, dt)),
+        quatd_add_scaled(st.att_q, k3.dq, dt),
+        core.v3d_add(st.omega_body, core.v3d_scale(k3.domega, dt)),
+        st.fuel_kg, ctrl, config, air, ground,
+    )
+
+    let sixth = dt / 6.0
+    st.pos_enu = core.Vec3d {
+        x: st.pos_enu.x + sixth * (k1.dpos.x + 2.0 * k2.dpos.x + 2.0 * k3.dpos.x + k4.dpos.x),
+        y: st.pos_enu.y + sixth * (k1.dpos.y + 2.0 * k2.dpos.y + 2.0 * k3.dpos.y + k4.dpos.y),
+        z: st.pos_enu.z + sixth * (k1.dpos.z + 2.0 * k2.dpos.z + 2.0 * k3.dpos.z + k4.dpos.z),
+    }
+    st.vel_enu = core.Vec3d {
+        x: st.vel_enu.x + sixth * (k1.dvel.x + 2.0 * k2.dvel.x + 2.0 * k3.dvel.x + k4.dvel.x),
+        y: st.vel_enu.y + sixth * (k1.dvel.y + 2.0 * k2.dvel.y + 2.0 * k3.dvel.y + k4.dvel.y),
+        z: st.vel_enu.z + sixth * (k1.dvel.z + 2.0 * k2.dvel.z + 2.0 * k3.dvel.z + k4.dvel.z),
+    }
+    st.att_q = core.quatd_norm(core.Quatd {
+        w: st.att_q.w + sixth * (k1.dq.w + 2.0 * k2.dq.w + 2.0 * k3.dq.w + k4.dq.w),
+        x: st.att_q.x + sixth * (k1.dq.x + 2.0 * k2.dq.x + 2.0 * k3.dq.x + k4.dq.x),
+        y: st.att_q.y + sixth * (k1.dq.y + 2.0 * k2.dq.y + 2.0 * k3.dq.y + k4.dq.y),
+        z: st.att_q.z + sixth * (k1.dq.z + 2.0 * k2.dq.z + 2.0 * k3.dq.z + k4.dq.z),
+    })
+    st.omega_body = core.Vec3d {
+        x: st.omega_body.x + sixth * (k1.domega.x + 2.0 * k2.domega.x + 2.0 * k3.domega.x + k4.domega.x),
+        y: st.omega_body.y + sixth * (k1.domega.y + 2.0 * k2.domega.y + 2.0 * k3.domega.y + k4.domega.y),
+        z: st.omega_body.z + sixth * (k1.domega.z + 2.0 * k2.domega.z + 2.0 * k3.domega.z + k4.domega.z),
+    }
+
+    // Fuel consumption
+    let thr = core.clamp_f64(ctrl.throttle.to_f64(), 0.0, 1.0)
+    let rho = if air.density_kg_m3 > 1e-4 {
+        air.density_kg_m3.to_f64()
+    } else {
+        isa_air_density_kg_m3(st.pos_enu.z)
+    }
+    let rho_ratio = core.clamp_f64(rho / 1.225, 0.05, 1.15)
+    let thrust_n = config.max_thrust_n * thr * std.f64.pow(rho_ratio, 0.7)
+    st.fuel_kg = std.f64.max(0.0, st.fuel_kg - thrust_n * config.sfc_kg_per_ns * dt)
+
+    // Update telemetry observables from post-step state
+    let post = eval_flight_deriv(
+        st.pos_enu, st.vel_enu, st.att_q, st.omega_body, st.fuel_kg, ctrl, config, air, ground,
+    )
+    st.throttle = thr.to_f32()
+    st.airspeed_mps = post.airspeed.to_f32()
+    st.aoa_rad = post.aoa.to_f32()
+    st.sideslip_rad = post.sideslip.to_f32()
+    st.g_load = post.g_load.to_f32()
+    st.on_ground = post.on_ground
+}
+
+/// Initialize aircraft state in exact trimmed steady level flight at `(alt_m, speed_mps, heading_rad)`.
+pub fn flight_trim_level(
+    alt_m: f64,
+    speed_mps: f64,
+    heading_rad: f64,
+    config: AeroConfig,
+) -> FlightState {
+    let fuel_kg = 140.0
+    let mass = config.empty_mass_kg + fuel_kg
+    let weight = mass * core.GRAVITY_STD
+    let rho = isa_air_density_kg_m3(alt_m)
+    let qbar = 0.5 * rho * speed_mps * speed_mps
+    let rho_ratio = core.clamp_f64(rho / 1.225, 0.05, 1.15)
+    let thrust_avail = config.max_thrust_n * std.f64.pow(rho_ratio, 0.7)
+
+    // Fixed-point trim iteration accounting for thrust vertical component T * sin(alpha)
+    let aoa: f64 = 0.04
+    let thrust_req: f64 = 0.0
+    let iter: u64 = 0
+    while iter < 8 {
+        let lift_req = weight - thrust_req * std.f64.sin(aoa)
+        let cl_req = lift_req / std.f64.max(1.0, qbar * config.wing_area_m2)
+        aoa = core.clamp_f64((cl_req - config.cl0) / config.cl_alpha, -0.15, config.stall_alpha_rad * 0.85)
+        let cl_eff = config.cl0 + config.cl_alpha * aoa
+        let cd_eff = config.cd0 + config.induced_k * cl_eff * cl_eff
+        let drag = qbar * config.wing_area_m2 * cd_eff
+        thrust_req = drag / std.f64.max(0.5, std.f64.cos(aoa))
+        iter += 1
+    }
+
+    let throttle = core.clamp_f64(thrust_req / std.f64.max(1.0, thrust_avail), 0.0, 1.0)
+    // Nose-up pitch by +aoa is negative rotation around +Y_left
+    let att_q = core.quatd_from_euler_zyx(heading_rad, -aoa, 0.0)
+    let vel_enu = core.Vec3d {
+        x: speed_mps * std.f64.cos(heading_rad),
+        y: speed_mps * std.f64.sin(heading_rad),
+        z: 0.0,
+    }
+
+    FlightState {
+        pos_enu: core.Vec3d { x: 0.0, y: 0.0, z: alt_m },
+        vel_enu: vel_enu,
+        att_q: att_q,
+        omega_body: core.vec3d_zero(),
+        fuel_kg: fuel_kg,
+        throttle: throttle.to_f32(),
+        airspeed_mps: speed_mps.to_f32(),
+        aoa_rad: aoa.to_f32(),
+        sideslip_rad: 0.0,
+        g_load: 1.0,
+        on_ground: 0u32,
+    }
+}
+
+/// Compute matching trim `FlightControl` (elevator + throttle) for a trimmed `FlightState`.
+pub fn flight_trim_control(st: FlightState, config: AeroConfig) -> FlightControl {
+    let aoa = st.aoa_rad.to_f64()
+    let elev = core.clamp_f64(-(config.cm0 + config.cm_alpha * aoa) / config.cm_de, -1.0, 1.0)
+    FlightControl {
+        aileron: 0.0,
+        elevator: elev.to_f32(),
+        rudder: 0.0,
+        throttle: st.throttle,
+        flaps: 0.0,
+        brake: 0.0,
+    }
+}

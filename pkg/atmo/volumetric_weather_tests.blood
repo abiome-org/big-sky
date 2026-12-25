@@ -1,0 +1,815 @@
+namespace atmo
+
+// ============================================================================
+// Volumetric Weather & Orbital Horizon — Physics, Parity, & Zero-Alloc Tests
+//
+// The `fixture_*` scenes and `golden` numbers are shared with cuda/test_volumetrics.cu,
+// which rebuilds the same scenes on the GPU and checks the same values.
+// ============================================================================
+
+priv fn fixture_sun(elevation_deg: f32, azimuth_deg: f32) -> core.Vec3f {
+    let el = elevation_deg * 0.01745329252
+    let az = azimuth_deg * 0.01745329252
+    core.vec3f(std.f32.cos(el) * std.f32.cos(az), std.f32.cos(el) * std.f32.sin(az), std.f32.sin(el))
+}
+
+/// Broken fair-weather cumulus under thin cirrus.
+priv fn fixture_cloud_spec() -> SierraAtmoSpec {
+    let p = SierraAtmoSpec.default_spec()
+    p.cumulus_coverage = 0.45
+    p.cumulus_altitude_m = 1500.0
+    p.cumulus_thickness_m = 1100.0
+    p.cumulus_scale_m = 900.0
+    p.cirrus_od = 0.2
+    p
+}
+
+priv fn fixture_clouds(p: SierraAtmoSpec, sun: core.Vec3f) -> SierraClouds needs { std.tasks.Tasks } {
+    SierraClouds.build(p, core.vec3d_zero(), sun, core.vec3f(4.5, 4.4, 4.1), 3.8, core.vec3f(0.12, 0.18, 0.30), 0.04)
+}
+
+priv fn fixture_light(sun: core.Vec3f) -> VolumetricLight {
+    VolumetricLight { sun: sun, sun_rgb: core.vec3f(5.8, 5.3, 4.5), sky_rgb: core.vec3f(0.22, 0.36, 0.62) }
+}
+
+/// A 5 km valley along y, closed at both ends.
+priv fn fixture_ground(g: WeatherGrid2) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity((g.cols * g.rows).to_u64())
+    for i in 0..g.cols * g.rows {
+        let x = g.min_xy.x + ((i % g.cols).to_f32() + 0.5) * g.cell_m
+        let y = g.min_xy.y + ((i / g.cols).to_f32() + 0.5) * g.cell_m
+        let a = std.f32.min(1.0, std.f32.abs(x) / 2000.0)
+        out.push(380.0 * a * a * (3.0 - 2.0 * a) + y * y * 1e-5)
+    }
+    out
+}
+
+priv fn fixture_valley() -> WeatherGrid2 {
+    weather_grid2(core.vec2f(-2560.0, -2560.0), 40.0, 128, 128)
+}
+
+priv struct PlumeFields {
+    pub grid: WeatherGrid3
+    pub cells: Vec<WeatherAirCell>
+    pub smoke: Vec<f32>
+    pub soot: Vec<f32>
+    pub dust: Vec<f32>
+}
+
+/// A leaning smoke column over a 1500 K fire, with dust at its foot.
+priv fn fixture_plume_fields() -> PlumeFields {
+    let g = WeatherGrid3 { origin: core.vec3f(-160.0, -160.0, 0.0), cell: core.vec3f_splat(10.0), nx: 32, ny: 32, nz: 40 }
+    let f = PlumeFields { grid: g, cells: [], smoke: [], soot: [], dust: [] }
+    for i in 0..g.nx * g.ny * g.nz {
+        let x = g.origin.x + ((i % g.nx).to_f32() + 0.5) * g.cell.x
+        let y = g.origin.y + ((i / g.nx % g.ny).to_f32() + 0.5) * g.cell.y
+        let z = g.origin.z + ((i / (g.nx * g.ny)).to_f32() + 0.5) * g.cell.z
+        let dx = x - 0.2 * z
+        let r2 = dx * dx + y * y
+        let s = 22.0 + 0.1 * z
+        f.smoke.push(0.012 * std.f32.exp(-r2 / (2.0 * s * s)))
+        f.soot.push(0.9 - 0.4 * std.f32.exp(-z / 60.0))
+        f.dust.push(0.05 * std.f32.exp(-z / 15.0) * std.f32.exp(-r2 / 5000.0))
+        f.cells.push(WeatherAirCell {
+            velocity: core.vec3f(2.5, 0.4, 7.0 * std.f32.exp(-r2 / 3000.0)),
+            temperature_k: 293.0 + 1700.0 * std.f32.exp(-r2 / 450.0) * std.f32.exp(-z / 35.0),
+        })
+    }
+    f
+}
+
+priv fn fixture_plume() -> PlumeVolume {
+    let f = fixture_plume_fields()
+    PlumeVolume.ingest(f.grid, [], f.cells, f.smoke, f.soot, f.dust, 293.0, f.grid.nz, 42u64)
+}
+
+priv fn fixture_horizon(detail: f32) -> HorizonSpec {
+    HorizonSpec.plan(39.0, 1900.0, core.vec2f(256.0, 256.0), BIOME_ROCKY_MOUNTAINS, 7, detail, 80000.0)
+}
+
+priv fn fixture_mist(ground: [f32]) -> MistField {
+    let vol = ValleyMistVolume.default_params()
+    vol.wind_mps = core.vec2f(1.5, 0.5)
+    MistField.build(vol, fixture_valley(), ground, 0.05, 0.002, 200)
+}
+
+/// A map that never applies, for scenes without clouds.
+priv fn no_cloud_map() -> CloudShadowMap {
+    CloudShadowMap {
+        hdr: CloudShadowHeader {
+            sun: core.vec3f(0.0, 0.0, 1.0),
+            z_ref: 0.0,
+            slope: core.vec2f(0.0, 0.0),
+            wind_mps: core.vec2f(0.0, 0.0),
+            time_s: 0.0,
+            ceiling_z: 0.0,
+            deck_z: 0.0,
+            inv_2r: 0.0,
+            sun_to_sky: 0.0,
+            ground_albedo: 0.0,
+            cascade_count: 0,
+            valid: 0,
+            cascades: [CloudShadowCascade.default(); 3],
+        },
+        texels: [],
+    }
+}
+
+priv fn fixture_shadow_spec() -> CloudShadowSpec {
+    let s = CloudShadowSpec.default_spec()
+    s.wind_mps = core.vec2f(12.0, -5.0)
+    s.time_s = 30.0
+    s.resolution = 256
+    s
+}
+
+priv fn near_rel3(a: core.Vec3f, x: f32, y: f32, z: f32, rel: f32) -> bool {
+    near_f32(a.x, x, rel * std.f32.abs(x) + 1e-6) && near_f32(a.y, y, rel * std.f32.abs(y) + 1e-6)
+        && near_f32(a.z, z, rel * std.f32.abs(z) + 1e-6)
+}
+
+// ============================================================================
+// Zero-Allocation Budget Wrappers
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_shadow_visibility(m: CloudShadowMap, c: SierraClouds, p: core.Vec3f, t: f32) -> CloudShadowSample {
+    m.visibility(c, p, t)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_march_weather(
+    mist: MistField,
+    plume: PlumeVolume,
+    optics: PlumeOptics,
+    air: AerialMedium,
+    light: VolumetricLight,
+    mask: SunShadowMask,
+    shadows: CloudShadowMap,
+    eye: core.Vec3f,
+    dir: core.Vec3f,
+) -> VolumetricSegment {
+    march_weather(mist, plume, optics, air, light, mask, shadows, eye, dir, 4000.0, 30.0, 0.5, 48, 64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_horizon(s: HorizonSpec, air: AerialMedium, light: VolumetricLight) -> core.Vec3f {
+    let shade = s.vertex_at(30000.0, -42000.0).shade(
+        light, air, CloudShadowSample { sun_tr: 0.7, ambient: 1.3, valid: true }, core.vec3f(0.0, 0.0, 200.0),
+    )
+    if s.instance(1, 701, 500) is .Some(t) {
+        return core.v3f_scale(shade, t.height_m / t.height_m)
+    }
+    shade
+}
+
+// ============================================================================
+// Layouts
+// ============================================================================
+
+test "volumetric_and_horizon_structs_match_cuda_layouts" {
+    assert std.mem.size_of<VolumetricLight>() == 36
+    assert std.mem.size_of<VolumetricSegment>() == 24
+    assert std.mem.size_of<AerialMedium>() == 52
+    assert std.mem.size_of<CloudShadowTexel>() == 8
+    assert std.mem.size_of<CloudShadowSpec>() == 48
+    assert std.mem.size_of<CloudShadowCascade>() == 32
+    assert std.mem.size_of<CloudShadowHeader>() == 160
+    assert std.mem.size_of<WeatherGrid2>() == 24
+    assert std.mem.size_of<WeatherGrid3>() == 36
+    assert std.mem.size_of<WeatherAirCell>() == 16
+    assert std.mem.size_of<SunShadowTexel>() == 16
+    assert std.mem.size_of<MistColumn>() == 8
+    assert std.mem.size_of<MistSample>() == 8
+    assert std.mem.size_of<ValleyMistVolume>() == 132
+    assert std.mem.size_of<PlumeVoxel>() == 32
+    assert std.mem.size_of<VolumetricPlumeGrid>() == 64
+    assert std.mem.size_of<PlumeOptics>() == 864
+    assert std.mem.size_of<Wgs84Curvature>() == 32
+    assert std.mem.size_of<EarthLimb>() == 16
+    assert std.mem.size_of<HorizonSpecies>() == 48
+    assert std.mem.size_of<HorizonRing>() == 36
+    assert std.mem.size_of<HorizonSpec>() == 260
+    assert std.mem.size_of<HorizonSurface>() == 28
+    assert std.mem.size_of<HorizonVertex>() == 48
+    assert std.mem.size_of<HorizonInstance>() == 64
+    assert std.mem.size_of<HorizonClusterTree>() == 16
+}
+
+// ============================================================================
+// 1. Cloud Shadows
+// ============================================================================
+
+test "cloud_shadow_map_matches_exact_raymarch_and_drifts_with_wind" {
+    provide { std.tasks.PoolTasks } {
+        let sun = fixture_sun(38.0, 135.0)
+        let c = fixture_clouds(fixture_cloud_spec(), sun)
+        let spec = fixture_shadow_spec()
+        let wind = spec.wind_mps
+        let map = CloudShadowMap.build(c, spec)
+        assert map.hdr.valid == 1u32 && map.hdr.cascade_count == 2u32
+        assert map.texels.len() == 2 * 256 * 256
+
+        // Points on the ground, on slopes, and just under cloud base, at the bake time and a
+        // minute (780 m of drift) later.
+        let at_bake: f32 = 0.0
+        let slid: f32 = 0.0
+        let frozen: f32 = 0.0
+        for i in 0..256i32 {
+            let p = core.vec3f(
+                12000.0 * vol_hash3(i, 0, 0, 1) - 6000.0,
+                12000.0 * vol_hash3(i, 1, 0, 1) - 6000.0,
+                1200.0 * vol_hash3(i, 2, 0, 1),
+            )
+            let now = c.sun_transmittance_soft(p, sun, wind, 30.0, 16)
+            let later = c.sun_transmittance_soft(p, sun, wind, 90.0, 16)
+            at_bake += std.f32.abs(map.sample(p, 30.0).sun_tr - now) / 256.0
+            slid += std.f32.abs(map.sample(p, 90.0).sun_tr - later) / 256.0
+            frozen += std.f32.abs(now - later) / 256.0
+        }
+        assert at_bake < 0.015
+        assert slid < 0.015
+        // The drift itself changes the field far more than the map's error.
+        assert frozen > 0.1
+
+        // The sky holds both open sun and deep shadow, and the deck never blacks out ambient.
+        let dark: f32 = 1.0
+        let bright: f32 = 0.0
+        for t in map.texels {
+            assert t.sun_tr >= 0.0 && t.sun_tr <= 1.00001
+            assert t.ambient > 0.05 && t.ambient < 6.0
+            dark = std.f32.min(dark, t.sun_tr)
+            bright = std.f32.max(bright, t.sun_tr)
+        }
+        assert dark < 0.001 && bright > 0.99
+
+        // Leaving the near cascade dissolves into the far one with no seam.
+        let prev = map.sample(core.vec3f(7000.0, 0.0, 0.0), 30.0).ambient
+        for i in 1..400 {
+            let s = map.sample(core.vec3f(7000.0 + 4.0 * i.to_f32(), 0.0, 0.0), 30.0)
+            assert s.valid && std.f32.abs(s.ambient - prev) < 0.05
+            prev = s.ambient
+        }
+
+        // Above cloud base, and past every cascade, the exact march answers.
+        let above = core.vec3f(-1500.0, 2300.0, 2000.0)
+        assert !map.sample(above, 30.0).valid
+        assert near_f32(zero_alloc_shadow_visibility(map, c, above, 30.0).sun_tr, c.sun_transmittance_at(above, sun, wind, 30.0), 1e-6)
+        let far = core.vec3f(90000.0, 0.0, 0.0)
+        assert !map.sample(far, 30.0).valid && map.visibility(c, far, 30.0).valid
+        // An aircraft above the cirrus sees the bare sun.
+        assert map.visibility(c, core.vec3f(0.0, 0.0, 12000.0), 30.0).sun_tr > 0.999
+
+        // Golden values shared with the CUDA bake.
+        let g0 = map.sample(core.vec3f(1000.0, -400.0, 240.0), 30.0)
+        assert near_f32(g0.sun_tr, 0.0071142185, 1e-4) && near_f32(g0.ambient, 2.256484, 1e-3)
+        let g1 = map.sample(core.vec3f(2500.0, -1500.0, 300.0), 30.0)
+        assert near_f32(g1.sun_tr, 0.23330817, 1e-3) && near_f32(g1.ambient, 2.2677803, 1e-3)
+    }
+}
+
+test "cloud_shadow_ambient_reads_one_in_clear_sky_and_dims_under_overcast" {
+    provide { std.tasks.PoolTasks } {
+        let sun = fixture_sun(38.0, 135.0)
+        let spec = CloudShadowSpec.default_spec()
+        spec.resolution = 64
+        spec.half_extent_m = [8000.0, 0.0, 0.0]
+        let clear = CloudShadowMap.build(fixture_clouds(SierraAtmoSpec.default_spec(), sun), spec)
+        for t in clear.texels {
+            assert near_f32(t.sun_tr, 1.0, 1e-5) && near_f32(t.ambient, 1.0, 1e-5)
+        }
+        let sky = fixture_cloud_spec()
+        sky.cumulus_coverage = 1.0
+        sky.cumulus_od = 90.0
+        let grey = CloudShadowMap.build(fixture_clouds(sky, sun), spec)
+        let sun_mean: f32 = 0.0
+        let total: f32 = 0.0
+        for t in grey.texels {
+            sun_mean += t.sun_tr / grey.texels.len().to_f32()
+            total += (t.sun_tr * spec.sun_to_sky + t.ambient) / grey.texels.len().to_f32()
+        }
+        // Overcast removes the beam and most of the light a clear sky gives.
+        assert sun_mean < 0.02
+        assert total < 0.5 * (spec.sun_to_sky + 1.0) && total > 0.05 * (spec.sun_to_sky + 1.0)
+        // A sun at the horizon has no usable map.
+        let night = CloudShadowMap.build(fixture_clouds(sky, fixture_sun(1.0, 90.0)), spec)
+        assert night.hdr.valid == 0u32 && !night.sample(core.vec3f_zero(), 0.0).valid
+    }
+}
+
+// ============================================================================
+// 2. Valley Mist & Crepuscular Rays
+// ============================================================================
+
+test "mist_pools_in_valleys_and_conserves_drained_air" {
+    let g = fixture_valley()
+    let ground = fixture_ground(g)
+    // Without loss the relaxation only moves air around: 100 steps of 0.05 m leave 5 m on average.
+    let pool = mist_drainage_pool(g, ground, 0.05, 0.0, 100)
+    let sum: f64 = 0.0
+    for p in pool {
+        assert p >= 0.0
+        sum += p.to_f64()
+    }
+    assert near_f64(sum / pool.len().to_f64(), 5.0, 2e-3)
+
+    let m = fixture_mist(ground)
+    let floor_pool = m.columns[64 * 128 + 64].pool_m
+    let slope_pool = m.columns[64 * 128 + 100].pool_m
+    assert near_f32(floor_pool, 31.935118, 1e-2)
+    assert floor_pool > 10.0 * slope_pool
+
+    // Density thins with height and never turns negative.
+    let low: f32 = 0.0
+    let high: f32 = 0.0
+    for i in 0..64i32 {
+        let x = 400.0 * vol_hash3(i, 0, 0, 3) - 200.0
+        let y = 4000.0 * vol_hash3(i, 1, 0, 3) - 2000.0
+        low += m.sample(core.vec3f(x, y, 25.0), 0.0).sigma
+        high += m.sample(core.vec3f(x, y, 140.0), 0.0).sigma
+        assert m.sample(core.vec3f(x, y, 900.0), 0.0).sigma == 0.0
+    }
+    assert low > 10.0 * high && high >= 0.0
+    let q = m.sample(core.vec3f(100.0, 50.0, 40.0), 20.0)
+    assert near_f32(q.sigma, 0.001759465, 1e-6) && near_f32(q.depth_above, 0.034917735, 1e-5)
+}
+
+test "mist_follows_solver_wind_and_humidity" {
+    let ground = fixture_ground(fixture_valley())
+    let m = fixture_mist(ground)
+    // A drained valley with dry air in its western half.
+    let g = WeatherGrid3 { origin: core.vec3f(-2560.0, -2560.0, 0.0), cell: core.vec3f(160.0, 160.0, 100.0), nx: 32, ny: 32, nz: 4 }
+    let cells: Vec<WeatherAirCell> = []
+    let moisture: Vec<f32> = []
+    let sat = saturation_humidity(280.0, 101325.0)
+    // 6.2 g/kg at 7 C and 1013 hPa.
+    assert near_f32(sat, 0.0062, 1.5e-4)
+    for i in 0..g.nx * g.ny * g.nz {
+        cells.push(WeatherAirCell { velocity: core.vec3f(2.0, -1.0, 0.0), temperature_k: 280.0 })
+        moisture.push(if i % g.nx < 16 { 0.5 * sat } else { 1.05 * sat })
+    }
+    let edges: [f32; 5] = [0.0, 40.0, 100.0, 220.0, 400.0]
+    MistField.attach_air(mut m, g, edges, cells, moisture, 0.0, 8)
+    assert m.vol.has_air == 1u32 && m.vol.air_grid.nz == 8u32 && near_f32(m.vol.air_grid.cell.z, 50.0, 1e-4)
+    let wind = mist_air(m, core.vec3f(700.0, 100.0, 30.0))
+    assert near_f32(wind.x, 2.0, 1e-5) && near_f32(wind.y, -1.0, 1e-5) && wind.w > 1.0
+    assert m.sample(core.vec3f(-300.0, 0.0, 10.0), 0.0).sigma == 0.0
+    assert m.sample(core.vec3f(300.0, 0.0, 10.0), 0.0).sigma > 1e-4
+    // The two advection phases hand over without a pop.
+    let prev = m.sample(core.vec3f(300.0, 0.0, 40.0), 0.0).sigma
+    for i in 1..200 {
+        let s = m.sample(core.vec3f(300.0, 0.0, 40.0), i.to_f32()).sigma
+        assert std.f32.abs(s - prev) < 0.05 * m.vol.sigma_550
+        prev = s
+    }
+}
+
+test "mist_march_conserves_energy_and_carves_shafts" {
+    let ground = fixture_ground(fixture_valley())
+    let m = fixture_mist(ground)
+    let sun = fixture_sun(8.0, 180.0)
+    let light = fixture_light(sun)
+    let air = AerialMedium.from_spec(fixture_cloud_spec())
+    let mask = SunShadowMask.build(fixture_valley(), ground, [], 0.0, sun)
+    let none = no_cloud_map()
+    let eye = core.vec3f(1500.0, -2000.0, 330.0)
+    let dir = core.v3f_norm(core.vec3f(-0.5, 0.85, -0.08))
+
+    // The western ridge shades the valley floor and leaves air above its shadow line lit.
+    assert mask.visibility(core.vec3f(0.0, 0.0, 5.0)) == 0.0
+    assert mask.visibility(core.vec3f(0.0, 0.0, 400.0)) == 1.0
+    assert near_f32(mask.visibility(core.vec3f(0.0, 0.0, 118.0)), 0.5069722, 1e-3)
+
+    let shaft = m.march(air, light, mask, none, eye, dir, 0.0, 3000.0, 20.0, 0.5, 64)
+    let open = m.march(air, light, SunShadowMask.open(), none, eye, dir, 0.0, 3000.0, 20.0, 0.5, 64)
+    assert near_rel3(shaft.radiance, 0.108873576, 0.15980689, 0.2757477, 2e-3)
+    assert near_rel3(shaft.transmittance, 0.6941276, 0.67113096, 0.6213898, 1e-3)
+    assert shaft.radiance.x < 0.8 * open.radiance.x
+    assert near_v3(shaft.transmittance, open.transmittance, 1e-6)
+
+    // Furnace: under a uniform sky and no absorption, scattering must return exactly what it took.
+    m.vol.ssa = 1.0
+    air.mie_ssa = 1.0
+    let furnace = VolumetricLight { sun: sun, sun_rgb: core.vec3f_zero(), sky_rgb: core.vec3f_splat(0.7) }
+    for i in 0..8u32 {
+        let d = core.v3f_norm(core.vec3f(-0.5 + 0.1 * i.to_f32(), 0.85, -0.02 * i.to_f32()))
+        let s = m.march(air, furnace, mask, none, eye, d, 0.0, 2500.0, 0.0, march_jitter(i, 3, 0), 32)
+        assert near_v3(s.apply(core.vec3f_splat(0.7)), core.vec3f_splat(0.7), 2e-4)
+    }
+
+    // In clear air the march converges on the closed form.
+    let a = air.segment(light, eye, dir, 9000.0, 1.0, 1.0)
+    m.vol.sigma_550 = 0.0
+    let marched = m.march(air, light, SunShadowMask.open(), none, eye, dir, 0.0, 9000.0, 0.0, 0.5, 256)
+    assert near_rel3(marched.radiance, a.radiance.x, a.radiance.y, a.radiance.z, 1e-2)
+    assert near_v3(marched.transmittance, a.transmittance, 2e-3)
+
+    // The forward lobe makes looking into the sun much brighter than looking away.
+    let hazy = fixture_mist(ground)
+    let level = core.vec3f(400.0, 0.0, 60.0)
+    let to_sun = hazy.march(air, light, SunShadowMask.open(), none, level, core.vec3f(-1.0, 0.0, 0.0), 0.0, 800.0, 0.0, 0.5, 32)
+    let away = hazy.march(air, light, SunShadowMask.open(), none, level, core.vec3f(1.0, 0.0, 0.0), 0.0, 800.0, 0.0, 0.5, 32)
+    assert to_sun.radiance.y > 4.0 * away.radiance.y
+}
+
+test "canopy_mask_dims_light_below_foliage_only" {
+    let g = weather_grid2(core.vec2f(0.0, 0.0), 2.0, 128, 128)
+    let ground = zeroed_f32(128 * 128)
+    let crowns = zeroed_f32(128 * 128)
+    // A 40 m wide stand, 20 m tall.
+    for i in 0..128u64 * 128 {
+        if i % 128 >= 60 && i % 128 < 80 {
+            crowns[i] = 20.0
+        }
+    }
+    let mask = SunShadowMask.build(g, ground, crowns, 0.08, fixture_sun(35.0, 0.0))
+    let inside = mask.visibility(core.vec3f(130.0, 128.0, 1.0))
+    assert inside > 0.01 && inside < 0.4
+    // Its shadow falls away from the sun, on the -x side.
+    assert mask.visibility(core.vec3f(110.0, 128.0, 1.0)) < 0.5
+    assert mask.visibility(core.vec3f(200.0, 128.0, 1.0)) > 0.99
+    assert mask.visibility(core.vec3f(130.0, 128.0, 60.0)) > 0.99
+}
+
+// ============================================================================
+// 3. Wildfire Plumes
+// ============================================================================
+
+test "plume_smoke_turns_sun_orange_and_flames_radiate" {
+    let o = PlumeOptics.wildfire()
+    let p = fixture_plume()
+    let sun = fixture_sun(38.0, 135.0)
+    let light = fixture_light(sun)
+
+    // Each channel of the sun survives by exp(-ext * column), so red outlives blue.
+    let tint = p.sun_transmittance(o, core.vec3f(40.0, -30.0, 1.0), sun)
+    assert near_rel3(tint, 0.024078013, 0.013352814, 0.0040629846, 1e-3)
+    assert tint.x > 1.5 * tint.y && tint.y > 2.0 * tint.z
+    assert p.sun_transmittance(o, core.vec3f(-150.0, 150.0, 1.0), sun).z > 0.9
+
+    // Planck ordering, no visible glow below 900 K, and the engine's own 1500 K calibration.
+    assert o.flame_radiance(899.0) == core.vec3f_zero()
+    let b15 = o.flame_radiance(1500.0)
+    let exact = core.sierra_blackbody_radiance_12(1500.0).to_linear_srgb()
+    assert near_f32(b15.x, exact.x, 0.01 * exact.x) && near_f32(b15.y, exact.y, 0.01 * exact.y)
+    assert o.flame_radiance(1200.0).x < 0.05 * b15.x && o.flame_radiance(2000.0).x > 10.0 * b15.x
+
+    // Cold smoke emits nothing; hot smoke does.
+    let cold = PlumeVoxel { smoke_density: 0.02, temperature_k: 880.0, soot_albedo: 0.6, ..PlumeVoxel.default() }
+    assert o.coeffs(cold).emission == core.vec3f_zero()
+    let hot = cold
+    hot.temperature_k = 1300.0
+    assert o.coeffs(hot).emission.x > 0.0
+    // Scattering never exceeds extinction, for soot, haze, or dust.
+    for i in 0..40u32 {
+        let v = PlumeVoxel {
+            smoke_density: 0.05, temperature_k: 300.0 + 40.0 * i.to_f32(),
+            soot_albedo: i.to_f32() / 39.0, dust_density: 0.01 * i.to_f32(), ..PlumeVoxel.default()
+        }
+        let c = o.coeffs(v)
+        assert c.scattering.x >= 0.0 && c.scattering.x <= c.extinction.x
+        assert c.scattering.y >= 0.0 && c.scattering.y <= c.extinction.y
+        assert c.scattering.z >= 0.0 && c.scattering.z <= c.extinction.z
+    }
+
+    let x = core.vec3f(1.0, 0.0, 0.0)
+    let smoke = p.march(o, light, core.vec3f(-600.0, 20.0, 260.0), x, 440.0, 760.0, 1.0, 1.0, 3.0, 0.5, 96)
+    assert near_rel3(smoke.radiance, 0.29187956, 0.3778926, 0.5285953, 2e-3)
+    assert near_rel3(smoke.transmittance, 0.008579796, 0.0036402852, 0.0006450809, 5e-3)
+    let flame = p.march(o, light, core.vec3f(-600.0, 0.0, 5.0), x, 440.0, 760.0, 1.0, 1.0, 3.0, 0.5, 96)
+    assert near_rel3(flame.radiance, 2.5460634, 0.5928319, 0.3872883, 5e-3)
+    assert flame.radiance.x > 5.0 * smoke.radiance.x && flame.radiance.x > 3.0 * flame.radiance.y
+}
+
+/// A box of uniform smoke or flame with turbulence off.
+priv fn uniform_plume(voxel: PlumeVoxel) -> PlumeVolume {
+    let g = WeatherGrid3 { origin: core.vec3f(-50.0, -50.0, 0.0), cell: core.vec3f_splat(10.0), nx: 10, ny: 10, nz: 10 }
+    let h = VolumetricPlumeGrid.for_grid(g, 293.0)
+    h.curl_amp_m = 0.0
+    let voxels: Vec<PlumeVoxel> = []
+    for _ in 0..1000 {
+        voxels.push(voxel)
+    }
+    PlumeVolume { hdr: h, voxels: move voxels, curl: [] }
+}
+
+test "plume_march_conserves_energy_and_reaches_blackbody" {
+    let o = PlumeOptics.wildfire()
+    let light = fixture_light(fixture_sun(38.0, 135.0))
+    let eye = core.vec3f(-200.0, 0.0, 50.0)
+    let x = core.vec3f(1.0, 0.0, 0.0)
+    let smoke = PlumeVoxel { smoke_density: 0.004, temperature_k: 293.0, soot_albedo: 1.0, ..PlumeVoxel.default() }
+    let thin = uniform_plume(smoke)
+    let (hit, a, b) = thin.hdr.span(eye, x, 1e6)
+    assert hit && near_f32(a, 150.0, 1e-3) && near_f32(b, 250.0, 1e-3)
+
+    // Beer-Lambert over 100 m, whatever the step count.
+    for steps in [4u32, 16u32, 64u32] {
+        let s = thin.march(o, light, eye, x, a, b, 1.0, 1.0, 0.0, 0.5, steps)
+        assert near_f32(s.transmittance.y, std.f32.exp(-4.4 * 0.004 * 100.0), 1e-4)
+    }
+
+    // A uniform sky cannot come out brighter than it went in, at any density or albedo.
+    let furnace = VolumetricLight { sun: light.sun, sun_rgb: core.vec3f_zero(), sky_rgb: core.vec3f_splat(1.0) }
+    for i in 0..12u32 {
+        let v = smoke
+        v.smoke_density = 0.0005 * std.f32.exp2(i.to_f32())
+        v.soot_albedo = 1.0 - 0.08 * (i % 4).to_f32()
+        let s = uniform_plume(v).march(o, furnace, eye, x, a, b, 1.0, 1.0, 0.0, 0.5, 64)
+        assert core.v3f_max_component(s.apply(core.vec3f_splat(1.0))) <= 1.0001
+    }
+
+    // Integrated over view directions, sunlight scattered out stays below what arrived.
+    let sun_only = VolumetricLight { sun: light.sun, sun_rgb: core.vec3f_splat(1.0), sky_rgb: core.vec3f_zero() }
+    let v = smoke
+    v.smoke_density = 0.02
+    let cloud = uniform_plume(v)
+    let sum: f32 = 0.0
+    let n: u32 = 512
+    for i in 0..n {
+        let z = 1.0 - 2.0 * (i.to_f32() + 0.5) / n.to_f32()
+        let phi = GOLDEN_ANGLE * i.to_f32()
+        let r = std.f32.sqrt(1.0 - z * z)
+        let d = core.vec3f(r * std.f32.cos(phi), r * std.f32.sin(phi), z)
+        let (_h, t0, t1) = cloud.hdr.span(core.vec3f(0.0, 0.0, 50.0), d, 1e6)
+        let s = cloud.march(o, sun_only, core.vec3f(0.0, 0.0, 50.0), d, t0, t1, 1.0, 1.0, 0.0, 0.5, 32)
+        sum += s.radiance.y * 12.5663706 / n.to_f32()
+    }
+    assert sum > 0.0 && sum < 1.0
+
+    // A thick flame shows Planck radiance at its own temperature.
+    let dark = VolumetricLight { sun: light.sun, sun_rgb: core.vec3f_zero(), sky_rgb: core.vec3f_zero() }
+    let fire = uniform_plume(PlumeVoxel { smoke_density: 0.0, temperature_k: 1500.0, soot_albedo: 0.5, ..PlumeVoxel.default() })
+    let glow = fire.march(o, dark, eye, x, a, b, 1.0, 1.0, 0.0, 0.5, 64)
+    let planck = o.flame_radiance(1500.0)
+    assert near_f32(glow.radiance.x, planck.x, 2e-3 * planck.x) && near_f32(glow.radiance.y, planck.y, 2e-3 * planck.y)
+}
+
+test "plume_ingests_stretched_solver_layers_and_lofts_turbulence" {
+    let f = fixture_plume_fields()
+    let even = fixture_plume()
+    // Even edges must reproduce the uniform grid.
+    let edges: Vec<f32> = []
+    for k in 0..41u32 {
+        edges.push(10.0 * k.to_f32())
+    }
+    let same = PlumeVolume.ingest(f.grid, edges, f.cells, f.smoke, f.soot, f.dust, 293.0, 40, 42u64)
+    for i in 0..even.voxels.len() {
+        assert near_f32(even.voxels[i].smoke_density, same.voxels[i].smoke_density, 1e-6)
+    }
+    // Layers growing with height keep their altitudes after resampling.
+    let g = WeatherGrid3 { origin: core.vec3f_zero(), cell: core.vec3f_splat(10.0), nx: 2, ny: 2, nz: 3 }
+    let cells: Vec<WeatherAirCell> = []
+    let smoke: Vec<f32> = []
+    for i in 0..12u32 {
+        cells.push(WeatherAirCell { velocity: core.vec3f_zero(), temperature_k: 300.0 })
+        smoke.push([5.0f32, 20.0, 60.0][(i / 4).to_u64()])
+    }
+    let s = PlumeVolume.ingest(g, [0.0, 10.0, 30.0, 90.0], cells, smoke, [], [], 293.0, 9, 42u64)
+    // `smoke` holds each source layer's center height, so every resampled cell reads its own.
+    for k in 0..9u64 {
+        let z = (k.to_f32() + 0.5) * 10.0
+        assert near_f32(s.voxels[k * 4].smoke_density, core.clamp_f32(z, 5.0, 60.0), 1e-3)
+    }
+
+    // The curl field is unit RMS and divergence-free, and it moves the plume over time.
+    let rms: f32 = 0.0
+    for c in even.curl {
+        rms += core.v3f_dot(c, c) / even.curl.len().to_f32()
+    }
+    assert near_f32(rms, 1.0, 1e-3)
+    let moved: f32 = 0.0
+    for i in 0..64i32 {
+        let p = core.vec3f(60.0 * vol_hash3(i, 0, 0, 5) - 20.0, 60.0 * vol_hash3(i, 1, 0, 5) - 30.0, 300.0 * vol_hash3(i, 2, 0, 5))
+        moved += std.f32.abs(even.sample(p, 0.0).smoke_density - even.sample(p, 3.0).smoke_density) / 64.0
+        // One whole advection period returns every phase to its start.
+        assert near_f32(even.sample(p, 1.0).smoke_density, even.sample(p, 9.0).smoke_density, 1e-5)
+    }
+    assert moved > 1e-5
+}
+
+// ============================================================================
+// 4. Curved Horizon
+// ============================================================================
+
+test "wgs84_drop_matches_geodesy_to_a_centimeter_at_80_km" {
+    let worst_exact: f64 = 0.0
+    let worst_osculating: f64 = 0.0
+    for lat in [-62.0f64, -33.0, 0.0, 21.0, 39.0, 47.6, 71.0, 89.0] {
+        let w = Wgs84Curvature.at(lat)
+        let frame = core.tangent_frame_at(core.Geodetic { lat_deg: lat, lon_deg: -105.3, alt_m: 0.0 })
+        let spec = HorizonSpec.plan(lat, 0.0, core.vec2f(256.0, 256.0), BIOME_ROCKY_MOUNTAINS, 1, 0.25, 80000.0)
+        for i in 0..24u32 {
+            let az = 0.2617993878 * i.to_f64()
+            let r: f64 = if i % 3 == 0 { 20000.0 } else { 80000.0 }
+            let x = r * std.f64.cos(az)
+            let y = r * std.f64.sin(az)
+            let drop = w.drop_m(x, y)
+            // The geodesy package must place the point on the ellipsoid itself.
+            let alt = core.ecef_to_geodetic(core.enu_to_ecef(frame, core.Vec3d { x: x, y: y, z: -drop })).alt_m
+            worst_exact = std.f64.max(worst_exact, std.f64.abs(alt))
+            worst_osculating = std.f64.max(worst_osculating, std.f64.abs(w.osculating_drop_m(x, y) - drop))
+            // The f32 form that vertices use.
+            assert near_f64(horizon_drop(spec, x.to_f32(), y.to_f32()).to_f64(), drop, 0.001)
+        }
+    }
+    assert worst_exact < 0.001
+    // r^2 / 2R alone misses the 0.01 m bar at 80 km.
+    assert worst_osculating > 0.015
+}
+
+test "limb_and_ray_hit_agree_from_ground_to_orbit" {
+    let w = Wgs84Curvature.at(39.0)
+    for h in [2.0f64, 500.0, 12000.0, 617000.0] {
+        for i in 0..8u32 {
+            let az = 0.7853981634 * i.to_f64()
+            let ux = std.f64.cos(az)
+            let uy = std.f64.sin(az)
+            let limb = w.limb(h, ux, uy)
+            let mean = core.horizon_distance_m(h)
+            assert near_f64(limb.distance_m, mean, 0.006 * mean)
+            let eye = core.Vec3d { x: 0.0, y: 0.0, z: h }
+            // A hair below the limb hits the Earth, a hair above misses it.
+            let below = core.v3d_norm(core.Vec3d { x: ux, y: uy, z: limb.slope - 1e-6 })
+            let above = core.v3d_norm(core.Vec3d { x: ux, y: uy, z: limb.slope + 1e-6 })
+            let t = w.ray_hit(eye, below)
+            assert t > 0.5 * mean && t < limb.distance_m
+            assert w.ray_hit(eye, above) < 0.0
+        }
+        assert near_f64(w.ray_hit(core.Vec3d { x: 0.0, y: 0.0, z: h }, core.Vec3d { x: 0.0, y: 0.0, z: -1.0 }), h, 1e-6 * h)
+    }
+}
+
+test "horizon_mesh_is_welded_upright_and_indexed_in_bounds" {
+    let s = fixture_horizon(0.125)
+    let scene = provide { std.tasks.PoolTasks } { HorizonScene.build(s) }
+    assert s.ring_count == 4u32
+    assert scene.vertices.len() == s.vertex_count() && scene.indices.len() == s.index_count()
+    assert scene.indices.len() % 3 == 0
+    let i: u64 = 0
+    while i < scene.indices.len() {
+        let a = scene.vertices[scene.indices[i].to_u64()].pos
+        let b = scene.vertices[scene.indices[i + 1].to_u64()].pos
+        let c = scene.vertices[scene.indices[i + 2].to_u64()].pos
+        let n = core.v3f_cross(core.v3f_sub(b, a), core.v3f_sub(c, a))
+        assert n.z > 0.0
+        i += 3
+    }
+    for v in scene.vertices {
+        assert near_f32(core.v3f_len(v.normal), 1.0, 1e-3) && v.normal.z > 0.0
+        assert v.albedo.x > 0.0 && v.albedo.x < 0.95 && v.albedo.z > 0.0 && v.albedo.z < 0.95
+        assert v.canopy >= 0.0 && v.canopy <= 1.0 && v.snow >= 0.0 && v.snow <= 1.0
+    }
+    // Each ring's first row lies on the last row of the ring inside it.
+    for k in 1..s.ring_count {
+        let ring = s.rings[k.to_u64()]
+        let inner = s.rings[(k - 1).to_u64()]
+        assert ring.azimuth % ring.inner_azimuth == 0 && ring.inner_azimuth == inner.azimuth
+        let step = ring.azimuth / inner.azimuth
+        let rim = inner.first_vertex + inner.radial * inner.azimuth
+        for j in 0..ring.azimuth {
+            let v = scene.vertices[(ring.first_vertex + j).to_u64()].pos
+            let a = scene.vertices[(rim + j / step).to_u64()].pos
+            let b = scene.vertices[(rim + (j / step + 1) % inner.azimuth).to_u64()].pos
+            assert near_v3(v, core.v3f_lerp(a, b, (j % step).to_f32() / step.to_f32()), 0.02)
+        }
+    }
+    // The outer rim reaches 80 km and has sunk by the ellipsoid's drop.
+    let rim = scene.vertices[scene.vertices.len() - 1]
+    let r = std.f32.sqrt(rim.pos.x * rim.pos.x + rim.pos.y * rim.pos.y)
+    assert near_f32(r, 80000.0, 60.0)
+    assert near_f32(rim.pos.z + horizon_drop(s, rim.pos.x, rim.pos.y), rim.elevation_asl_m - s.base_asl_m, 40.0)
+}
+
+test "horizon_forest_is_deterministic_bounded_and_fits_vram" {
+    let s = fixture_horizon(1.0)
+    let scene = provide { std.tasks.PoolTasks } { HorizonScene.build(s) }
+    let counts: [u64; 5] = [0; 5]
+    for t in scene.instances {
+        counts[t.ring.to_u64()] += 1
+        let ring = s.rings[t.ring.to_u64()]
+        let x = t.xf[3]
+        let y = t.xf[7]
+        let r = std.f32.sqrt(x * x + y * y)
+        // Lifting along the curved normal shifts a tree sideways by under a meter.
+        assert r > ring.r0 - 1.0 && r < ring.r1 + 1.0
+        assert std.f32.max(std.f32.abs(x), std.f32.abs(y)) > 256.0
+        let sp = HORIZON_SPECIES[t.species.to_u64()]
+        assert sp.regions & BIOME_ROCKY_MOUNTAINS != 0u32
+        assert t.height_m > 0.5 && t.height_m <= sp.height_max_m
+        let asl = t.xf[11] + horizon_drop(s, x, y) + s.base_asl_m
+        assert asl > sp.elevation_min_m - 220.0 && asl < sp.elevation_max_m + 120.0
+    }
+    // Shared with the CUDA generator.
+    assert counts[0] == 43371 && counts[1] == 1309107 && counts[2] == 363328 && counts[3] == 0
+    let bytes = s.vram_bytes(scene.instances.len())
+    assert bytes > 1000000000 && bytes < 4294967296
+    // Serial regeneration gives the same records in the same order.
+    let at: u64 = 0
+    let side = s.rings[0].instance_side()
+    for iy in 0..side {
+        for ix in 0..side {
+            if s.instance(0, ix, iy) is .Some(t) {
+                assert t.seed == scene.instances[at].seed && t.xf[11] == scene.instances[at].xf[11]
+                at += 1
+            }
+        }
+    }
+    assert at == counts[0]
+    // Cluster prototypes stay within the cell they replace and its neighbors.
+    for i in 0..24u32 {
+        let c = horizon_cluster_tree(i, 24, 40.0, 7)
+        assert core.v2f_len(c.offset) < 0.7 * 40.0 && c.scale >= 0.7 && c.scale <= 1.2
+    }
+}
+
+test "horizon_climbs_from_canopy_to_snow" {
+    let s = fixture_horizon(1.0)
+    let up = core.vec3f(0.0, 0.0, 1.0)
+    let forest: f32 = 0.0
+    let alpine: f32 = 0.0
+    let summit_snow: f32 = 0.0
+    let poleward: f32 = 0.0
+    let equatorward: f32 = 0.0
+    let tilt = core.v3f_norm(core.vec3f(0.0, 0.4, 1.0))
+    let back = core.v3f_norm(core.vec3f(0.0, -0.4, 1.0))
+    for i in 0..256i32 {
+        let x = 60000.0 * vol_hash3(i, 0, 0, 8) - 30000.0
+        let y = 60000.0 * vol_hash3(i, 1, 0, 8) - 30000.0
+        forest += s.surface(x, y, 400.0, up).canopy / 256.0
+        alpine += s.surface(x, y, s.treeline_m + 400.0 - s.base_asl_m, up).canopy / 256.0
+        summit_snow += s.surface(x, y, s.snowline_m + 600.0 - s.base_asl_m, up).snow / 256.0
+        poleward += s.surface(x, y, s.snowline_m - s.base_asl_m, tilt).snow / 256.0
+        equatorward += s.surface(x, y, s.snowline_m - s.base_asl_m, back).snow / 256.0
+    }
+    assert forest > 0.6 && alpine == 0.0 && summit_snow > 0.95
+    assert poleward > equatorward + 0.3
+    // Golden values shared with the CUDA generator.
+    assert near_f32(s.elevation(1500.0, 800.0), 124.55707, 1e-2)
+    assert near_f32(s.elevation(30000.0, -42000.0), 571.7369, 1e-1)
+    let air = AerialMedium.from_spec(fixture_cloud_spec())
+    let light = fixture_light(fixture_sun(38.0, 135.0))
+    assert near_rel3(zero_alloc_horizon(s, air, light), 0.35299057, 0.5326522, 0.8690452, 2e-3)
+}
+
+test "horizon_species_come_from_the_plant_index" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("knowledge/plants/species_index.json")?
+        assert text.len() > 0
+        for i in 0..HORIZON_SPECIES_COUNT {
+            let name = HORIZON_SPECIES_NAMES[i]
+            assert text.contains("\"${name.species_id}\"")
+            assert std.sys.Fs.exists("assets_src/${name.asset}/${name.asset}.cpp")?
+            let sp = HORIZON_SPECIES[i]
+            assert sp.height_typical_m > 1.0 && sp.height_typical_m < sp.height_max_m && sp.height_max_m <= 120.0
+            assert sp.elevation_min_m < sp.elevation_max_m && sp.regions != 0u32
+            // Leaves are green and bright in the near infrared.
+            assert sp.reflectance.y > sp.reflectance.x && sp.reflectance.y > sp.reflectance.z && sp.nir > 2.0 * sp.reflectance.y
+        }
+    }
+}
+
+// ============================================================================
+// Coupled Frame
+// ============================================================================
+
+test "coupled_weather_march_is_zero_alloc_and_matches_golden" {
+    let sun = fixture_sun(38.0, 135.0)
+    let light = fixture_light(sun)
+    let (c, map) = provide { std.tasks.PoolTasks } {
+        let c = fixture_clouds(fixture_cloud_spec(), sun)
+        let map = CloudShadowMap.build(c, fixture_shadow_spec())
+        (move c, move map)
+    }
+    let mist = fixture_mist(fixture_ground(fixture_valley()))
+    let plume = fixture_plume()
+    let o = PlumeOptics.wildfire()
+    let air = AerialMedium.from_spec(fixture_cloud_spec())
+    let eye = core.vec3f(-1800.0, -900.0, 420.0)
+    let dir = core.v3f_norm(core.vec3f(1800.0, 900.0, -320.0))
+    let s = zero_alloc_march_weather(mist, plume, o, air, light, SunShadowMask.open(), map, eye, dir)
+    assert near_rel3(s.radiance, 0.46640253, 0.6467321, 0.9478036, 2e-3)
+    assert near_rel3(s.transmittance, 0.006550102, 0.0034062588, 0.00089927897, 1e-2)
+    assert zero_alloc_shadow_visibility(map, c, eye, 30.0).valid
+    // A plume without smoke leaves the mist and air it occupies untouched.
+    let empty = uniform_plume(PlumeVoxel { temperature_k: 293.0, soot_albedo: 0.85, ..PlumeVoxel.default() })
+    let across = core.v3f_norm(core.vec3f(1.0, 0.05, 0.0))
+    let from = core.vec3f(-300.0, 0.0, 50.0)
+    let a = march_weather(mist, empty, o, air, light, SunShadowMask.open(), map, from, across, 600.0, 30.0, 0.5, 256, 256)
+    let b = mist.march(air, light, SunShadowMask.open(), map, from, across, 0.0, 600.0, 30.0, 0.5, 512)
+    assert near_rel3(a.radiance, b.radiance.x, b.radiance.y, b.radiance.z, 5e-3)
+    assert near_v3(a.transmittance, b.transmittance, 2e-3)
+    // Smoke dims and reddens the sunlight on mist down-sun of it, even on rays that never enter
+    // the plume.
+    let beam = light
+    beam.sky_rgb = core.vec3f_zero()
+    let side = core.vec3f(170.0, -600.0, 60.0)
+    let north = core.vec3f(0.0, 1.0, 0.0)
+    let (enters, _a, _b) = plume.hdr.span(side, north, 700.0)
+    assert !enters
+    let tinted = march_weather(mist, plume, o, air, beam, SunShadowMask.open(), map, side, north, 700.0, 30.0, 0.5, 64, 64)
+    let clean = mist.march(air, beam, SunShadowMask.open(), map, side, north, 0.0, 700.0, 30.0, 0.5, 64)
+    assert tinted.transmittance == clean.transmittance
+    assert tinted.radiance.x < 0.99 * clean.radiance.x
+    assert tinted.radiance.z / clean.radiance.z < tinted.radiance.x / clean.radiance.x
+}

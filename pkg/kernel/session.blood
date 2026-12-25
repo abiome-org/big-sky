@@ -1,0 +1,1308 @@
+namespace kernel
+
+// ============================================================================
+// Layer E — Resident In-Process `Session` & Counterfactual `fork()`
+//
+// Unifies Layers A..D (world scene, terrain, corridors, articulated hero rigs,
+// 16-band spherical atmosphere + 3D clouds, orbital/flight/racing/granular
+// multi-physics, CUDA acceleration, and Sierra 475-asset bridge)
+// under one deterministic, forkable, JSON-mutable session API.
+// ============================================================================
+
+pub const DOMAIN_ORBITAL: u32 = 0u32
+pub const DOMAIN_FLIGHT: u32 = 1u32
+pub const DOMAIN_RACING: u32 = 2u32
+pub const DOMAIN_BASIN_GEO: u32 = 3u32
+
+/// Convert solar elevation and compass azimuth (0=N/+Y, 90=E/+X, 180=S/-Y) in degrees
+/// into a unit ENU vector pointing toward the sun.
+pub fn sun_dir_from_elev_azim(elev_deg: f32, azim_deg: f32) -> core.Vec3f {
+    let el = core.clamp_f32(elev_deg, -89.0f32, 89.9f32) * core.DEG_TO_RAD_F32
+    let az = azim_deg * core.DEG_TO_RAD_F32
+    let cel = std.f32.cos(el)
+    core.v3f_norm(core.vec3f(cel * std.f32.sin(az), cel * std.f32.cos(az), std.f32.sin(el)))
+}
+
+/// Human-readable domain tag.
+pub fn domain_name(domain: u32) -> str {
+    if domain == DOMAIN_ORBITAL { return "orbital" }
+    if domain == DOMAIN_FLIGHT { return "flight" }
+    if domain == DOMAIN_RACING { return "racing" }
+    "basin"
+}
+
+/// Parse a domain string (`orbital`, `flight`, `racing`, `basin`) into a `DOMAIN_*` ID.
+pub fn domain_from_name(name: str) -> u32 {
+    if name == "orbital" || name == "leo" || name == "0" { return DOMAIN_ORBITAL }
+    if name == "flight" || name == "air" || name == "1" { return DOMAIN_FLIGHT }
+    if name == "racing" || name == "race" || name == "2" { return DOMAIN_RACING }
+    DOMAIN_BASIN_GEO
+}
+
+@overflow(wrap)
+priv fn derive_fork_seed(base: core.Seed, step_count: u64, branch_seed: u64) -> core.Seed {
+    let tag_idx = branch_seed ^ (step_count * 0x517cc1b727220a95u64)
+    base.child("fork", tag_idx)
+}
+
+/// Resident BigSky multi-physics & multispectral simulation session.
+pub struct Session {
+    pub seed: core.Seed
+    pub replay_token: str
+    pub domain: u32
+    pub detail_level: u32
+    pub step_count: u64
+    pub sim_time_s: f64
+
+    pub scene: world.WorldScene
+    pub terrain: world.TerrainHeightfield
+    pub corridor: Option<world.SplineCorridor>
+    pub hero_rig: Option<world.ArticulationTree>
+
+    pub atmo: atmo.AtmosphereModel
+    pub atmo_preset: atmo.AtmospherePreset
+    pub sun_dir: core.Vec3f
+    pub sun_elev_deg: f32
+    pub sun_azim_deg: f32
+
+    pub orbital: physics.OrbitalState
+    pub orbital_cfg: physics.OrbitalConfig
+    pub flight: physics.FlightState
+    pub flight_cfg: physics.AeroConfig
+    pub racing: physics.RacingState
+    pub racing_cfg: physics.CarConfig
+
+    pub wind: physics.WindField3D
+    pub hydro: physics.HydroGrid2D
+    pub fire: physics.WildfireGrid2D
+    pub micro: physics.MicroEntitySystem
+
+    pub initial_water_vol: f64
+    pub initial_orbital_energy: f64
+
+    pub gpu_scene_handle: u64
+    pub gpu_blas_dirty: bool
+    pub gpu_tlas_dirty: bool
+
+    pub spawned_sierra_assets: u32
+    pub last_gsd_m: f32
+    pub last_clipped_frac: f32
+    pub last_snr_db: f32
+    pub has_rendered: bool
+    pub last_cam: optics.CameraSpec
+    pub last_critique: CritiqueReport
+}
+
+priv fn init_basin_hydro(hf: world.TerrainHeightfield) -> physics.HydroGrid2D {
+    let hydro = physics.HydroGrid2D.new(32u64, 32u64, 60.0f32, -960.0f32, -960.0f32)
+    let iy: u64 = 0u64
+    while iy < hydro.ny {
+        let wy = hydro.origin_y + (iy.to_f32() + 0.5f32) * hydro.dx
+        let ix: u64 = 0u64
+        while ix < hydro.nx {
+            let wx = hydro.origin_x + (ix.to_f32() + 0.5f32) * hydro.dx
+            let id = iy * hydro.nx + ix
+            let raw_z = hf.raw_height_at(wx, wy)
+            hydro.bed_z[id] = raw_z
+            if raw_z < hf.water_level_m {
+                hydro.depth[id] = hf.water_level_m - raw_z
+            }
+            ix += 1u64
+        }
+        iy += 1u64
+    }
+    if hydro.total_water_volume() < 10.0 {
+        hydro.add_inflow(-240.0f32, -60.0f32, 220.0f32, 3.5f32, 0.0f32, 0.0f32)
+    }
+    hydro
+}
+
+priv fn init_basin_fire(hf: world.TerrainHeightfield, seed_u64: u64) -> physics.WildfireGrid2D {
+    let fire = physics.WildfireGrid2D.new(32u64, 32u64, 40.0f32, 300.0f32, -1320.0f32, seed_u64)
+    let iy: u64 = 0u64
+    while iy < fire.ny {
+        let wy = fire.origin_y + (iy.to_f32() + 0.5f32) * fire.dx
+        let ix: u64 = 0u64
+        while ix < fire.nx {
+            let wx = fire.origin_x + (ix.to_f32() + 0.5f32) * fire.dx
+            let id = iy * fire.nx + ix
+            fire.bed_z[id] = hf.raw_height_at(wx, wy)
+            fire.fuel_kg_m2[id] = 2.6f32
+            fire.moisture[id] = 0.07f32
+            ix += 1u64
+        }
+        iy += 1u64
+    }
+    // Ignite active wildfire center on SE ridge around (940, -680)
+    fire.ignite(16u64, 16u64)
+    fire.ignite(15u64, 16u64)
+    fire.ignite(17u64, 16u64)
+    fire.ignite(16u64, 15u64)
+    fire
+}
+
+/// Construct a new resident `Session` for one of the 4 flagship domains:
+/// `DOMAIN_ORBITAL` (0), `DOMAIN_FLIGHT` (1), `DOMAIN_RACING` (2), `DOMAIN_BASIN_GEO` (3).
+pub fn Session.create(domain: u32, seed_u64: u64, detail_level: u32) -> Session {
+    let seed = core.Seed.from_u64(seed_u64)
+    let replay_token = seed.replay_token()
+
+    let sun_elev_deg: f32 = if domain == DOMAIN_RACING {
+        36.0f32
+    } else if domain == DOMAIN_FLIGHT {
+        32.0f32
+    } else {
+        42.0f32
+    }
+    let sun_azim_deg: f32 = if domain == DOMAIN_RACING { 215.0f32 } else { 142.0f32 }
+    let sun_dir = sun_dir_from_elev_azim(sun_elev_deg, sun_azim_deg)
+
+    let atmo_preset: atmo.AtmospherePreset = if domain == DOMAIN_ORBITAL {
+        .OrbitalLimb
+    } else if domain == DOMAIN_FLIGHT {
+        .PartlyCloudyCirrus
+    } else if domain == DOMAIN_RACING {
+        .SierraRural
+    } else {
+        .PartlyCloudyCirrus
+    }
+    let atmo_model = atmo.AtmosphereModel.from_preset(atmo_preset, sun_dir)
+
+    // Default orbital & vehicle physics states (all valid across all domains!)
+    let orbital_cfg = physics.OrbitalConfig.full_leo()
+    let orb_el = physics.sun_synchronous_elements(500000.0, 10.5)
+    let orbital = physics.orbital_state_from_kepler(orb_el, 0.0, 450.0, 25.0)
+    let initial_orbital_energy = physics.specific_orbital_energy(orbital)
+
+    let flight_cfg = physics.AeroConfig.general_aviation()
+    let flight = physics.flight_trim_level(320.0, 58.0, 0.0, flight_cfg)
+
+    let racing_cfg = physics.CarConfig.gt3_racecar()
+    let racing = physics.racing_state_init(core.vec3d(0.0, 0.0, 2.0), 0.0, 42.0, racing_cfg)
+
+    let corridor: Option<world.SplineCorridor> = .None
+    let hero_rig: Option<world.ArticulationTree> = .None
+    let micro = physics.MicroEntitySystem.new()
+    let wind = physics.WindField3D.new(
+        16u64, 16u64, 6u64, 160.0f32, 60.0f32,
+        core.vec3f(-1280.0f32, -1280.0f32, 0.0f32),
+        core.vec3f(6.5f32, 2.0f32, 0.0f32),
+    )
+
+    let scene = world.WorldScene.new(core.tangent_frame_at(core.Geodetic {
+        lat_deg: 39.0968,
+        lon_deg: -120.0324,
+        alt_m: 1897.0,
+    }))
+    let terrain = world.TerrainHeightfield {
+        nx: 2u32,
+        ny: 2u32,
+        origin_x: -100.0f32,
+        origin_y: -100.0f32,
+        cell_x: 200.0f32,
+        cell_y: 200.0f32,
+        water_level_m: 0.0f32,
+        snow_line_m: 500.0f32,
+        tree_line_m: 400.0f32,
+        use_earth_curvature: false,
+        heights: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        moisture: [0.3f32, 0.3f32, 0.3f32, 0.3f32],
+        fuel_load: [1.0f32, 1.0f32, 1.0f32, 1.0f32],
+        burn_mask: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+    }
+    let hydro = physics.HydroGrid2D.new(16u64, 16u64, 20.0f32, -160.0f32, -160.0f32)
+    let fire = physics.WildfireGrid2D.new(16u64, 16u64, 20.0f32, -160.0f32, -160.0f32, seed_u64)
+    let last_cam = optics.CameraSpec.pinhole(
+        core.vec3d(0.0, -900.0, 520.0),
+        core.vec3d(0.0, 0.0, 40.0),
+        256u32,
+        256u32,
+        48.0f32,
+    )
+
+    if domain == DOMAIN_FLIGHT {
+        let (sc, hf, rwy, ac) = world.build_flight_corridor_world(seed)
+        flight.pos_enu = core.vec3d(-950.0, 0.0, hf.height_at(-950.0f32, 0.0f32).to_f64() + 180.0)
+        let root_tf = core.mat4d_trs(flight.pos_enu, flight.att_q, core.vec3d(1.0, 1.0, 1.0))
+        ac.solve_fk(root_tf, mut sc)
+        sc.refit_tlas()
+        scene = move sc
+        terrain = move hf
+        corridor = .Some(move rwy)
+        hero_rig = .Some(move ac)
+        hydro.add_inflow(0.0f32, 0.0f32, 60.0f32, 1.2f32, 0.0f32, 0.0f32)
+        last_cam = optics.CameraSpec.pinhole(
+            core.vec3d(-1020.0, -45.0, flight.pos_enu.z + 18.0),
+            flight.pos_enu,
+            256u32,
+            256u32,
+            45.0f32,
+        )
+    } else if domain == DOMAIN_RACING {
+        let (sc, hf, circ, car) = world.build_racing_circuit_world(seed)
+        let start_s = circ.sample_at_s(25.0)
+        let start_yaw = std.f64.atan2(start_s.tangent.y.to_f64(), start_s.tangent.x.to_f64())
+        racing = physics.racing_state_init(
+            core.vec3d(start_s.center_x, start_s.center_y, start_s.center_z),
+            start_yaw,
+            42.0,
+            racing_cfg,
+        )
+        racing.lap_s_m = 25.0
+        let root_tf = core.mat4d_trs(
+            racing.pos_enu,
+            core.quatd_from_axis_angle(core.vec3d(0.0, 0.0, 1.0), racing.yaw),
+            core.vec3d(1.0, 1.0, 1.0),
+        )
+        car.solve_fk(root_tf, mut sc)
+        sc.refit_tlas()
+        scene = move sc
+        terrain = move hf
+        corridor = .Some(move circ)
+        hero_rig = .Some(move car)
+        hydro.add_inflow(0.0f32, 0.0f32, 40.0f32, 0.8f32, 0.0f32, 0.0f32)
+        last_cam = optics.CameraSpec.pinhole(
+            core.vec3d(racing.pos_enu.x - 16.0, racing.pos_enu.y - 6.0, racing.pos_enu.z + 4.5),
+            core.vec3d(racing.pos_enu.x + 12.0, racing.pos_enu.y, racing.pos_enu.z + 1.0),
+            256u32,
+            256u32,
+            48.0f32,
+        )
+    } else {
+        let (sc, hf, micro_vec) = world.build_orbital_basin_world(seed, detail_level)
+        if domain == DOMAIN_ORBITAL {
+            let sc_root = core.mat4d_trs(
+                core.vec3d(0.0, 0.0, 500000.0),
+                core.quatd_identity(),
+                core.vec3d(1.0, 1.0, 1.0),
+            )
+            let sat_rig = world.spawn_articulated_spacecraft(
+                mut sc,
+                world.SpacecraftParams.default_leo_imager(),
+                sc_root,
+            )
+            sc.build_tlas()
+            hero_rig = .Some(move sat_rig)
+            last_cam = optics.CameraSpec.ortho(
+                core.vec3d(0.0, 0.0, 12000.0),
+                core.vec3d(0.0, 0.0, 0.0),
+                256u32,
+                256u32,
+                14.0f32,
+            )
+            last_cam.altitude_asl_m = 500000.0
+        } else {
+            last_cam = optics.CameraSpec.pinhole(
+                core.vec3d(-920.0, -1080.0, 620.0),
+                core.vec3d(60.0, 120.0, 40.0),
+                256u32,
+                256u32,
+                46.0f32,
+            )
+        }
+        hydro = init_basin_hydro(hf)
+        fire = init_basin_fire(hf, seed_u64)
+        wind.add_heat_source(core.vec3f(940.0f32, -680.0f32, 80.0f32), 260.0f32)
+        micro = physics.MicroEntitySystem.from_micro_entities(micro_vec.view_of())
+        scene = move sc
+        terrain = move hf
+    }
+
+    let initial_water_vol = hydro.total_water_volume()
+
+    Session {
+        seed: seed,
+        replay_token: replay_token,
+        domain: domain,
+        detail_level: detail_level,
+        step_count: 0u64,
+        sim_time_s: 0.0,
+        scene: move scene,
+        terrain: move terrain,
+        corridor: move corridor,
+        hero_rig: move hero_rig,
+        atmo: move atmo_model,
+        atmo_preset: atmo_preset,
+        sun_dir: sun_dir,
+        sun_elev_deg: sun_elev_deg,
+        sun_azim_deg: sun_azim_deg,
+        orbital: orbital,
+        orbital_cfg: orbital_cfg,
+        flight: flight,
+        flight_cfg: flight_cfg,
+        racing: racing,
+        racing_cfg: racing_cfg,
+        wind: move wind,
+        hydro: move hydro,
+        fire: move fire,
+        micro: move micro,
+        initial_water_vol: initial_water_vol,
+        initial_orbital_energy: initial_orbital_energy,
+        gpu_scene_handle: 0u64,
+        gpu_blas_dirty: true,
+        gpu_tlas_dirty: true,
+        spawned_sierra_assets: 0u32,
+        last_gsd_m: optics.camera_basis(last_cam).gsd_m,
+        last_clipped_frac: 0.0f32,
+        last_snr_db: 100.0f32,
+        has_rendered: false,
+        last_cam: last_cam,
+        last_critique: CritiqueReport.default(),
+    }
+}
+
+/// Reset a resident `Session` deterministically to a fresh `seed_u64` while keeping its domain & detail level.
+pub fn Session.reset(mut s: Session, seed_u64: u64) {
+    let old_gpu = s.gpu_scene_handle
+    let fresh = Session.create(s.domain, seed_u64, s.detail_level)
+    fresh.gpu_scene_handle = old_gpu
+    fresh.gpu_blas_dirty = true
+    fresh.gpu_tlas_dirty = true
+    s = move fresh
+}
+
+/// Counterfactual `fork()` at the current simulation instant:
+/// derives a child deterministic `Seed` + fresh `bt1_` replay token, clears `gpu_scene_handle`
+/// (marking GPU BLAS dirty so parent VRAM is never aliased or double-freed), and isolates state.
+pub fn Session.fork(s: Session, branch_seed: u64) -> Session {
+    let child_seed = derive_fork_seed(s.seed, s.step_count, branch_seed)
+    let child_tok = child_seed.replay_token()
+    let corr_clone: Option<world.SplineCorridor> = match s.corridor {
+        .Some(c) => .Some(c.clone())
+        .None => .None
+    }
+    let rig_clone: Option<world.ArticulationTree> = match s.hero_rig {
+        .Some(r) => .Some(r.clone())
+        .None => .None
+    }
+    let child_fire = s.fire.clone()
+    child_fire.seed = child_seed.val
+
+    Session {
+        seed: child_seed,
+        replay_token: child_tok,
+        domain: s.domain,
+        detail_level: s.detail_level,
+        step_count: s.step_count,
+        sim_time_s: s.sim_time_s,
+        scene: s.scene.clone(),
+        terrain: s.terrain.clone(),
+        corridor: move corr_clone,
+        hero_rig: move rig_clone,
+        atmo: s.atmo.clone(),
+        atmo_preset: s.atmo_preset,
+        sun_dir: s.sun_dir,
+        sun_elev_deg: s.sun_elev_deg,
+        sun_azim_deg: s.sun_azim_deg,
+        orbital: s.orbital,
+        orbital_cfg: s.orbital_cfg,
+        flight: s.flight,
+        flight_cfg: s.flight_cfg,
+        racing: s.racing,
+        racing_cfg: s.racing_cfg,
+        wind: s.wind.clone(),
+        hydro: s.hydro.clone(),
+        fire: move child_fire,
+        micro: s.micro.clone(),
+        initial_water_vol: s.initial_water_vol,
+        initial_orbital_energy: s.initial_orbital_energy,
+        gpu_scene_handle: 0u64,
+        gpu_blas_dirty: true,
+        gpu_tlas_dirty: true,
+        spawned_sierra_assets: s.spawned_sierra_assets,
+        last_gsd_m: s.last_gsd_m,
+        last_clipped_frac: s.last_clipped_frac,
+        last_snr_db: s.last_snr_db,
+        has_rendered: s.has_rendered,
+        last_cam: s.last_cam,
+        last_critique: s.last_critique,
+    }
+}
+
+priv fn ctrl_or(controls: [f32], idx: u64, fallback: f32) -> f32 {
+    if idx < controls.len() { controls[idx] } else { fallback }
+}
+
+priv fn step_core_dynamics(mut s: Session, controls: [f32], dt: f64) needs { std.tasks.Tasks } {
+    if dt <= 0.0 {
+        return
+    }
+    let dt_f = dt.to_f32()
+
+    // 1. Orbital RK4 dynamics (always stepped so orbital invariants stay synchronized)
+    let thrust_body = if s.domain == DOMAIN_ORBITAL && controls.len() >= 3u64 {
+        core.vec3d(controls[0].to_f64(), controls[1].to_f64(), controls[2].to_f64())
+    } else {
+        core.vec3d_zero()
+    }
+    physics.orbital_step_rk4(mut s.orbital, thrust_body, .NadirTrack, s.orbital_cfg, dt)
+
+    // 2. Domain hero vehicle + ArticulationTree FK sync
+    if s.domain == DOMAIN_FLIGHT {
+        let trim = physics.flight_trim_control(s.flight, s.flight_cfg)
+        let fctrl = if controls.len() >= 4u64 {
+            physics.FlightControl {
+                aileron: ctrl_or(controls, 0u64, 0.0f32),
+                elevator: ctrl_or(controls, 1u64, trim.elevator),
+                rudder: ctrl_or(controls, 2u64, 0.0f32),
+                throttle: ctrl_or(controls, 3u64, trim.throttle),
+                flaps: ctrl_or(controls, 4u64, 0.0f32),
+                brake: ctrl_or(controls, 5u64, 0.0f32),
+            }
+        } else {
+            trim
+        }
+        let pos_f = core.v3d_to_f(s.flight.pos_enu)
+        let local_w = s.wind.sample_wind(pos_f)
+        let air = s.atmo.sample_air(pos_f, local_w, s.sim_time_s.to_f32())
+        let ground = s.terrain.query(pos_f.x, pos_f.y)
+        physics.flight_step(mut s.flight, fctrl, s.flight_cfg, air, ground, dt)
+
+        match std.mem.replace(mut s.hero_rig, .None) {
+            .Some(rig) => {
+                let _ = rig.set_joint_by_name("aileron_left", fctrl.aileron * 0.35f32, 0.0f32)
+                let _ = rig.set_joint_by_name("aileron_right", -fctrl.aileron * 0.35f32, 0.0f32)
+                let _ = rig.set_joint_by_name("elevator", fctrl.elevator * 0.35f32, 0.0f32)
+                let _ = rig.set_joint_by_name("rudder", fctrl.rudder * 0.35f32, 0.0f32)
+                let prop_ang = ((s.sim_time_s + dt) * 95.0).to_f32()
+                let _ = rig.set_joint_by_name("propeller", prop_ang, 0.0f32)
+                let root_tf = core.mat4d_trs(s.flight.pos_enu, s.flight.att_q, core.vec3d(1.0, 1.0, 1.0))
+                rig.solve_fk(root_tf, mut s.scene)
+                s.hero_rig = .Some(move rig)
+            }
+            .None => {}
+        }
+    } else if s.domain == DOMAIN_RACING {
+        let rctrl = physics.RacingControl {
+            steer: ctrl_or(controls, 0u64, 0.0f32),
+            throttle: ctrl_or(controls, 1u64, 0.45f32),
+            brake: ctrl_or(controls, 2u64, 0.0f32),
+        }
+        let track = match s.corridor {
+            .Some(corr) => corr.query(s.racing.pos_enu.x, s.racing.pos_enu.y)
+            .None => core.CorridorSample {
+                s_m: s.racing.lap_s_m,
+                lateral_offset_m: 0.0f32,
+                center_x: s.racing.pos_enu.x,
+                center_y: s.racing.pos_enu.y,
+                center_z: s.racing.pos_enu.z,
+                tangent: core.vec3f(std.f64.cos(s.racing.yaw).to_f32(), std.f64.sin(s.racing.yaw).to_f32(), 0.0f32),
+                normal: core.vec3f(0.0f32, 0.0f32, 1.0f32),
+                banking_rad: 0.0f32,
+                half_width_m: 7.5f32,
+                grip: 1.05f32,
+                wetness: 0.02f32,
+                roughness: 0.26f32,
+                on_kerb: 0u32,
+                off_track: 0u32,
+            }
+        }
+        physics.racing_step(mut s.racing, rctrl, s.racing_cfg, track, dt)
+
+        match std.mem.replace(mut s.hero_rig, .None) {
+            .Some(rig) => {
+                let steer_rad = rctrl.steer * s.racing_cfg.max_steer_rad.to_f32()
+                let spin_fl = ((s.sim_time_s + dt) * s.racing.wheel_omega[0].to_f64()).to_f32()
+                let spin_fr = ((s.sim_time_s + dt) * s.racing.wheel_omega[1].to_f64()).to_f32()
+                let spin_rl = ((s.sim_time_s + dt) * s.racing.wheel_omega[2].to_f64()).to_f32()
+                let spin_rr = ((s.sim_time_s + dt) * s.racing.wheel_omega[3].to_f64()).to_f32()
+                let _ = rig.set_joint_by_name("susp_fl", 0.0f32, -s.racing.susp_comp[0])
+                let _ = rig.set_joint_by_name("susp_fr", 0.0f32, -s.racing.susp_comp[1])
+                let _ = rig.set_joint_by_name("susp_rl", 0.0f32, -s.racing.susp_comp[2])
+                let _ = rig.set_joint_by_name("susp_rr", 0.0f32, -s.racing.susp_comp[3])
+                let _ = rig.set_joint_by_name("steer_fl", steer_rad, 0.0f32)
+                let _ = rig.set_joint_by_name("steer_fr", steer_rad, 0.0f32)
+                let _ = rig.set_joint_by_name("wheel_fl", spin_fl, 0.0f32)
+                let _ = rig.set_joint_by_name("wheel_fr", spin_fr, 0.0f32)
+                let _ = rig.set_joint_by_name("wheel_rl", spin_rl, 0.0f32)
+                let _ = rig.set_joint_by_name("wheel_rr", spin_rr, 0.0f32)
+                let car_q = core.quatd_from_euler_zyx(s.racing.yaw, s.racing.pitch, s.racing.roll)
+                let root_tf = core.mat4d_trs(s.racing.pos_enu, car_q, core.vec3d(1.0, 1.0, 1.0))
+                rig.solve_fk(root_tf, mut s.scene)
+                s.hero_rig = .Some(move rig)
+            }
+            .None => {}
+        }
+    } else if s.domain == DOMAIN_ORBITAL {
+        match std.mem.replace(mut s.hero_rig, .None) {
+            .Some(rig) => {
+                let sun_track = std.f32.atan2(s.sun_dir.x, std.f32.max(0.05f32, s.sun_dir.z))
+                let _ = rig.set_joint_by_name("solar_wing_pos_y", sun_track, 0.0f32)
+                let _ = rig.set_joint_by_name("solar_wing_neg_y", -sun_track, 0.0f32)
+                let alt_m = std.f64.max(100000.0, core.v3d_len(s.orbital.pos_eci) - core.WGS84_A)
+                let root_tf = core.mat4d_trs(
+                    core.vec3d(0.0, 0.0, alt_m),
+                    core.quatd_identity(),
+                    core.vec3d(1.0, 1.0, 1.0),
+                )
+                rig.solve_fk(root_tf, mut s.scene)
+                s.hero_rig = .Some(move rig)
+            }
+            .None => {}
+        }
+    }
+
+    // 3. Coupled Eulerian 3D Wind + Shallow-Water Hydro (CFL sub-stepped) + Rothermel Wildfire
+    let wind_dt = std.f32.min(dt_f, 0.25f32)
+    s.wind.step(wind_dt, 4u32)
+
+    let hydro_rem = std.f32.min(dt_f, 0.5f32)
+    let hydro_sub: u32 = 0u32
+    while hydro_rem > 1.0e-5f32 && hydro_sub < 10u32 {
+        let h_dt = std.f32.min(hydro_rem, 0.05f32)
+        s.hydro.step_par(h_dt)
+        hydro_rem -= h_dt
+        hydro_sub += 1u32
+    }
+
+    let w2 = core.vec2f(s.wind.base_wind.x, s.wind.base_wind.y)
+    s.fire.step(w2, std.f32.min(dt_f, 0.5f32))
+}
+
+priv fn sync_micro_to_scene(mut s: Session) {
+    let n = s.micro.len()
+    let max_inst = s.scene.instances.len()
+    let i: u64 = 0u64
+    while i < n {
+        let e = s.micro.get(i)
+        let slot = e.instance_id.to_u64()
+        if slot > 0u64 && slot < max_inst {
+            if e.kind == core.MICRO_ENTITY_TREE {
+                let rot = core.quatd_from_euler_zyx(
+                    e.yaw.to_f64(),
+                    e.sway_x.to_f64(),
+                    e.sway_y.to_f64(),
+                )
+                s.scene.set_instance_transform(
+                    e.instance_id,
+                    core.vec3d(e.x.to_f64(), e.y.to_f64(), e.z.to_f64()),
+                    rot,
+                    core.vec3f(e.scale, e.scale, e.scale),
+                )
+            } else if e.kind == core.MICRO_ENTITY_VEHICLE {
+                let vz = s.terrain.height_at(e.x, e.y).to_f64()
+                let rot = core.quatd_from_axis_angle(core.vec3d(0.0, 0.0, 1.0), e.yaw.to_f64())
+                s.scene.set_instance_transform(
+                    e.instance_id,
+                    core.vec3d(e.x.to_f64(), e.y.to_f64(), vz),
+                    rot,
+                    core.vec3f(e.scale, e.scale, e.scale),
+                )
+            }
+        }
+        i += 1u64
+    }
+    s.scene.refit_tlas()
+    s.gpu_tlas_dirty = true
+}
+
+/// Step coupled multi-physics + micro-entity swarm (auto-dispatching large micro swarms to CUDA GPU
+/// when available, else SIMD `PoolTasks`), sync dynamic transforms & hero FK, and refit the TLAS.
+pub fn Session.step(
+    mut s: Session,
+    controls: [f32],
+    dt: f64,
+) needs { std.tasks.Tasks, CudaBridge } {
+    if dt <= 0.0 {
+        return
+    }
+    step_core_dynamics(mut s, controls, dt)
+
+    let dt_f = std.f32.min(dt.to_f32(), 0.25f32)
+    let n_micro = s.micro.len()
+    if n_micro > 0u64 {
+        if n_micro >= 4096u64 && gpu_available() {
+            let gmp = gpu_micro_params_default(dt_f, 1u32, s.seed.val ^ s.step_count)
+            gmp.time_s = s.sim_time_s.to_f32()
+            gmp.wind_x = s.wind.base_wind.x
+            gmp.wind_y = s.wind.base_wind.y
+            gmp.wind_z = s.wind.base_wind.z
+            gmp.fire_x = 940.0f32
+            gmp.fire_y = -680.0f32
+            gmp.fire_radius_m = 320.0f32
+            let rc = gpu_micro_system_step(gmp, mut s.micro)
+            if rc != 0i32 {
+                let cmp = physics.MicroStepParams.default_breeze()
+                cmp.wind_x = s.wind.base_wind.x
+                cmp.wind_y = s.wind.base_wind.y
+                cmp.time_s = s.sim_time_s.to_f32()
+                physics.step_micro_entities_par(mut s.micro, cmp, dt_f)
+            }
+        } else {
+            let cmp = physics.MicroStepParams.default_breeze()
+            cmp.wind_x = s.wind.base_wind.x
+            cmp.wind_y = s.wind.base_wind.y
+            cmp.time_s = s.sim_time_s.to_f32()
+            physics.step_micro_entities_par(mut s.micro, cmp, dt_f)
+        }
+        sync_micro_to_scene(mut s)
+    } else {
+        s.scene.refit_tlas()
+        s.gpu_tlas_dirty = true
+    }
+
+    s.step_count += 1u64
+    s.sim_time_s += dt
+}
+
+/// Pure-CPU (`PoolTasks` + AVX2 SIMD) coupled physics step requiring no GPU bridge.
+pub fn Session.step_cpu(
+    mut s: Session,
+    controls: [f32],
+    dt: f64,
+) needs { std.tasks.Tasks } {
+    if dt <= 0.0 {
+        return
+    }
+    step_core_dynamics(mut s, controls, dt)
+
+    let dt_f = std.f32.min(dt.to_f32(), 0.25f32)
+    if s.micro.len() > 0u64 {
+        let cmp = physics.MicroStepParams.default_breeze()
+        cmp.wind_x = s.wind.base_wind.x
+        cmp.wind_y = s.wind.base_wind.y
+        cmp.time_s = s.sim_time_s.to_f32()
+        physics.step_micro_entities_par(mut s.micro, cmp, dt_f)
+        sync_micro_to_scene(mut s)
+    } else {
+        s.scene.refit_tlas()
+        s.gpu_tlas_dirty = true
+    }
+
+    s.step_count += 1u64
+    s.sim_time_s += dt
+}
+
+/// Update solar elevation & compass azimuth and rebuild the 16-band spherical atmosphere LUT.
+pub fn Session.set_sun(mut s: Session, elev_deg: f32, azim_deg: f32) {
+    s.sun_elev_deg = elev_deg
+    s.sun_azim_deg = azim_deg
+    s.sun_dir = sun_dir_from_elev_azim(elev_deg, azim_deg)
+    let spec = s.atmo.table.spec
+    s.atmo = atmo.AtmosphereModel.build(spec, s.sun_dir)
+}
+
+/// Switch atmospheric radiative & cloudscape preset by name (`alpine`, `rural`, `smoke`, `cloudy`, `fog`, `marine`, `golden`, `orbital`, etc.).
+pub fn Session.set_atmosphere(mut s: Session, preset_name: str) {
+    let preset = atmo.atmosphere_preset_by_name(preset_name)
+    s.atmo_preset = preset
+    s.atmo = atmo.AtmosphereModel.from_preset(preset, s.sun_dir)
+}
+
+/// Tune 3D volumetric cumulus cloud coverage, base altitude, and wind advection vector.
+pub fn Session.set_clouds(
+    mut s: Session,
+    coverage: f32,
+    altitude_m: f32,
+    wind_x: f32,
+    wind_y: f32,
+) {
+    let spec = s.atmo.table.spec
+    spec.cumulus_coverage = core.saturate_f32(coverage)
+    if altitude_m > 50.0f32 {
+        spec.cumulus_altitude_m = altitude_m
+    }
+    if spec.cumulus_coverage > 0.0f32 && spec.cumulus_od <= 0.1f32 {
+        spec.cumulus_od = 45.0f32
+    }
+    spec.cloud_wind_x_mps = wind_x
+    spec.cloud_wind_y_mps = wind_y
+    s.atmo = atmo.AtmosphereModel.build(spec, s.sun_dir)
+}
+
+/// Spawn any of BigSky's 475 compiled C++20 `.so` procedural assets directly into this session's
+/// `WorldScene` as a SAH BLAS + instance, rebuild TLAS, mark GPU BLAS dirty, and return `instance_id`
+/// (`0xffffffff` on failure). Pass `pos_enu.z <= -9000.0` to auto-snap to local terrain elevation.
+pub fn Session.spawn_sierra_asset(
+    mut s: Session,
+    asset_name_or_path: str,
+    pos_enu: core.Vec3d,
+    yaw_deg: f32,
+    scale: f32,
+    seed: u64,
+) -> u32 needs { SierraBridge } {
+    let blas = spawn_sierra_asset_blas(
+        asset_name_or_path,
+        seed,
+        0.5f32,
+        0.15f32,
+        0.25f32,
+        0.0f32,
+        0.0f32,
+        0.5f32,
+        "",
+    )
+    if blas.tris.len() == 0u64 {
+        return 0xffffffffu32
+    }
+    let bid = s.scene.add_blas(move blas)
+    let pz = if pos_enu.z <= -9000.0 {
+        s.terrain.height_at(pos_enu.x.to_f32(), pos_enu.y.to_f32()).to_f64()
+    } else {
+        pos_enu.z
+    }
+    let sc_v = if scale > 1.0e-4f32 { scale } else { 1.0f32 }
+    let rot = core.quatd_from_axis_angle(
+        core.vec3d(0.0, 0.0, 1.0),
+        (yaw_deg * core.DEG_TO_RAD_F32).to_f64(),
+    )
+    let slot = s.scene.add_instance(
+        bid,
+        core.vec3d(pos_enu.x, pos_enu.y, pz),
+        rot,
+        core.vec3f(sc_v, sc_v, sc_v),
+        world.OVERRIDE_NONE,
+        world.OVERRIDE_NONE,
+    )
+    s.scene.build_tlas()
+    s.gpu_blas_dirty = true
+    s.gpu_tlas_dirty = true
+    s.spawned_sierra_assets += 1u32
+    slot
+}
+
+priv fn mutate_err_json(msg: str) -> str {
+    let w = std.json.Writer.with_capacity(128u64)
+    w.object { mut jw =>
+        jw.field_bool("ok", false)
+        jw.field_str("error", msg)
+    }
+    std.json.Writer.finish(move w)
+}
+
+/// Apply a structured JSON mutation command to the live session:
+///   - `{"op":"set_sun","elev_deg":35.0,"azim_deg":140.0}`
+///   - `{"op":"set_atmo","preset":"smoke"}`
+///   - `{"op":"set_clouds","coverage":0.45,"altitude_m":1800.0,"wind_x":8.0,"wind_y":2.0}`
+///   - `{"op":"ignite","x":920.0,"y":-660.0}`
+///   - `{"op":"spawn_sierra","asset":"a_frame_cabin.so","x":-260.0,"y":610.0,"yaw_deg":15.0,"scale":1.0,"seed":42}`
+pub fn Session.mutate(mut s: Session, op_json: str) -> str needs { SierraBridge } {
+    let src: [u8] = op_json
+    let cur = std.json.Cursor.new(src)
+    let op = cur.str_or("op", "") catch {
+        std.json.Bad { .. } => return mutate_err_json("invalid JSON payload")
+    }
+
+    if op == "set_sun" {
+        let elev = (cur.f64_or("elev_deg", s.sun_elev_deg.to_f64()) catch {
+            std.json.Bad { .. } => s.sun_elev_deg.to_f64()
+        }).to_f32()
+        let azim = (cur.f64_or("azim_deg", s.sun_azim_deg.to_f64()) catch {
+            std.json.Bad { .. } => s.sun_azim_deg.to_f64()
+        }).to_f32()
+        s.set_sun(elev, azim)
+        let w = std.json.Writer.with_capacity(128u64)
+        w.object { mut jw =>
+            jw.field_bool("ok", true)
+            jw.field_str("op", "set_sun")
+            jw.field_f32("elev_deg", s.sun_elev_deg)
+            jw.field_f32("azim_deg", s.sun_azim_deg)
+        }
+        return std.json.Writer.finish(move w)
+    }
+
+    if op == "set_atmo" {
+        let preset = cur.str_or("preset", "rural") catch {
+            std.json.Bad { .. } => "rural"
+        }
+        s.set_atmosphere(preset)
+        let w = std.json.Writer.with_capacity(128u64)
+        w.object { mut jw =>
+            jw.field_bool("ok", true)
+            jw.field_str("op", "set_atmo")
+            jw.field_str("preset", preset)
+        }
+        return std.json.Writer.finish(move w)
+    }
+
+    if op == "set_clouds" {
+        let sp = s.atmo.table.spec
+        let cov = (cur.f64_or("coverage", sp.cumulus_coverage.to_f64()) catch {
+            std.json.Bad { .. } => sp.cumulus_coverage.to_f64()
+        }).to_f32()
+        let alt = (cur.f64_or("altitude_m", sp.cumulus_altitude_m.to_f64()) catch {
+            std.json.Bad { .. } => sp.cumulus_altitude_m.to_f64()
+        }).to_f32()
+        let wx = (cur.f64_or("wind_x", sp.cloud_wind_x_mps.to_f64()) catch {
+            std.json.Bad { .. } => sp.cloud_wind_x_mps.to_f64()
+        }).to_f32()
+        let wy = (cur.f64_or("wind_y", sp.cloud_wind_y_mps.to_f64()) catch {
+            std.json.Bad { .. } => sp.cloud_wind_y_mps.to_f64()
+        }).to_f32()
+        s.set_clouds(cov, alt, wx, wy)
+        let w = std.json.Writer.with_capacity(160u64)
+        w.object { mut jw =>
+            jw.field_bool("ok", true)
+            jw.field_str("op", "set_clouds")
+            jw.field_f32("coverage", cov)
+            jw.field_f32("altitude_m", alt)
+        }
+        return std.json.Writer.finish(move w)
+    }
+
+    if op == "ignite" {
+        let x = (cur.f64_or("x", 940.0) catch { std.json.Bad { .. } => 940.0 }).to_f32()
+        let y = (cur.f64_or("y", -680.0) catch { std.json.Bad { .. } => -680.0 }).to_f32()
+        let gx = ((x - s.fire.origin_x) / std.f32.max(1.0f32, s.fire.dx)).to_i64()
+        let gy = ((y - s.fire.origin_y) / std.f32.max(1.0f32, s.fire.dx)).to_i64()
+        let ix = core.clamp_f64(gx.to_f64(), 0.0, (s.fire.nx - 1u64).to_f64()).to_u64()
+        let iy = core.clamp_f64(gy.to_f64(), 0.0, (s.fire.ny - 1u64).to_f64()).to_u64()
+        s.fire.ignite(ix, iy)
+        if ix > 0u64 { s.fire.ignite(ix - 1u64, iy) }
+        if ix + 1u64 < s.fire.nx { s.fire.ignite(ix + 1u64, iy) }
+        if iy > 0u64 { s.fire.ignite(ix, iy - 1u64) }
+        if iy + 1u64 < s.fire.ny { s.fire.ignite(ix, iy + 1u64) }
+        let gz = s.terrain.height_at(x, y)
+        s.wind.add_heat_source(core.vec3f(x, y, gz + 25.0f32), 350.0f32)
+        let w = std.json.Writer.with_capacity(160u64)
+        w.object { mut jw =>
+            jw.field_bool("ok", true)
+            jw.field_str("op", "ignite")
+            jw.field_u64("ix", ix)
+            jw.field_u64("iy", iy)
+        }
+        return std.json.Writer.finish(move w)
+    }
+
+    if op == "spawn_sierra" {
+        let asset = cur.str_or("asset", "") catch {
+            std.json.Bad { .. } => return mutate_err_json("invalid asset field in spawn_sierra")
+        }
+        if asset.is_empty() {
+            return mutate_err_json("spawn_sierra requires non-empty asset field")
+        }
+        let x = cur.f64_or("x", 0.0) catch { std.json.Bad { .. } => 0.0 }
+        let y = cur.f64_or("y", 0.0) catch { std.json.Bad { .. } => 0.0 }
+        let z_opt = cur.opt_f64("z") catch { std.json.Bad { .. } => .None }
+        let z = match z_opt {
+            .Some(zv) => zv
+            .None => -9999.0
+        }
+        let yaw_deg = (cur.f64_or("yaw_deg", 0.0) catch { std.json.Bad { .. } => 0.0 }).to_f32()
+        let scale = (cur.f64_or("scale", 1.0) catch { std.json.Bad { .. } => 1.0 }).to_f32()
+        let seed_v = cur.u64_or("seed", s.seed.val ^ s.spawned_sierra_assets.to_u64()) catch {
+            std.json.Bad { .. } => s.seed.val
+        }
+        let inst_id = s.spawn_sierra_asset(asset, core.vec3d(x, y, z), yaw_deg, scale, seed_v)
+        if inst_id == 0xffffffffu32 {
+            return mutate_err_json("failed to spawn sierra asset $asset")
+        }
+        let w = std.json.Writer.with_capacity(160u64)
+        w.object { mut jw =>
+            jw.field_bool("ok", true)
+            jw.field_str("op", "spawn_sierra")
+            jw.field_str("asset", asset)
+            jw.field_u64("instance_id", inst_id.to_u64())
+        }
+        return std.json.Writer.finish(move w)
+    }
+
+    mutate_err_json("unknown mutate op: $op")
+}
+
+priv fn gpu_camera_from_optics(
+    cam: optics.CameraSpec,
+    basis: optics.CameraBasis,
+    spp: u32,
+    max_bounces: u32,
+) -> GpuCameraParams {
+    let cp = optics.camera_to_cuda_params(cam, basis, spp, max_bounces)
+    GpuCameraParams {
+        width: cp.width,
+        height: cp.height,
+        spp: cp.spp,
+        max_bounces: cp.max_bounces,
+        cam_pos: core.vec3f(cp.cam_pos[0], cp.cam_pos[1], cp.cam_pos[2]),
+        cam_right: core.vec3f(cp.cam_right[0], cp.cam_right[1], cp.cam_right[2]),
+        cam_up: core.vec3f(cp.cam_up[0], cp.cam_up[1], cp.cam_up[2]),
+        cam_fwd: core.vec3f(cp.cam_fwd[0], cp.cam_fwd[1], cp.cam_fwd[2]),
+        vfov_rad: cp.vfov_rad,
+        ortho_gsd_m: cp.ortho_gsd_m,
+        cam_alt_m: cp.cam_alt_m,
+        shutter_mode: cp.shutter_mode,
+        exposure_s: cp.exposure_s,
+        vel: core.vec3f(cp.vel[0], cp.vel[1], cp.vel[2]),
+        jitter_urad: cp.jitter_urad,
+        lens_model: cp.lens_model,
+        k1: cp.k1,
+        k2: cp.k2,
+        p1: cp.p1,
+        p2: cp.p2,
+        k3: cp.k3,
+        time_s: cp.time_s,
+        seed: cp.seed,
+    }
+}
+
+priv fn gpu_atmo_from_optics(atmo_model: atmo.AtmosphereModel, enable_clouds: bool) -> GpuAtmoParams {
+    let ap = optics.atmo_to_cuda_params(atmo_model, enable_clouds)
+    // Calibrate CUDA procedural cloud scale & optical depth to match fair-weather volumetric puffs
+    let cuda_scale = std.f32.max(750.0f32, ap.cloud_scale_m * 3.2f32)
+    let cuda_od = std.f32.min(ap.cloud_od, 7.5f32)
+    GpuAtmoParams {
+        sun_dir: core.vec3f(ap.sun_dir[0], ap.sun_dir[1], ap.sun_dir[2]),
+        haze_od: ap.haze_od,
+        sun_rgb: core.vec3f(ap.sun_rgb[0], ap.sun_rgb[1], ap.sun_rgb[2]),
+        sun_nir: ap.sun_nir,
+        sun_swir1: ap.sun_swir1,
+        sun_swir2: ap.sun_swir2,
+        sky_rgb: core.vec3f(ap.sky_rgb[0], ap.sky_rgb[1], ap.sky_rgb[2]),
+        sky_nir: ap.sky_nir,
+        cloud_cov: ap.cloud_cov,
+        cloud_alt_m: ap.cloud_alt_m,
+        cloud_thick_m: ap.cloud_thick_m,
+        cloud_scale_m: cuda_scale,
+        cloud_od: cuda_od,
+        cloud_wind_x: ap.cloud_wind_x,
+        cloud_wind_y: ap.cloud_wind_y,
+        earth_radius_m: ap.earth_radius_m,
+        datum_elev_m: ap.datum_elev_m,
+        flags: ap.flags,
+        cloud_seed: ap.cloud_seed,
+    }
+}
+
+priv fn ensure_gpu_scene_synced(mut s: Session) -> bool needs { CudaBridge } {
+    if !gpu_available() {
+        return false
+    }
+    if s.gpu_scene_handle == 0u64 || s.gpu_blas_dirty {
+        if s.gpu_scene_handle != 0u64 {
+            gpu_scene_free(s.gpu_scene_handle)
+            s.gpu_scene_handle = 0u64
+        }
+        let h = gpu_upload_world_scene(s.scene)
+        if h == 0u64 {
+            return false
+        }
+        s.gpu_scene_handle = h
+        s.gpu_blas_dirty = false
+        s.gpu_tlas_dirty = false
+        return true
+    }
+    if s.gpu_tlas_dirty {
+        let rc = gpu_update_world_tlas(s.gpu_scene_handle, s.scene)
+        if rc != 0i32 {
+            return false
+        }
+        s.gpu_tlas_dirty = false
+    }
+    true
+}
+
+priv fn normalize_path_rad_from_atmo(
+    atmo_model: atmo.AtmosphereModel,
+    cam: optics.CameraSpec,
+    basis: optics.CameraBasis,
+) -> (core.Vec3f, f32) {
+    let cam_alt_agl = std.f32.max(0.0f32, cam.pos_enu.z.to_f32())
+    let hit_alt = std.f32.max(0.0f32, cam_alt_agl + basis.fwd.z * basis.target_dist_m)
+    let (_tr, path_phys) = atmo_model.table.aerial_perspective(
+        cam_alt_agl,
+        hit_alt,
+        basis.fwd,
+        basis.target_dist_m,
+    )
+    let path_norm = core.spec16_zero()
+    let inv_pi: f32 = 0.3183098861837907f32
+    for i in 0..14 {
+        let e_ref = std.f32.max(1.0e-3f32, core.SOLAR_IRRADIANCE_TOA[i] * inv_pi)
+        path_norm.b[i] = std.f32.max(0.0f32, path_phys.b[i] / e_ref)
+    }
+    (path_norm.to_linear_srgb(), path_norm.nir_850())
+}
+
+/// Render a synchronized multispectral + thermal + geometric AOV frame and apply Detector Sim v2.
+/// Rebases the scene to `cam.pos_enu` (`f64 -> f32` floating origin), lazily caches static BLASes
+/// on the GPU when `use_gpu && gpu_available()`, and falls back cleanly to multi-threaded CPU tracing.
+pub fn Session.observe_camera(
+    mut s: Session,
+    cam: optics.CameraSpec,
+    options: optics.RenderOptions,
+    det: optics.DetectorSpec,
+    use_gpu: bool,
+) -> (optics.RenderFrame, optics.SensorOutput) needs { std.tasks.Tasks, CudaBridge } {
+    s.scene.rebase_for_camera(cam.pos_enu)
+    s.gpu_tlas_dirty = true
+
+    let basis = optics.camera_basis(cam)
+    let frame_opt: Option<optics.RenderFrame> = .None
+
+    if use_gpu && ensure_gpu_scene_synced(mut s) {
+        let spp: u32 = if options.tier == optics.TIER_FAST_PROBE {
+            1u32
+        } else if options.spp > 0u32 {
+            options.spp
+        } else {
+            1u32
+        }
+        let max_b: u32 = if options.tier == optics.TIER_FAST_PROBE {
+            1u32
+        } else if options.max_bounces > 0u32 {
+            options.max_bounces
+        } else {
+            3u32
+        }
+        let gcam = gpu_camera_from_optics(cam, basis, spp, max_b)
+        let gatmo = gpu_atmo_from_optics(s.atmo, options.enable_clouds)
+        let gf = gpu_trace_spectral(s.gpu_scene_handle, gcam, gatmo)
+        if gf.status == 0i32 {
+            let npix = cam.width.to_u64() * cam.height.to_u64()
+            let cloud_trans: Vec<f32> = Vec.with_capacity(npix)
+            let i: u64 = 0u64
+            while i < npix {
+                let ct: f32 = if gf.sem_id[i] == core.SEM_CLOUD { 0.25f32 } else { 1.0f32 }
+                cloud_trans.push(ct)
+                i += 1u64
+            }
+            let (path_rgb, path_nir) = normalize_path_rad_from_atmo(s.atmo, cam, basis)
+            let est_rays = npix * spp.to_u64() * (max_b.to_u64() + 1u64)
+            frame_opt = .Some(optics.RenderFrame {
+                width: gf.width,
+                height: gf.height,
+                rgb_hdr: move gf.rgb,
+                nir_850: move gf.nir,
+                swir1_1610: move gf.swir1,
+                swir2_2200: move gf.swir2,
+                mwir_4000: move gf.mwir,
+                lwir_temp_k: move gf.lwir_k,
+                albedo: move gf.albedo,
+                normal: move gf.normal,
+                depth: move gf.depth,
+                sem_id: move gf.sem_id,
+                inst_id: move gf.inst_id,
+                cloud_trans: move cloud_trans,
+                total_rays: est_rays,
+                gsd_m: basis.gsd_m,
+                path_rgb: path_rgb,
+                path_nir: path_nir,
+            })
+        }
+    }
+
+    let frame = match frame_opt {
+        .Some(f) => f
+        .None => optics.render_frame(s.scene, s.atmo, cam, options)
+    }
+
+    let out = optics.apply_detector(frame, det)
+    let crit = evaluate_critique(s, frame, out, cam)
+    s.last_gsd_m = crit.gsd_m
+    s.last_clipped_frac = out.clipped_fraction
+    s.last_snr_db = out.mean_snr_db
+    s.last_cam = cam
+    s.last_critique = crit
+    s.has_rendered = true
+
+    (move frame, move out)
+}
+
+/// Observe a spinning or solid-state LiDAR scan (CUDA GPU ray bundle when `use_gpu`, else CPU `PoolTasks`).
+pub fn Session.observe_lidar(
+    mut s: Session,
+    spec: optics.LidarSpec,
+    use_gpu: bool,
+) -> optics.LidarScan needs { std.tasks.Tasks, CudaBridge } {
+    s.scene.rebase_for_camera(spec.pos_enu)
+    s.gpu_tlas_dirty = true
+
+    let n_ch = spec.channels.to_u64()
+    let n_az = spec.azimuth_steps.to_u64()
+    let total = n_ch * n_az
+    if total == 0u64 {
+        return optics.LidarScan { points: [], total_rays: 0u64, hit_count: 0u64 }
+    }
+
+    if use_gpu && ensure_gpu_scene_synced(mut s) {
+        let origins: Vec<f32> = Vec.filled(total * 3u64, 0.0f32)
+        let dirs: Vec<f32> = Vec.with_capacity(total * 3u64)
+        let az_rads: Vec<f32> = Vec.with_capacity(total)
+        let el_rads: Vec<f32> = Vec.with_capacity(total)
+        let local_dirs: Vec<core.Vec3f> = Vec.with_capacity(total)
+        let world_dirs: Vec<core.Vec3f> = Vec.with_capacity(total)
+        let rot_f = core.quatd_to_f(core.quatd_norm(spec.rot))
+
+        let ch: u32 = 0u32
+        while ch < spec.channels {
+            let ch_f = if spec.channels > 1u32 {
+                ch.to_f32() / (spec.channels - 1u32).to_f32()
+            } else {
+                0.5f32
+            }
+            let el_rad = core.lerp_f32(spec.el_min_deg, spec.el_max_deg, ch_f) * core.DEG_TO_RAD_F32
+            let cos_el = std.f32.cos(el_rad)
+            let sin_el = std.f32.sin(el_rad)
+            let az: u32 = 0u32
+            while az < spec.azimuth_steps {
+                let az_f = if spec.mode == optics.LIDAR_SPINNING {
+                    az.to_f32() / std.f32.max(1.0f32, spec.azimuth_steps.to_f32())
+                } else if spec.azimuth_steps > 1u32 {
+                    az.to_f32() / (spec.azimuth_steps - 1u32).to_f32()
+                } else {
+                    0.5f32
+                }
+                let az_rad = core.lerp_f32(spec.az_min_deg, spec.az_max_deg, az_f) * core.DEG_TO_RAD_F32
+                let ldir = core.vec3f(cos_el * std.f32.cos(az_rad), cos_el * std.f32.sin(az_rad), sin_el)
+                let wdir = core.v3f_norm(core.quatf_rotate(rot_f, ldir))
+                dirs.push(wdir.x)
+                dirs.push(wdir.y)
+                dirs.push(wdir.z)
+                az_rads.push(az_rad)
+                el_rads.push(el_rad)
+                local_dirs.push(ldir)
+                world_dirs.push(wdir)
+                az += 1u32
+            }
+            ch += 1u32
+        }
+
+        let tmin = std.f32.max(1.0e-3f32, spec.min_range_m)
+        let tmax = std.f32.max(tmin + 0.1f32, spec.max_range_m)
+        let wl = if spec.wavelength_nm > 100.0f32 { spec.wavelength_nm } else { 905.0f32 }
+        let gres = gpu_lidar_trace(s.gpu_scene_handle, origins.view_of(), dirs.view_of(), tmin, tmax, wl)
+        if gres.status == 0i32 {
+            let points: Vec<optics.LidarPoint> = Vec.with_capacity(total / 2u64 + 16u64)
+            let idx: u64 = 0u64
+            while idx < total {
+                let r = gres.range_m[idx]
+                if r >= 0.0f32 {
+                    let ch_id = (idx / n_az).to_u32()
+                    let lpos = core.v3f_scale(local_dirs[idx], r)
+                    let woff = core.v3f_scale(world_dirs[idx], r)
+                    points.push(optics.LidarPoint {
+                        pos_enu: core.vec3d(
+                            spec.pos_enu.x + woff.x.to_f64(),
+                            spec.pos_enu.y + woff.y.to_f64(),
+                            spec.pos_enu.z + woff.z.to_f64(),
+                        ),
+                        local_pos: lpos,
+                        range_m: r,
+                        intensity: gres.intensity[idx],
+                        azimuth_rad: az_rads[idx],
+                        elevation_rad: el_rads[idx],
+                        channel: ch_id,
+                        sem_id: gres.sem_id[idx],
+                        inst_id: gres.inst_id[idx],
+                    })
+                }
+                idx += 1u64
+            }
+            let hits = points.len()
+            return optics.LidarScan { points: move points, total_rays: total, hit_count: hits }
+        }
+    }
+
+    optics.scan_lidar_par(s.scene, spec)
+}
+
+/// Observe slant-range SAR radar backscatter image over the current session scene.
+pub fn Session.observe_sar(mut s: Session, spec: optics.SarSpec) -> optics.SarImage {
+    s.scene.rebase_for_camera(spec.target_center_enu)
+    s.gpu_tlas_dirty = true
+    optics.simulate_sar(s.scene, spec)
+}
+
+/// Observe synchronized IMU / GNSS / ISA Airdata telemetry for the active domain vehicle.
+pub fn Session.observe_telemetry(s: Session, spec: optics.ImuTelemetrySpec) -> optics.ImuTelemetry {
+    let pos_enu = if s.domain == DOMAIN_FLIGHT {
+        s.flight.pos_enu
+    } else if s.domain == DOMAIN_RACING {
+        s.racing.pos_enu
+    } else if s.domain == DOMAIN_ORBITAL {
+        let ecef = physics.eci_to_ecef(s.orbital.pos_eci, s.orbital.gmst_rad)
+        core.ecef_to_enu(s.scene.origin, core.Ecef { x: ecef.x, y: ecef.y, z: ecef.z })
+    } else {
+        s.last_cam.pos_enu
+    }
+    let vel_enu = if s.domain == DOMAIN_FLIGHT {
+        s.flight.vel_enu
+    } else if s.domain == DOMAIN_RACING {
+        s.racing.vel_enu
+    } else {
+        core.vec3d_zero()
+    }
+    let rot_q = if s.domain == DOMAIN_FLIGHT {
+        s.flight.att_q
+    } else if s.domain == DOMAIN_RACING {
+        core.quatd_from_euler_zyx(s.racing.yaw, s.racing.pitch, s.racing.roll)
+    } else if s.domain == DOMAIN_ORBITAL {
+        s.orbital.att_q
+    } else {
+        core.quatd_identity()
+    }
+    let omega = if s.domain == DOMAIN_FLIGHT {
+        s.flight.omega_body
+    } else if s.domain == DOMAIN_RACING {
+        core.vec3d(0.0, 0.0, s.racing.yaw_rate)
+    } else if s.domain == DOMAIN_ORBITAL {
+        s.orbital.ang_vel_body
+    } else {
+        core.vec3d_zero()
+    }
+    let pos_f = core.v3d_to_f(pos_enu)
+    let local_w = s.wind.sample_wind(pos_f)
+    let air = s.atmo.sample_air(pos_f, local_w, s.sim_time_s.to_f32())
+    optics.synthesize_telemetry(
+        s.scene.origin,
+        pos_enu,
+        vel_enu,
+        core.vec3d_zero(),
+        rot_q,
+        omega,
+        air,
+        s.sim_time_s,
+        s.step_count,
+        spec,
+    )
+}
+
+/// Extract tight 2D + 3D 6-DoF pose bounding boxes and pixel visibility ratios for all frustum instances.
+pub fn Session.observe_pose_boxes(
+    s: Session,
+    cam: optics.CameraSpec,
+    frame: optics.RenderFrame,
+) -> Vec<optics.BBox3D> {
+    optics.extract_pose_boxes(s.scene, cam, frame)
+}
+
+/// Serialize full session state metadata & live physical counters to compact JSON.
+pub fn Session.state_json(s: Session) -> str {
+    let stats = s.scene.stats()
+    let orb_alt_m = core.v3d_len(s.orbital.pos_eci) - core.WGS84_A
+    let w = std.json.Writer.with_capacity(768u64)
+    w.object { mut jw =>
+        jw.field_u64("domain", s.domain.to_u64())
+        jw.field_str("domain_name", domain_name(s.domain))
+        jw.field_u64("seed", s.seed.val)
+        jw.field_str("replay_token", s.replay_token)
+        jw.field_u64("detail_level", s.detail_level.to_u64())
+        jw.field_u64("step_count", s.step_count)
+        jw.field_f64("sim_time_s", s.sim_time_s)
+        jw.field_f32("sun_elev_deg", s.sun_elev_deg)
+        jw.field_f32("sun_azim_deg", s.sun_azim_deg)
+        jw.field_u64("blas_count", stats.blas_count)
+        jw.field_u64("instance_count", stats.instance_count)
+        jw.field_u64("prototype_tri_count", stats.prototype_tri_count)
+        jw.field_u64("instanced_tri_count", stats.instanced_tri_count)
+        jw.field_u64("micro_entity_count", s.micro.len())
+        jw.field_u64("spawned_sierra_assets", s.spawned_sierra_assets.to_u64())
+        jw.field_f64("water_volume_m3", s.hydro.total_water_volume())
+        jw.field_f64("burned_area_m2", s.fire.burned_area_m2())
+        jw.field_f64("orbital_alt_m", orb_alt_m)
+        jw.field_f32("last_gsd_m", s.last_gsd_m)
+        jw.field_f32("last_clipped_frac", s.last_clipped_frac)
+        jw.field_f32("last_snr_db", s.last_snr_db)
+        jw.field_bool("gpu_scene_active", s.gpu_scene_handle != 0u64)
+    }
+    std.json.Writer.finish(move w)
+}
+
+/// Explicitly release any GPU VRAM allocated by this `Session`.
+pub fn Session.free_gpu(mut s: Session) needs { CudaBridge } {
+    if s.gpu_scene_handle != 0u64 {
+        gpu_scene_free(s.gpu_scene_handle)
+        s.gpu_scene_handle = 0u64
+        s.gpu_blas_dirty = true
+        s.gpu_tlas_dirty = true
+    }
+}

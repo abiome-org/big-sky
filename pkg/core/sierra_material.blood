@@ -1,0 +1,2326 @@
+namespace core
+
+// ============================================================================
+// Exact 1:1 Port of BigSky C++20 Physical Material & Micro-Detail Engine
+// Reference: include/sierra/material.hpp, src/core/material.cpp (1,296 LOC),
+//            include/sierra/geometry.hpp, src/core/events_common.cpp,
+//            src/core/texture.cpp
+// ============================================================================
+
+// ============================================================================
+// 12-Band Physical Spectrum (400..950 nm)
+// ============================================================================
+
+pub const SIERRA_SPECTRUM_BANDS: u64 = 12
+
+pub const WAVELENGTHS_12_NM: [f32; 12] = [
+    400.0, 440.0, 480.0, 520.0, 560.0, 600.0,
+    640.0, 680.0, 720.0, 780.0, 850.0, 950.0,
+]
+
+// CIE 1931 2-deg CMFs under D65 white balance (src/core/material.cpp:11-15).
+priv const CIE_12_WEIGHTS: [Vec3f; 9] = [
+    Vec3f { x:  0.012472708, y: -0.011259867, z:  0.083036423 },
+    Vec3f { x:  0.048370738, y: -0.057334767, z:  0.599642301 },
+    Vec3f { x: -0.128685397, y:  0.100532764, z:  0.402114240 },
+    Vec3f { x: -0.286279231, y:  0.458833811, z:  0.002912323 },
+    Vec3f { x:  0.170124721, y:  0.452236842, z: -0.056764304 },
+    Vec3f { x:  0.719679735, y:  0.090383275, z: -0.025718451 },
+    Vec3f { x:  0.401119378, y: -0.026883815, z: -0.004756043 },
+    Vec3f { x:  0.059897253, y: -0.006151320, z: -0.000444277 },
+    Vec3f { x:  0.003300092, y: -0.000356922, z: -0.000022213 },
+]
+
+// Smooth right inverse basis (src/core/material.cpp:25-29).
+priv const RGB_12_BASIS: [Vec3f; 9] = [
+    Vec3f { x:  0.01509843, y: -0.02504749, z:  1.00994906 },
+    Vec3f { x:  0.04515741, y: -0.08101878, z:  1.03586137 },
+    Vec3f { x: -0.010627,   y:  0.27875603, z:  0.73187097 },
+    Vec3f { x: -0.06505665, y:  1.0452165,  z:  0.01984015 },
+    Vec3f { x:  0.0072778,  y:  1.02584687, z: -0.03312467 },
+    Vec3f { x:  0.70779799, y:  0.24931394, z:  0.04288807 },
+    Vec3f { x:  1.00572068, y: -0.03445984, z:  0.02873916 },
+    Vec3f { x:  1.00662645, y: -0.0133245,  z:  0.00669805 },
+    Vec3f { x:  1.00035512, y: -0.00016429, z: -0.00019083 },
+]
+
+// CIE D65 + solar continuation relative to 600 nm (src/core/events_common.cpp:20-21).
+priv const BLACKBODY_DAYLIGHT_12: [f64; 12] = [
+    0.919, 1.165, 1.288, 1.164, 1.111, 1.0,
+    0.930, 0.870, 0.684, 0.704, 0.57,  0.47,
+]
+
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct SierraSpectrum12 {
+    pub v: [f32; 12]
+}
+
+pub fn SierraSpectrum12.splat(c: f32) -> SierraSpectrum12 {
+    SierraSpectrum12 { v: [c, c, c, c, c, c, c, c, c, c, c, c] }
+}
+
+pub fn SierraSpectrum12.from_array(vals: [f32; 12]) -> SierraSpectrum12 {
+    SierraSpectrum12 { v: vals }
+}
+
+pub fn SierraSpectrum12.to_linear_srgb(sp: SierraSpectrum12) -> Vec3f {
+    let rgb = vec3f_zero()
+    for i in 0..9 {
+        let w = CIE_12_WEIGHTS[i]
+        let s = sp.v[i]
+        rgb.x += w.x * s
+        rgb.y += w.y * s
+        rgb.z += w.z * s
+    }
+    rgb
+}
+
+@inline
+pub fn SierraSpectrum12.nir_850nm(sp: SierraSpectrum12) -> f32 {
+    sp.v[10]
+}
+
+pub fn SierraSpectrum12.from_rgb_and_nir(rgb: Vec3f, nir: f32) -> SierraSpectrum12 {
+    let v: [f32; 12] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..9 {
+        v[i] = saturate_f32(v3f_dot(RGB_12_BASIS[i], rgb))
+    }
+    let sat_nir = saturate_f32(nir)
+    v[9] = lerp_f32(v[8], sat_nir, smoothstep_f32(720.0, 850.0, 780.0))
+    v[10] = sat_nir
+    v[11] = sat_nir
+    SierraSpectrum12 { v: v }
+}
+
+/// Convert 12-band SierraSpectrum12 to 16-band Spectrum16 (preserving bands 0..11 identically).
+pub fn SierraSpectrum12.to_spectrum16(sp: SierraSpectrum12) -> Spectrum16 {
+    let tail = sp.v[11]
+    Spectrum16 {
+        b: [
+            sp.v[0], sp.v[1], sp.v[2], sp.v[3],
+            sp.v[4], sp.v[5], sp.v[6], sp.v[7],
+            sp.v[8], sp.v[9], sp.v[10], sp.v[11],
+            tail * 0.85,
+            tail * 0.65,
+            tail * 0.35,
+            if tail > 0.0 { 0.06 } else { 0.0 },
+        ],
+    }
+}
+
+/// Extract the exact 12 visible+NIR bands (400..950 nm) from a 16-band Spectrum16.
+pub fn SierraSpectrum12.from_spectrum16(sp16: Spectrum16) -> SierraSpectrum12 {
+    SierraSpectrum12 {
+        v: [
+            sp16.b[0], sp16.b[1], sp16.b[2], sp16.b[3],
+            sp16.b[4], sp16.b[5], sp16.b[6], sp16.b[7],
+            sp16.b[8], sp16.b[9], sp16.b[10], sp16.b[11],
+        ],
+    }
+}
+
+priv fn planck_raw_12(nm: f64, temp_k: f64) -> f64 {
+    let c2_nm_k: f64 = 1.438776877e7
+    let x = c2_nm_k / (nm * temp_k)
+    if x > 700.0 {
+        return 0.0
+    }
+    let l_um = nm * 1e-3
+    let l5 = l_um * l_um * l_um * l_um * l_um
+    1.0 / (l5 * std.f64.expm1(x))
+}
+
+/// Exact 1:1 port of `sierra::blackbody_radiance_12` (src/core/events_common.cpp:8-42).
+pub fn sierra_blackbody_radiance_12(temperature_k: f32) -> SierraSpectrum12 {
+    let out = SierraSpectrum12.splat(0.0)
+    if !(temperature_k > 420.0) || !std.f32.is_finite(temperature_k) {
+        return out
+    }
+    let ref_600 = planck_raw_12(600.0, 1500.0)
+    let ref_display_radiance: f64 = 12.0
+    let scale = ref_display_radiance / std.f64.max(ref_600, 1e-30)
+    let temp = clamp_f64(temperature_k.to_f64(), 420.0, 25000.0)
+    for i in 0..12 {
+        let b = planck_raw_12(WAVELENGTHS_12_NM[i].to_f64(), temp) * scale / BLACKBODY_DAYLIGHT_12[i]
+        out.v[i] = std.f64.min(b, 1e5).to_f32()
+    }
+    out
+}
+
+// ============================================================================
+// Material Class Constants (ALL 5)
+// ============================================================================
+
+pub const SIERRA_MAT_CLASS_OPAQUE_DIELECTRIC: u32 = 0
+pub const SIERRA_MAT_CLASS_CONDUCTOR: u32 = 1
+pub const SIERRA_MAT_CLASS_THIN_FOLIAGE: u32 = 2
+pub const SIERRA_MAT_CLASS_THIN_GLASS: u32 = 3
+pub const SIERRA_MAT_CLASS_WATER: u32 = 4
+
+// ============================================================================
+// Micro-Detail Type Constants (ALL 24)
+// ============================================================================
+
+pub const SIERRA_MICRO_NONE: u32 = 0
+pub const SIERRA_MICRO_BARK_FISSURE: u32 = 1
+pub const SIERRA_MICRO_WOOD_GRAIN: u32 = 2
+pub const SIERRA_MICRO_FOLIAGE_NEEDLE: u32 = 3
+pub const SIERRA_MICRO_BRICK_MASONRY: u32 = 4
+pub const SIERRA_MICRO_LIME_MORTAR: u32 = 5
+pub const SIERRA_MICRO_CONCRETE_CAST: u32 = 6
+pub const SIERRA_MICRO_GRANITE_MINERAL: u32 = 7
+pub const SIERRA_MICRO_CORRUGATED_METAL: u32 = 8
+pub const SIERRA_MICRO_RUSTED_METAL: u32 = 9
+pub const SIERRA_MICRO_SOIL_GRAVEL: u32 = 10
+pub const SIERRA_MICRO_FOREST_DUFF: u32 = 11
+pub const SIERRA_MICRO_WATER_RIPPLE: u32 = 12
+pub const SIERRA_MICRO_SHINGLE_ROOF: u32 = 13
+pub const SIERRA_MICRO_ASPHALT_PAVING: u32 = 14
+pub const SIERRA_MICRO_MEMBRANE_ROOF: u32 = 15
+pub const SIERRA_MICRO_CLAPBOARD_SIDING: u32 = 16
+pub const SIERRA_MICRO_CEDAR_SHAKE: u32 = 17
+pub const SIERRA_MICRO_STUCCO_TROWEL: u32 = 18
+pub const SIERRA_MICRO_STONE_VENEER: u32 = 19
+pub const SIERRA_MICRO_BOARD_AND_BATTEN: u32 = 20
+pub const SIERRA_MICRO_SNOW_SPARKLE: u32 = 21
+pub const SIERRA_MICRO_RUNNING_BOND_BRICK: u32 = 22
+pub const SIERRA_MICRO_WATER_FLOW: u32 = 23
+
+// ============================================================================
+// Built-In Calibrated Physical Material IDs (ALL 30)
+// ============================================================================
+
+pub const SIERRA_BUILTIN_DEFAULT_NEUTRAL: u32 = 0
+pub const SIERRA_BUILTIN_PONDEROSA_BARK_OUTER: u32 = 1
+pub const SIERRA_BUILTIN_PONDEROSA_BARK_FISSURE: u32 = 2
+pub const SIERRA_BUILTIN_PONDEROSA_SAPWOOD: u32 = 3
+pub const SIERRA_BUILTIN_PONDEROSA_NEEDLE_LIVE: u32 = 4
+pub const SIERRA_BUILTIN_PONDEROSA_NEEDLE_DRY: u32 = 5
+pub const SIERRA_BUILTIN_PINE_CONE: u32 = 6
+pub const SIERRA_BUILTIN_PINE_DUFF_LITTER: u32 = 7
+pub const SIERRA_BUILTIN_WEATHERED_RED_BRICK: u32 = 8
+pub const SIERRA_BUILTIN_LIME_MORTAR: u32 = 9
+pub const SIERRA_BUILTIN_CAST_CONCRETE: u32 = 10
+pub const SIERRA_BUILTIN_WEATHERED_CONCRETE: u32 = 11
+pub const SIERRA_BUILTIN_CONCRETE_DAMP_ALGAE: u32 = 12
+pub const SIERRA_BUILTIN_SIERRA_GRANITE: u32 = 13
+pub const SIERRA_BUILTIN_SIERRA_GRANITE_MOSSY: u32 = 14
+pub const SIERRA_BUILTIN_WEATHERED_TIMBER: u32 = 15
+pub const SIERRA_BUILTIN_DARK_PAINTED_WOOD: u32 = 16
+pub const SIERRA_BUILTIN_STANDING_SEAM_STEEL: u32 = 17
+pub const SIERRA_BUILTIN_GALVANIZED_STEEL: u32 = 18
+pub const SIERRA_BUILTIN_RUSTED_STEEL: u32 = 19
+pub const SIERRA_BUILTIN_ARCHITECTURAL_GLASS: u32 = 20
+pub const SIERRA_BUILTIN_DARK_INTERIOR: u32 = 21
+pub const SIERRA_BUILTIN_SIERRA_SOIL: u32 = 22
+pub const SIERRA_BUILTIN_DAMP_SOIL: u32 = 23
+pub const SIERRA_BUILTIN_GRAVEL_ROAD: u32 = 24
+pub const SIERRA_BUILTIN_LIVE_GRASS: u32 = 25
+pub const SIERRA_BUILTIN_DRY_GRASS: u32 = 26
+pub const SIERRA_BUILTIN_SHALLOW_WATER: u32 = 27
+pub const SIERRA_BUILTIN_ASPHALT_WEATHERED: u32 = 28
+pub const SIERRA_BUILTIN_MOSS_LICHEN: u32 = 29
+pub const SIERRA_BUILTIN_COUNT: u32 = 30
+
+// Name-derived semantic flags capturing C++'s 5 `mat.name` branch predicates
+// without requiring heap-allocated strings inside the C-ABI `SierraMaterial`.
+pub const SIERRA_FLAG_GRAVEL: u32 = 1u32
+pub const SIERRA_FLAG_GROUND_LAWN: u32 = 2u32
+pub const SIERRA_FLAG_GROUND_SUFFIX: u32 = 2u32
+pub const SIERRA_FLAG_STANDING_SEAM: u32 = 4u32
+pub const SIERRA_FLAG_ROAD_PAINT: u32 = 8u32
+pub const SIERRA_FLAG_SOLAR_PANEL: u32 = 16u32
+pub const SIERRA_FLAG_HAS_TEXTURES: u32 = 32u32
+
+pub fn sierra_material_flags_from_name(name: str) -> u32 {
+    let flags: u32 = 0u32
+    if name.contains("gravel") {
+        flags = flags | SIERRA_FLAG_GRAVEL
+    }
+    if name.ends_with("/ground") {
+        flags = flags | SIERRA_FLAG_GROUND_LAWN
+    }
+    if name.starts_with("standing_seam_") {
+        flags = flags | SIERRA_FLAG_STANDING_SEAM
+    }
+    if name == "road_paint" || name == "edge_paint" {
+        flags = flags | SIERRA_FLAG_ROAD_PAINT
+    }
+    if name == "solar_panel" {
+        flags = flags | SIERRA_FLAG_SOLAR_PANEL
+    }
+    flags
+}
+
+// ============================================================================
+// Core C-ABI Structs Matching include/sierra/{material,geometry}.hpp
+// ============================================================================
+
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct SierraMaterial {
+    pub id: u32
+    pub mat_class: u32
+    pub micro_detail: u32
+    pub flags: u32
+    pub reflectance: SierraSpectrum12
+    pub transmittance: SierraSpectrum12
+    pub roughness: f32
+    pub roughness_variation: f32
+    pub ior: f32
+    pub metallic: f32
+    pub coat_weight: f32
+    pub coat_roughness: f32
+    pub bump_strength: f32
+    pub bump_scale: f32
+    pub weathering_tint: Vec3f
+    pub moisture_darkening: f32
+    pub thermal_emissivity: f32
+    pub density_kg_m3: f32
+    pub specific_heat_j_kgk: f32
+    pub combustibility: f32
+    pub anisotropy: f32
+    pub subsurface: f32
+    pub tex_idx: i32
+    pub pad: u32
+}
+
+pub fn sierra_material_default() -> SierraMaterial {
+    SierraMaterial {
+        id: 0u32,
+        mat_class: SIERRA_MAT_CLASS_OPAQUE_DIELECTRIC,
+        micro_detail: SIERRA_MICRO_NONE,
+        flags: 0u32,
+        reflectance: SierraSpectrum12.splat(0.5),
+        transmittance: SierraSpectrum12.splat(0.0),
+        roughness: 0.7,
+        roughness_variation: 0.12,
+        ior: 1.5,
+        metallic: 0.0,
+        coat_weight: 0.0,
+        coat_roughness: 0.15,
+        bump_strength: 0.15,
+        bump_scale: 8.0,
+        weathering_tint: Vec3f { x: 0.18, y: 0.17, z: 0.14 },
+        moisture_darkening: 0.45,
+        thermal_emissivity: 0.92,
+        density_kg_m3: 1000.0,
+        specific_heat_j_kgk: 1000.0,
+        combustibility: 0.0,
+        anisotropy: 0.0,
+        subsurface: 0.0,
+        tex_idx: -1i32,
+        pad: 0u32,
+    }
+}
+
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct SierraSurfaceAttrs {
+    pub curvature: f32
+    pub ao: f32
+    pub height_above_ground: f32
+    pub sky_exposure: f32
+    pub drip_factor: f32
+    pub moisture: f32
+    pub color_jitter: f32
+    pub wear: f32
+}
+
+pub fn sierra_surface_attrs_default() -> SierraSurfaceAttrs {
+    SierraSurfaceAttrs {
+        curvature: 0.0,
+        ao: 1.0,
+        height_above_ground: 1.0,
+        sky_exposure: 1.0,
+        drip_factor: 0.0,
+        moisture: 0.0,
+        color_jitter: 0.0,
+        wear: 0.0,
+    }
+}
+
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct SierraInstanceState {
+    pub instance_id: u32
+    pub part_override: u32
+    pub material_override: u32
+    pub tint_scale: Vec3f
+    pub nir_scale: f32
+    pub weathering: f32
+    pub moisture: f32
+    pub scorch: f32
+    pub snow: f32
+    pub char_temp_k: f32
+}
+
+pub fn sierra_instance_state_default(id: u32) -> SierraInstanceState {
+    SierraInstanceState {
+        instance_id: id,
+        part_override: 0u32,
+        material_override: 0u32,
+        tint_scale: Vec3f { x: 1.0, y: 1.0, z: 1.0 },
+        nir_scale: 1.0,
+        weathering: 0.0,
+        moisture: 0.0,
+        scorch: 0.0,
+        snow: 0.0,
+        char_temp_k: 0.0,
+    }
+}
+
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct SierraEvaluatedSurface {
+    pub albedo: Vec3f
+    pub transmittance: Vec3f
+    pub nir_reflectance: f32
+    pub nir_transmittance: f32
+    pub roughness: f32
+    pub metallic: f32
+    pub ior: f32
+    pub coat_weight: f32
+    pub coat_roughness: f32
+    pub bump_normal: Vec3f
+    pub emission: Vec3f
+    pub nir_emission: f32
+    pub thermal_k: f32
+    pub mat_class: u32
+    pub tangent: Vec3f
+    pub anisotropy: f32
+    pub subsurface: f32
+}
+
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct SierraTextureSample {
+    pub albedo: Vec3f
+    pub tangent_normal: Vec3f
+    pub emission: Vec3f
+    pub nir: f32
+    pub roughness: f32
+    pub metallic: f32
+    pub ao: f32
+    pub opacity: f32
+    pub has_albedo: bool
+    pub has_nir: bool
+    pub has_normal: bool
+    pub has_roughness: bool
+    pub has_metallic: bool
+    pub has_ao: bool
+    pub has_emission: bool
+}
+
+pub fn sierra_texture_sample_none() -> SierraTextureSample {
+    SierraTextureSample {
+        albedo: Vec3f { x: 1.0, y: 1.0, z: 1.0 },
+        tangent_normal: Vec3f { x: 0.0, y: 0.0, z: 1.0 },
+        emission: vec3f_zero(),
+        nir: 0.0,
+        roughness: 1.0,
+        metallic: 0.0,
+        ao: 1.0,
+        opacity: 1.0,
+        has_albedo: false,
+        has_nir: false,
+        has_normal: false,
+        has_roughness: false,
+        has_metallic: false,
+        has_ao: false,
+        has_emission: false,
+    }
+}
+
+// ============================================================================
+// Image Texture Bilinear Sampler (1:1 port of src/core/texture.cpp)
+// ============================================================================
+
+pub const SIERRA_WRAP_REPEAT: u32 = 0
+pub const SIERRA_WRAP_CLAMP: u32 = 1
+pub const SIERRA_WRAP_MIRROR: u32 = 2
+
+@inline
+pub fn sierra_srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) }
+}
+
+@inline
+pub fn sierra_linear_to_srgb(c: f32) -> f32 {
+    if c <= 0.0031308 { c * 12.92 } else { 1.055 * std.f32.pow(c, 1.0 / 2.4) - 0.055 }
+}
+
+@derive(Copy)
+priv struct TexSpan {
+    pub a: i32
+    pub b: i32
+    pub t: f32
+}
+
+priv fn tex_address(k: i32, size: i32, mode: u32) -> i32 {
+    if mode == SIERRA_WRAP_REPEAT {
+        if k < 0 { size - 1 } else if k >= size { 0 } else { k }
+    } else if k < 0 {
+        0
+    } else if k >= size {
+        size - 1
+    } else {
+        k
+    }
+}
+
+priv fn tex_span(x_in: f32, size: i32, mode: u32) -> TexSpan {
+    if !std.f32.is_finite(x_in) || size < 1 {
+        return TexSpan { a: 0, b: 0, t: 0.0 }
+    }
+    let x = x_in
+    if mode == SIERRA_WRAP_CLAMP {
+        x = saturate_f32(x)
+    } else if mode == SIERRA_WRAP_REPEAT {
+        x = x - std.f32.floor(x)
+    } else {
+        // Mirror: 1 - | |fmod(x, 2)| - 1 |
+        let q = std.f32.trunc(x / 2.0)
+        let rem = x - 2.0 * q
+        x = 1.0 - std.f32.abs(std.f32.abs(rem) - 1.0)
+    }
+    x = x * size.to_f32() - 0.5
+    let i = std.f32.floor(x).to_i32()
+    TexSpan {
+        a: tex_address(i, size, mode),
+        b: tex_address(i + 1, size, mode),
+        t: x - i.to_f32(),
+    }
+}
+
+@inline
+priv fn mix_vec4f(a: Vec4f, b: Vec4f, t: f32) -> Vec4f {
+    Vec4f {
+        x: lerp_f32(a.x, b.x, t),
+        y: lerp_f32(a.y, b.y, t),
+        z: lerp_f32(a.z, b.z, t),
+        w: lerp_f32(a.w, b.w, t),
+    }
+}
+
+pub struct SierraImageTexture {
+    pub width: i32
+    pub height: i32
+    pub pixels: Vec<Vec4f>
+}
+
+pub fn SierraImageTexture.sample(img: SierraImageTexture, uv: Vec2f, wrap_u: u32, wrap_v: u32) -> Vec4f {
+    if img.width < 1 || img.height < 1 {
+        return Vec4f { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    }
+    let sx = tex_span(uv.x, img.width, wrap_u)
+    let sy = tex_span(uv.y, img.height, wrap_v)
+    let w = img.width.to_u64()
+    let r0 = sy.a.to_u64() * w
+    let r1 = sy.b.to_u64() * w
+    let row0 = mix_vec4f(img.pixels[r0 + sx.a.to_u64()], img.pixels[r0 + sx.b.to_u64()], sx.t)
+    let row1 = mix_vec4f(img.pixels[r1 + sx.a.to_u64()], img.pixels[r1 + sx.b.to_u64()], sx.t)
+    mix_vec4f(row0, row1, sy.t)
+}
+
+// ============================================================================
+// Calibrated 30-Entry Physical Material Library (src/core/material.cpp:36-131)
+// ============================================================================
+
+pub struct SierraMaterialLibrary {
+    pub materials: Vec<SierraMaterial>
+    pub names: Vec<str>
+}
+
+priv fn make_builtin(
+    id: u32,
+    name: str,
+    detail: u32,
+    reflectance: SierraSpectrum12,
+    roughness: f32,
+    bump: f32,
+    frequency: f32,
+    emissivity: f32,
+    density: f32,
+    specific_heat: f32,
+    fuel: f32,
+) -> SierraMaterial {
+    let m = sierra_material_default()
+    m.id = id
+    m.flags = sierra_material_flags_from_name(name)
+    m.micro_detail = detail
+    m.reflectance = reflectance
+    m.roughness = roughness
+    m.bump_strength = bump
+    m.bump_scale = frequency
+    m.thermal_emissivity = emissivity
+    m.density_kg_m3 = density
+    m.specific_heat_j_kgk = specific_heat
+    m.combustibility = fuel
+    m
+}
+
+priv fn spec_rgb_nir(r: f32, g: f32, b: f32, nir: f32) -> SierraSpectrum12 {
+    SierraSpectrum12.from_rgb_and_nir(Vec3f { x: r, y: g, z: b }, nir)
+}
+
+priv fn set_builtin_slot(
+    mut materials: Vec<SierraMaterial>,
+    mut names: Vec<str>,
+    id: u32,
+    name: str,
+    m: SierraMaterial,
+) {
+    let idx = id.to_u64()
+    materials[idx] = m
+    names[idx] = name.clone()
+}
+
+priv fn set_foliage_slot(
+    mut materials: Vec<SierraMaterial>,
+    mut names: Vec<str>,
+    id: u32,
+    name: str,
+    refl: SierraSpectrum12,
+    trans: SierraSpectrum12,
+    live: bool,
+) {
+    let m = make_builtin(
+        id,
+        name,
+        SIERRA_MICRO_FOLIAGE_NEEDLE,
+        refl,
+        if live { 0.42 } else { 0.66 },
+        0.052,
+        280.0,
+        0.98,
+        if live { 870.0 } else { 430.0 },
+        if live { 3100.0 } else { 1550.0 },
+        if live { 0.34 } else { 0.98 },
+    )
+    m.mat_class = SIERRA_MAT_CLASS_THIN_FOLIAGE
+    m.subsurface = if live { 0.35 } else { 0.13 }
+    m.transmittance = trans
+    m.ior = 1.43
+    m.coat_weight = if live { 0.28 } else { 0.065 }
+    m.coat_roughness = 0.22
+    m.moisture_darkening = 0.13
+    set_builtin_slot(mut materials, mut names, id, name, m)
+}
+
+priv fn set_steel_slot(
+    mut materials: Vec<SierraMaterial>,
+    mut names: Vec<str>,
+    id: u32,
+    name: str,
+    refl: SierraSpectrum12,
+    rough: f32,
+    metal: f32,
+    emissivity: f32,
+    detail: u32,
+) {
+    let bump: f32 = if detail == SIERRA_MICRO_RUSTED_METAL { 0.21 } else { 0.058 }
+    let m = make_builtin(id, name, detail, refl, rough, bump, 54.0, emissivity, 7850.0, 480.0, 0.0)
+    m.mat_class = SIERRA_MAT_CLASS_CONDUCTOR
+    m.anisotropy = if metal > 0.3 { 0.42 } else { 0.0 }
+    m.metallic = metal
+    m.moisture_darkening = 0.08
+    m.weathering_tint = Vec3f { x: 0.19, y: 0.054, z: 0.016 }
+    set_builtin_slot(mut materials, mut names, id, name, m)
+}
+
+/// Construct the exact 30-entry calibrated physical material library matching
+/// `sierra::MaterialLibrary::MaterialLibrary()` (src/core/material.cpp:36-131).
+pub fn SierraMaterialLibrary.default_library() -> SierraMaterialLibrary {
+    let count = SIERRA_BUILTIN_COUNT.to_u64()
+    let materials: Vec<SierraMaterial> = Vec.with_capacity(count)
+    let names: Vec<str> = Vec.with_capacity(count)
+    for _ in 0..count {
+        materials.push(sierra_material_default())
+        names.push("")
+    }
+
+    set_builtin_slot(
+        mut materials, mut names, SIERRA_BUILTIN_DEFAULT_NEUTRAL, "default_neutral",
+        make_builtin(SIERRA_BUILTIN_DEFAULT_NEUTRAL, "default_neutral", SIERRA_MICRO_NONE,
+            SierraSpectrum12.splat(0.18), 0.65, 0.0, 1.0, 0.92, 1000.0, 1000.0, 0.0),
+    )
+    set_builtin_slot(
+        mut materials, mut names, SIERRA_BUILTIN_PONDEROSA_BARK_OUTER, "ponderosa_bark_outer",
+        make_builtin(SIERRA_BUILTIN_PONDEROSA_BARK_OUTER, "ponderosa_bark_outer", SIERRA_MICRO_BARK_FISSURE,
+            SierraSpectrum12.from_array([0.033, 0.038, 0.044, 0.06, 0.081, 0.12, 0.15, 0.17, 0.19, 0.215, 0.24, 0.25]),
+            0.86, 0.48, 10.0, 0.96, 340.0, 1550.0, 0.62),
+    )
+    set_builtin_slot(
+        mut materials, mut names, SIERRA_BUILTIN_PONDEROSA_BARK_FISSURE, "ponderosa_bark_fissure",
+        make_builtin(SIERRA_BUILTIN_PONDEROSA_BARK_FISSURE, "ponderosa_bark_fissure", SIERRA_MICRO_BARK_FISSURE,
+            spec_rgb_nir(0.046, 0.026, 0.016, 0.095), 0.93, 0.36, 16.0, 0.96, 340.0, 1550.0, 0.72),
+    )
+    set_builtin_slot(
+        mut materials, mut names, SIERRA_BUILTIN_PONDEROSA_SAPWOOD, "ponderosa_sapwood",
+        make_builtin(SIERRA_BUILTIN_PONDEROSA_SAPWOOD, "ponderosa_sapwood", SIERRA_MICRO_WOOD_GRAIN,
+            spec_rgb_nir(0.52, 0.34, 0.165, 0.56), 0.69, 0.15, 55.0, 0.92, 450.0, 1650.0, 0.64),
+    )
+    set_builtin_slot(
+        mut materials, mut names, SIERRA_BUILTIN_PINE_CONE, "pine_cone",
+        make_builtin(SIERRA_BUILTIN_PINE_CONE, "pine_cone", SIERRA_MICRO_BARK_FISSURE,
+            spec_rgb_nir(0.124, 0.065, 0.024, 0.22), 0.81, 0.26, 65.0, 0.95, 400.0, 1550.0, 0.84),
+    )
+    set_builtin_slot(
+        mut materials, mut names, SIERRA_BUILTIN_PINE_DUFF_LITTER, "pine_duff_litter",
+        make_builtin(SIERRA_BUILTIN_PINE_DUFF_LITTER, "pine_duff_litter", SIERRA_MICRO_FOREST_DUFF,
+            spec_rgb_nir(0.115, 0.059, 0.025, 0.185), 0.91, 0.42, 37.0, 0.96, 115.0, 1500.0, 0.97),
+    )
+
+    set_foliage_slot(
+        mut materials, mut names, SIERRA_BUILTIN_PONDEROSA_NEEDLE_LIVE, "ponderosa_needle_live",
+        SierraSpectrum12.from_array([0.027, 0.029, 0.033, 0.057, 0.084, 0.052, 0.036, 0.027, 0.148, 0.286, 0.31, 0.273]),
+        SierraSpectrum12.from_array([0.007, 0.009, 0.013, 0.032, 0.059, 0.029, 0.016, 0.009, 0.066, 0.147, 0.165, 0.125]),
+        true,
+    )
+    set_foliage_slot(
+        mut materials, mut names, SIERRA_BUILTIN_PONDEROSA_NEEDLE_DRY, "ponderosa_needle_dry",
+        spec_rgb_nir(0.28, 0.148, 0.043, 0.37),
+        spec_rgb_nir(0.13, 0.075, 0.025, 0.26),
+        false,
+    )
+    set_foliage_slot(
+        mut materials, mut names, SIERRA_BUILTIN_LIVE_GRASS, "live_grass",
+        SierraSpectrum12.from_array([0.032, 0.036, 0.047, 0.088, 0.133, 0.078, 0.047, 0.034, 0.28, 0.501, 0.535, 0.477]),
+        SierraSpectrum12.from_array([0.012, 0.015, 0.021, 0.061, 0.104, 0.055, 0.032, 0.017, 0.202, 0.354, 0.374, 0.32]),
+        true,
+    )
+    set_foliage_slot(
+        mut materials, mut names, SIERRA_BUILTIN_DRY_GRASS, "dry_grass",
+        spec_rgb_nir(0.39, 0.276, 0.11, 0.46),
+        spec_rgb_nir(0.224, 0.162, 0.066, 0.34),
+        false,
+    )
+    set_builtin_slot(
+        mut materials, mut names, SIERRA_BUILTIN_MOSS_LICHEN, "moss_lichen",
+        make_builtin(SIERRA_BUILTIN_MOSS_LICHEN, "moss_lichen", SIERRA_MICRO_FOREST_DUFF,
+            SierraSpectrum12.from_array([0.024, 0.029, 0.036, 0.06, 0.093, 0.074, 0.057, 0.047, 0.181, 0.37, 0.41, 0.36]),
+            0.94, 0.32, 120.0, 0.98, 240.0, 2800.0, 0.42),
+    )
+
+    set_builtin_slot(
+        mut materials, mut names, SIERRA_BUILTIN_WEATHERED_RED_BRICK, "weathered_red_brick",
+        make_builtin(SIERRA_BUILTIN_WEATHERED_RED_BRICK, "weathered_red_brick", SIERRA_MICRO_BRICK_MASONRY,
+            SierraSpectrum12.from_array([0.041, 0.045, 0.048, 0.056, 0.073, 0.149, 0.199, 0.219, 0.231, 0.243, 0.25, 0.26]),
+            0.81, 0.23, 45.0, 0.93, 1840.0, 840.0, 0.0),
+    )
+    set_builtin_slot(
+        mut materials, mut names, SIERRA_BUILTIN_LIME_MORTAR, "lime_mortar",
+        make_builtin(SIERRA_BUILTIN_LIME_MORTAR, "lime_mortar", SIERRA_MICRO_LIME_MORTAR,
+            spec_rgb_nir(0.344, 0.307, 0.246, 0.365), 0.89, 0.285, 130.0, 0.94, 1750.0, 890.0, 0.0),
+    )
+    set_builtin_slot(
+        mut materials, mut names, SIERRA_BUILTIN_CAST_CONCRETE, "cast_concrete",
+        make_builtin(SIERRA_BUILTIN_CAST_CONCRETE, "cast_concrete", SIERRA_MICRO_CONCRETE_CAST,
+            spec_rgb_nir(0.269, 0.258, 0.227, 0.286), 0.74, 0.142, 31.0, 0.94, 2380.0, 880.0, 0.0),
+    )
+    set_builtin_slot(
+        mut materials, mut names, SIERRA_BUILTIN_WEATHERED_CONCRETE, "weathered_concrete",
+        make_builtin(SIERRA_BUILTIN_WEATHERED_CONCRETE, "weathered_concrete", SIERRA_MICRO_CONCRETE_CAST,
+            spec_rgb_nir(0.201, 0.187, 0.157, 0.226), 0.86, 0.245, 35.0, 0.95, 2320.0, 890.0, 0.0),
+    )
+    set_builtin_slot(
+        mut materials, mut names, SIERRA_BUILTIN_CONCRETE_DAMP_ALGAE, "concrete_damp_algae",
+        make_builtin(SIERRA_BUILTIN_CONCRETE_DAMP_ALGAE, "concrete_damp_algae", SIERRA_MICRO_CONCRETE_CAST,
+            spec_rgb_nir(0.081, 0.09, 0.055, 0.166), 0.59, 0.19, 37.0, 0.97, 2390.0, 960.0, 0.0),
+    )
+    set_builtin_slot(
+        mut materials, mut names, SIERRA_BUILTIN_SIERRA_GRANITE, "sierra_granite",
+        make_builtin(SIERRA_BUILTIN_SIERRA_GRANITE, "sierra_granite", SIERRA_MICRO_GRANITE_MINERAL,
+            spec_rgb_nir(0.261, 0.244, 0.222, 0.281), 0.72, 0.235, 85.0, 0.91, 2670.0, 790.0, 0.0),
+    )
+    set_builtin_slot(
+        mut materials, mut names, SIERRA_BUILTIN_SIERRA_GRANITE_MOSSY, "sierra_granite_mossy",
+        make_builtin(SIERRA_BUILTIN_SIERRA_GRANITE_MOSSY, "sierra_granite_mossy", SIERRA_MICRO_GRANITE_MINERAL,
+            spec_rgb_nir(0.162, 0.163, 0.109, 0.29), 0.83, 0.26, 76.0, 0.95, 2650.0, 810.0, 0.0),
+    )
+    set_builtin_slot(
+        mut materials, mut names, SIERRA_BUILTIN_WEATHERED_TIMBER, "weathered_timber",
+        make_builtin(SIERRA_BUILTIN_WEATHERED_TIMBER, "weathered_timber", SIERRA_MICRO_WOOD_GRAIN,
+            spec_rgb_nir(0.201, 0.149, 0.1, 0.307), 0.8, 0.21, 41.0, 0.93, 510.0, 1650.0, 0.69),
+    )
+
+    let dark_wood = make_builtin(SIERRA_BUILTIN_DARK_PAINTED_WOOD, "dark_painted_wood", SIERRA_MICRO_WOOD_GRAIN,
+        spec_rgb_nir(0.044, 0.037, 0.028, 0.078), 0.54, 0.068, 62.0, 0.91, 510.0, 1650.0, 0.63)
+    dark_wood.coat_weight = 0.11
+    set_builtin_slot(mut materials, mut names, SIERRA_BUILTIN_DARK_PAINTED_WOOD, "dark_painted_wood", dark_wood)
+
+    set_steel_slot(
+        mut materials, mut names, SIERRA_BUILTIN_STANDING_SEAM_STEEL, "standing_seam_steel",
+        spec_rgb_nir(0.081, 0.094, 0.1, 0.118), 0.39, 0.32, 0.81, SIERRA_MICRO_CORRUGATED_METAL,
+    )
+    set_steel_slot(
+        mut materials, mut names, SIERRA_BUILTIN_GALVANIZED_STEEL, "galvanized_steel",
+        spec_rgb_nir(0.39, 0.408, 0.423, 0.25), 0.365, 0.94, 0.34, SIERRA_MICRO_CORRUGATED_METAL,
+    )
+    set_steel_slot(
+        mut materials, mut names, SIERRA_BUILTIN_RUSTED_STEEL, "rusted_steel",
+        spec_rgb_nir(0.177, 0.063, 0.023, 0.187), 0.79, 0.19, 0.85, SIERRA_MICRO_RUSTED_METAL,
+    )
+
+    let glass = make_builtin(SIERRA_BUILTIN_ARCHITECTURAL_GLASS, "architectural_glass", SIERRA_MICRO_NONE,
+        SierraSpectrum12.splat(0.042), 0.024, 0.0, 1.0, 0.84, 2500.0, 750.0, 0.0)
+    glass.mat_class = SIERRA_MAT_CLASS_THIN_GLASS
+    glass.ior = 1.52
+    glass.transmittance = spec_rgb_nir(0.873, 0.908, 0.894, 0.832)
+    glass.roughness_variation = 0.0
+    glass.moisture_darkening = 0.0
+    set_builtin_slot(mut materials, mut names, SIERRA_BUILTIN_ARCHITECTURAL_GLASS, "architectural_glass", glass)
+
+    set_builtin_slot(
+        mut materials, mut names, SIERRA_BUILTIN_DARK_INTERIOR, "dark_interior",
+        make_builtin(SIERRA_BUILTIN_DARK_INTERIOR, "dark_interior", SIERRA_MICRO_NONE,
+            spec_rgb_nir(0.008, 0.007, 0.006, 0.009), 0.98, 0.0, 1.0, 0.95, 750.0, 1100.0, 0.0),
+    )
+    set_builtin_slot(
+        mut materials, mut names, SIERRA_BUILTIN_SIERRA_SOIL, "sierra_soil",
+        make_builtin(SIERRA_BUILTIN_SIERRA_SOIL, "sierra_soil", SIERRA_MICRO_SOIL_GRAVEL,
+            spec_rgb_nir(0.094, 0.064, 0.038, 0.149), 0.91, 0.38, 50.0, 0.95, 1390.0, 1030.0, 0.0),
+    )
+    set_builtin_slot(
+        mut materials, mut names, SIERRA_BUILTIN_DAMP_SOIL, "damp_soil",
+        make_builtin(SIERRA_BUILTIN_DAMP_SOIL, "damp_soil", SIERRA_MICRO_SOIL_GRAVEL,
+            spec_rgb_nir(0.046, 0.032, 0.018, 0.075), 0.66, 0.28, 55.0, 0.98, 1620.0, 1580.0, 0.0),
+    )
+    set_builtin_slot(
+        mut materials, mut names, SIERRA_BUILTIN_GRAVEL_ROAD, "gravel_road",
+        make_builtin(SIERRA_BUILTIN_GRAVEL_ROAD, "gravel_road", SIERRA_MICRO_SOIL_GRAVEL,
+            spec_rgb_nir(0.185, 0.162, 0.134, 0.219), 0.86, 0.42, 28.0, 0.93, 1780.0, 850.0, 0.0),
+    )
+    set_builtin_slot(
+        mut materials, mut names, SIERRA_BUILTIN_ASPHALT_WEATHERED, "asphalt_weathered",
+        make_builtin(SIERRA_BUILTIN_ASPHALT_WEATHERED, "asphalt_weathered", SIERRA_MICRO_ASPHALT_PAVING,
+            spec_rgb_nir(0.059, 0.058, 0.056, 0.062), 0.88, 0.22, 24.0, 0.95, 2300.0, 920.0, 0.0),
+    )
+
+    let water = make_builtin(SIERRA_BUILTIN_SHALLOW_WATER, "shallow_water", SIERRA_MICRO_WATER_RIPPLE,
+        SierraSpectrum12.from_array([0.028, 0.036, 0.041, 0.037, 0.029, 0.018, 0.011, 0.006, 0.004, 0.002, 0.001, 0.0003]),
+        0.048, 0.075, 8.0, 0.985, 998.0, 4182.0, 0.0)
+    water.mat_class = SIERRA_MAT_CLASS_WATER
+    water.ior = 1.333
+    water.transmittance = spec_rgb_nir(0.54, 0.723, 0.756, 0.0136)
+    water.moisture_darkening = 0.0
+    water.roughness_variation = 0.012
+    set_builtin_slot(mut materials, mut names, SIERRA_BUILTIN_SHALLOW_WATER, "shallow_water", water)
+
+    SierraMaterialLibrary { materials: materials, names: names }
+}
+
+pub fn SierraMaterialLibrary.size(lib: SierraMaterialLibrary) -> u64 {
+    lib.materials.len()
+}
+
+pub fn SierraMaterialLibrary.get(lib: SierraMaterialLibrary, id: u32) -> SierraMaterial {
+    let idx = id.to_u64()
+    if idx < lib.materials.len() { lib.materials[idx] } else { lib.materials[0] }
+}
+
+pub fn SierraMaterialLibrary.find_by_name(lib: SierraMaterialLibrary, name: str) -> u32 {
+    let i: u64 = 0
+    while i < lib.names.len() {
+        if lib.names[i] == name {
+            return lib.materials[i].id
+        }
+        i += 1
+    }
+    0u32
+}
+
+pub fn SierraMaterialLibrary.register_material(mut lib: SierraMaterialLibrary, name: str, mut mat: SierraMaterial) -> u32 {
+    let id = lib.materials.len().to_u32()
+    mat.id = id
+    mat.flags = mat.flags | sierra_material_flags_from_name(name)
+    lib.materials.push(mat)
+    lib.names.push(name.clone())
+    id
+}
+
+pub fn SierraMaterialLibrary.set_material(mut lib: SierraMaterialLibrary, name: str, mut mat: SierraMaterial) -> u32 {
+    let id = mat.id
+    if id.to_u64() >= lib.materials.len() || lib.names[id.to_u64()] != name {
+        id = lib.find_by_name(name)
+    }
+    if lib.names[id.to_u64()] != name {
+        return lib.register_material(name, mut mat)
+    }
+    mat.id = id
+    mat.flags = mat.flags | sierra_material_flags_from_name(name)
+    lib.materials[id.to_u64()] = mat
+    id
+}
+
+// ============================================================================
+// Procedural Micro-Detail Primitives (src/core/material.cpp:167-891)
+// ============================================================================
+
+@derive(Copy)
+priv struct SierraDetail {
+    pub height: f32
+    pub gain: f32
+    pub roughness: f32
+    pub tint: Vec3f
+    pub soil: f32
+}
+
+@inline
+priv fn detail_default() -> SierraDetail {
+    SierraDetail {
+        height: 0.0,
+        gain: 1.0,
+        roughness: 0.0,
+        tint: Vec3f { x: 1.0, y: 1.0, z: 1.0 },
+        soil: 0.0,
+    }
+}
+
+@inline
+priv fn sqr_f32(x: f32) -> f32 {
+    x * x
+}
+
+@overflow(wrap)
+@inline
+priv fn sierra_cell_id(x: f32, y: f32, z: f32) -> u32 {
+    x.to_i64().to_u32() * 0x8da6b343u32 + y.to_i64().to_u32() * 0xd8163841u32 + z.to_i64().to_u32() * 0xcb1ab31fu32
+}
+
+@derive(Copy)
+priv struct SierraGrain {
+    pub edge: f32
+    pub offset: Vec3f
+    pub id: u32
+}
+
+@overflow(wrap)
+@inline
+priv fn grain_random(id: u32, k: u32) -> f32 {
+    hash_float(id + k * 0x9e3779b9u32)
+}
+
+@overflow(wrap)
+priv fn sierra_grain_at(p: Vec3f) -> SierraGrain {
+    let bx = std.f32.floor(p.x)
+    let by = std.f32.floor(p.y)
+    let bz = std.f32.floor(p.z)
+    let fx = p.x - bx
+    let fy = p.y - by
+    let fz = p.z - bz
+    let home = sierra_cell_id(bx, by, bz)
+    let first: f32 = 16.0
+    let second: f32 = 16.0
+    let best_offset = vec3f_zero()
+    let best_id: u32 = 0u32
+    let scale: f32 = 0.8 / 255.0
+    let z: i32 = -1
+    while z <= 1 {
+        let y: i32 = -1
+        while y <= 1 {
+            let x: i32 = -1
+            while x <= 1 {
+                let id = home + sierra_cell_id(x.to_f32(), y.to_f32(), z.to_f32())
+                let bits = (hash_float(id) * 16777216.0).to_u32()
+                let ox = fx - x.to_f32() - 0.1 - scale * (bits & 255u32).to_f32()
+                let oy = fy - y.to_f32() - 0.1 - scale * ((bits >> 8u32) & 255u32).to_f32()
+                let oz = fz - z.to_f32() - 0.1 - scale * (bits >> 16u32).to_f32()
+                let d = ox * ox + oy * oy + oz * oz
+                if d < first {
+                    second = first
+                    first = d
+                    best_offset = Vec3f { x: ox, y: oy, z: oz }
+                    best_id = id
+                } else {
+                    second = std.f32.min(second, d)
+                }
+                x += 1
+            }
+            y += 1
+        }
+        z += 1
+    }
+    SierraGrain {
+        edge: std.f32.sqrt(second) - std.f32.sqrt(first),
+        offset: best_offset,
+        id: best_id,
+    }
+}
+
+@derive(Copy)
+priv struct SierraStone {
+    pub cover: f32
+    pub height: f32
+    pub contact: f32
+}
+
+priv fn stone_plane(g: SierraGrain, k: u32) -> f32 {
+    let tx = grain_random(g.id, k) * 2.0 - 1.0
+    let ty = grain_random(g.id, k + 1u32) * 2.0 - 1.0
+    let tz = grain_random(g.id, k + 2u32) * 2.0 - 1.0
+    0.3 + 0.16 * grain_random(g.id, k + 3u32) + 0.62 * (tx * g.offset.x + ty * g.offset.y + tz * g.offset.z)
+}
+
+priv fn sierra_crushed(g: SierraGrain, density: f32) -> SierraStone {
+    if grain_random(g.id, 1u32) >= density {
+        return SierraStone { cover: 0.0, height: 0.0, contact: 0.0 }
+    }
+    let rim = 0.03 + 0.22 * grain_random(g.id, 2u32)
+    let rise = g.edge - rim
+    let h0 = 1.7 * std.f32.max(0.0, rise)
+    let h1 = std.f32.max(0.04, stone_plane(g, 3u32))
+    let h2 = std.f32.max(0.04, stone_plane(g, 7u32))
+    SierraStone {
+        cover: smoothstep_f32(0.0, 0.045, rise),
+        height: std.f32.min(h0, std.f32.min(h1, h2)),
+        contact: 1.0 - smoothstep_f32(0.0, 0.13, std.f32.abs(rise)),
+    }
+}
+
+@derive(Copy)
+priv struct SierraStrand {
+    pub cover: f32
+    pub height: f32
+    pub shade: f32
+    pub id: u32
+}
+
+priv const STRAND_DEGREES: [f32; 6] = [0.0, 55.0, 115.0, 24.0, 87.0, 146.0]
+
+@overflow(wrap)
+priv fn sierra_strands(p_in: Vec2f, radius: f32, layers: i32) -> SierraStrand {
+    let length: f32 = 4.4
+    let row: f32 = 0.22
+    let gx = gradient_noise(Vec3f { x: 0.17 * p_in.x, y: 0.17 * p_in.y, z: 3.0 })
+    let gy = gradient_noise(Vec3f { x: 0.17 * p_in.x, y: 0.17 * p_in.y, z: 11.0 })
+    let p = Vec2f { x: p_in.x + gx * 0.85, y: p_in.y + gy * 0.85 }
+    let top = SierraStrand { cover: 0.0, height: 0.0, shade: 0.0, id: 0u32 }
+    let layer: i32 = 0
+    while layer < layers {
+        let a = sierra_deg_to_rad(STRAND_DEGREES[layer.to_u64()])
+        let c = std.f32.cos(a)
+        let s = std.f32.sin(a)
+        let qx = c * p.x + s * p.y
+        let qy = c * p.y - s * p.x
+        let home = std.f32.floor(qy / row)
+        let j: i32 = -1
+        while j <= 1 {
+            let r = home + j.to_f32()
+            let u = qx / length + hash_float(sierra_cell_id(r, layer.to_f32(), 71.0))
+            let fu = std.f32.floor(u)
+            let id = sierra_cell_id(fu, r, layer.to_f32())
+            let along = 2.0 * (u - fu) - 1.0
+            let reach = 0.62 + 0.36 * grain_random(id, 1u32)
+            if std.f32.abs(along) <= reach {
+                let curve = (grain_random(id, 2u32) - 0.5) * 1.7 * along + (grain_random(id, 3u32) - 0.5) * 0.6 * along * along
+                let across = std.f32.abs(qy / row - r - 0.2 - 0.6 * grain_random(id, 4u32) - curve) * row
+                let ratio = along / reach
+                let width = radius * std.f32.sqrt(1.0 - ratio * ratio)
+                top.shade = std.f32.max(top.shade, 1.0 - smoothstep_f32(width, width + 2.6 * radius, across))
+                if across < width {
+                    let height = 1.0 - 0.05 * layer.to_f32() + 0.3 * grain_random(id, 5u32)
+                    if height > top.height {
+                        let wr = across / width
+                        top.cover = std.f32.sqrt(1.0 - wr * wr)
+                        top.height = height
+                        top.id = id
+                    }
+                }
+            }
+            j += 1
+        }
+        layer += 1
+    }
+    top
+}
+
+// Broad ground conditions evaluated once per hit (src/core/material.cpp:277-402).
+priv const GROUND_KIND_NONE: u32 = 0
+priv const GROUND_KIND_EARTH: u32 = 1
+priv const GROUND_KIND_GRAVEL: u32 = 2
+priv const GROUND_KIND_DUFF: u32 = 3
+priv const GROUND_KIND_TURF: u32 = 4
+
+@derive(Copy)
+priv struct SierraGround {
+    pub kind: u32
+    pub scale: f32
+    pub stones: f32
+    pub fissures: f32
+    pub compact: f32
+    pub moss: f32
+    pub bare: f32
+    pub plane: i32
+}
+
+priv fn ground_none() -> SierraGround {
+    SierraGround {
+        kind: GROUND_KIND_NONE,
+        scale: 1.0,
+        stones: 0.0,
+        fissures: 0.0,
+        compact: 0.0,
+        moss: 0.0,
+        bare: 0.0,
+        plane: 2,
+    }
+}
+
+priv fn litter_plane(p: Vec3f, axis: i32) -> Vec2f {
+    if axis == 2 {
+        Vec2f { x: p.x, y: p.y }
+    } else if axis == 1 {
+        Vec2f { x: p.x, y: p.z }
+    } else {
+        Vec2f { x: p.y, y: p.z }
+    }
+}
+
+priv fn sample_earth(g: SierraGround, p: Vec3f) -> SierraDetail {
+    let m = Vec3f { x: p.x / g.scale, y: p.y / g.scale, z: p.z / g.scale }
+    let gravel = g.kind == GROUND_KIND_GRAVEL
+    let crumb = gradient_noise(v3f_scale(p, 0.61))
+    let grit = gradient_noise(v3f_scale(p, 2.5))
+    let bend = gradient_noise(v3f_scale(m, 6.1))
+    let loose = 1.0 - g.compact
+    let d = detail_default()
+    let lump: f32 = if gravel {
+        0.0
+    } else {
+        smoothstep_f32(-0.12, 0.3, gradient_noise(v3f_add(v3f_scale(m, 21.0), vec3f_splat(0.4 * crumb))) + 0.3 * bend)
+    }
+    let matrix = 1.0 + (0.46 * crumb + 0.6 * grit) * (0.45 + 0.55 * loose) + 0.22 * loose * (lump - 0.5)
+    let rise = (0.0042 * crumb + 0.0015 * grit + 0.0065 * lump) * (0.35 + 0.65 * loose)
+    if gravel {
+        let chip = sierra_grain_at(v3f_add(v3f_scale(m, 43.0), vec3f_splat(0.2 * bend)))
+        let stone = sierra_crushed(chip, 0.35 + 0.6 * g.stones)
+        let tone = 0.66 + 0.72 * grain_random(chip.id, 12u32)
+        matrix = lerp_f32(matrix * (1.0 - 0.5 * stone.contact), tone * (1.0 + 0.2 * grit), stone.cover)
+        rise += 0.011 * stone.height
+    } else {
+        let clod_pos = v3f_add(
+            v3f_add(v3f_scale(m, 3.9), v3f_scale(Vec3f { x: 0.34, y: -0.27, z: 0.21 }, bend)),
+            vec3f_splat(0.05 * crumb),
+        )
+        let clod = sierra_grain_at(clod_pos)
+        let gap = (1.0 - smoothstep_f32(0.01, 0.2, clod.edge)) * g.fissures
+        let crack = (1.0 - smoothstep_f32(0.006, 0.034, clod.edge + 0.02 * grit)) * g.fissures
+        let tilt = Vec3f {
+            x: grain_random(clod.id, 3u32) - 0.5,
+            y: grain_random(clod.id, 4u32) - 0.5,
+            z: grain_random(clod.id, 5u32) - 0.5,
+        }
+        rise += loose * (0.03 * v3f_dot(tilt, clod.offset) * smoothstep_f32(0.0, 0.2, clod.edge) - 0.006 * gap - 0.0045 * crack)
+        matrix *= (1.0 + 0.26 * loose * (grain_random(clod.id, 2u32) - 0.5)) * (1.0 - 0.24 * gap) * (1.0 - 0.5 * crack)
+    }
+    let peb_pos = v3f_add(
+        v3f_add(v3f_scale(m, 18.5), v3f_scale(Vec3f { x: 0.17, y: 0.13, z: -0.16 }, bend)),
+        vec3f_splat(0.07 * crumb),
+    )
+    let pebble = sierra_grain_at(peb_pos)
+    let stone = sierra_crushed(pebble, g.stones)
+    let tone = grain_random(pebble.id, 12u32)
+    let hue = grain_random(pebble.id, 13u32)
+    let value: f32 = if gravel { 0.55 + 1.0 * tone } else { 0.72 + 1.5 * tone * tone }
+    let mineral = if hue < 0.3 {
+        Vec3f { x: 1.13, y: 0.97, z: 0.8 }
+    } else if hue < 0.72 {
+        Vec3f { x: 1.0, y: 1.01, z: 1.02 }
+    } else {
+        Vec3f { x: 0.94, y: 1.0, z: 1.09 }
+    }
+    if !gravel {
+        mineral = v3f_mul(mineral, Vec3f { x: 0.93, y: 1.05, z: 1.24 })
+    }
+    d.gain = lerp_f32(matrix * (1.0 - 0.4 * stone.contact), value * (1.0 + 0.3 * grit + 0.18 * crumb), stone.cover)
+    d.tint = v3f_lerp(Vec3f { x: 1.0, y: 1.0 - 0.05 * crumb, z: 1.0 - 0.12 * crumb }, mineral, stone.cover)
+    d.height = 2.1 * g.scale * (rise + (0.8 - 0.35 * g.compact) * 0.027 * stone.height)
+    d.roughness = 0.35 - 0.6 * stone.cover - 0.5 * g.compact + 0.4 * grit
+    d
+}
+
+priv fn sample_duff(g: SierraGround, p: Vec3f) -> SierraDetail {
+    let humus = gradient_noise(v3f_scale(p, 0.8))
+    let crumb = gradient_noise(v3f_scale(p, 3.1))
+    let flake = sierra_grain_at(v3f_add(v3f_scale(p, 0.74), vec3f_splat(0.16 * humus)))
+    let chip = sierra_crushed(flake, 0.42)
+    let needle = sierra_strands(litter_plane(p, g.plane), 0.031, 6)
+    let d = detail_default()
+    d.gain = (0.5 + 0.3 * humus + 0.4 * crumb) * (1.0 - 0.5 * needle.shade)
+    d.tint = v3f_lerp(
+        Vec3f { x: 0.96, y: 1.0, z: 1.1 },
+        Vec3f { x: 0.74, y: 1.5, z: 0.9 },
+        g.moss * smoothstep_f32(-0.25, 0.25, humus),
+    )
+    d.height = 0.10 * humus + 0.045 * crumb
+    d.roughness = 0.4
+    if chip.cover > 0.0 {
+        let kind = grain_random(flake.id, 13u32)
+        let tone = 0.72 + 0.85 * grain_random(flake.id, 12u32)
+        let color = if kind < 0.4 {
+            Vec3f { x: 1.12, y: 0.92, z: 0.82 }
+        } else if kind < 0.75 {
+            Vec3f { x: 1.05, y: 1.06, z: 0.95 }
+        } else {
+            Vec3f { x: 0.87, y: 1.02, z: 1.35 }
+        }
+        d.gain = lerp_f32(d.gain, tone * (1.0 + 0.3 * crumb) * (1.0 - 0.3 * needle.shade), chip.cover)
+        d.tint = v3f_lerp(d.tint, color, chip.cover)
+        d.height += 0.16 * chip.height
+        d.roughness -= 0.4 * chip.cover
+    }
+    if needle.cover > 0.0 {
+        let age = grain_random(needle.id, 7u32)
+        let tone = grain_random(needle.id, 8u32)
+        let color = if age < 0.45 {
+            Vec3f { x: 1.08, y: 0.95, z: 0.88 }
+        } else if age < 0.7 {
+            Vec3f { x: 1.02, y: 1.1, z: 1.12 }
+        } else {
+            Vec3f { x: 0.86, y: 1.05, z: 1.5 }
+        }
+        d.gain = (0.62 + 1.9 * tone * tone) * (0.72 + 0.5 * needle.cover) * (0.6 + 0.4 * needle.height)
+        d.tint = color
+        d.height += 0.05 * needle.height + 0.042 * needle.cover
+        d.roughness = -0.3
+    }
+    d
+}
+
+priv fn sample_turf(g: SierraGround, p: Vec3f) -> SierraDetail {
+    let m = Vec3f { x: p.x / g.scale, y: p.y / g.scale, z: p.z / g.scale }
+    let fine = gradient_noise(v3f_scale(p, 0.9))
+    let sward = gradient_noise(v3f_scale(m, 4.1))
+    let tuft = gradient_noise(v3f_add(v3f_scale(m, 23.0), vec3f_splat(0.9 * sward))) +
+               0.7 * gradient_noise(v3f_scale(m, 51.0)) + 0.35 * sward
+    let blade = sierra_strands(litter_plane(p, g.plane), 0.075, 6)
+    let crown = smoothstep_f32(-0.75, 0.7, tuft + 0.2 * fine)
+    let cured = smoothstep_f32(0.62, 0.9, grain_random(blade.id, 9u32) + 0.5 * g.compact)
+    let d = detail_default()
+    d.soil = g.bare * (1.0 - 0.8 * crown) * (1.0 - blade.cover)
+    d.gain = (0.62 + 0.22 * fine) * (1.0 - 0.3 * blade.shade)
+    d.tint = Vec3f { x: 1.0, y: 0.98, z: 1.0 }
+    d.height = 0.16 * crown + 0.07 * fine
+    if blade.cover > 0.0 {
+        d.gain = (0.55 + 0.95 * grain_random(blade.id, 8u32)) * (0.62 + 0.5 * blade.cover) * (0.55 + 0.4 * blade.height)
+        d.tint = v3f_lerp(Vec3f { x: 0.93, y: 1.04, z: 0.87 }, Vec3f { x: 1.42, y: 1.08, z: 1.05 }, cured)
+        d.height += 0.07 * blade.height + 0.07 * blade.cover
+    }
+    d.gain *= (0.52 + 0.72 * crown) * (1.0 + 0.16 * sward)
+    d.roughness = 0.2
+    d
+}
+
+priv fn sample_ground(g: SierraGround, p: Vec3f) -> SierraDetail {
+    let d = if g.kind == GROUND_KIND_TURF {
+        sample_turf(g, p)
+    } else if g.kind == GROUND_KIND_DUFF {
+        sample_duff(g, p)
+    } else {
+        sample_earth(g, p)
+    }
+    let mean_gain: f32 = if g.kind == GROUND_KIND_TURF {
+        1.147
+    } else if g.kind == GROUND_KIND_DUFF {
+        0.895
+    } else if g.kind == GROUND_KIND_GRAVEL {
+        1.176
+    } else {
+        1.065
+    }
+    let mean_tint = if g.kind == GROUND_KIND_TURF {
+        Vec3f { x: 0.842, y: 0.917, z: 1.042 }
+    } else if g.kind == GROUND_KIND_DUFF {
+        Vec3f { x: 1.008, y: 0.987, z: 0.903 }
+    } else if g.kind == GROUND_KIND_GRAVEL {
+        Vec3f { x: 0.986, y: 1.003, z: 1.02 }
+    } else {
+        Vec3f { x: 1.0, y: 0.995, z: 0.989 }
+    }
+    d.gain *= mean_gain
+    d.tint = v3f_mul(d.tint, mean_tint)
+    d
+}
+
+priv fn sierra_raveling(uv: Vec2f, world: Vec3f) -> f32 {
+    let u = std.f32.abs(uv.x) +
+            0.075 * gradient_noise(v3f_scale(world, 1.3)) +
+            0.05 * gradient_noise(v3f_scale(world, 7.3)) +
+            0.035 * gradient_noise(v3f_scale(world, 38.0))
+    smoothstep_f32(0.87, 0.97, u)
+}
+
+// Exact 1:1 port of ALL 24 MicroDetailType cases (src/core/material.cpp:414-642).
+priv fn sample_detail(micro_type: u32, p_in: Vec3f) -> SierraDetail {
+    let p = p_in
+    let d = detail_default()
+    if micro_type == SIERRA_MICRO_BARK_FISSURE {
+        p.z *= 0.23
+        let warp = gradient_noise(v3f_scale(p, 0.68))
+        p = v3f_add(p, v3f_scale(Vec3f { x: 0.58, y: -0.37, z: 0.19 }, warp))
+        let ridge = 1.0 - 2.6 * std.f32.abs(gradient_noise(v3f_mul(p, Vec3f { x: 1.9, y: 1.9, z: 0.55 })))
+        let fiber = gradient_noise(v3f_mul(p, Vec3f { x: 4.0, y: 4.0, z: 1.6 }))
+        let thread = gradient_noise(v3f_add(v3f_mul(p, Vec3f { x: 11.0, y: 11.0, z: 1.3 }), vec3f_splat(0.5 * fiber)))
+        let cell = worley_noise(v3f_add(p, vec3f_splat(0.12 * fiber)))
+        let groove = (1.0 - smoothstep_f32(0.006, 0.135, cell.y - cell.x)) * (0.7 + 0.5 * warp)
+        let split = smoothstep_f32(0.72, 0.97, ridge) * (0.6 + 0.8 * std.f32.max(0.0, fiber))
+        let fleck = gradient_noise(v3f_mul(p, Vec3f { x: 10.0, y: 10.0, z: 6.0 }))
+        let rope = gradient_noise(v3f_add(v3f_mul(p, Vec3f { x: 0.31, y: 0.31, z: 0.09 }), vec3f_splat(0.35 * warp))) +
+                   0.6 * gradient_noise(v3f_mul(p, Vec3f { x: 0.11, y: 0.11, z: 0.035 }))
+        let furrow = smoothstep_f32(0.10, 0.55, -rope)
+        d.height = 0.098 * fiber + 0.034 * thread + 0.027 * fleck - 0.20 * groove - 0.11 * split + 0.30 * rope
+        let g_base = 1.0 + 0.41 * fiber + 0.30 * thread + 0.22 * fleck + 0.3 * warp - 0.71 * groove - 0.42 * split
+        d.gain = std.f32.max(0.12, g_base * (1.0 + 0.22 * rope - 0.38 * furrow))
+        d.tint = Vec3f { x: 1.0, y: 0.95 - 0.06 * groove, z: 0.86 - 0.14 * groove }
+    } else if micro_type == SIERRA_MICRO_CLAPBOARD_SIDING ||
+              micro_type == SIERRA_MICRO_CEDAR_SHAKE ||
+              micro_type == SIERRA_MICRO_BOARD_AND_BATTEN ||
+              micro_type == SIERRA_MICRO_STONE_VENEER ||
+              micro_type == SIERRA_MICRO_RUNNING_BOND_BRICK {
+        let brick = micro_type == SIERRA_MICRO_RUNNING_BOND_BRICK
+        let stone = micro_type == SIERRA_MICRO_STONE_VENEER
+        let lap = micro_type == SIERRA_MICRO_CLAPBOARD_SIDING
+        let vertical = micro_type == SIERRA_MICRO_BOARD_AND_BATTEN
+        let pitch: f32 = if brick { 0.075 } else if stone { 0.165 } else if lap { 0.147 } else { 0.196 }
+        let row: f32 = if vertical { 0.0 } else { std.f32.floor(p.z / pitch) }
+        let width: f32 = if brick { 0.225 } else if stone { 0.402 } else if vertical { 0.31 } else { 0.135 }
+        let offset: f32 = if brick { row * 0.5 } else { value_noise(Vec3f { x: row, y: 17.0, z: 3.0 }) }
+        let grain_scale = if lap { Vec3f { x: 6.0, y: 5.0, z: 287.0 } } else { Vec3f { x: 212.0, y: 4.0, z: 8.0 } }
+        let grain = gradient_noise(v3f_mul(p, grain_scale))
+        let u = p.x / width + offset
+        let v = p.z / pitch
+        if stone {
+            u += 0.04 * gradient_noise(v3f_scale(p, 17.0))
+            v += 0.054 * gradient_noise(v3f_scale(p, 14.0))
+        }
+        let tone_u: f32 = if lap { 0.0 } else { std.f32.floor(u) }
+        let tone = value_noise(Vec3f { x: tone_u, y: row, z: 12.0 }) - 0.5
+        let dx = width * std.f32.abs(u - std.f32.round(u))
+        let dz = pitch * std.f32.abs(v - std.f32.round(v))
+        let gap = if lap { dz } else if vertical { dx } else { std.f32.min(dx, dz) }
+        if stone || brick {
+            let joint = 1.0 - smoothstep_f32(0.002, if stone { 0.012 } else { 0.006 }, gap)
+            let coarse = gradient_noise(v3f_scale(p, 39.0))
+            d.height = 0.082 * coarse + 0.044 * grain - 0.32 * joint
+            d.gain = 1.0 + 0.39 * tone + 0.22 * grain + 0.25 * coarse
+            d.tint = v3f_lerp(
+                Vec3f { x: 1.0, y: 1.0 + 0.27 * tone, z: 1.0 + 0.45 * tone },
+                Vec3f { x: 1.18, y: 1.7, z: 1.9 },
+                joint,
+            )
+        } else {
+            let seam = 1.0 - smoothstep_f32(0.0004, 0.004, gap)
+            let batten: f32 = if vertical { 1.0 - smoothstep_f32(0.018, 0.024, dx) } else { 0.0 }
+            d.height = 0.043 * grain + 0.24 * batten - 0.19 * seam
+            d.gain = 1.0 + (if lap { 0.09 } else { 0.27 }) * tone + 0.15 * grain - 0.41 * seam + 0.06 * batten
+            if !vertical {
+                d.gain *= 1.0 - 0.11 * smoothstep_f32(0.85, 1.0, v - std.f32.floor(v))
+            }
+        }
+        d.roughness = tone - grain
+    } else if micro_type == SIERRA_MICRO_STUCCO_TROWEL {
+        let swirl = gradient_noise(v3f_mul(p, Vec3f { x: 0.18, y: 0.18, z: 0.33 }))
+        let tooth = gradient_noise(v3f_add(v3f_scale(p, 1.85), vec3f_splat(swirl)))
+        let ridges = smoothstep_f32(-0.18, 0.25, tooth + swirl * 0.38)
+        d.height = 0.099 * ridges + 0.068 * tooth + 0.12 * swirl
+        d.gain = 0.94 + 0.12 * ridges + 0.18 * tooth + 0.12 * swirl
+        d.roughness = 0.5 - ridges
+    } else if micro_type == SIERRA_MICRO_SNOW_SPARKLE {
+        let ice = gradient_noise(p)
+        d.height = 0.12 * ice
+        d.gain = 1.0 + 0.055 * ice
+        d.roughness = -ice
+    } else if micro_type == SIERRA_MICRO_WOOD_GRAIN {
+        p.z *= 0.085
+        let curl = gradient_noise(v3f_scale(p, 0.38))
+        let rings = std.f32.sin(6.0 * (v2f_len(Vec2f { x: p.x, y: p.y }) + curl))
+        let grain = gradient_noise(v3f_scale(p, 4.0))
+        d.height = 0.1 * rings + 0.046 * grain
+        d.gain = 1.0 + 0.16 * rings + 0.18 * grain + 0.17 * curl
+    } else if micro_type == SIERRA_MICRO_FOLIAGE_NEEDLE {
+        let wax = gradient_noise(p)
+        d.height = 0.22 * wax
+        d.gain = 1.0 + 0.1 * wax
+        d.roughness = -wax
+    } else if micro_type == SIERRA_MICRO_BRICK_MASONRY || micro_type == SIERRA_MICRO_LIME_MORTAR {
+        let brick = micro_type == SIERRA_MICRO_BRICK_MASONRY
+        let sand = gradient_noise(v3f_scale(p, 4.0))
+        let clay = gradient_noise(v3f_mul(p, Vec3f { x: 0.65, y: 0.65, z: 1.7 }))
+        let pits = smoothstep_f32(0.34, 0.65, sand)
+        d.height = 0.048 * sand + 0.106 * clay - 0.065 * pits
+        d.gain = 1.0 + (if brick { 0.33 } else { 0.19 }) * clay + 0.26 * sand - 0.43 * pits
+        if brick {
+            d.tint = Vec3f { x: 1.0, y: 1.0 + 0.24 * clay, z: 1.0 + 0.35 * clay }
+        }
+        d.roughness = clay - sand
+    } else if micro_type == SIERRA_MICRO_CONCRETE_CAST {
+        let aggregate = gradient_noise(v3f_scale(p, 2.3))
+        let pores = smoothstep_f32(0.36, 0.63, gradient_noise(v3f_scale(p, 6.0)))
+        let board = gradient_noise(v3f_mul(p, Vec3f { x: 0.07, y: 0.07, z: 1.2 }))
+        d.height = 0.091 * aggregate - 0.04 * pores + 0.073 * board
+        d.gain = 1.0 + 0.27 * aggregate + 0.13 * board - 0.49 * pores
+        d.roughness = pores - aggregate
+    } else if micro_type == SIERRA_MICRO_GRANITE_MINERAL {
+        let mp = v3f_scale(p, 0.08)
+        let broad = fbm(mp, 3)
+        let medium = fbm(v3f_scale(p, 0.35), 3)
+        let wp = v3f_add(v3f_scale(p, 0.16), Vec3f { x: broad * 1.6, y: medium * 1.6, z: broad * 1.2 })
+        let macro_cell = worley_noise(wp)
+        let seam = (1.0 - smoothstep_f32(0.0, 0.035, macro_cell.y - macro_cell.x)) * smoothstep_f32(0.15, 0.65, -broad)
+        let cell = worley_noise(v3f_scale(p, 0.85))
+        let grain = gradient_noise(v3f_scale(p, 2.4))
+        let mica = 1.0 - smoothstep_f32(0.14, 0.32, cell.x + 0.09 * grain)
+        let quartz = smoothstep_f32(0.24, 0.48, cell.y - cell.x)
+        d.tint = v3f_lerp(Vec3f { x: 1.08, y: 1.01, z: 0.94 }, Vec3f { x: 1.15, y: 1.19, z: 1.24 }, quartz)
+        d.gain = (1.0 - 0.78 * mica) * (1.0 + 0.28 * grain + 0.24 * broad + 0.14 * medium) * (1.0 - 0.42 * seam)
+        d.height = 0.16 * broad + 0.09 * medium - 0.18 * seam + 0.045 * grain + 0.055 * quartz - 0.055 * mica
+        d.roughness = 0.22 * seam - 0.55 * quartz - 0.45 * mica
+    } else if micro_type == SIERRA_MICRO_CORRUGATED_METAL || micro_type == SIERRA_MICRO_RUSTED_METAL {
+        let spangle = value_noise(v3f_scale(p, 3.0)) - 0.5
+        let streak = gradient_noise(v3f_mul(p, Vec3f { x: 1.0, y: 1.0, z: 0.15 }))
+        let rust: f32 = if micro_type == SIERRA_MICRO_RUSTED_METAL {
+            smoothstep_f32(-0.23, 0.3, streak + 0.6 * spangle)
+        } else {
+            0.0
+        }
+        d.height = 0.044 * spangle + 0.052 * streak + 0.12 * rust
+        d.gain = 1.0 + 0.28 * spangle + 0.2 * streak
+        d.tint = Vec3f { x: 1.0 + 0.36 * rust, y: 1.0 - 0.28 * rust, z: 1.0 - 0.55 * rust }
+        d.roughness = rust + spangle
+    } else if micro_type == SIERRA_MICRO_WATER_FLOW || micro_type == SIERRA_MICRO_WATER_RIPPLE {
+        let swell = gradient_noise(v3f_mul(p, Vec3f { x: 0.5, y: 1.7, z: 1.0 }))
+        d.height = 0.43 * swell + 0.11 * gradient_noise(v3f_scale(p, 3.8))
+    } else if micro_type == SIERRA_MICRO_SHINGLE_ROOF {
+        let row = std.f32.floor(p.y / 0.14)
+        let tab_x = p.x / 0.32 + 0.5 * row
+        let lip = 1.0 - smoothstep_f32(0.0, 0.022, p.y - 0.14 * row)
+        let joint = 1.0 - smoothstep_f32(0.0, 0.008, 0.32 * std.f32.abs(tab_x - std.f32.round(tab_x)))
+        let tab = value_noise(Vec3f { x: std.f32.floor(tab_x), y: row, z: 0.0 }) - 0.5
+        let grit = gradient_noise(v3f_scale(p, 48.0))
+        d.height = 0.075 * grit + 0.055 * tab - 0.16 * lip - 0.09 * joint
+        d.gain = (0.93 + 0.34 * grit + 0.28 * tab) * (1.0 - 0.49 * lip) * (1.0 - 0.4 * joint)
+        d.tint = Vec3f { x: 1.0 + 0.04 * tab, y: 1.0 + 0.01 * tab, z: 1.0 - 0.04 * tab }
+        d.roughness = 0.25 * grit - 0.18 * tab
+    } else if micro_type == SIERRA_MICRO_ASPHALT_PAVING {
+        let agg = gradient_noise(v3f_scale(p, 2.4))
+        let grit = gradient_noise(v3f_scale(p, 8.1))
+        let chip = sierra_grain_at(v3f_scale(p, 3.4))
+        let stone = sierra_crushed(chip, 0.72)
+        let tone = grain_random(chip.id, 12u32)
+        d.height = 0.07 * agg + 0.028 * grit + 0.12 * stone.height
+        d.gain = lerp_f32(
+            0.91 + 0.27 * grit - 0.18 * stone.contact,
+            0.82 + 1.18 * tone * tone + 0.23 * grit,
+            stone.cover,
+        ) * (1.0 + 0.22 * agg)
+        d.tint = Vec3f { x: 1.0 + 0.07 * stone.cover * (grain_random(chip.id, 13u32) - 0.3), y: 1.0, z: 1.0 - 0.07 * agg }
+        d.roughness = 0.22 * agg - 0.14 * stone.cover
+    } else if micro_type == SIERRA_MICRO_MEMBRANE_ROOF {
+        let grain = gradient_noise(v3f_scale(p, 1.4))
+        let seam_x = std.f32.abs(std.f32.sin(p.x * 0.145))
+        let seam = 1.0 - smoothstep_f32(0.0, 0.045, seam_x)
+        let dust = fbm(v3f_scale(p, 0.055), 3)
+        d.height = 0.03 * grain + 0.06 * seam
+        d.gain = (1.0 + 0.10 * grain + 0.16 * dust) * (1.0 - 0.14 * seam)
+        d.tint = Vec3f { x: 1.0 + 0.03 * dust, y: 1.0 + 0.01 * dust, z: 1.0 - 0.04 * dust }
+        d.roughness = 0.24 * dust + 0.15 * seam
+    }
+    // SIERRA_MICRO_SOIL_GRAVEL, SIERRA_MICRO_FOREST_DUFF (handled by sample_ground), SIERRA_MICRO_NONE: return default.
+    d
+}
+
+priv fn burn_crack(p: Vec3f) -> f32 {
+    let cell = worley_noise(p)
+    1.0 - smoothstep_f32(0.008, 0.085, cell.y - cell.x)
+}
+
+priv fn sierra_burn(
+    mut s: SierraEvaluatedSurface,
+    pos: Vec3f,
+    geom: Vec3f,
+    uv: Vec2f,
+    crevice: f32,
+    severity: f32,
+    temperature: f32,
+    bark: bool,
+) {
+    let foliage = s.mat_class == SIERRA_MAT_CLASS_THIN_FOLIAGE
+    let patch = fbm(v3f_scale(pos, 0.83), 4)
+    let grain = fbm(v3f_scale(pos, 28.0), 3)
+    let seam: f32 = 0.0
+    let charred = smoothstep_f32(0.12, 0.64, severity)
+    if foliage {
+        let wilt = smoothstep_f32(0.06, 0.34, severity)
+        let roast = smoothstep_f32(0.34, 0.56, severity)
+        let mottle = 1.0 + 0.48 * patch + 0.25 * grain
+        let dry = v3f_lerp(Vec3f { x: 0.125, y: 0.108, z: 0.058 }, Vec3f { x: 0.062, y: 0.040, z: 0.024 }, roast)
+        s.albedo = v3f_lerp(s.albedo, v3f_scale(dry, mottle), wilt)
+        s.nir_reflectance = lerp_f32(s.nir_reflectance, lerp_f32(0.22, 0.055, roast), wilt)
+        let margin = smoothstep_f32(0.72, 0.99, std.f32.max(std.f32.abs(2.0 * uv.x - 1.0), uv.y))
+        charred = smoothstep_f32(0.50, 0.64, severity + roast * margin * (0.15 + 0.06 * grain))
+        let frame = SierraBasis.from_normal(geom)
+        s.bump_normal = v3f_norm(v3f_add(s.bump_normal, v3f_scale(frame.tangent, (2.0 * uv.x - 1.0) * margin * roast * 0.28)))
+    }
+    if !foliage || temperature > 480.0 {
+        let q_scale = if bark { Vec3f { x: 22.0, y: 22.0, z: 9.0 } } else { Vec3f { x: 12.0, y: 12.0, z: 8.0 } }
+        let q = v3f_add(v3f_mul(pos, q_scale), vec3f_splat(0.38 * grain))
+        seam = burn_crack(q)
+        if !foliage {
+            let frame = SierraBasis.from_normal(geom)
+            let dt = burn_crack(v3f_add(q, v3f_scale(frame.tangent, 0.055))) -
+                     burn_crack(v3f_sub(q, v3f_scale(frame.tangent, 0.055)))
+            let db = burn_crack(v3f_add(q, v3f_scale(frame.bitangent, 0.055))) -
+                     burn_crack(v3f_sub(q, v3f_scale(frame.bitangent, 0.055)))
+            let gradient = v3f_add(v3f_scale(frame.tangent, dt), v3f_scale(frame.bitangent, db))
+            let strength: f32 = if bark { 0.96 } else { 0.35 }
+            s.bump_normal = v3f_norm(v3f_add(s.bump_normal, v3f_scale(gradient, strength * charred)))
+        }
+        if temperature > 480.0 {
+            let oxygen = smoothstep_f32(-0.25, 0.25, patch + grain)
+            let pockets = smoothstep_f32(0.32, 0.56, grain + 0.4 * patch)
+            let glow = std.f32.max(seam * oxygen, pockets)
+            if bark {
+                glow = std.f32.max(glow, seam * smoothstep_f32(-0.4, 0.14, patch + 0.52 * grain))
+            }
+            s.thermal_k = lerp_f32(480.0, temperature, glow)
+            if glow > 0.0 {
+                let spectrum = sierra_blackbody_radiance_12(s.thermal_k)
+                s.emission = v3f_scale(v3f_max(vec3f_zero(), spectrum.to_linear_srgb()), glow)
+                s.nir_emission = spectrum.nir_850nm() * glow
+            }
+        }
+    }
+    let carbon = 1.0 + 0.48 * patch - 0.52 * seam
+    if bark {
+        carbon *= clamp_f32(1.42 + 0.95 * grain + 0.83 * gradient_noise(v3f_scale(pos, 9.0)), 0.4, 2.8)
+    }
+    s.albedo = v3f_lerp(s.albedo, v3f_scale(Vec3f { x: 0.016, y: 0.015, z: 0.014 }, carbon), charred)
+    s.nir_reflectance = lerp_f32(s.nir_reflectance, 0.02 * carbon, charred)
+    s.roughness = lerp_f32(s.roughness, 0.95, charred)
+    if !foliage && geom.z > 0.55 && severity > 0.64 {
+        let ash = smoothstep_f32(0.64, 0.9, severity) *
+                  smoothstep_f32(0.55, 0.94, geom.z) *
+                  smoothstep_f32(0.26, 0.55, patch + 0.4 * grain + crevice + 0.21 * seam)
+        s.albedo = v3f_lerp(s.albedo, Vec3f { x: 0.46, y: 0.44, z: 0.41 }, ash)
+        s.nir_reflectance = lerp_f32(s.nir_reflectance, 0.43, ash)
+        s.emission = v3f_scale(s.emission, 1.0 - ash)
+        s.nir_emission *= 1.0 - ash
+    }
+}
+
+// ============================================================================
+// Analytic 2D Wave, Stream Current, Foam, Rain Ripples, Snow Relief
+// ============================================================================
+
+@derive(Copy)
+priv struct SierraWave {
+    pub slope: Vec2f
+    pub height: f32
+}
+
+@inline
+priv fn wave_fade(t: f32) -> f32 {
+    t * t * t * (t * (6.0 * t - 15.0) + 10.0)
+}
+
+@inline
+priv fn wave_rate(t: f32) -> f32 {
+    30.0 * t * t * (t * (t - 2.0) + 1.0)
+}
+
+priv fn sierra_wave(p: Vec2f, channel: u32) -> SierraWave {
+    let bx = std.f32.floor(p.x)
+    let by = std.f32.floor(p.y)
+    let fx = p.x - bx
+    let fy = p.y - by
+    let g: [Vec2f; 4] = [
+        Vec2f { x: 0.0, y: 0.0 },
+        Vec2f { x: 0.0, y: 0.0 },
+        Vec2f { x: 0.0, y: 0.0 },
+        Vec2f { x: 0.0, y: 0.0 },
+    ]
+    let v: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let ch = channel.to_f32()
+    for k in 0..4 {
+        let kx = (k & 1u64).to_f32()
+        let ky = (k >> 1u64).to_f32()
+        let a = SIERRA_TWO_PI * hash_float(sierra_cell_id(bx + kx, by + ky, ch))
+        let gk = Vec2f { x: std.f32.cos(a), y: std.f32.sin(a) }
+        g[k] = gk
+        v[k] = gk.x * (fx - kx) + gk.y * (fy - ky)
+    }
+    let u = wave_fade(fx)
+    let w = wave_fade(fy)
+    let cross_v = v[0] - v[1] - v[2] + v[3]
+    let height = v[0] + u * (v[1] - v[0]) + w * (v[2] - v[0]) + u * w * cross_v
+    let uw = u * w
+    let gx_cross = g[0].x - g[1].x - g[2].x + g[3].x
+    let gy_cross = g[0].y - g[1].y - g[2].y + g[3].y
+    let sx = g[0].x + (g[1].x - g[0].x) * u + (g[2].x - g[0].x) * w + gx_cross * uw +
+             wave_rate(fx) * (v[1] - v[0] + w * cross_v)
+    let sy = g[0].y + (g[1].y - g[0].y) * u + (g[2].y - g[0].y) * w + gy_cross * uw +
+             wave_rate(fy) * (v[2] - v[0] + u * cross_v)
+    SierraWave { slope: Vec2f { x: sx, y: sy }, height: height }
+}
+
+priv fn sierra_drawn(p: Vec2f, axis: Vec2f, length: f32, run: f32, channel: u32) -> SierraWave {
+    let sx: f32 = 0.0
+    let sy: f32 = 0.0
+    let sh: f32 = 0.0
+    let k: i32 = -2
+    while k <= 2 {
+        let ak = if k < 0 { -k } else { k }
+        let weight = (3 - ak).to_f32() / 9.0
+        let off = 0.5 * k.to_f32() * run
+        let q = Vec2f { x: (p.x + axis.x * off) / length, y: (p.y + axis.y * off) / length }
+        let w = sierra_wave(q, channel)
+        sx += w.slope.x * weight
+        sy += w.slope.y * weight
+        sh += w.height * weight
+        k += 1
+    }
+    SierraWave { slope: Vec2f { x: sx, y: sy }, height: sh }
+}
+
+priv fn sierra_breeze(p: Vec2f, scale: f32) -> Vec2f {
+    let q = v2f_scale(p, scale)
+    let r = Vec2f { x: 0.8 * q.x - 0.6 * q.y, y: 0.6 * q.x + 0.8 * q.y }
+    let w1 = sierra_wave(v2f_scale(q, 0.37), 1u32).slope
+    let w2 = sierra_wave(v2f_scale(q, 1.13), 2u32).slope
+    let w3 = sierra_wave(v2f_scale(r, 3.1), 3u32).slope
+    Vec2f {
+        x: w1.x * 0.42 + w2.x * 0.40 + 0.8 * (0.24 * w3.x) + 0.6 * (0.24 * w3.y),
+        y: w1.y * 0.42 + w2.y * 0.40 - 0.6 * (0.24 * w3.x) + 0.8 * (0.24 * w3.y),
+    }
+}
+
+priv fn standing_wave_slope(p: Vec2f, across: Vec2f, k: i32) -> Vec2f {
+    let pow2 = (1i32 << k).to_f32()
+    let length = 0.06 * pow2 * 1.3
+    sierra_drawn(p, across, length, 1.5 * length, (10 + k).to_u32()).slope
+}
+
+priv fn sierra_current(p: Vec2f, flow: Vec2f, depth: f32) -> Vec2f {
+    let speed = v2f_len(flow)
+    if speed < 0.02 {
+        return Vec2f { x: 0.0, y: 0.0 }
+    }
+    let down = Vec2f { x: flow.x / speed, y: flow.y / speed }
+    let across = Vec2f { x: -down.y, y: down.x }
+    let froude = speed / std.f32.sqrt(9.81 * std.f32.max(0.03, depth))
+    let energy = smoothstep_f32(0.10, 0.95, froude)
+    let octave = clamp_f32(std.f32.log2(std.f32.max(0.06, 0.64 * speed * speed) / 0.06), 0.0, 3.99)
+    let band = octave.to_i32()
+    let mix = octave - band.to_f32()
+    let s0 = standing_wave_slope(p, across, band)
+    let s1 = standing_wave_slope(p, across, band + 1)
+    let sp_s = smoothstep_f32(0.05, 0.8, speed)
+    let d1 = sierra_drawn(p, down, 0.075, 0.20, 20u32).slope
+    let d2 = sierra_drawn(p, down, 0.26, 0.55, 21u32).slope
+    let w22 = sierra_wave(Vec2f { x: p.x / 0.034, y: p.y / 0.034 }, 22u32).slope
+    let st_x = (s0.x * (1.0 - mix) + s1.x * mix) * (0.42 * energy)
+    let st_y = (s0.y * (1.0 - mix) + s1.y * mix) * (0.42 * energy)
+    Vec2f {
+        x: st_x + d1.x * (0.13 * sp_s) + d2.x * (0.07 * sp_s) + w22.x * (0.14 * energy),
+        y: st_y + d1.y * (0.13 * sp_s) + d2.y * (0.07 * sp_s) + w22.y * (0.14 * energy),
+    }
+}
+
+priv fn foam_net(px: f32, py: f32, density: f32, scale: f32) -> f32 {
+    let cell = worley_noise(Vec3f { x: px * scale, y: py * scale, z: 3.7 })
+    1.0 - smoothstep_f32(0.0, 0.08 + 0.40 * density, cell.y - cell.x)
+}
+
+priv fn sierra_foam_cover(p: Vec2f, flow: Vec2f, amount: f32) -> f32 {
+    if amount <= 0.0 {
+        return 0.0
+    }
+    let speed = v2f_len(flow)
+    let onset = smoothstep_f32(0.0, 0.12, amount)
+    let down = if speed > 0.02 { Vec2f { x: flow.x / speed, y: flow.y / speed } } else { Vec2f { x: 1.0, y: 0.0 } }
+    let across = Vec2f { x: -down.y, y: down.x }
+    let raft = 0.6 * sierra_drawn(p, across, 0.50, 0.5, 30u32).height +
+               1.9 * sierra_drawn(p, down, 0.19, 1.1, 31u32).height +
+               1.1 * sierra_drawn(p, down, 0.05, 0.35, 34u32).height +
+               0.25 * sierra_wave(Vec2f { x: p.x / 0.037, y: p.y / 0.037 }, 35u32).height
+    let density = onset * (0.45 * amount - 0.36 + 1.35 * raft)
+    let veil = 0.10 * onset * smoothstep_f32(-0.15, 0.7, density)
+    if density <= 0.0 {
+        return veil
+    }
+    let wp1 = sierra_wave(Vec2f { x: p.x / 0.16, y: p.y / 0.16 }, 32u32).slope
+    let wp2 = sierra_wave(Vec2f { x: p.x / 0.05, y: p.y / 0.05 }, 33u32).slope
+    let wx = p.x + wp1.x * 0.016 + wp2.x * 0.006
+    let wy = p.y + wp1.y * 0.016 + wp2.y * 0.006
+    let n13 = 0.9 * foam_net(wx, wy, density, 13.0)
+    let n34 = 0.75 * foam_net(wx, wy, density, 34.0)
+    let n90 = 0.55 * foam_net(wx, wy, density, 90.0)
+    let lace = std.f32.max(n13, std.f32.max(n34, n90))
+    let crest = smoothstep_f32(0.45, 1.0, density)
+    std.f32.min(0.80, veil + 0.60 * lace * smoothstep_f32(0.0, 0.55, density) + 0.30 * crest)
+}
+
+@overflow(wrap)
+priv fn sierra_rain_ripples(pos: Vec3f) -> Vec3f {
+    let px = pos.x * 5.0
+    let py = pos.y * 5.0
+    let bx = std.f32.floor(px)
+    let by = std.f32.floor(py)
+    let slope = vec3f_zero()
+    let j: i32 = -1
+    while j <= 1 {
+        let i: i32 = -1
+        while i <= 1 {
+            let cx = bx + i.to_f32()
+            let cy = by + j.to_f32()
+            let h = cx.to_i64().to_u32() * 0x8da6b343u32 + cy.to_i64().to_u32() * 0xd8163841u32
+            let dx = px - cx - hash_float(h)
+            let dy = py - cy - hash_float(h + 1u32)
+            let r = std.f32.sqrt(dx * dx + dy * dy)
+            let age = hash_float(h + 2u32)
+            let front = r - (0.14 + 0.64 * age)
+            if std.f32.abs(front) < 0.22 {
+                let envelope = (1.0 - smoothstep_f32(0.04, 0.22, std.f32.abs(front))) * (1.0 - 0.72 * age)
+                let k = 0.042 * envelope * std.f32.sin(55.0 * front) / std.f32.max(0.08, r)
+                slope.x += dx * k
+                slope.y += dy * k
+            }
+            i += 1
+        }
+        j += 1
+    }
+    slope
+}
+
+priv fn sierra_snow_relief(mut s: SierraEvaluatedSurface, pos: Vec3f, n: Vec3f, snow: f32) {
+    let drift = fbm(v3f_mul(pos, Vec3f { x: 0.57, y: 2.1, z: 0.8 }), 3)
+    let phase = 17.0 * (pos.y - 0.32 * pos.x) + 9.0 * drift + 3.0 * gradient_noise(v3f_scale(pos, 0.65))
+    let ripple = gradient_noise(v3f_mul(pos, Vec3f { x: 2.3, y: 7.0, z: 1.0 }))
+    let ridge = (0.034 + 0.026 * drift) * std.f32.cos(phase) + 0.024 * ripple
+    let slope = Vec3f { x: 0.029 * drift - 0.32 * ridge, y: ridge, z: 0.0 }
+    s.bump_normal = v3f_norm(v3f_lerp(s.bump_normal, v3f_norm(v3f_add(n, slope)), snow))
+    let ice = smoothstep_f32(0.76, 0.95, value_noise(v3f_scale(pos, 310.0)))
+    s.coat_weight = saturate_f32(s.coat_weight + 0.65 * ice * snow)
+    s.coat_roughness = lerp_f32(s.coat_roughness, 0.105, snow)
+}
+
+priv fn ground_conditions(
+    mat: SierraMaterial,
+    world: Vec3f,
+    geom: Vec3f,
+    uv: Vec2f,
+    lawn: bool,
+    lane: bool,
+) -> SierraGround {
+    let g = ground_none()
+    let living = mat.reflectance.nir_850nm() > 2.5 * mat.reflectance.to_linear_srgb().x
+    if lawn && (mat.micro_detail == SIERRA_MICRO_FOLIAGE_NEEDLE ||
+                (mat.micro_detail == SIERRA_MICRO_FOREST_DUFF && living)) {
+        g.kind = GROUND_KIND_TURF
+    } else if mat.micro_detail == SIERRA_MICRO_FOREST_DUFF {
+        g.kind = GROUND_KIND_DUFF
+    } else if mat.micro_detail == SIERRA_MICRO_SOIL_GRAVEL {
+        g.kind = if (mat.flags & SIERRA_FLAG_GRAVEL) != 0u32 { GROUND_KIND_GRAVEL } else { GROUND_KIND_EARTH }
+    } else {
+        return g
+    }
+    g.scale = if g.kind == GROUND_KIND_TURF { 88.0 } else { mat.bump_scale }
+    let axis = v3f_abs(geom)
+    g.plane = if axis.z > 0.5 { 2 } else if axis.y > axis.x { 1 } else { 0 }
+    let broad = gradient_noise(v3f_add(v3f_scale(world, 0.19), vec3f_splat(6.2)))
+    let meso = 1.5 * fbm(v3f_add(v3f_scale(world, 0.83), vec3f_splat(2.7)), 3)
+    let patch = broad + 0.7 * meso
+    if g.kind == GROUND_KIND_EARTH {
+        g.stones = 0.10 + 0.42 * smoothstep_f32(-0.05, 0.5, patch)
+        g.fissures = smoothstep_f32(0.0, 0.42, 0.6 * broad - meso + 0.8 * gradient_noise(v3f_scale(world, 2.9)))
+    } else if g.kind == GROUND_KIND_GRAVEL {
+        g.stones = 0.62 + 0.3 * smoothstep_f32(-0.4, 0.4, patch)
+    } else if g.kind == GROUND_KIND_DUFF {
+        g.moss = 0.75 * smoothstep_f32(0.12, 0.5, patch)
+    } else {
+        g.bare = smoothstep_f32(0.02, 0.5, patch) * smoothstep_f32(0.4, 0.8, geom.z)
+        g.compact = smoothstep_f32(0.0, 0.55, 0.7 * broad - 0.8 * meso)
+    }
+    if lane && (g.kind == GROUND_KIND_EARTH || g.kind == GROUND_KIND_GRAVEL) {
+        let u = std.f32.abs(uv.x) +
+                0.035 * gradient_noise(v3f_scale(world, 0.36)) +
+                0.03 * gradient_noise(v3f_scale(world, 3.7))
+        g.compact = std.f32.exp(-sqr_f32((u - 0.5) / 0.17))
+        g.stones = saturate_f32(g.stones * (1.15 - 0.85 * g.compact))
+        g.fissures *= 1.0 - 0.8 * g.compact
+    }
+    g
+}
+
+priv fn weather_ground(
+    mut d: SierraDetail,
+    g: SierraGround,
+    world: Vec3f,
+    n: Vec3f,
+    blend: f32,
+    lane: bool,
+    moisture: f32,
+) {
+    let strength = 1.0 - 0.5 * blend
+    let field = gradient_noise(v3f_scale(world, 0.11))
+    let patch = 1.6 * fbm(v3f_add(v3f_scale(world, 0.5), vec3f_splat(3.1)), 4)
+    if g.kind == GROUND_KIND_TURF {
+        let cured = smoothstep_f32(0.05, 0.55, field + 0.7 * patch) * strength
+        d.gain *= 1.0 + strength * (0.18 * patch + 0.12 * field)
+        d.tint = v3f_mul(d.tint, v3f_lerp(vec3f_splat(1.0), Vec3f { x: 1.16, y: 1.02, z: 0.9 }, cured))
+        return
+    }
+    if g.kind == GROUND_KIND_DUFF {
+        d.gain *= (1.0 + strength * (0.24 * patch + 0.16 * field)) * (1.0 + 0.5 * fbm(v3f_scale(world, 2.6), 3))
+        return
+    }
+    if g.kind == GROUND_KIND_GRAVEL {
+        strength *= 0.5
+    }
+    let damp = smoothstep_f32(0.02, 0.6, field + 0.65 * patch)
+    let dry = smoothstep_f32(0.02, 0.6, -field - 0.65 * patch)
+    d.gain *= 1.0 + strength * (0.17 * dry - 0.25 * damp)
+    let t_damp = v3f_lerp(vec3f_splat(1.0), Vec3f { x: 1.05, y: 0.98, z: 0.88 }, strength * damp)
+    let t_dry = v3f_lerp(vec3f_splat(1.0), Vec3f { x: 0.99, y: 1.01, z: 1.04 }, strength * dry)
+    d.tint = v3f_mul(d.tint, v3f_mul(t_damp, t_dry))
+    let slope = smoothstep_f32(0.003, 0.06, 1.0 - n.z)
+    if slope > 0.0 {
+        let q = v3f_scale(world, 0.74)
+        let qx = gradient_noise(v3f_add(v3f_scale(q, 0.9), vec3f_splat(11.3))) * 0.8
+        let qy = gradient_noise(v3f_add(v3f_scale(q, 0.9), vec3f_splat(27.1))) * 0.8
+        q = Vec3f { x: q.x + qx, y: q.y + qy, z: q.z }
+        let creep = 1.5 * fbm(v3f_add(q, vec3f_splat(5.9)), 4)
+        let lag = creep * slope * strength * (1.0 - 0.6 * moisture)
+        d.gain *= clamp_f32(1.0 + 0.22 * lag, 0.8, 1.2)
+        d.tint = v3f_mul(d.tint, Vec3f { x: 1.0 + 0.03 * lag, y: 1.0, z: 1.0 - 0.05 * lag })
+        d.roughness += 0.12 * lag
+    }
+    if lane {
+        d.gain *= 1.0 + 0.13 * g.compact
+    }
+}
+
+// ============================================================================
+// Surface Material Evaluator (exact 1:1 port of src/core/material.cpp:893-1219)
+// ============================================================================
+
+priv fn eval_detail_at(mat: SierraMaterial, ground: SierraGround, bed: bool, standing: bool, q: Vec3f) -> SierraDetail {
+    if bed {
+        return sample_ground(ground, q)
+    }
+    if !standing {
+        return sample_detail(mat.micro_detail, q)
+    }
+    let sheet = sample_detail(mat.micro_detail, v3f_scale(q, mat.bump_scale))
+    let rib = 1.0 - smoothstep_f32(0.006, 0.016, std.f32.abs(q.x - 0.46 * std.f32.round(q.x / 0.46)))
+    sheet.height += 0.94 * rib
+    sheet.gain *= 1.0 - 0.24 * rib
+    sheet
+}
+
+priv fn detail_slope(
+    mat: SierraMaterial,
+    ground: SierraGround,
+    bed: bool,
+    standing: bool,
+    coursed: bool,
+    roof: bool,
+    along: Vec3f,
+    upslope: Vec3f,
+    p: Vec3f,
+    base_height: f32,
+    dir: Vec3f,
+) -> f32 {
+    let step: f32 = 0.014
+    let delta = if roof {
+        v3f_scale(Vec3f { x: v3f_dot(dir, along), y: v3f_dot(dir, upslope), z: 0.0 }, 0.001)
+    } else if coursed {
+        v3f_scale(Vec3f { x: v3f_dot(dir, along), y: 0.0, z: dir.z }, 0.0007)
+    } else {
+        v3f_scale(dir, step)
+    }
+    (eval_detail_at(mat, ground, bed, standing, v3f_add(p, delta)).height - base_height) / step
+}
+
+@overflow(wrap)
+@inline
+priv fn asphalt_band_u32(band: f32) -> u32 {
+    band.to_i32().to_u32()
+}
+
+@overflow(wrap)
+@inline
+priv fn asphalt_sealed_hash(band: f32) -> f32 {
+    hash_float(band.to_i32().to_u32() + 0x51edu32)
+}
+
+/// Evaluate process-driven procedural weathering, micro-structure, and bump perturbation
+/// with an explicit sampled PBR texture bundle (`SierraTextureSample`).
+pub fn sierra_evaluate_surface_material_with_tex(
+    mat: SierraMaterial,
+    world: Vec3f,
+    local: Vec3f,
+    geom: Vec3f,
+    normal: Vec3f,
+    tangent: Vec3f,
+    uv: Vec2f,
+    a: SierraSurfaceAttrs,
+    state: SierraInstanceState,
+    measured: Vec4f,
+    blend: f32,
+    tex: SierraTextureSample,
+) -> SierraEvaluatedSurface {
+    let n = v3f_norm(normal)
+    let s = SierraEvaluatedSurface {
+        albedo: vec3f_splat(0.5),
+        transmittance: vec3f_zero(),
+        nir_reflectance: 0.5,
+        nir_transmittance: 0.0,
+        roughness: 0.7,
+        metallic: mat.metallic,
+        ior: mat.ior,
+        coat_weight: 0.0,
+        coat_roughness: mat.coat_roughness,
+        bump_normal: n,
+        emission: vec3f_zero(),
+        nir_emission: 0.0,
+        thermal_k: 295.0,
+        mat_class: mat.mat_class,
+        tangent: tangent,
+        anisotropy: mat.anisotropy,
+        subsurface: mat.subsurface,
+    }
+
+    if tex.has_metallic {
+        s.metallic = saturate_f32(tex.metallic)
+    }
+    if tex.has_normal {
+        let t_proj = v3f_sub(tangent, v3f_scale(n, v3f_dot(n, tangent)))
+        let t = if v3f_len_sq(t_proj) > 1e-8 { v3f_norm(t_proj) } else { SierraBasis.from_normal(n).tangent }
+        let b = v3f_cross(n, t)
+        let tn = v3f_norm(
+            v3f_add(
+                v3f_add(v3f_scale(t, tex.tangent_normal.x), v3f_scale(b, tex.tangent_normal.y)),
+                v3f_scale(n, tex.tangent_normal.z),
+            ),
+        )
+        if v3f_dot(tn, geom) * v3f_dot(n, geom) > 0.0 {
+            n = tn
+            s.bump_normal = tn
+        }
+    }
+
+    let detail_pos = if v3f_max_component(v3f_abs(world)) * mat.bump_scale > 32768.0 { local } else { world }
+    let p = v3f_scale(detail_pos, mat.bump_scale)
+    let lawn = mat.mat_class == SIERRA_MAT_CLASS_OPAQUE_DIELECTRIC &&
+               (mat.micro_detail == SIERRA_MICRO_FOLIAGE_NEEDLE || (mat.flags & SIERRA_FLAG_GROUND_LAWN) != 0u32)
+    let lane = std.f32.abs(uv.y - 1.0) < 1e-4
+    let ground = ground_conditions(mat, world, geom, uv, lawn, lane)
+    let bed = ground.kind != GROUND_KIND_NONE
+    if bed {
+        detail_pos.z -= 128.0 * std.f32.floor(detail_pos.z / 128.0)
+        p = v3f_scale(detail_pos, ground.scale)
+    }
+    let coursed = mat.micro_detail == SIERRA_MICRO_CLAPBOARD_SIDING ||
+                  mat.micro_detail == SIERRA_MICRO_CEDAR_SHAKE ||
+                  mat.micro_detail == SIERRA_MICRO_BOARD_AND_BATTEN ||
+                  mat.micro_detail == SIERRA_MICRO_RUNNING_BOND_BRICK ||
+                  mat.micro_detail == SIERRA_MICRO_STONE_VENEER
+    let along = vec3f_zero()
+    if coursed {
+        along = if std.f32.abs(geom.z) < 0.99 {
+            v3f_norm(v3f_cross(Vec3f { x: 0.0, y: 0.0, z: 1.0 }, geom))
+        } else {
+            Vec3f { x: 1.0, y: 0.0, z: 0.0 }
+        }
+        s.tangent = along
+        p = Vec3f { x: v3f_dot(local, along), y: 0.0, z: local.z }
+    }
+    let standing = mat.micro_detail == SIERRA_MICRO_CORRUGATED_METAL && (mat.flags & SIERRA_FLAG_STANDING_SEAM) != 0u32
+    let roof = mat.micro_detail == SIERRA_MICRO_SHINGLE_ROOF || standing
+    let upslope = vec3f_zero()
+    if roof {
+        along = if std.f32.abs(geom.z) < 0.99999 {
+            v3f_norm(v3f_cross(Vec3f { x: 0.0, y: 0.0, z: 1.0 }, geom))
+        } else {
+            Vec3f { x: 1.0, y: 0.0, z: 0.0 }
+        }
+        upslope = v3f_cross(geom, along)
+        p = Vec3f { x: v3f_dot(local, along), y: v3f_dot(local, upslope), z: 0.0 }
+        s.tangent = if standing { upslope } else { along }
+    }
+    let water = mat.mat_class == SIERRA_MAT_CLASS_WATER &&
+                (mat.micro_detail == SIERRA_MICRO_WATER_RIPPLE || mat.micro_detail == SIERRA_MICRO_WATER_FLOW)
+    let d = if water { detail_default() } else { eval_detail_at(mat, ground, bed, standing, p) }
+    if mat.micro_detail == SIERRA_MICRO_NONE && (mat.flags & SIERRA_FLAG_ROAD_PAINT) != 0u32 {
+        let wear_p = smoothstep_f32(
+            0.08,
+            0.54,
+            gradient_noise(v3f_scale(world, 3.0)) + 0.6 * gradient_noise(v3f_scale(world, 81.0)),
+        )
+        d.gain = 0.96 - 0.32 * wear_p
+        d.roughness = 0.32 * wear_p
+    }
+    if water {
+        let open: f32 = 1.0
+        let at = Vec2f { x: detail_pos.x, y: detail_pos.y }
+        let slope = Vec2f { x: 0.0, y: 0.0 }
+        if mat.micro_detail == SIERRA_MICRO_WATER_FLOW {
+            open = smoothstep_f32(0.0, 0.05, a.height_above_ground)
+            slope = sierra_current(Vec2f { x: world.x, y: world.y }, uv, a.height_above_ground)
+        }
+        let br = v2f_scale(sierra_breeze(at, mat.bump_scale), mat.bump_strength)
+        slope = v2f_scale(v2f_add(slope, br), open)
+        let denom = std.f32.sqrt(1.0 + 2.5 * v2f_dot(slope, slope))
+        slope = Vec2f { x: slope.x / denom, y: slope.y / denom }
+        let perturbed = v3f_norm(Vec3f { x: n.x - slope.x, y: n.y - slope.y, z: n.z })
+        if v3f_dot(perturbed, geom) * v3f_dot(n, geom) > 0.0 {
+            s.bump_normal = perturbed
+        }
+    } else if mat.bump_strength > 0.0 && mat.micro_detail != SIERRA_MICRO_NONE && mat.bump_scale > 0.0 {
+        let t_proj = v3f_sub(tangent, v3f_scale(n, v3f_dot(n, tangent)))
+        let t = if v3f_len_sq(t_proj) > 1e-8 { v3f_norm(t_proj) } else { SierraBasis.from_normal(n).tangent }
+        let b = v3f_cross(n, t)
+        let st = detail_slope(mat, ground, bed, standing, coursed, roof, along, upslope, p, d.height, t)
+        let sb = detail_slope(mat, ground, bed, standing, coursed, roof, along, upslope, p, d.height, b)
+        let strength: f32 = if ground.kind == GROUND_KIND_TURF { 0.62 } else { mat.bump_strength }
+        let gradient = v3f_scale(v3f_add(v3f_scale(t, st), v3f_scale(b, sb)), strength)
+        let perturbed = v3f_norm(v3f_sub(n, gradient))
+        if v3f_dot(perturbed, geom) * v3f_dot(n, geom) > 0.0 {
+            s.bump_normal = perturbed
+        }
+    }
+
+    let variation: f32 = 0.0
+    if mat.micro_detail != SIERRA_MICRO_NONE && mat.micro_detail != SIERRA_MICRO_WATER_RIPPLE && !water {
+        let is_foliage = mat.mat_class == SIERRA_MAT_CLASS_THIN_FOLIAGE ||
+                         mat.micro_detail == SIERRA_MICRO_FOLIAGE_NEEDLE
+        let mp = world
+        let fine = gradient_noise(v3f_scale(local, 2.7)) + 0.45 * gradient_noise(v3f_scale(local, 18.0))
+        let macro_v = 0.65 * gradient_noise(v3f_scale(mp, 0.55)) + 0.45 * gradient_noise(v3f_scale(mp, 0.17))
+        variation = 0.65 * fine + 0.85 * macro_v
+        if is_foliage {
+            let crown_mottle = 0.60 * gradient_noise(v3f_scale(mp, 0.85)) + 0.40 * gradient_noise(v3f_scale(mp, 0.24))
+            d.gain *= 1.0 + 0.11 * fine + 0.16 * crown_mottle
+            d.tint = v3f_mul(d.tint, Vec3f { x: 1.0 + 0.07 * crown_mottle, y: 1.0 + 0.04 * crown_mottle, z: 1.0 - 0.08 * crown_mottle })
+        } else {
+            d.gain *= 1.0 + 0.16 * fine + 0.15 * macro_v
+            d.tint = v3f_mul(d.tint, Vec3f { x: 1.0 + 0.045 * macro_v, y: 1.0 + 0.015 * macro_v, z: 1.0 - 0.05 * macro_v })
+        }
+        if mat.micro_detail == SIERRA_MICRO_CONCRETE_CAST {
+            if blend > 0.0 && geom.z > 0.9 {
+                s.bump_normal = v3f_norm(v3f_lerp(s.bump_normal, n, 0.66 * blend))
+            }
+            let slab_x = std.f32.floor(world.x * 0.45)
+            let slab_y = std.f32.floor(world.y * 0.45)
+            let slab_tone = value_noise(Vec3f { x: slab_x, y: slab_y, z: 1.3 }) - 0.5
+            let jx = std.f32.abs(world.x * 0.45 - std.f32.round(world.x * 0.45))
+            let jy = std.f32.abs(world.y * 0.45 - std.f32.round(world.y * 0.45))
+            let joint = 1.0 - smoothstep_f32(0.0, 0.022, std.f32.min(jx, jy))
+            d.gain *= (1.0 + 0.13 * slab_tone) * (1.0 - 0.22 * joint)
+        } else if mat.micro_detail == SIERRA_MICRO_SHINGLE_ROOF {
+            let blotch = fbm(v3f_mul(world, Vec3f { x: 0.42, y: 0.42, z: 0.65 }), 3)
+            let tab_var = gradient_noise(v3f_scale(world, 1.9))
+            let streak_z = fbm(v3f_mul(world, Vec3f { x: 1.15, y: 1.15, z: 0.28 }), 2)
+            d.gain *= 1.0 + 0.20 * blotch + 0.11 * tab_var + 0.09 * streak_z
+            d.tint = v3f_mul(d.tint, Vec3f { x: 1.0 + 0.05 * blotch, y: 1.0 + 0.02 * tab_var, z: 1.0 - 0.05 * blotch })
+            let moss_patch = smoothstep_f32(0.24, 0.70, blotch + 0.35 * (1.0 - saturate_f32(a.sky_exposure)))
+            d.tint = v3f_lerp(d.tint, Vec3f { x: 0.86, y: 0.95, z: 0.80 }, 0.26 * moss_patch)
+            d.roughness += 0.16 * blotch
+        } else if mat.micro_detail == SIERRA_MICRO_ASPHALT_PAVING {
+            let patch = fbm(v3f_scale(world, 0.22), 3)
+            let repair = smoothstep_f32(0.32, 0.62, fbm(v3f_add(v3f_scale(world, 0.11), Vec3f { x: 7.3, y: -4.1, z: 0.0 }), 2))
+            d.gain *= (1.0 + 0.13 * patch) * (1.0 - 0.14 * repair)
+            let crack_along = 0.81 * world.x + 0.586 * world.y
+            let crack_across = 0.81 * world.y - 0.586 * world.x
+            let band = std.f32.round(crack_across / 2.7)
+            let seed = hash_float(asphalt_band_u32(band))
+            let q = Vec3f { x: crack_along, y: band, z: seed }
+            let lateral = crack_across - 2.7 * band + 1.6 * (seed - 0.5) +
+                          0.39 * fbm(v3f_scale(q, 1.4), 5) + 0.022 * gradient_noise(v3f_scale(world, 41.0))
+            let branch = crack_along * 0.83 + seed
+            let t = branch - std.f32.floor(branch)
+            let side: f32 = if seed < 0.5 { -1.0 } else { 1.0 }
+            let fork = lateral - side * t * (0.54 + 0.2 * gradient_noise(v3f_scale(q, 13.0)))
+            let crack = std.f32.max(
+                1.0 - smoothstep_f32(0.001, 0.007, std.f32.abs(lateral)),
+                (1.0 - smoothstep_f32(0.001, 0.004, std.f32.abs(fork))) * (1.0 - smoothstep_f32(0.0, 0.55, t)),
+            )
+            crack *= smoothstep_f32(-0.1, 0.24, gradient_noise(v3f_add(v3f_scale(q, 0.67), vec3f_splat(4.5))))
+            d.gain *= 1.0 - 0.74 * crack
+            let sealed: f32 = if asphalt_sealed_hash(band) < 0.3 {
+                smoothstep_f32(0.05, 0.3, gradient_noise(v3f_add(v3f_scale(q, 0.31), vec3f_splat(8.1))))
+            } else {
+                0.0
+            }
+            let tar = sealed * (1.0 - smoothstep_f32(0.022, 0.034, std.f32.abs(lateral) + 0.008 * gradient_noise(v3f_scale(world, 23.0))))
+            if uv.y > 0.5 {
+                let u = saturate_f32(std.f32.abs(uv.x) + 0.029 * gradient_noise(v3f_scale(world, 0.36)))
+                let worn = 1.0 + 0.9 * gradient_noise(v3f_add(v3f_scale(world, 0.13), vec3f_splat(3.3)))
+                let track = worn * (std.f32.exp(-sqr_f32((u - 0.46) / 0.11)) + 0.65 * std.f32.exp(-sqr_f32((u - 0.74) / 0.10)))
+                let oil = std.f32.exp(-sqr_f32((u - 0.58) / 0.09))
+                let gutter = smoothstep_f32(0.80, 0.99, u)
+                d.gain *= 1.0 + 0.12 * track - 0.13 * oil - 0.11 * gutter
+                d.roughness += -0.55 * track + 0.14 * gutter
+                let seam = std.f32.abs(uv.x) - 0.62 - 0.05 * gradient_noise(v3f_scale(world, 0.27)) -
+                           0.008 * gradient_noise(v3f_scale(world, 3.1))
+                let off_s: f32 = if uv.x > 0.0 { 17.0 } else { 31.0 }
+                let open_s = smoothstep_f32(0.02, 0.28, gradient_noise(v3f_add(v3f_scale(world, 0.09), vec3f_splat(off_s))))
+                tar = std.f32.max(tar, open_s * (1.0 - smoothstep_f32(0.006, 0.010, std.f32.abs(seam))))
+            }
+            d.gain *= 1.0 - 0.55 * tar
+            d.roughness -= 2.2 * tar
+        } else if mat.micro_detail == SIERRA_MICRO_MEMBRANE_ROOF {
+            let pond = fbm(v3f_add(v3f_scale(world, 0.21), Vec3f { x: 3.1, y: -1.7, z: 0.0 }), 3)
+            let ring = smoothstep_f32(0.15, 0.60, std.f32.abs(pond))
+            let roll = 1.0 - smoothstep_f32(0.0, 0.05, std.f32.abs(std.f32.sin(world.x * 1.05)))
+            d.gain *= (0.91 - 0.17 * ring + 0.12 * pond) * (1.0 - 0.15 * roll)
+            d.tint = v3f_lerp(d.tint, Vec3f { x: 0.92, y: 0.90, z: 0.84 }, 0.32 * ring)
+            d.roughness += 0.16 * ring
+        }
+    }
+
+    if bed {
+        weather_ground(mut d, ground, world, n, blend, lane, saturate_f32(a.moisture))
+    }
+    if lawn && !bed && mat.micro_detail != SIERRA_MICRO_NONE {
+        let blade = Vec3f {
+            x: 0.83 * world.x + 0.56 * world.y,
+            y: 0.83 * world.y - 0.56 * world.x,
+            z: world.z,
+        }
+        let tips = gradient_noise(v3f_mul(blade, Vec3f { x: 47.0, y: 245.0, z: 23.0 }))
+        let thatch = gradient_noise(v3f_mul(blade, Vec3f { x: 198.0, y: 38.0, z: 31.0 }))
+        let dry = smoothstep_f32(0.22, 0.64, thatch + 0.35 * variation)
+        d.gain *= 1.0 + 0.5 * tips + 0.3 * thatch
+        d.tint = v3f_mul(d.tint, Vec3f { x: 1.0 + 0.45 * dry, y: 1.0 - 0.11 * dry, z: 1.0 - 0.22 * dry })
+        s.bump_normal = v3f_norm(v3f_add(n, v3f_scale(Vec3f { x: tips, y: thatch, z: 0.0 }, 0.82)))
+    }
+    if mat.micro_detail == SIERRA_MICRO_FOLIAGE_NEEDLE && mat.mat_class == SIERRA_MAT_CLASS_THIN_FOLIAGE {
+        let tip = saturate_f32(uv.y)
+        d.tint = v3f_mul(d.tint, Vec3f { x: 0.83 + 0.44 * tip, y: 0.93 + 0.16 * tip, z: 1.0 - 0.09 * tip })
+    }
+
+    let measured_xyz = Vec3f { x: measured.x, y: measured.y, z: measured.z }
+    let rgb = v3f_lerp(mat.reflectance.to_linear_srgb(), measured_xyz, blend)
+    let nir = lerp_f32(mat.reflectance.nir_850nm(), measured.w, blend)
+    if d.soil > 0.0 {
+        rgb = v3f_lerp(rgb, Vec3f { x: 0.094, y: 0.064, z: 0.038 }, d.soil)
+        nir = lerp_f32(nir, 0.149, d.soil)
+    }
+    if tex.has_albedo {
+        rgb = v3f_lerp(tex.albedo, measured_xyz, blend)
+        if tex.has_nir {
+            nir = lerp_f32(tex.nir, measured.w, blend)
+        } else {
+            let est_nir = if mat.mat_class == SIERRA_MAT_CLASS_THIN_FOLIAGE {
+                clamp_f32(0.35 + 0.35 * tex.albedo.y, 0.20, 0.65)
+            } else {
+                clamp_f32(sierra_luminance(tex.albedo) * 1.08, 0.02, 0.92)
+            }
+            nir = lerp_f32(est_nir, measured.w, blend)
+        }
+    }
+    if tex.has_emission {
+        s.emission = v3f_max(vec3f_zero(), tex.emission)
+        s.nir_emission = sierra_luminance(s.emission) * 0.5
+    }
+
+    if mat.mat_class == SIERRA_MAT_CLASS_WATER || mat.mat_class == SIERRA_MAT_CLASS_THIN_GLASS {
+        s.albedo = v3f_clamp(v3f_mul(rgb, state.tint_scale), 0.0, 1.0)
+        s.nir_reflectance = saturate_f32(nir * state.nir_scale)
+        s.roughness = clamp_f32(mat.roughness, 0.012, 1.0)
+        s.coat_weight = 0.0
+        if mat.mat_class == SIERRA_MAT_CLASS_WATER {
+            s.thermal_k = 288.0
+        }
+        s.transmittance = v3f_clamp(v3f_mul(mat.transmittance.to_linear_srgb(), state.tint_scale), 0.0, 1.0)
+        s.nir_transmittance = saturate_f32(mat.transmittance.nir_850nm())
+        if mat.micro_detail == SIERRA_MICRO_WATER_FLOW {
+            let at = Vec2f { x: world.x, y: world.y }
+            s.coat_weight = sierra_foam_cover(at, uv, a.wear)
+            if s.coat_weight > 0.0 {
+                let h40 = sierra_wave(Vec2f { x: at.x / 0.021, y: at.y / 0.021 }, 40u32).height
+                let h41 = sierra_wave(Vec2f { x: at.x / 0.0075, y: at.y / 0.0075 }, 41u32).height
+                s.coat_roughness = clamp_f32(0.56 + 0.16 * s.coat_weight + 0.09 * h40 + 0.06 * h41, 0.45, 0.74)
+            }
+        }
+        return s
+    }
+
+    let jitter = clamp_f32(a.color_jitter, -1.0, 1.0)
+    let exposure = saturate_f32(a.sky_exposure)
+    let base_ao: f32 = if tex.has_ao { a.ao * saturate_f32(tex.ao) } else { a.ao }
+    let crevice = saturate_f32(0.67 * (1.0 - base_ao) - 0.55 * a.curvature)
+    let wear = saturate_f32(a.wear + state.weathering * (0.45 + 0.4 * exposure + 0.3 * saturate_f32(a.curvature)))
+    let streak = a.drip_factor * value_noise(v3f_mul(world, Vec3f { x: 16.0, y: 16.0, z: 0.65 }))
+    let damp = saturate_f32(1.0 - smoothstep_f32(0.025, 0.63, a.height_above_ground + 0.18 * variation))
+    let porous = bed || mat.micro_detail == SIERRA_MICRO_GRANITE_MINERAL
+    let soak: f32 = if porous { saturate_f32(a.moisture) } else { 0.0 }
+    if soak > 0.0 && soak < 1.0 {
+        let soak_n = 0.30 * gradient_noise(v3f_scale(world, 1.9)) +
+                     0.20 * gradient_noise(v3f_scale(world, 7.1)) +
+                     0.08 * gradient_noise(v3f_scale(world, 41.0))
+        soak = saturate_f32(soak + 4.0 * soak * (1.0 - soak) * soak_n)
+    }
+    let pores = smoothstep_f32(0.06, 0.58, soak)
+    let glaze = smoothstep_f32(0.68, 0.98, soak)
+    let mat_moist: f32 = if porous { 0.0 } else { a.moisture }
+    let wet = saturate_f32(state.moisture + mat_moist + 0.37 * streak + 0.16 * damp * (1.0 - exposure))
+    let stain = saturate_f32(wear * (0.22 + 0.33 * crevice + 0.24 * streak + 0.19 * variation) + 0.13 * streak)
+    let gain = d.gain * (1.0 + 0.23 * jitter) * (1.0 - 0.27 * crevice) * (1.0 - wet * mat.moisture_darkening) *
+               (1.0 - std.f32.min(0.6, 1.25 * mat.moisture_darkening) * pores)
+    let color = v3f_mul(v3f_mul(rgb, d.tint), state.tint_scale)
+    color = v3f_mul(color, Vec3f { x: 1.0 + 0.09 * jitter, y: 1.0, z: 1.0 - 0.12 * jitter })
+    s.albedo = v3f_lerp(v3f_scale(color, gain), mat.weathering_tint, stain)
+    s.nir_reflectance = lerp_f32(nir * gain * state.nir_scale, 0.139, stain)
+    let base_rough: f32 = if tex.has_roughness { saturate_f32(tex.roughness) } else { mat.roughness }
+    s.roughness = base_rough + mat.roughness_variation * (d.roughness + 0.44 * variation + 0.37 * wear)
+    s.roughness *= 1.0 - 0.42 * wet
+    let coat = mat.coat_weight
+    if mat.mat_class == SIERRA_MAT_CLASS_THIN_FOLIAGE {
+        coat *= 0.35
+        s.coat_roughness = std.f32.max(s.coat_roughness, 0.42)
+        s.ior = std.f32.min(s.ior, 1.3)
+    }
+    s.coat_weight = saturate_f32(coat + 0.48 * wet)
+    if porous && pores > 0.0 {
+        s.albedo = v3f_mul(s.albedo, v3f_lerp(vec3f_splat(1.0), Vec3f { x: 1.05, y: 1.0, z: 0.92 }, pores))
+        glaze *= 0.2 + 0.8 * smoothstep_f32(
+            -0.12,
+            0.3,
+            gradient_noise(v3f_scale(world, 8.7)) + 0.7 * gradient_noise(v3f_scale(world, 31.0)),
+        )
+        let sheen = clamp_f32(0.27 + 0.16 * gradient_noise(v3f_scale(world, 23.0)), 0.18, 0.32)
+        s.roughness = lerp_f32(s.roughness * (1.0 - 0.15 * pores), sheen, glaze)
+        s.bump_normal = v3f_norm(v3f_lerp(s.bump_normal, n, 0.2 * glaze))
+    }
+    if bed && mat.roughness >= 0.8 {
+        let dry = 1.0 - smoothstep_f32(0.08, 0.5, std.f32.max(wet, glaze))
+        s.roughness = lerp_f32(s.roughness, clamp_f32(s.roughness, 0.84, 0.96), dry)
+        s.ior = lerp_f32(lerp_f32(s.ior, 1.33, glaze), 1.18, dry)
+    }
+    if mat.micro_detail == SIERRA_MICRO_ASPHALT_PAVING && lane {
+        let dust = sierra_raveling(uv, world)
+        s.albedo = v3f_lerp(s.albedo, v3f_scale(Vec3f { x: 0.155, y: 0.132, z: 0.102 }, gain), 0.78 * dust)
+        s.nir_reflectance = lerp_f32(s.nir_reflectance, 0.19 * gain, 0.78 * dust)
+        s.roughness = lerp_f32(s.roughness, 0.94, dust * (1.0 - wet))
+    }
+    if (mat.flags & SIERRA_FLAG_SOLAR_PANEL) != 0u32 {
+        s.ior = std.f32.sqrt(mat.ior)
+        s.roughness = std.f32.hypot(s.roughness, 0.35)
+        s.coat_weight = 0.48 * wet
+    }
+    if mat.micro_detail == SIERRA_MICRO_CONCRETE_CAST || mat.micro_detail == SIERRA_MICRO_GRANITE_MINERAL {
+        let sheltered = 0.44 * (1.0 - exposure) + 0.65 * crevice
+        let growth = saturate_f32(0.61 * damp + 0.51 * wet + sheltered + 0.28 * wear)
+        let patch = gradient_noise(v3f_scale(world, 7.0)) + 0.49 * gradient_noise(v3f_scale(world, 33.0))
+        let moss = 0.76 * smoothstep_f32(0.52, 1.21, growth + 0.52 * patch)
+        s.albedo = v3f_lerp(s.albedo, Vec3f { x: 0.064, y: 0.083, z: 0.029 }, moss)
+        s.nir_reflectance = lerp_f32(s.nir_reflectance, 0.355, moss)
+        s.roughness += 0.116 * moss
+    }
+
+    let scorch = saturate_f32(state.scorch)
+    let snow = saturate_f32(state.snow * exposure * smoothstep_f32(0.08, 0.75, geom.z))
+    if mat.mat_class == SIERRA_MAT_CLASS_THIN_FOLIAGE {
+        s.thermal_k = 288.0 + 7.0 * exposure
+    } else if mat.micro_detail == SIERRA_MICRO_ASPHALT_PAVING ||
+              mat.micro_detail == SIERRA_MICRO_MEMBRANE_ROOF ||
+              mat.micro_detail == SIERRA_MICRO_SHINGLE_ROOF ||
+              mat.micro_detail == SIERRA_MICRO_CORRUGATED_METAL {
+        s.thermal_k += 13.0 * exposure * (1.0 - wet) * saturate_f32(1.35 - 3.0 * sierra_luminance(s.albedo))
+    }
+    s.thermal_k = std.f32.max(s.thermal_k, state.char_temp_k)
+    if scorch > 0.0 || state.char_temp_k > 480.0 {
+        let is_bark = mat.micro_detail == SIERRA_MICRO_BARK_FISSURE || mat.micro_detail == SIERRA_MICRO_WOOD_GRAIN
+        sierra_burn(mut s, detail_pos, geom, uv, crevice, scorch, state.char_temp_k, is_bark)
+        scorch = std.f32.max(scorch, smoothstep_f32(0.34, 0.64, scorch))
+    }
+    s.coat_weight *= 1.0 - scorch
+    if state.moisture > 0.0 {
+        let horiz = smoothstep_f32(0.18, 0.78, geom.z)
+        let wall_base = (1.0 - horiz) * (0.20 + 0.35 * (1.0 - smoothstep_f32(0.1, 1.3, a.height_above_ground)))
+        let film = smoothstep_f32(0.0, 0.72, state.moisture) * saturate_f32(horiz + wall_base)
+        s.coat_weight = lerp_f32(s.coat_weight, 0.85, film)
+        s.coat_roughness = lerp_f32(s.coat_roughness, 0.08 - 0.05 * wet, film)
+    }
+    s.albedo = v3f_lerp(s.albedo, Vec3f { x: 0.88, y: 0.91, z: 0.95 }, snow)
+    s.nir_reflectance = lerp_f32(s.nir_reflectance, 0.74, snow)
+    s.roughness = clamp_f32(lerp_f32(s.roughness, 0.84, snow), 0.012, 1.0)
+    s.thermal_k = lerp_f32(s.thermal_k, 271.0, snow)
+    s.emission = v3f_scale(s.emission, 1.0 - snow)
+    s.nir_emission *= 1.0 - snow
+    let clear = (1.0 - scorch) * (1.0 - snow)
+    s.metallic *= clear
+    s.coat_weight *= 1.0 - snow
+    s.albedo = v3f_clamp(s.albedo, 0.0, 1.0)
+    s.nir_reflectance = saturate_f32(s.nir_reflectance)
+    let raw_trans = v3f_clamp(v3f_scale(v3f_mul(mat.transmittance.to_linear_srgb(), state.tint_scale), clear), 0.0, 1.0)
+    s.transmittance = v3f_min(v3f_sub(vec3f_splat(1.0), s.albedo), raw_trans)
+    s.nir_transmittance = std.f32.min(1.0 - s.nir_reflectance, saturate_f32(mat.transmittance.nir_850nm() * clear))
+    s.subsurface = lerp_f32(s.subsurface * (1.0 - scorch), 0.72, snow)
+    s.anisotropy *= clear
+    if mat.micro_detail == SIERRA_MICRO_SNOW_SPARKLE {
+        sierra_snow_relief(mut s, detail_pos, n, 1.0)
+        s.thermal_k = 271.0
+    }
+    if state.moisture > 0.25 || snow > 0.0 {
+        if geom.z < 0.78 {
+            let runoff = (1.0 - smoothstep_f32(0.18, 0.78, geom.z)) * smoothstep_f32(0.25, 0.7, state.moisture)
+            let base = 1.0 - smoothstep_f32(0.1, 1.3, a.height_above_ground)
+            s.coat_weight = lerp_f32(s.coat_weight, (0.05 + 0.06 * base) * (1.0 - snow), runoff)
+            s.coat_roughness = lerp_f32(s.coat_roughness, 0.46, runoff)
+            s.roughness = lerp_f32(s.roughness, std.f32.max(0.58, mat.roughness * 0.91), runoff * (1.0 - snow))
+        }
+        if !lawn && geom.z > 0.88 && state.moisture > 0.82 {
+            let pool = smoothstep_f32(0.82, 0.97, state.moisture)
+            s.coat_weight = 0.88 * (1.0 - snow)
+            s.coat_roughness = lerp_f32(0.04, 0.018, pool)
+            s.bump_normal = v3f_norm(v3f_add(v3f_lerp(s.bump_normal, geom, pool), sierra_rain_ripples(detail_pos)))
+        }
+        if snow > 0.0 {
+            sierra_snow_relief(mut s, detail_pos, n, snow)
+        }
+    }
+    if lawn && snow == 0.0 {
+        s.roughness = clamp_f32(0.95 + 0.045 * variation, 0.92, 0.97)
+        s.coat_weight = 0.0
+        s.ior = 1.14
+    }
+    s
+}
+
+/// Evaluate process-driven procedural weathering, micro-structure, and bump perturbation
+/// in world/local coordinates for a surface hit — exact 1:1 port of `sierra::evaluate_surface_material`.
+pub fn sierra_evaluate_surface_material(
+    mat: SierraMaterial,
+    world_pos: Vec3f,
+    local_pos: Vec3f,
+    geom_normal: Vec3f,
+    shading_normal: Vec3f,
+    tangent: Vec3f,
+    uv: Vec2f,
+    attrs: SierraSurfaceAttrs,
+    inst_state: SierraInstanceState,
+    measured_rgbnir: Vec4f,
+    albedo_blend: f32,
+) -> SierraEvaluatedSurface {
+    sierra_evaluate_surface_material_with_tex(
+        mat,
+        world_pos,
+        local_pos,
+        geom_normal,
+        shading_normal,
+        tangent,
+        uv,
+        attrs,
+        inst_state,
+        measured_rgbnir,
+        albedo_blend,
+        sierra_texture_sample_none(),
+    )
+}

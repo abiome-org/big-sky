@@ -1,0 +1,841 @@
+namespace atmo
+
+// ============================================================================
+// Orbital Horizon — Curved WGS84 Forested Mountain Backdrop, Hero Tile to Limb
+//
+// Concentric polar rings around the hero tile: individual trees to 5 km, tree clusters to
+// 20 km, then eroded alpine ridges whose canopy, scree, and snow live in vertex albedo out
+// to 80 km and, on request, to the visible limb. Each vertex and instance is a pure function
+// of its index, so `cuda/sierra_volumetrics.cuh` emits the same scene in the same order.
+//
+// The tangent-plane drop solves the WGS84 quadric in closed form. The parabola `r^2 / 2R`
+// alone is about 2 cm short at 80 km.
+// ============================================================================
+
+pub const HORIZON_MAX_RINGS: u64 = 5
+pub const HORIZON_SPECIES_COUNT: u64 = 28
+
+/// Region bits, matching `ecology.regions` in `knowledge/plants/species_index.json`.
+pub const BIOME_PACIFIC_NORTHWEST: u32 = 1
+pub const BIOME_ROCKY_MOUNTAINS: u32 = 2
+pub const BIOME_SIERRA_NEVADA: u32 = 4
+pub const BIOME_EASTERN: u32 = 8
+pub const BIOME_SOUTHWEST: u32 = 16
+pub const BIOME_CALIFORNIA_COAST: u32 = 32
+
+// ============================================================================
+// Exact WGS84 Curvature in the Local Tangent Frame
+// ============================================================================
+
+/// The WGS84 ellipsoid as a quadric in ENU coordinates at a surface point:
+/// `inv_rn x^2 + inv_rm y^2 + 2 c_yz y z + c_zz z^2 + 2 z = 0`.
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct Wgs84Curvature {
+    /// Reciprocal prime-vertical radius (east-west).
+    pub inv_rn: f64
+    /// Reciprocal meridional radius (north-south).
+    pub inv_rm: f64
+    pub c_yz: f64
+    pub c_zz: f64
+}
+
+pub fn Wgs84Curvature.at(lat_deg: f64) -> Wgs84Curvature {
+    let lat = lat_deg * core.DEG_TO_RAD
+    let s = std.f64.sin(lat)
+    let c = std.f64.cos(lat)
+    let ia = 1.0 / (core.WGS84_A * core.WGS84_A)
+    let ib = 1.0 / (core.WGS84_B * core.WGS84_B)
+    // Distance from the Earth's center to the tangent plane.
+    let support = core.WGS84_A * std.f64.sqrt(1.0 - core.WGS84_E2 * s * s)
+    Wgs84Curvature {
+        inv_rn: ia * support,
+        inv_rm: (s * s * ia + c * c * ib) * support,
+        c_yz: s * c * (ib - ia) * support,
+        c_zz: (c * c * ia + s * s * ib) * support,
+    }
+}
+
+/// Exact vertical drop from the tangent plane to the ellipsoid at east `x`, north `y`.
+pub fn Wgs84Curvature.drop_m(w: Wgs84Curvature, x: f64, y: f64) -> f64 {
+    let q = w.inv_rn * x * x + w.inv_rm * y * y
+    let h = 1.0 + w.c_yz * y
+    q / (h + std.f64.sqrt(std.f64.max(0.0, h * h - w.c_zz * q)))
+}
+
+/// The parabola `r^2 / (2 R)` with the Euler radius for the azimuth.
+pub fn Wgs84Curvature.osculating_drop_m(w: Wgs84Curvature, x: f64, y: f64) -> f64 {
+    0.5 * (w.inv_rn * x * x + w.inv_rm * y * y)
+}
+
+/// Geodetic up at the ellipsoid point under `(x, y)`.
+pub fn Wgs84Curvature.up_at(w: Wgs84Curvature, x: f64, y: f64) -> core.Vec3d {
+    let z = -w.drop_m(x, y)
+    core.v3d_norm(core.vec3d(w.inv_rn * x, w.inv_rm * y + w.c_yz * z, 1.0 + w.c_yz * y + w.c_zz * z))
+}
+
+/// Nearest ellipsoid hit of a tangent-frame ray, or a negative distance past the limb.
+pub fn Wgs84Curvature.ray_hit(w: Wgs84Curvature, o: core.Vec3d, d: core.Vec3d) -> f64 {
+    let a = w.inv_rn * d.x * d.x + w.inv_rm * d.y * d.y + 2.0 * w.c_yz * d.y * d.z + w.c_zz * d.z * d.z
+    let b = w.inv_rn * o.x * d.x + w.inv_rm * o.y * d.y + w.c_yz * (o.y * d.z + o.z * d.y) + w.c_zz * o.z * d.z + d.z
+    let c = w.inv_rn * o.x * o.x + w.inv_rm * o.y * o.y + 2.0 * w.c_yz * o.y * o.z + w.c_zz * o.z * o.z + 2.0 * o.z
+    let disc = b * b - a * c
+    if disc < 0.0 || b >= 0.0 {
+        return -1.0
+    }
+    c / (-b + std.f64.sqrt(disc))
+}
+
+/// Sight line grazing the ellipsoid.
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct EarthLimb {
+    /// Rise per horizontal meter of the grazing ray (negative: the horizon dips).
+    pub slope: f64
+    /// Straight-line distance to the grazing point.
+    pub distance_m: f64
+}
+
+/// The limb seen from `height_m` above the frame origin toward azimuth unit vector `(ux, uy)`.
+pub fn Wgs84Curvature.limb(w: Wgs84Curvature, height_m: f64, ux: f64, uy: f64) -> EarthLimb {
+    let h = std.f64.max(0.0, height_m)
+    let q = w.inv_rn * ux * ux + w.inv_rm * uy * uy
+    let e = w.c_yz * uy
+    let s = e * h - std.f64.sqrt(q * h * (2.0 + w.c_zz * h))
+    let a = q + 2.0 * e * s + w.c_zz * s * s
+    let b = s + h * (e + w.c_zz * s)
+    EarthLimb { slope: s, distance_m: -b / a * std.f64.sqrt(1.0 + s * s) }
+}
+
+// ============================================================================
+// Species Catalog
+// ============================================================================
+
+/// `asset` is the mesh plugin in `build/assets/<asset>.so`. Where the index lists a species that
+/// has no plugin of its own, `exact_mesh` is false and `asset` is its closest relative.
+@derive(Show)
+pub struct HorizonSpeciesName {
+    pub species_id: str
+    pub asset: str
+    pub exact_mesh: bool
+}
+
+/// Numeric half of the catalog, uploaded to the GPU as is. Values come from
+/// `knowledge/plants/species_index.json`; reflectance is the live-foliage curve at
+/// 640, 560, and 480 nm, with `nir` at 850 nm.
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct HorizonSpecies {
+    pub height_typical_m: f32
+    pub height_max_m: f32
+    pub crown_ratio: f32
+    pub elevation_min_m: f32
+    pub elevation_max_m: f32
+    pub moisture: f32
+    pub reflectance: core.Vec3f
+    pub nir: f32
+    pub regions: u32
+    pub conifer: u32
+}
+
+pub const HORIZON_SPECIES_NAMES: [HorizonSpeciesName; 28] = [
+    HorizonSpeciesName { species_id: "pseudotsuga_menziesii", asset: "douglas_fir", exact_mesh: true },
+    HorizonSpeciesName { species_id: "pinus_ponderosa", asset: "ponderosa_pine", exact_mesh: true },
+    HorizonSpeciesName { species_id: "picea_engelmannii", asset: "blue_spruce", exact_mesh: false },
+    HorizonSpeciesName { species_id: "abies_lasiocarpa", asset: "balsam_fir", exact_mesh: false },
+    HorizonSpeciesName { species_id: "populus_tremuloides", asset: "quaking_aspen", exact_mesh: true },
+    HorizonSpeciesName { species_id: "pinus_contorta", asset: "lodgepole_pine", exact_mesh: true },
+    HorizonSpeciesName { species_id: "thuja_plicata", asset: "western_redcedar", exact_mesh: true },
+    HorizonSpeciesName { species_id: "tsuga_heterophylla", asset: "eastern_hemlock", exact_mesh: false },
+    HorizonSpeciesName { species_id: "alnus_rubra", asset: "red_alder", exact_mesh: true },
+    HorizonSpeciesName { species_id: "abies_concolor", asset: "white_fir", exact_mesh: true },
+    HorizonSpeciesName { species_id: "pinus_lambertiana", asset: "sugar_pine", exact_mesh: true },
+    HorizonSpeciesName { species_id: "calocedrus_decurrens", asset: "incense_cedar", exact_mesh: true },
+    HorizonSpeciesName { species_id: "sequoia_sempervirens", asset: "coast_redwood", exact_mesh: true },
+    HorizonSpeciesName { species_id: "juniperus_occidentalis", asset: "western_juniper", exact_mesh: true },
+    HorizonSpeciesName { species_id: "picea_pungens", asset: "blue_spruce", exact_mesh: true },
+    HorizonSpeciesName { species_id: "pinus_edulis", asset: "pinyon_pine", exact_mesh: true },
+    HorizonSpeciesName { species_id: "abies_balsamea", asset: "balsam_fir", exact_mesh: true },
+    HorizonSpeciesName { species_id: "picea_mariana", asset: "black_spruce", exact_mesh: true },
+    HorizonSpeciesName { species_id: "pinus_strobus", asset: "eastern_white_pine", exact_mesh: true },
+    HorizonSpeciesName { species_id: "tsuga_canadensis", asset: "eastern_hemlock", exact_mesh: true },
+    HorizonSpeciesName { species_id: "acer_rubrum", asset: "red_maple", exact_mesh: true },
+    HorizonSpeciesName { species_id: "acer_saccharum", asset: "sugar_maple", exact_mesh: true },
+    HorizonSpeciesName { species_id: "betula_papyrifera", asset: "paper_birch", exact_mesh: true },
+    HorizonSpeciesName { species_id: "fagus_grandifolia", asset: "american_beech", exact_mesh: true },
+    HorizonSpeciesName { species_id: "quercus_rubra", asset: "northern_red_oak", exact_mesh: true },
+    HorizonSpeciesName { species_id: "quercus_alba", asset: "white_oak", exact_mesh: true },
+    HorizonSpeciesName { species_id: "liriodendron_tulipifera", asset: "tuliptree", exact_mesh: true },
+    HorizonSpeciesName { species_id: "pinus_taeda", asset: "loblolly_pine", exact_mesh: true },
+]
+
+pub const HORIZON_SPECIES: [HorizonSpecies; 28] = [
+    HorizonSpecies { height_typical_m: 26.518, height_max_m: 100.0, crown_ratio: 0.17, elevation_min_m: 0.0, elevation_max_m: 3200.0, moisture: 0.56, reflectance: core.Vec3f { x: 0.05627, y: 0.12946, z: 0.04668 }, nir: 0.31271, regions: 23, conifer: 1 },
+    HorizonSpecies { height_typical_m: 15.545, height_max_m: 65.0, crown_ratio: 0.19, elevation_min_m: 600.0, elevation_max_m: 3000.0, moisture: 0.35, reflectance: core.Vec3f { x: 0.05668, y: 0.13134, z: 0.04539 }, nir: 0.30256, regions: 23, conifer: 1 },
+    HorizonSpecies { height_typical_m: 14.021, height_max_m: 55.0, crown_ratio: 0.13, elevation_min_m: 600.0, elevation_max_m: 3650.0, moisture: 0.66, reflectance: core.Vec3f { x: 0.05979, y: 0.13879, z: 0.04728 }, nir: 0.31393, regions: 3, conifer: 1 },
+    HorizonSpecies { height_typical_m: 12.192, height_max_m: 45.0, crown_ratio: 0.13, elevation_min_m: 700.0, elevation_max_m: 3650.0, moisture: 0.68, reflectance: core.Vec3f { x: 0.0581, y: 0.13408, z: 0.04698 }, nir: 0.3092, regions: 3, conifer: 1 },
+    HorizonSpecies { height_typical_m: 14.63, height_max_m: 32.0, crown_ratio: 0.19, elevation_min_m: 0.0, elevation_max_m: 3500.0, moisture: 0.62, reflectance: core.Vec3f { x: 0.06184, y: 0.14604, z: 0.04788 }, nir: 0.46047, regions: 7, conifer: 0 },
+    HorizonSpecies { height_typical_m: 12.192, height_max_m: 45.0, crown_ratio: 0.13, elevation_min_m: 0.0, elevation_max_m: 3700.0, moisture: 0.43, reflectance: core.Vec3f { x: 0.06522, y: 0.14784, z: 0.04696 }, nir: 0.3185, regions: 7, conifer: 1 },
+    HorizonSpecies { height_typical_m: 18.898, height_max_m: 70.0, crown_ratio: 0.18, elevation_min_m: 0.0, elevation_max_m: 2200.0, moisture: 0.82, reflectance: core.Vec3f { x: 0.07172, y: 0.14064, z: 0.05443 }, nir: 0.30836, regions: 3, conifer: 1 },
+    HorizonSpecies { height_typical_m: 20.422, height_max_m: 75.0, crown_ratio: 0.14, elevation_min_m: 0.0, elevation_max_m: 2200.0, moisture: 0.85, reflectance: core.Vec3f { x: 0.05668, y: 0.1305, z: 0.04675 }, nir: 0.3095, regions: 3, conifer: 1 },
+    HorizonSpecies { height_typical_m: 22.25, height_max_m: 39.0, crown_ratio: 0.23, elevation_min_m: 0.0, elevation_max_m: 1100.0, moisture: 0.82, reflectance: core.Vec3f { x: 0.05615, y: 0.1323, z: 0.0468 }, nir: 0.46311, regions: 33, conifer: 0 },
+    HorizonSpecies { height_typical_m: 17.069, height_max_m: 65.0, crown_ratio: 0.17, elevation_min_m: 800.0, elevation_max_m: 3300.0, moisture: 0.49, reflectance: core.Vec3f { x: 0.05921, y: 0.13712, z: 0.04718 }, nir: 0.31332, regions: 22, conifer: 1 },
+    HorizonSpecies { height_typical_m: 26.213, height_max_m: 82.0, crown_ratio: 0.18, elevation_min_m: 300.0, elevation_max_m: 3100.0, moisture: 0.5, reflectance: core.Vec3f { x: 0.0563, y: 0.13043, z: 0.04531 }, nir: 0.29944, regions: 5, conifer: 1 },
+    HorizonSpecies { height_typical_m: 14.63, height_max_m: 60.0, crown_ratio: 0.15, elevation_min_m: 50.0, elevation_max_m: 2900.0, moisture: 0.43, reflectance: core.Vec3f { x: 0.07359, y: 0.14546, z: 0.05476 }, nir: 0.30906, regions: 5, conifer: 1 },
+    HorizonSpecies { height_typical_m: 25.298, height_max_m: 116.0, crown_ratio: 0.12, elevation_min_m: 0.0, elevation_max_m: 1000.0, moisture: 0.83, reflectance: core.Vec3f { x: 0.05396, y: 0.12252, z: 0.04636 }, nir: 0.31326, regions: 33, conifer: 1 },
+    HorizonSpecies { height_typical_m: 8.839, height_max_m: 26.0, crown_ratio: 0.38, elevation_min_m: 300.0, elevation_max_m: 3200.0, moisture: 0.22, reflectance: core.Vec3f { x: 0.07822, y: 0.15576, z: 0.05572 }, nir: 0.3271, regions: 7, conifer: 1 },
+    HorizonSpecies { height_typical_m: 13.259, height_max_m: 45.0, crown_ratio: 0.18, elevation_min_m: 1000.0, elevation_max_m: 3400.0, moisture: 0.58, reflectance: core.Vec3f { x: 0.05897, y: 0.13152, z: 0.05442 }, nir: 0.26951, regions: 2, conifer: 1 },
+    HorizonSpecies { height_typical_m: 4.877, height_max_m: 16.0, crown_ratio: 0.39, elevation_min_m: 1250.0, elevation_max_m: 2650.0, moisture: 0.23, reflectance: core.Vec3f { x: 0.05603, y: 0.12567, z: 0.04412 }, nir: 0.29617, regions: 18, conifer: 1 },
+    HorizonSpecies { height_typical_m: 10.058, height_max_m: 28.0, crown_ratio: 0.16, elevation_min_m: 0.0, elevation_max_m: 2000.0, moisture: 0.72, reflectance: core.Vec3f { x: 0.05531, y: 0.12649, z: 0.04654 }, nir: 0.30907, regions: 8, conifer: 1 },
+    HorizonSpecies { height_typical_m: 12.802, height_max_m: 30.0, crown_ratio: 0.12, elevation_min_m: 0.0, elevation_max_m: 1700.0, moisture: 0.85, reflectance: core.Vec3f { x: 0.06195, y: 0.14389, z: 0.04771 }, nir: 0.31337, regions: 8, conifer: 1 },
+    HorizonSpecies { height_typical_m: 14.935, height_max_m: 58.0, crown_ratio: 0.21, elevation_min_m: 0.0, elevation_max_m: 1700.0, moisture: 0.55, reflectance: core.Vec3f { x: 0.05392, y: 0.12411, z: 0.04491 }, nir: 0.2974, regions: 8, conifer: 1 },
+    HorizonSpecies { height_typical_m: 14.63, height_max_m: 52.0, crown_ratio: 0.21, elevation_min_m: 0.0, elevation_max_m: 1800.0, moisture: 0.78, reflectance: core.Vec3f { x: 0.05775, y: 0.13334, z: 0.04692 }, nir: 0.30894, regions: 8, conifer: 1 },
+    HorizonSpecies { height_typical_m: 17.069, height_max_m: 36.0, crown_ratio: 0.32, elevation_min_m: 0.0, elevation_max_m: 1800.0, moisture: 0.68, reflectance: core.Vec3f { x: 0.05319, y: 0.1333, z: 0.04101 }, nir: 0.51087, regions: 8, conifer: 0 },
+    HorizonSpecies { height_typical_m: 19.812, height_max_m: 40.0, crown_ratio: 0.31, elevation_min_m: 0.0, elevation_max_m: 1700.0, moisture: 0.61, reflectance: core.Vec3f { x: 0.05097, y: 0.1282, z: 0.04059 }, nir: 0.51811, regions: 8, conifer: 0 },
+    HorizonSpecies { height_typical_m: 16.459, height_max_m: 32.0, crown_ratio: 0.24, elevation_min_m: 0.0, elevation_max_m: 2100.0, moisture: 0.63, reflectance: core.Vec3f { x: 0.06059, y: 0.14345, z: 0.04761 }, nir: 0.46397, regions: 11, conifer: 0 },
+    HorizonSpecies { height_typical_m: 13.106, height_max_m: 38.0, crown_ratio: 0.34, elevation_min_m: 0.0, elevation_max_m: 1700.0, moisture: 0.66, reflectance: core.Vec3f { x: 0.04858, y: 0.12169, z: 0.0402 }, nir: 0.51593, regions: 8, conifer: 0 },
+    HorizonSpecies { height_typical_m: 21.488, height_max_m: 43.0, crown_ratio: 0.34, elevation_min_m: 0.0, elevation_max_m: 1700.0, moisture: 0.55, reflectance: core.Vec3f { x: 0.07049, y: 0.1513, z: 0.05882 }, nir: 0.58859, regions: 8, conifer: 0 },
+    HorizonSpecies { height_typical_m: 19.202, height_max_m: 45.0, crown_ratio: 0.42, elevation_min_m: 0.0, elevation_max_m: 1450.0, moisture: 0.5, reflectance: core.Vec3f { x: 0.07169, y: 0.15427, z: 0.05904 }, nir: 0.58873, regions: 8, conifer: 0 },
+    HorizonSpecies { height_typical_m: 20.117, height_max_m: 58.0, crown_ratio: 0.22, elevation_min_m: 0.0, elevation_max_m: 1700.0, moisture: 0.65, reflectance: core.Vec3f { x: 0.05195, y: 0.13071, z: 0.04077 }, nir: 0.51916, regions: 8, conifer: 0 },
+    HorizonSpecies { height_typical_m: 17.069, height_max_m: 48.0, crown_ratio: 0.16, elevation_min_m: 0.0, elevation_max_m: 700.0, moisture: 0.55, reflectance: core.Vec3f { x: 0.05553, y: 0.12853, z: 0.04518 }, nir: 0.3025, regions: 8, conifer: 1 },
+]
+
+// ============================================================================
+// Scene Specification
+// ============================================================================
+
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct HorizonRing {
+    pub r0: f32
+    pub r1: f32
+    pub radial: u32
+    pub azimuth: u32
+    /// Azimuth count of the ring inside, whose rim this ring's first row is welded to.
+    pub inner_azimuth: u32
+    pub first_vertex: u32
+    pub first_index: u32
+    /// Spacing of the jittered instance grid. Zero leaves the canopy to vertex albedo.
+    pub instance_cell_m: f32
+    /// 1 for single trees, otherwise trees merged into one cluster prototype.
+    pub trees_per_instance: u32
+}
+
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct HorizonSpec {
+    pub inv_rn: f32
+    pub inv_rm: f32
+    pub c_yz: f32
+    pub c_zz: f32
+    /// Half extents of the hero tile, which owns everything inside.
+    pub hero_half: core.Vec2f
+    /// Local height of the hero tile's rim.
+    pub hero_edge_z: f32
+    /// Elevation above sea level of local `z = 0`.
+    pub base_asl_m: f32
+    pub relief_near_m: f32
+    pub relief_mid_m: f32
+    pub relief_far_m: f32
+    pub ridge_scale_m: f32
+    pub treeline_m: f32
+    pub snowline_m: f32
+    pub canopy_cover: f32
+    /// Regional moisture in `[0, 1]`.
+    pub moisture: f32
+    /// 1 in the northern hemisphere and -1 in the southern: poleward slopes hold snow.
+    pub north_sign: f32
+    /// Region bit that selects the species.
+    pub biome: u32
+    pub seed: u32
+    pub ring_count: u32
+    pub rings: [HorizonRing; 5]
+}
+
+/// Lay out rings for a hero tile at `lat_deg`. `outer_m` is 80 km for ground cameras; pass the
+/// limb distance for orbital ones. `detail` scales azimuth resolution.
+pub fn HorizonSpec.plan(
+    lat_deg: f64,
+    base_asl_m: f32,
+    hero_half: core.Vec2f,
+    biome: u32,
+    seed: u32,
+    detail: f32,
+    outer_m: f32,
+) -> HorizonSpec {
+    let w = Wgs84Curvature.at(lat_deg)
+    let s = HorizonSpec {
+        inv_rn: w.inv_rn.to_f32(),
+        inv_rm: w.inv_rm.to_f32(),
+        c_yz: w.c_yz.to_f32(),
+        c_zz: w.c_zz.to_f32(),
+        hero_half: hero_half,
+        hero_edge_z: 0.0,
+        base_asl_m: base_asl_m,
+        relief_near_m: 160.0,
+        relief_mid_m: 650.0,
+        relief_far_m: 1500.0,
+        ridge_scale_m: 11000.0,
+        // Timberline falls about 110 m per degree of latitude from 3500 m near 39 degrees.
+        treeline_m: core.clamp_f32(3500.0 - 110.0 * (std.f64.abs(lat_deg).to_f32() - 39.0), 300.0, 4000.0),
+        snowline_m: core.clamp_f32(3750.0 - 125.0 * (std.f64.abs(lat_deg).to_f32() - 39.0), 0.0, 5200.0),
+        canopy_cover: 0.86,
+        moisture: 0.55,
+        north_sign: if lat_deg >= 0.0 { 1.0 } else { -1.0 },
+        biome: biome,
+        seed: seed,
+        ring_count: 0,
+        rings: [HorizonRing.default(); 5],
+    }
+    let edges: [f32; 6] = [std.f32.min(hero_half.x, hero_half.y), 1000.0, 5000.0, 20000.0, 80000.0, outer_m]
+    let azimuths: [f32; 5] = [1024.0, 2048.0, 2048.0, 4096.0, 4096.0]
+    let cells: [f32; 5] = [6.5, 6.5, 40.0, 0.0, 0.0]
+    let trees: [u32; 5] = [1, 1, 24, 0, 0]
+    let start = edges[0]
+    let inner: u32 = 0
+    let verts: u32 = 0
+    let indices: u32 = 0
+    for k in 0..HORIZON_MAX_RINGS {
+        let end = std.f32.min(edges[k + 1], outer_m)
+        if end <= start * 1.001 {
+            continue
+        }
+        // Powers of two keep every ring's azimuth count a multiple of the one inside it.
+        let az = std.f32.exp2(std.f32.round(std.f32.log2(std.f32.max(16.0, azimuths[k] * detail)))).to_u32()
+        let radial = std.num.max(1u32, std.f32.ceil(std.f32.ln(end / start) * az.to_f32() / core.TAU_F32).to_u32())
+        s.rings[s.ring_count.to_u64()] = HorizonRing {
+            r0: start,
+            r1: end,
+            radial: radial,
+            azimuth: az,
+            inner_azimuth: inner,
+            first_vertex: verts,
+            first_index: indices,
+            instance_cell_m: cells[k],
+            trees_per_instance: trees[k],
+        }
+        s.ring_count += 1
+        verts += (radial + 1) * az
+        indices += radial * az * 6
+        inner = az
+        start = end
+    }
+    s
+}
+
+pub fn HorizonSpec.vertex_count(s: HorizonSpec) -> u64 {
+    if s.ring_count == 0 {
+        return 0
+    }
+    let r = s.rings[(s.ring_count - 1).to_u64()]
+    r.first_vertex.to_u64() + (r.radial + 1).to_u64() * r.azimuth.to_u64()
+}
+
+pub fn HorizonSpec.index_count(s: HorizonSpec) -> u64 {
+    if s.ring_count == 0 {
+        return 0
+    }
+    let r = s.rings[(s.ring_count - 1).to_u64()]
+    r.first_index.to_u64() + r.radial.to_u64() * r.azimuth.to_u64() * 6
+}
+
+/// Device memory for the backdrop: uploaded buffers plus 64 B per triangle and 128 B per
+/// instance of acceleration structure. Prototype meshes come on top.
+pub fn HorizonSpec.vram_bytes(s: HorizonSpec, instances: u64) -> u64 {
+    let tris = s.index_count() / 3
+    s.vertex_count() * std.mem.size_of<HorizonVertex>() + tris * (12 + 64)
+        + instances * (std.mem.size_of<HorizonInstance>() + 128)
+}
+
+@inline
+priv fn horizon_drop(s: HorizonSpec, x: f32, y: f32) -> f32 {
+    let q = s.inv_rn * x * x + s.inv_rm * y * y
+    let h = 1.0 + s.c_yz * y
+    q / (h + std.f32.sqrt(std.f32.max(0.0, h * h - s.c_zz * q)))
+}
+
+@inline
+priv fn horizon_up(s: HorizonSpec, x: f32, y: f32) -> core.Vec3f {
+    let z = -horizon_drop(s, x, y)
+    core.v3f_norm(core.vec3f(s.inv_rn * x, s.inv_rm * y + s.c_yz * z, 1.0 + s.c_yz * y + s.c_zz * z))
+}
+
+/// Local position of a point `height_m` above the ellipsoid.
+pub fn HorizonSpec.curved_point(s: HorizonSpec, x: f32, y: f32, height_m: f32) -> core.Vec3f {
+    core.v3f_add(core.vec3f(x, y, -horizon_drop(s, x, y)), core.v3f_scale(horizon_up(s, x, y), height_m))
+}
+
+// ============================================================================
+// Eroded Alpine Relief
+// ============================================================================
+
+/// Value noise with its gradient: `(value, d/dx, d/dy)`.
+@overflow(wrap)
+priv fn horizon_noise_d(x: f32, y: f32, layer: i32, seed: u32) -> core.Vec3f {
+    let fx = std.f32.floor(x)
+    let fy = std.f32.floor(y)
+    let ix = fx.to_i32()
+    let iy = fy.to_i32()
+    let tx = x - fx
+    let ty = y - fy
+    let u = cloud_fade5(tx)
+    let v = cloud_fade5(ty)
+    let du = 30.0 * tx * tx * (tx * (tx - 2.0) + 1.0)
+    let dv = 30.0 * ty * ty * (ty * (ty - 2.0) + 1.0)
+    let a = vol_hash3(ix, iy, layer, seed)
+    let b = vol_hash3(ix + 1i32, iy, layer, seed)
+    let c = vol_hash3(ix, iy + 1i32, layer, seed)
+    let d = vol_hash3(ix + 1i32, iy + 1i32, layer, seed)
+    let k = a - b - c + d
+    core.vec3f(
+        a + (b - a) * u + (c - a) * v + k * u * v,
+        du * ((b - a) + k * v),
+        dv * ((c - a) + k * u),
+    )
+}
+
+@inline
+priv fn horizon_noise(x: f32, y: f32, layer: i32, seed: u32) -> f32 {
+    horizon_noise_d(x, y, layer, seed).x
+}
+
+/// Mesh spacing at distance `r`. Detail finer than this would alias.
+@inline
+priv fn horizon_cell(r: f32) -> f32 {
+    std.f32.max(4.0, 0.0016 * r)
+}
+
+/// Ridged noise whose later octaves fade where slope has built up: sharp crests, smooth
+/// valley floors, and the dendritic spurs of eroded ranges. `octaves` may be fractional.
+priv fn horizon_ridges(x: f32, y: f32, octaves: f32, seed: u32) -> f32 {
+    let px = x
+    let py = y
+    let gx: f32 = 0.0
+    let gy: f32 = 0.0
+    let sum: f32 = 0.0
+    let amp: f32 = 0.5
+    let i: i32 = 0
+    while i.to_f32() < octaves {
+        let n = horizon_noise_d(px, py, i, seed)
+        let s = 2.0 * n.x - 1.0
+        let ridge = 1.0 - std.f32.abs(s)
+        // The slope of the smooth noise: the ridge's own slope jumps at every crest.
+        gx += amp * 2.0 * n.y
+        gy += amp * 2.0 * n.z
+        let part = std.f32.min(1.0, octaves - i.to_f32())
+        sum += part * amp * ridge * ridge / (1.0 + 0.7 * (gx * gx + gy * gy))
+        let nx = 2.03 * (0.8 * px - 0.6 * py) + 17.3
+        py = 2.03 * (0.6 * px + 0.8 * py) - 9.1
+        px = nx
+        amp *= 0.5
+        i += 1i32
+    }
+    sum
+}
+
+@inline
+priv fn horizon_hero_gap(s: HorizonSpec, x: f32, y: f32) -> f32 {
+    std.f32.max(std.f32.abs(x) - s.hero_half.x, std.f32.abs(y) - s.hero_half.y)
+}
+
+/// Terrain height above the ellipsoid through local `z = 0`. Relief starts level with the hero
+/// rim, rises through foothills, and reaches full alpine height past 36 km.
+pub fn HorizonSpec.elevation(s: HorizonSpec, x: f32, y: f32) -> f32 {
+    let gap = horizon_hero_gap(s, x, y)
+    if gap <= 0.0 {
+        return s.hero_edge_z
+    }
+    let r = std.f32.sqrt(x * x + y * y)
+    let inv = 1.0 / s.ridge_scale_m
+    let u = x * inv
+    let v = y * inv
+    let wx = u + 0.55 * (horizon_noise(0.7 * u + 3.1, 0.7 * v - 1.7, 40i32, s.seed) - 0.5)
+    let wy = v + 0.55 * (horizon_noise(0.7 * u - 8.4, 0.7 * v + 5.2, 41i32, s.seed) - 0.5)
+    let octaves = core.clamp_f32(1.0 + std.f32.log2(s.ridge_scale_m / (2.5 * horizon_cell(r))) / 1.0214797, 1.0, 10.0)
+    let e = horizon_ridges(wx, wy, octaves, s.seed)
+    let relief = s.relief_near_m
+        + (s.relief_mid_m - s.relief_near_m) * core.smoothstep_f32(2000.0, 11000.0, r)
+        + (s.relief_far_m - s.relief_mid_m) * core.smoothstep_f32(13000.0, 36000.0, r)
+    // Massifs and basins on a longer wavelength keep the skyline from reading as one height.
+    let massif = 0.55 + 0.9 * horizon_noise(0.31 * u + 11.0, 0.31 * v + 4.0, 42i32, s.seed)
+    s.hero_edge_z + core.smoothstep_f32(0.0, 2200.0, gap) * relief * massif * (1.9 * e - 0.16)
+}
+
+/// Terrain normal in the local level frame.
+priv fn horizon_level_normal(s: HorizonSpec, x: f32, y: f32) -> core.Vec3f {
+    let h = horizon_cell(std.f32.sqrt(x * x + y * y))
+    let dx = s.elevation(x + h, y) - s.elevation(x - h, y)
+    let dy = s.elevation(x, y + h) - s.elevation(x, y - h)
+    core.v3f_norm(core.vec3f(-dx, -dy, 2.0 * h))
+}
+
+// ============================================================================
+// Ecology & Surface Cover
+// ============================================================================
+
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct HorizonSurface {
+    /// Linear sRGB of the uninstanced surface.
+    pub albedo: core.Vec3f
+    /// Fraction of ground under trees before instancing hands over to albedo.
+    pub canopy: f32
+    pub snow: f32
+    pub rock: f32
+    pub moisture: f32
+}
+
+/// Suitability of one species at a site: region, elevation band, moisture, and stand patches.
+priv fn horizon_species_weight(s: HorizonSpec, sp: HorizonSpecies, id: u32, x: f32, y: f32, asl: f32, moisture: f32) -> f32 {
+    if sp.regions & s.biome == 0 {
+        return 0.0
+    }
+    let span = sp.elevation_max_m - sp.elevation_min_m
+    let e = (asl - 0.5 * (sp.elevation_max_m + sp.elevation_min_m)) / (0.6 * span)
+    let band = std.f32.exp(-e * e)
+        * core.smoothstep_f32(sp.elevation_min_m - 200.0, sp.elevation_min_m + 50.0, asl)
+        * (1.0 - core.smoothstep_f32(sp.elevation_max_m - 150.0, sp.elevation_max_m + 100.0, asl))
+    let m = (moisture - sp.moisture) * 4.5
+    let stand = horizon_noise(x * 0.00083, y * 0.00083, 60i32 + id.to_i32(), s.seed)
+    band * std.f32.exp(-m * m) * (0.04 + stand * stand * stand)
+}
+
+/// Species drawn by `pick` in `[0, 1)`, or none where nothing in the region can grow.
+priv fn horizon_pick_species(s: HorizonSpec, x: f32, y: f32, asl: f32, moisture: f32, pick: f32) -> Option<u32> {
+    let total: f32 = 0.0
+    let id: u32 = 0
+    while id.to_u64() < HORIZON_SPECIES_COUNT {
+        total += horizon_species_weight(s, HORIZON_SPECIES[id.to_u64()], id, x, y, asl, moisture)
+        id += 1
+    }
+    if total <= 1e-9 {
+        return .None
+    }
+    let left = pick * total
+    let last: u32 = 0
+    id = 0
+    while id.to_u64() < HORIZON_SPECIES_COUNT {
+        let w = horizon_species_weight(s, HORIZON_SPECIES[id.to_u64()], id, x, y, asl, moisture)
+        if w > 0.0 {
+            last = id
+            left -= w
+            if left < 0.0 {
+                break
+            }
+        }
+        id += 1
+    }
+    .Some(last)
+}
+
+/// Sunlit crown reflectance averaged over the local species mix, with self-shadowing.
+priv fn horizon_canopy_albedo(s: HorizonSpec, x: f32, y: f32, asl: f32, moisture: f32) -> core.Vec3f {
+    let sum = core.vec3f_zero()
+    let total: f32 = 0.0
+    let id: u32 = 0
+    while id.to_u64() < HORIZON_SPECIES_COUNT {
+        let sp = HORIZON_SPECIES[id.to_u64()]
+        let w = horizon_species_weight(s, sp, id, x, y, asl, moisture)
+        let crown: f32 = if sp.conifer == 1 { 0.5 } else { 0.72 }
+        sum = core.v3f_add(sum, core.v3f_scale(sp.reflectance, w * crown))
+        total += w
+        id += 1
+    }
+    if total <= 1e-9 { core.vec3f(0.03, 0.06, 0.024) } else { core.v3f_scale(sum, 1.0 / total) }
+}
+
+/// Share of the canopy carried by vertex albedo and height instead of instances.
+@inline
+priv fn horizon_merge(r: f32) -> f32 {
+    core.smoothstep_f32(13000.0, 20000.0, r)
+}
+
+/// Cover at a site: treeline shifts with aspect, scree and cliffs above it, and snow that
+/// clings to poleward slopes and sheds from steep faces. `n` is the level-frame normal.
+pub fn HorizonSpec.surface(s: HorizonSpec, x: f32, y: f32, height_m: f32, n: core.Vec3f) -> HorizonSurface {
+    let asl = s.base_asl_m + height_m
+    let r = std.f32.sqrt(x * x + y * y)
+    let steep = std.f32.sqrt(n.x * n.x + n.y * n.y) / std.f32.max(1e-3, n.z)
+    let poleward = n.y * s.north_sign
+    let patch_n = horizon_noise(x * 0.0021, y * 0.0021, 50i32, s.seed)
+    let broad = horizon_noise(x * 0.00038, y * 0.00038, 51i32, s.seed)
+    let moisture = core.saturate_f32(s.moisture + 0.5 * (broad - 0.5) + 0.3 * poleward)
+    let line = s.treeline_m - 260.0 * poleward + 240.0 * (patch_n - 0.5)
+    let clearing = core.smoothstep_f32(0.12, 0.34, patch_n)
+    let canopy = s.canopy_cover * clearing
+        * (1.0 - core.smoothstep_f32(line - 220.0, line + 40.0, asl))
+        * (1.0 - core.smoothstep_f32(0.85, 1.35, steep))
+    let snow = core.smoothstep_f32(s.snowline_m - 220.0, s.snowline_m + 260.0, asl + 420.0 * poleward + 300.0 * (patch_n - 0.5))
+        * (1.0 - core.smoothstep_f32(1.0, 1.75, steep))
+    let rock = std.f32.max(
+        core.smoothstep_f32(0.7, 1.15, steep),
+        core.smoothstep_f32(s.treeline_m - 60.0, s.treeline_m + 420.0, asl + 160.0 * (broad - 0.5)),
+    )
+    let meadow = core.v3f_lerp(core.vec3f(0.17, 0.145, 0.075), core.vec3f(0.075, 0.105, 0.036), moisture)
+    let scree = core.v3f_lerp(core.vec3f(0.25, 0.235, 0.215), core.vec3f(0.14, 0.135, 0.13), core.smoothstep_f32(0.9, 1.5, steep))
+    let ground = core.v3f_lerp(meadow, scree, rock)
+    let floor_c = core.v3f_lerp(ground, core.vec3f(0.062, 0.05, 0.033), 0.8)
+    let merge = horizon_merge(r)
+    let crowns = core.v3f_lerp(floor_c, horizon_canopy_albedo(s, x, y, asl, moisture), merge)
+    // Stand and crown texture, dropped once it is finer than the mesh.
+    let cell = horizon_cell(r)
+    let fine = (horizon_noise(x * 0.016, y * 0.016, 52i32, s.seed) - 0.5) * (1.0 - core.smoothstep_f32(16.0, 40.0, cell))
+    let coarse = horizon_noise(x * 0.0043, y * 0.0043, 53i32, s.seed) - 0.5
+    let land = core.v3f_scale(core.v3f_lerp(ground, crowns, canopy), 1.0 + 0.55 * fine + 0.45 * coarse)
+    // Snow under standing timber stays hidden beneath the crowns.
+    let white = snow * (1.0 - 0.75 * canopy)
+    HorizonSurface {
+        albedo: core.v3f_lerp(land, core.vec3f(0.84, 0.87, 0.91), white),
+        canopy: canopy,
+        snow: snow,
+        rock: rock,
+        moisture: moisture,
+    }
+}
+
+// ============================================================================
+// Terrain Mesh
+// ============================================================================
+
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct HorizonVertex {
+    pub pos: core.Vec3f
+    pub normal: core.Vec3f
+    pub albedo: core.Vec3f
+    pub canopy: f32
+    pub snow: f32
+    pub elevation_asl_m: f32
+}
+
+/// One terrain point: curved position, geodetic-tilted normal, and cover.
+pub fn HorizonSpec.vertex_at(s: HorizonSpec, x: f32, y: f32) -> HorizonVertex {
+    let height = s.elevation(x, y)
+    let n = horizon_level_normal(s, x, y)
+    let surf = s.surface(x, y, height, n)
+    let r = std.f32.sqrt(x * x + y * y)
+    let crown = surf.canopy * horizon_merge(r) * (9.0 + 14.0 * horizon_noise(x * 0.011, y * 0.011, 54i32, s.seed))
+    // Rings are round and the hero tile is square, so its corners tuck the mesh underneath.
+    let sink: f32 = if horizon_hero_gap(s, x, y) < 0.0 { 3.0 } else { 0.0 }
+    let up = horizon_up(s, x, y)
+    HorizonVertex {
+        pos: s.curved_point(x, y, height + crown - sink),
+        normal: core.v3f_norm(core.vec3f(n.x + n.z * up.x, n.y + n.z * up.y, n.z * up.z - n.x * up.x - n.y * up.y)),
+        albedo: surf.albedo,
+        canopy: surf.canopy,
+        snow: surf.snow,
+        elevation_asl_m: s.base_asl_m + height,
+    }
+}
+
+priv fn horizon_rim_vertex(s: HorizonSpec, r: f32, j: u32, azimuth: u32) -> HorizonVertex {
+    let a = core.TAU_F32 * (j % azimuth).to_f32() / azimuth.to_f32()
+    s.vertex_at(r * std.f32.cos(a), r * std.f32.sin(a))
+}
+
+/// Vertex `i` of ring `k`, radius-major. The first row of a ring lies on the edges of the ring
+/// inside it, which closes T-junctions where the azimuth count steps up.
+pub fn HorizonSpec.vertex(s: HorizonSpec, k: u32, i: u32) -> HorizonVertex {
+    let ring = s.rings[k.to_u64()]
+    let row = i / ring.azimuth
+    let j = i % ring.azimuth
+    if row == 0 && ring.inner_azimuth > 0 && ring.inner_azimuth < ring.azimuth {
+        let step = ring.azimuth / ring.inner_azimuth
+        let a = horizon_rim_vertex(s, ring.r0, j / step, ring.inner_azimuth)
+        if j % step == 0 {
+            return a
+        }
+        let b = horizon_rim_vertex(s, ring.r0, j / step + 1, ring.inner_azimuth)
+        let t = (j % step).to_f32() / step.to_f32()
+        return HorizonVertex {
+            pos: core.v3f_lerp(a.pos, b.pos, t),
+            normal: core.v3f_norm(core.v3f_lerp(a.normal, b.normal, t)),
+            albedo: core.v3f_lerp(a.albedo, b.albedo, t),
+            canopy: core.lerp_f32(a.canopy, b.canopy, t),
+            snow: core.lerp_f32(a.snow, b.snow, t),
+            elevation_asl_m: core.lerp_f32(a.elevation_asl_m, b.elevation_asl_m, t),
+        }
+    }
+    let r = if row == ring.radial { ring.r1 } else { ring.r0 * std.f32.pow(ring.r1 / ring.r0, row.to_f32() / ring.radial.to_f32()) }
+    horizon_rim_vertex(s, r, j, ring.azimuth)
+}
+
+/// Index `i` of ring `k`: two counter-clockwise triangles per quad, facing up.
+pub fn HorizonSpec.index(s: HorizonSpec, k: u32, i: u32) -> u32 {
+    let ring = s.rings[k.to_u64()]
+    let quad = i / 6
+    let row = quad / ring.azimuth
+    let j = quad % ring.azimuth
+    let corner = i % 6
+    let out: u32 = if corner == 1 || corner == 2 || corner == 4 { 1 } else { 0 }
+    let turn: u32 = if corner == 2 || corner == 4 || corner == 5 { 1 } else { 0 }
+    ring.first_vertex + (row + out) * ring.azimuth + (j + turn) % ring.azimuth
+}
+
+// ============================================================================
+// Forest Instances
+// ============================================================================
+
+/// Row-major 3x4 local-to-world transform of a mesh authored at `height_typical_m`.
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct HorizonInstance {
+    pub xf: [f32; 12]
+    /// Row of `HORIZON_SPECIES` and `HORIZON_SPECIES_NAMES`.
+    pub species: u32
+    pub ring: u32
+    pub height_m: f32
+    pub seed: u32
+}
+
+/// Cells along one side of a ring's instance grid.
+pub fn HorizonRing.instance_side(r: HorizonRing) -> u32 {
+    if r.instance_cell_m <= 0.0 {
+        return 0
+    }
+    std.f32.ceil(2.0 * r.r1 / r.instance_cell_m).to_u32()
+}
+
+/// The tree or cluster of grid cell `(ix, iy)`, if one grows there.
+pub fn HorizonSpec.instance(s: HorizonSpec, k: u32, ix: u32, iy: u32) -> Option<HorizonInstance> {
+    let ring = s.rings[k.to_u64()]
+    let cx = ix.to_i32()
+    let cy = iy.to_i32()
+    let salt = 1000i32 + 8i32 * k.to_i32()
+    let x = (ix.to_f32() + 0.08 + 0.84 * vol_hash3(cx, cy, salt, s.seed)) * ring.instance_cell_m - ring.r1
+    let y = (iy.to_f32() + 0.08 + 0.84 * vol_hash3(cx, cy, salt + 1i32, s.seed)) * ring.instance_cell_m - ring.r1
+    let r = std.f32.sqrt(x * x + y * y)
+    if r < ring.r0 || r >= ring.r1 || horizon_hero_gap(s, x, y) <= 0.5 * ring.instance_cell_m {
+        return .None
+    }
+    let keep = vol_hash3(cx, cy, salt + 2i32, s.seed) / std.f32.max(1e-6, 1.0 - horizon_merge(r))
+    if keep >= s.canopy_cover {
+        return .None
+    }
+    let height = s.elevation(x, y)
+    let n = horizon_level_normal(s, x, y)
+    let surf = s.surface(x, y, height, n)
+    if keep >= surf.canopy {
+        return .None
+    }
+    let asl = s.base_asl_m + height
+    let .Some(id) = horizon_pick_species(s, x, y, asl, surf.moisture, vol_hash3(cx, cy, salt + 3i32, s.seed)) else {
+        return .None
+    }
+    let sp = HORIZON_SPECIES[id.to_u64()]
+    // Trees shorten into krummholz over the last 500 m below the treeline.
+    let vigor = 1.0 - 0.7 * core.smoothstep_f32(s.treeline_m - 500.0, s.treeline_m + 50.0, asl)
+    let draw = vol_hash3(cx, cy, salt + 4i32, s.seed)
+    let tall = std.f32.min(sp.height_max_m, sp.height_typical_m * (0.6 + 0.85 * draw) * vigor)
+    let scale = tall / sp.height_typical_m
+    let yaw = core.TAU_F32 * vol_hash3(cx, cy, salt + 5i32, s.seed)
+    let up = horizon_up(s, x, y)
+    let p = s.curved_point(x, y, height)
+    let c = std.f32.cos(yaw)
+    let sn = std.f32.sin(yaw)
+    // A cluster spans tens of meters, so its base shears along the slope while trunks stay plumb.
+    let gx: f32 = if ring.trees_per_instance > 1 { -n.x / n.z } else { 0.0 }
+    let gy: f32 = if ring.trees_per_instance > 1 { -n.y / n.z } else { 0.0 }
+    .Some(HorizonInstance {
+        xf: [
+            scale * c, -scale * sn, scale * up.x, p.x,
+            scale * sn, scale * c, scale * up.y, p.y,
+            scale * (c * (gx - up.x) + sn * (gy - up.y)), scale * (c * (gy - up.y) - sn * (gx - up.x)), scale * up.z, p.z,
+        ],
+        species: id,
+        ring: k,
+        height_m: tall,
+        seed: vol_mix32(std.i32.cast_unsigned(cx) ^ (std.i32.cast_unsigned(cy) << 16u32) ^ s.seed),
+    })
+}
+
+/// One tree of a cluster prototype, in meters and relative scale about the cluster center.
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct HorizonClusterTree {
+    pub offset: core.Vec2f
+    pub yaw: f32
+    pub scale: f32
+}
+
+/// Tree `i` of the cluster prototype that a ring with `trees` per `cell_m` cell instances.
+pub fn horizon_cluster_tree(i: u32, trees: u32, cell_m: f32, seed: u32) -> HorizonClusterTree {
+    let u = (i.to_f32() + 0.2 + 0.6 * vol_hash3(i.to_i32(), 0i32, 2000i32, seed)) / trees.to_f32()
+    let r = 0.62 * cell_m * std.f32.sqrt(u)
+    let a = GOLDEN_ANGLE * i.to_f32() + 0.7 * vol_hash3(i.to_i32(), 1i32, 2000i32, seed)
+    HorizonClusterTree {
+        offset: core.vec2f(r * std.f32.cos(a), r * std.f32.sin(a)),
+        yaw: core.TAU_F32 * vol_hash3(i.to_i32(), 2i32, 2000i32, seed),
+        scale: 0.7 + 0.5 * vol_hash3(i.to_i32(), 3i32, 2000i32, seed),
+    }
+}
+
+/// Buffers ready for upload.
+pub struct HorizonScene {
+    pub spec: HorizonSpec
+    pub vertices: Vec<HorizonVertex>
+    pub indices: Vec<u32>
+    pub instances: Vec<HorizonInstance>
+}
+
+/// Synthesize every ring across the caller's task pool. Instances come out ring by ring in
+/// row-major cell order whatever the worker count.
+pub fn HorizonScene.build(spec: HorizonSpec) -> HorizonScene needs { std.tasks.Tasks } {
+    let vertices: Vec<HorizonVertex> = Vec.with_capacity(spec.vertex_count())
+    for _ in 0..spec.vertex_count() {
+        vertices.push(HorizonVertex.default())
+    }
+    let indices: Vec<u32> = Vec.with_capacity(spec.index_count())
+    let instances: Vec<HorizonInstance> = []
+    for k in 0..spec.ring_count {
+        let ring = spec.rings[k.to_u64()]
+        let first = ring.first_vertex.to_u64()
+        let count = (ring.radial + 1).to_u64() * ring.azimuth.to_u64()
+        std.tasks.par_for_chunks_mut(mut vertices.items.slice_mut(first, first + count), 256, { chunk, mut out =>
+            let i: u64 = 0
+            while i < out.len() {
+                out[i] = spec.vertex(k, (chunk * 256 + i).to_u32())
+                i += 1
+            }
+        })
+        for i in 0..ring.radial * ring.azimuth * 6 {
+            indices.push(spec.index(k, i))
+        }
+        let side = ring.instance_side()
+        let rows: Vec<u32> = []
+        for iy in 0..side {
+            rows.push(iy)
+        }
+        let grown = std.tasks.par_map_dynamic(rows, 4, { iy =>
+            let row: Vec<HorizonInstance> = []
+            let ix: u32 = 0
+            while ix < side {
+                if spec.instance(k, ix, iy) is .Some(t) {
+                    row.push(t)
+                }
+                ix += 1
+            }
+            row
+        })
+        for row in grown {
+            instances.append_copy(row)
+        }
+    }
+    HorizonScene { spec: spec, vertices: move vertices, indices: move indices, instances: move instances }
+}
+
+/// Lambert shading of a backdrop vertex seen from `eye`, then aerial perspective between them.
+pub fn HorizonVertex.shade(
+    v: HorizonVertex,
+    light: VolumetricLight,
+    air: AerialMedium,
+    shadow: CloudShadowSample,
+    eye: core.Vec3f,
+) -> core.Vec3f {
+    let facing = std.f32.max(0.0, core.v3f_dot(v.normal, light.sun)) * shadow.sun_tr * core.SIERRA_INV_PI
+    let dome = shadow.ambient * (0.5 + 0.5 * v.normal.z)
+    let lit = core.v3f_mul(v.albedo, core.v3f_add(core.v3f_scale(light.sun_rgb, facing), core.v3f_scale(light.sky_rgb, dome)))
+    let ray = core.v3f_sub(v.pos, eye)
+    let dist = core.v3f_len(ray)
+    air.segment(light, eye, core.v3f_scale(ray, 1.0 / std.f32.max(1e-3, dist)), dist, shadow.sun_tr, shadow.ambient).apply(lit)
+}

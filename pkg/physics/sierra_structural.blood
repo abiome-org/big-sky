@@ -1,0 +1,2150 @@
+namespace physics
+
+// ============================================================================
+// 1:1 Port of BigSky C++20 `StructuralSolver` (`src/physics/structural.cpp`),
+// `RigidBodySolver` (`src/physics/rigid_body.cpp`), and `StormConfig` /
+// `LightningBolt` (`include/sierra/physics.hpp`, `events.hpp`, `physics_world.cpp`)
+//
+// - Hierarchical cantilever `SierraTubeGraph` / `SierraBeam` flexural dynamics,
+//   wind & snow loading, char cross-section loss, and MOR rupture fracture
+//   detaching rigid-body fragments
+// - Stretched catenary `SierraCable` with ice accretion, transverse crosswind,
+//   tensile snap, and post-rupture Verlet/PBD ground collision
+// - Impulse-based `SierraRigidBodySolver` with 15-axis SAT box-box contacts,
+//   pure-Blood Möller-Trumbore static mesh/terrain raycasting, Coulomb friction,
+//   restitution, 9-column Archimedes water buoyancy + heave radiation damping +
+//   wake coupling, and air form drag
+// - `SierraStormConfig` gust forcing & prominence-weighted branched
+//   `SierraLightningBolt` stepped-leader discharge generation
+// ============================================================================
+
+// ============================================================================
+// Row-Major Mat4f & Duff-2017 ONB Helpers (1:1 with `include/sierra/math.hpp`)
+// ============================================================================
+
+@inline
+pub fn sierra_mat4_translation(t: core.Vec3f) -> core.Mat4f {
+    core.Mat4f {
+        m00: 1.0, m01: 0.0, m02: 0.0, m03: t.x,
+        m10: 0.0, m11: 1.0, m12: 0.0, m13: t.y,
+        m20: 0.0, m21: 0.0, m22: 1.0, m23: t.z,
+        m30: 0.0, m31: 0.0, m32: 0.0, m33: 1.0,
+    }
+}
+
+pub fn sierra_mat4_rotation_axis(axis: core.Vec3f, rad: f32) -> core.Mat4f {
+    let a = core.v3f_norm(axis)
+    let c = std.f32.cos(rad)
+    let s = std.f32.sin(rad)
+    let t = 1.0 - c
+    core.Mat4f {
+        m00: t * a.x * a.x + c,       m01: t * a.x * a.y - s * a.z, m02: t * a.x * a.z + s * a.y, m03: 0.0,
+        m10: t * a.x * a.y + s * a.z, m11: t * a.y * a.y + c,       m12: t * a.y * a.z - s * a.x, m13: 0.0,
+        m20: t * a.x * a.z - s * a.y, m21: t * a.y * a.z + s * a.x, m22: t * a.z * a.z + c,       m23: 0.0,
+        m30: 0.0,                     m31: 0.0,                     m32: 0.0,                     m33: 1.0,
+    }
+}
+
+@inline
+pub fn sierra_mat4_from_basis(
+    x_axis: core.Vec3f,
+    y_axis: core.Vec3f,
+    z_axis: core.Vec3f,
+    origin: core.Vec3f,
+) -> core.Mat4f {
+    core.Mat4f {
+        m00: x_axis.x, m01: y_axis.x, m02: z_axis.x, m03: origin.x,
+        m10: x_axis.y, m11: y_axis.y, m12: z_axis.y, m13: origin.y,
+        m20: x_axis.z, m21: y_axis.z, m22: z_axis.z, m23: origin.z,
+        m30: 0.0,      m31: 0.0,      m32: 0.0,      m33: 1.0,
+    }
+}
+
+pub fn sierra_basis_from_normal(n: core.Vec3f) -> (core.Vec3f, core.Vec3f, core.Vec3f) {
+    let normal = core.v3f_norm(n)
+    let sign = std.f32.copysign(1.0, normal.z)
+    let a = -1.0 / (sign + normal.z)
+    let bb = normal.x * normal.y * a
+    let tangent = core.Vec3f { x: 1.0 + sign * normal.x * normal.x * a, y: sign * bb, z: -sign * normal.x }
+    let bitangent = core.Vec3f { x: bb, y: sign + normal.y * normal.y * a, z: -normal.y }
+    (tangent, bitangent, normal)
+}
+
+@inline
+priv fn sierra_rotate_vec(angle: core.Vec3f) -> core.Mat4f {
+    let a = core.v3f_len(angle)
+    if a > 1e-9 {
+        sierra_mat4_rotation_axis(angle, a)
+    } else {
+        core.mat4f_identity()
+    }
+}
+
+// ============================================================================
+// Rigid Body Solver (`sierra::physics::RigidBody`, `RigidBodySolver`)
+// ============================================================================
+
+/// Dynamic oriented box rigid body (`sierra::physics::RigidBody`).
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct SierraRigidBody {
+    pub position: core.Vec3f
+    pub half: core.Vec3f
+    pub velocity: core.Vec3f
+    pub angular_velocity: core.Vec3f
+    pub orientation: core.Mat4f
+    pub mass: f32
+    pub friction: f32
+    pub restitution: f32
+    pub drag: f32
+    pub instance_id: u32
+}
+
+pub fn SierraRigidBody.new_default() -> SierraRigidBody {
+    SierraRigidBody {
+        position: core.vec3f_zero(),
+        half: core.vec3f(0.5, 0.5, 0.5),
+        velocity: core.vec3f_zero(),
+        angular_velocity: core.vec3f_zero(),
+        orientation: core.mat4f_identity(),
+        mass: 500.0,
+        friction: 0.55,
+        restitution: 0.08,
+        drag: 1.0,
+        instance_id: 0u32,
+    }
+}
+
+@inline
+pub fn SierraRigidBody.transform(b: SierraRigidBody) -> core.Mat4f {
+    core.mat4f_mul(sierra_mat4_translation(b.position), b.orientation)
+}
+
+@inline
+pub fn SierraRigidBody.velocity_at(b: SierraRigidBody, p: core.Vec3f) -> core.Vec3f {
+    core.v3f_add(b.velocity, core.v3f_cross(b.angular_velocity, core.v3f_sub(p, b.position)))
+}
+
+/// Static raycast hit (`sierra::physics::SurfaceHit`).
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct SierraSurfaceHit {
+    pub position: core.Vec3f
+    pub normal: core.Vec3f
+    pub instance_id: u32
+}
+
+/// Static collision triangle (mask 1 = terrain, mask 2 = obstacle, 0 = detached).
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct SierraStaticTri {
+    pub v0: core.Vec3f
+    pub v1: core.Vec3f
+    pub v2: core.Vec3f
+    pub instance_id: u32
+    pub mask: u32
+}
+
+@derive(Copy, Default)
+priv struct RigidContact {
+    pub idx_a: i32
+    pub idx_b: i32
+    pub point: core.Vec3f
+    pub normal: core.Vec3f
+    pub depth: f32
+    pub normal_sum: f32
+    pub target: f32
+    pub tangent_sum: core.Vec3f
+}
+
+@derive(Copy, Default)
+priv struct RigidWake {
+    pub cell: i32
+    pub impulse: core.Vec2f
+    pub foam: f32
+}
+
+@inline
+priv fn body_axis(b: SierraRigidBody, k: i32) -> core.Vec3f {
+    if k == 0i32 {
+        core.Vec3f { x: b.orientation.m00, y: b.orientation.m10, z: b.orientation.m20 }
+    } else if k == 1i32 {
+        core.Vec3f { x: b.orientation.m01, y: b.orientation.m11, z: b.orientation.m21 }
+    } else {
+        core.Vec3f { x: b.orientation.m02, y: b.orientation.m12, z: b.orientation.m22 }
+    }
+}
+
+@inline
+priv fn body_half_axis(b: SierraRigidBody, k: i32) -> f32 {
+    if k == 0i32 {
+        b.half.x
+    } else if k == 1i32 {
+        b.half.y
+    } else {
+        b.half.z
+    }
+}
+
+priv fn body_inverse_inertia(b: SierraRigidBody, torque: core.Vec3f) -> core.Vec3f {
+    let result = core.vec3f_zero()
+    let k: i32 = 0i32
+    while k < 3i32 {
+        let h = body_half_axis(b, (k + 1i32) % 3i32)
+        let w = body_half_axis(b, (k + 2i32) % 3i32)
+        let e = body_axis(b, k)
+        let scale = 3.0 * core.v3f_dot(e, torque) / (b.mass * (h * h + w * w))
+        result = core.v3f_add(result, core.v3f_scale(e, scale))
+        k += 1i32
+    }
+    result
+}
+
+priv fn body_corner(b: SierraRigidBody, mask: i32) -> core.Vec3f {
+    let p = b.position
+    let k: i32 = 0i32
+    while k < 3i32 {
+        let sign: f32 = if (mask & (1i32 << k)) != 0i32 { 1.0 } else { -1.0 }
+        p = core.v3f_add(p, core.v3f_scale(body_axis(b, k), sign * body_half_axis(b, k)))
+        k += 1i32
+    }
+    p
+}
+
+priv fn body_radius(b: SierraRigidBody, n: core.Vec3f) -> f32 {
+    let r: f32 = 0.0
+    let k: i32 = 0i32
+    while k < 3i32 {
+        r += std.f32.abs(core.v3f_dot(body_axis(b, k), n)) * body_half_axis(b, k)
+        k += 1i32
+    }
+    r
+}
+
+priv fn body_drag_force(
+    b: SierraRigidBody,
+    volume: f32,
+    dt: f32,
+    relative: core.Vec3f,
+    rho: f32,
+    fraction: f32,
+) -> core.Vec3f {
+    let speed = core.v3f_len(relative)
+    if speed < 1e-6 {
+        return core.vec3f_zero()
+    }
+    let u = core.v3f_scale(relative, 1.0 / speed)
+    let area: f32 = 0.0
+    let k: i32 = 0i32
+    while k < 3i32 {
+        area += std.f32.abs(core.v3f_dot(u, body_axis(b, k))) * volume / (2.0 * body_half_axis(b, k))
+        k += 1i32
+    }
+    let coeff = 0.5 * rho * b.drag * area * fraction * speed
+    core.v3f_scale(relative, coeff / (1.0 + dt * coeff / b.mass))
+}
+
+priv fn body_finish_integrate(mut b: SierraRigidBody, dt: f32, force: core.Vec3f, torque: core.Vec3f) {
+    let dv = core.v3f_scale(force, dt / b.mass)
+    b.position = core.v3f_add(b.position, core.v3f_scale(core.v3f_add(b.velocity, core.v3f_scale(dv, 0.5)), dt))
+    b.velocity = core.v3f_add(b.velocity, dv)
+    b.angular_velocity = core.v3f_add(b.angular_velocity, core.v3f_scale(body_inverse_inertia(b, torque), dt))
+    let omega = core.v3f_len(b.angular_velocity)
+    if omega > 1e-7 {
+        b.orientation = core.mat4f_mul(sierra_mat4_rotation_axis(b.angular_velocity, omega * dt), b.orientation)
+        let x = core.v3f_norm(body_axis(b, 0i32))
+        let z = core.v3f_norm(core.v3f_cross(x, body_axis(b, 1i32)))
+        b.orientation = sierra_mat4_from_basis(x, core.v3f_cross(z, x), z, core.vec3f_zero())
+    }
+}
+
+priv fn integrate_body_water_part(
+    mut b: SierraRigidBody,
+    dt: f32,
+    water: SierraHydroErosionSolver,
+    volume: f32,
+    mut force: core.Vec3f,
+    mut torque: core.Vec3f,
+) -> (f32, RigidWake) {
+    let wake = RigidWake { cell: -1i32, impulse: core.vec2f(0.0, 0.0), foam: 0.0 }
+    let wet: f32 = 0.0
+    let k: i32 = 0i32
+    let j: i32 = 1i32
+    while j < 3i32 {
+        if std.f32.abs(body_axis(b, j).z) > std.f32.abs(body_axis(b, k).z) {
+            k = j
+        }
+        j += 1i32
+    }
+    let up = core.v3f_scale(body_axis(b, k), body_half_axis(b, k))
+    if up.z < 0.0 {
+        up = core.v3f_neg(up)
+    }
+    let s1 = core.v3f_scale(body_axis(b, (k + 1i32) % 3i32), body_half_axis(b, (k + 1i32) % 3i32))
+    let s2 = core.v3f_scale(body_axis(b, (k + 2i32) % 3i32), body_half_axis(b, (k + 2i32) % 3i32))
+    let center = core.vec3f_zero()
+    let flow = core.vec3f_zero()
+    let ix: i32 = -1i32
+    while ix <= 1i32 {
+        let iy: i32 = -1i32
+        while iy <= 1i32 {
+            let offset = core.v3f_scale(core.v3f_add(core.v3f_scale(s1, ix.to_f32()), core.v3f_scale(s2, iy.to_f32())), 2.0 / 3.0)
+            let p = core.v3f_add(b.position, offset)
+            let ci = water.locate(core.vec2f(p.x, p.y))
+            if ci >= 0i32 {
+                let c = water.cells[ci.to_u64()]
+                if c.depth > 0.0 {
+                    let frac = core.saturate_f32(0.5 + 0.5 * (water.ground(ci) + c.depth - p.z) / up.z)
+                    let w9 = frac / 9.0
+                    wet += w9
+                    center = core.v3f_add(center, core.v3f_scale(core.v3f_add(p, core.v3f_scale(up, frac - 1.0)), w9))
+                    let cv = c.velocity()
+                    flow = core.v3f_add(flow, core.v3f_scale(core.vec3f(cv.x, cv.y, 0.0), w9))
+                }
+            }
+            iy += 1i32
+        }
+        ix += 1i32
+    }
+    if wet > 0.0 {
+        let arm = core.v3f_sub(core.v3f_scale(center, 1.0 / wet), b.position)
+        let rel = core.v3f_sub(core.v3f_scale(flow, 1.0 / wet), b.velocity)
+        let resistance = body_drag_force(b, volume, dt, rel, 1000.0, wet)
+        let stiffness = 1000.0 * SIERRA_GRAVITY * volume / (2.0 * up.z)
+        resistance.z -= 0.32 * core.safe_sqrt_f32(stiffness * b.mass) * b.velocity.z * (4.0 * wet * (1.0 - wet))
+        let buoyancy = core.vec3f(0.0, 0.0, 1000.0 * volume * wet * SIERRA_GRAVITY)
+        let hydro_force = core.v3f_add(buoyancy, resistance)
+        force = core.v3f_add(force, hydro_force)
+        torque = core.v3f_add(torque, core.v3f_cross(arm, hydro_force))
+        b.angular_velocity = core.v3f_scale(b.angular_velocity, std.f32.exp(-dt * wet * 3.0))
+        wake = RigidWake {
+            cell: water.locate(core.vec2f(b.position.x, b.position.y)),
+            impulse: core.vec2f(-resistance.x * (dt / 1000.0), -resistance.y * (dt / 1000.0)),
+            foam: dt * wet * core.v3f_len_sq(rel),
+        }
+    }
+    (wet, wake)
+}
+
+/// Impulse-based rigid-body solver with pure-Blood Möller-Trumbore static collisions
+/// (`sierra::physics::RigidBodySolver`).
+pub struct SierraRigidBodySolver {
+    pub bodies: Vec<SierraRigidBody>
+    pub floor_z: f32
+    pub has_terrain: bool
+    pub static_tris: Vec<SierraStaticTri>
+    priv contacts: Vec<RigidContact>
+    priv wakes: Vec<RigidWake>
+    priv order: Vec<u64>
+    priv correction: Vec<core.Vec3f>
+    priv water_bed_buf: Vec<f32>
+}
+
+pub fn SierraRigidBodySolver.new() -> SierraRigidBodySolver {
+    SierraRigidBodySolver {
+        bodies: Vec.new(),
+        floor_z: 0.0,
+        has_terrain: false,
+        static_tris: Vec.new(),
+        contacts: Vec.with_capacity(64u64),
+        wakes: Vec.with_capacity(16u64),
+        order: Vec.with_capacity(16u64),
+        correction: Vec.with_capacity(16u64),
+        water_bed_buf: Vec.with_capacity(64u64),
+    }
+}
+
+pub fn SierraRigidBodySolver.empty_sentinel() -> SierraRigidBodySolver {
+    SierraRigidBodySolver {
+        bodies: Vec.new(),
+        floor_z: 0.0,
+        has_terrain: false,
+        static_tris: Vec.new(),
+        contacts: Vec.new(),
+        wakes: Vec.new(),
+        order: Vec.new(),
+        correction: Vec.new(),
+        water_bed_buf: Vec.new(),
+    }
+}
+
+pub fn SierraRigidBodySolver.add(mut r: SierraRigidBodySolver, body: SierraRigidBody) -> u64 {
+    r.bodies.push(body)
+    r.bodies.len() - 1u64
+}
+
+pub fn SierraRigidBodySolver.clear_static(mut r: SierraRigidBodySolver) {
+    r.static_tris.clear()
+    r.has_terrain = false
+}
+
+pub fn SierraRigidBodySolver.add_static_tri(
+    mut r: SierraRigidBodySolver,
+    v0: core.Vec3f,
+    v1: core.Vec3f,
+    v2: core.Vec3f,
+    instance_id: u32,
+    mask: u32,
+) {
+    if (mask & 1u32) != 0u32 {
+        r.has_terrain = true
+    }
+    r.static_tris.push(SierraStaticTri { v0: v0, v1: v1, v2: v2, instance_id: instance_id, mask: mask })
+}
+
+/// Add a closed 12-triangle axis-aligned box `[min_pt, max_pt]` as static terrain (`mask=1`)
+/// or static obstacle (`mask=2`).
+pub fn SierraRigidBodySolver.add_static_box(
+    mut r: SierraRigidBodySolver,
+    min_pt: core.Vec3f,
+    max_pt: core.Vec3f,
+    instance_id: u32,
+    mask: u32,
+) {
+    let p000 = core.vec3f(min_pt.x, min_pt.y, min_pt.z)
+    let p100 = core.vec3f(max_pt.x, min_pt.y, min_pt.z)
+    let p010 = core.vec3f(min_pt.x, max_pt.y, min_pt.z)
+    let p110 = core.vec3f(max_pt.x, max_pt.y, min_pt.z)
+    let p001 = core.vec3f(min_pt.x, min_pt.y, max_pt.z)
+    let p101 = core.vec3f(max_pt.x, min_pt.y, max_pt.z)
+    let p011 = core.vec3f(min_pt.x, max_pt.y, max_pt.z)
+    let p111 = core.vec3f(max_pt.x, max_pt.y, max_pt.z)
+    // +Z top
+    r.add_static_tri(p001, p101, p111, instance_id, mask)
+    r.add_static_tri(p001, p111, p011, instance_id, mask)
+    // -Z bottom
+    r.add_static_tri(p000, p110, p100, instance_id, mask)
+    r.add_static_tri(p000, p010, p110, instance_id, mask)
+    // +X
+    r.add_static_tri(p100, p110, p111, instance_id, mask)
+    r.add_static_tri(p100, p111, p101, instance_id, mask)
+    // -X
+    r.add_static_tri(p000, p011, p010, instance_id, mask)
+    r.add_static_tri(p000, p001, p011, instance_id, mask)
+    // +Y
+    r.add_static_tri(p010, p011, p111, instance_id, mask)
+    r.add_static_tri(p010, p111, p110, instance_id, mask)
+    // -Y
+    r.add_static_tri(p000, p100, p101, instance_id, mask)
+    r.add_static_tri(p000, p101, p001, instance_id, mask)
+}
+
+pub fn SierraRigidBodySolver.remove_obstacle(mut r: SierraRigidBodySolver, id: u32) {
+    if id == 0u32 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < r.static_tris.len() {
+        if r.static_tris[i].instance_id == id {
+            r.static_tris[i].mask = 0u32
+            r.static_tris[i].instance_id = 0u32
+        }
+        i += 1u64
+    }
+}
+
+/// Möller-Trumbore raycast against static terrain (`mask=1`) and obstacles (`mask=2`).
+pub fn SierraRigidBodySolver.ray(
+    r: SierraRigidBodySolver,
+    origin: core.Vec3f,
+    direction: core.Vec3f,
+    distance: f32,
+    terrain_only: bool,
+) -> Option<SierraSurfaceHit> {
+    if r.static_tris.is_empty() || distance <= 0.0 {
+        return .None
+    }
+    let dir = core.v3f_norm(direction)
+    let mask_req: u32 = if terrain_only { 1u32 } else { 3u32 }
+    let best_t = distance
+    let best_hit = false
+    let best_n = core.vec3f(0.0, 0.0, 1.0)
+    let best_id: u32 = 0u32
+
+    let i: u64 = 0u64
+    while i < r.static_tris.len() {
+        let tri = r.static_tris[i]
+        if (tri.mask & mask_req) != 0u32 {
+            let e1 = core.v3f_sub(tri.v1, tri.v0)
+            let e2 = core.v3f_sub(tri.v2, tri.v0)
+            let pvec = core.v3f_cross(dir, e2)
+            let det = core.v3f_dot(e1, pvec)
+            if std.f32.abs(det) >= 1e-10 {
+                let inv_det = 1.0 / det
+                let tvec = core.v3f_sub(origin, tri.v0)
+                let u = core.v3f_dot(tvec, pvec) * inv_det
+                if u >= -1e-6 && u <= 1.0 + 1e-6 {
+                    let qvec = core.v3f_cross(tvec, e1)
+                    let v = core.v3f_dot(dir, qvec) * inv_det
+                    if v >= -1e-6 && u + v <= 1.0 + 1e-6 {
+                        let t = core.v3f_dot(e2, qvec) * inv_det
+                        if t >= 0.0001 && t < best_t {
+                            best_t = t
+                            best_n = core.v3f_cross(e1, e2)
+                            best_id = tri.instance_id
+                            best_hit = true
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    if !best_hit {
+        return .None
+    }
+    let n = core.v3f_norm(best_n)
+    if core.v3f_dot(n, dir) > 0.0 {
+        n = core.v3f_neg(n)
+    }
+    .Some(SierraSurfaceHit {
+        position: core.v3f_add(origin, core.v3f_scale(dir, best_t)),
+        normal: n,
+        instance_id: best_id,
+    })
+}
+
+@inline
+priv fn contact_velocity(bodies: [SierraRigidBody], c: RigidContact) -> core.Vec3f {
+    let va = bodies[c.idx_a.to_u64()].velocity_at(c.point)
+    if c.idx_b >= 0i32 {
+        core.v3f_sub(va, bodies[c.idx_b.to_u64()].velocity_at(c.point))
+    } else {
+        va
+    }
+}
+
+priv fn contact_denom(bodies: [SierraRigidBody], c: RigidContact, dir: core.Vec3f) -> f32 {
+    let ba = bodies[c.idx_a.to_u64()]
+    let ta = core.v3f_cross(core.v3f_sub(c.point, ba.position), dir)
+    let d = 1.0 / ba.mass + core.v3f_dot(ta, body_inverse_inertia(ba, ta))
+    if c.idx_b >= 0i32 {
+        let bb = bodies[c.idx_b.to_u64()]
+        let tb = core.v3f_cross(core.v3f_sub(c.point, bb.position), dir)
+        d += 1.0 / bb.mass + core.v3f_dot(tb, body_inverse_inertia(bb, tb))
+    }
+    d
+}
+
+priv fn contact_apply_impulse(mut bodies: Vec<SierraRigidBody>, c: RigidContact, imp: core.Vec3f) {
+    let au = c.idx_a.to_u64()
+    let ba = bodies[au]
+    ba.velocity = core.v3f_add(ba.velocity, core.v3f_scale(imp, 1.0 / ba.mass))
+    ba.angular_velocity = core.v3f_add(
+        ba.angular_velocity,
+        body_inverse_inertia(ba, core.v3f_cross(core.v3f_sub(c.point, ba.position), imp)),
+    )
+    bodies[au] = ba
+    if c.idx_b >= 0i32 {
+        let bu = c.idx_b.to_u64()
+        let bb = bodies[bu]
+        let neg_imp = core.v3f_neg(imp)
+        bb.velocity = core.v3f_add(bb.velocity, core.v3f_scale(neg_imp, 1.0 / bb.mass))
+        bb.angular_velocity = core.v3f_add(
+            bb.angular_velocity,
+            body_inverse_inertia(bb, core.v3f_cross(core.v3f_sub(c.point, bb.position), neg_imp)),
+        )
+        bodies[bu] = bb
+    }
+}
+
+priv fn contact_solve(mut bodies: Vec<SierraRigidBody>, mut c: RigidContact) {
+    let vel = contact_velocity(bodies.view_of(), c)
+    let dn = contact_denom(bodies.view_of(), c, c.normal)
+    let delta = std.f32.max(-c.normal_sum, (c.target - core.v3f_dot(vel, c.normal)) / dn)
+    c.normal_sum += delta
+    contact_apply_impulse(mut bodies, c, core.v3f_scale(c.normal, delta))
+
+    let v = contact_velocity(bodies.view_of(), c)
+    v = core.v3f_sub(v, core.v3f_scale(c.normal, core.v3f_dot(v, c.normal)))
+    if core.v3f_len_sq(v) < 1e-12 {
+        return
+    }
+    let dt_denom = contact_denom(bodies.view_of(), c, core.v3f_norm(v))
+    let trial = core.v3f_sub(c.tangent_sum, core.v3f_scale(v, 1.0 / dt_denom))
+    let mu: f32 = if c.idx_b >= 0i32 {
+        core.safe_sqrt_f32(bodies[c.idx_a.to_u64()].friction * bodies[c.idx_b.to_u64()].friction)
+    } else {
+        bodies[c.idx_a.to_u64()].friction
+    }
+    let limit = c.normal_sum * mu
+    if core.v3f_len(trial) > limit {
+        trial = core.v3f_scale(core.v3f_norm(trial), limit)
+    }
+    contact_apply_impulse(mut bodies, c, core.v3f_sub(trial, c.tangent_sum))
+    c.tangent_sum = trial
+}
+
+priv fn sat_test_axis(
+    a: SierraRigidBody,
+    b: SierraRigidBody,
+    d: core.Vec3f,
+    axis: core.Vec3f,
+    mut depth: f32,
+    mut normal: core.Vec3f,
+) -> bool {
+    if core.v3f_len_sq(axis) < 1e-10 {
+        return true
+    }
+    let n = core.v3f_norm(axis)
+    let x = core.v3f_dot(n, d)
+    let overlap = body_radius(a, n) + body_radius(b, n) - std.f32.abs(x)
+    if overlap < -0.001 {
+        return false
+    }
+    if overlap < depth {
+        depth = overlap
+        normal = if x < 0.0 { core.v3f_neg(n) } else { n }
+    }
+    true
+}
+
+priv fn rigid_pair_contacts(
+    bodies: [SierraRigidBody],
+    ia: i32,
+    ib: i32,
+    mut contacts: Vec<RigidContact>,
+) {
+    let a = bodies[ia.to_u64()]
+    let b = bodies[ib.to_u64()]
+    let d = core.v3f_sub(a.position, b.position)
+    if core.v3f_len(d) > core.v3f_len(a.half) + core.v3f_len(b.half) + 0.002 {
+        return
+    }
+    let depth = std.f32.INFINITY
+    let normal = core.vec3f(0.0, 0.0, 1.0)
+    let k: i32 = 0i32
+    while k < 3i32 {
+        if !sat_test_axis(a, b, d, body_axis(a, k), mut depth, mut normal) {
+            return
+        }
+        if !sat_test_axis(a, b, d, body_axis(b, k), mut depth, mut normal) {
+            return
+        }
+        let j: i32 = 0i32
+        while j < 3i32 {
+            if !sat_test_axis(a, b, d, core.v3f_cross(body_axis(a, k), body_axis(b, j)), mut depth, mut normal) {
+                return
+            }
+            j += 1i32
+        }
+        k += 1i32
+    }
+    let start = contacts.len()
+    // Test A's corners inside B
+    let j: i32 = 0i32
+    while j < 8i32 {
+        let point = body_corner(a, j)
+        let v = core.v3f_sub(point, b.position)
+        let inside = std.f32.abs(core.v3f_dot(v, body_axis(b, 0i32))) <= b.half.x + 0.002
+            && std.f32.abs(core.v3f_dot(v, body_axis(b, 1i32))) <= b.half.y + 0.002
+            && std.f32.abs(core.v3f_dot(v, body_axis(b, 2i32))) <= b.half.z + 0.002
+        if inside {
+            contacts.push(RigidContact {
+                idx_a: ia, idx_b: ib, point: point, normal: normal, depth: depth,
+                normal_sum: 0.0, target: 0.0, tangent_sum: core.vec3f_zero(),
+            })
+        }
+        j += 1i32
+    }
+    // If none, test B's corners inside A
+    if contacts.len() == start {
+        let m: i32 = 0i32
+        while m < 8i32 {
+            let point = body_corner(b, m)
+            let v = core.v3f_sub(point, a.position)
+            let inside = std.f32.abs(core.v3f_dot(v, body_axis(a, 0i32))) <= a.half.x + 0.002
+                && std.f32.abs(core.v3f_dot(v, body_axis(a, 1i32))) <= a.half.y + 0.002
+                && std.f32.abs(core.v3f_dot(v, body_axis(a, 2i32))) <= a.half.z + 0.002
+            if inside {
+                contacts.push(RigidContact {
+                    idx_a: ia, idx_b: ib, point: point, normal: normal, depth: depth,
+                    normal_sum: 0.0, target: 0.0, tangent_sum: core.vec3f_zero(),
+                })
+            }
+            m += 1i32
+        }
+    }
+    // Fallback clamped contact point on A
+    if contacts.len() == start {
+        let point = a.position
+        let ax: i32 = 0i32
+        while ax < 3i32 {
+            let e = body_axis(a, ax)
+            let h = body_half_axis(a, ax)
+            point = core.v3f_sub(point, core.v3f_scale(e, core.clamp_f32(core.v3f_dot(e, d), -h, h)))
+            ax += 1i32
+        }
+        contacts.push(RigidContact {
+            idx_a: ia, idx_b: ib, point: point, normal: normal, depth: depth,
+            normal_sum: 0.0, target: 0.0, tangent_sum: core.vec3f_zero(),
+        })
+    }
+}
+
+priv fn rigid_solve_substep_contacts(
+    mut r: SierraRigidBodySolver,
+    use_water: bool,
+    water_bed_changes: [f32],
+    water_min_x: f32,
+    water_max_y: f32,
+    water_dx: f32,
+    water_dy: f32,
+    water_cols: i32,
+    water_rows: i32,
+) {
+    let nb = r.bodies.len()
+    r.contacts.clear()
+    let k: u64 = 0u64
+    while k < nb {
+        let b = r.bodies[k]
+        let ki = k.to_i32()
+        let j: i32 = 0i32
+        while j < 8i32 {
+            let p = body_corner(b, j)
+            let z = r.floor_z
+            let n = core.vec3f(0.0, 0.0, 1.0)
+            if r.has_terrain {
+                let hit = r.ray(core.vec3f(p.x, p.y, p.z + 2.0), core.vec3f(0.0, 0.0, -1.0), 4.0, true)
+                if hit is .Some(sh) {
+                    z = sh.position.z
+                    n = sh.normal
+                } else {
+                    z = std.f32.NEG_INFINITY
+                }
+            }
+            if use_water && water_cols >= 2i32 && water_rows >= 2i32 {
+                let wx = std.f32.floor((p.x - water_min_x) / water_dx + 0.5).to_i32()
+                let wy = std.f32.floor((water_max_y - p.y) / water_dy + 0.5).to_i32()
+                if wx >= 0i32 && wy >= 0i32 && wx < water_cols && wy < water_rows {
+                    let wid = (wy * water_cols + wx).to_u64()
+                    z += water_bed_changes[wid]
+                }
+            }
+            if p.z < z + 0.001 {
+                r.contacts.push(RigidContact {
+                    idx_a: ki, idx_b: -1i32, point: p, normal: n, depth: (z - p.z) * n.z,
+                    normal_sum: 0.0, target: 0.0, tangent_sum: core.vec3f_zero(),
+                })
+            }
+            let d = core.v3f_sub(p, b.position)
+            let hit_obs = r.ray(b.position, d, core.v3f_len(d) + 0.001, false)
+            if hit_obs is .Some(sh) {
+                if sh.instance_id != 0u32 {
+                    r.contacts.push(RigidContact {
+                        idx_a: ki, idx_b: -1i32, point: p, normal: sh.normal,
+                        depth: core.v3f_dot(core.v3f_sub(sh.position, p), sh.normal),
+                        normal_sum: 0.0, target: 0.0, tangent_sum: core.vec3f_zero(),
+                    })
+                }
+            }
+            j += 1i32
+        }
+        k += 1u64
+    }
+
+    // Stable insertion sort along X lower bound for sweep-and-prune (zero-alloc)
+    let oi: u64 = 1u64
+    while oi < nb {
+        let key_idx = r.order[oi]
+        let key_b = r.bodies[key_idx]
+        let key_left = key_b.position.x - body_radius(key_b, core.vec3f(1.0, 0.0, 0.0))
+        let pos = oi
+        while pos > 0u64 {
+            let prev_idx = r.order[pos - 1u64]
+            let prev_b = r.bodies[prev_idx]
+            let prev_left = prev_b.position.x - body_radius(prev_b, core.vec3f(1.0, 0.0, 0.0))
+            if prev_left <= key_left {
+                break
+            }
+            r.order[pos] = prev_idx
+            pos -= 1u64
+        }
+        r.order[pos] = key_idx
+        oi += 1u64
+    }
+
+    let pi: u64 = 0u64
+    while pi < nb {
+        let ia = r.order[pi]
+        let ba = r.bodies[ia]
+        let xmax = ba.position.x + body_radius(ba, core.vec3f(1.0, 0.0, 0.0)) + 0.002
+        let pj = pi + 1u64
+        while pj < nb {
+            let ib = r.order[pj]
+            let bb = r.bodies[ib]
+            let b_left = bb.position.x - body_radius(bb, core.vec3f(1.0, 0.0, 0.0))
+            if b_left > xmax {
+                break
+            }
+            rigid_pair_contacts(r.bodies.view_of(), ia.to_i32(), ib.to_i32(), mut r.contacts)
+            pj += 1u64
+        }
+        pi += 1u64
+    }
+
+    // Restitution targets
+    let nc = r.contacts.len()
+    let ci: u64 = 0u64
+    while ci < nc {
+        let c = r.contacts[ci]
+        let v = core.v3f_dot(contact_velocity(r.bodies.view_of(), c), c.normal)
+        c.target = if v < -0.6 { -v * r.bodies[c.idx_a.to_u64()].restitution } else { 0.0 }
+        r.contacts[ci] = c
+        ci += 1u64
+    }
+
+    // 12 sequential impulse iterations
+    let iter: i32 = 0i32
+    while iter < 12i32 {
+        let cj: u64 = 0u64
+        while cj < nc {
+            let c = r.contacts[cj]
+            contact_solve(mut r.bodies, mut c)
+            r.contacts[cj] = c
+            cj += 1u64
+        }
+        iter += 1i32
+    }
+
+    // 5 separate positional overlap correction iterations
+    let zi: u64 = 0u64
+    while zi < nb {
+        r.correction[zi] = core.vec3f_zero()
+        zi += 1u64
+    }
+    let piter: i32 = 0i32
+    while piter < 5i32 {
+        let cj: u64 = 0u64
+        while cj < nc {
+            let c = r.contacts[cj]
+            let au = c.idx_a.to_u64()
+            let corr_a = r.correction[au]
+            let corr_b = if c.idx_b >= 0i32 { r.correction[c.idx_b.to_u64()] } else { core.vec3f_zero() }
+            let sep = core.v3f_dot(core.v3f_sub(corr_a, corr_b), c.normal)
+            let offset = std.f32.max(0.0, c.depth - 0.0005 - sep)
+            let wa: f32 = if c.idx_b >= 0i32 {
+                let mb = r.bodies[c.idx_b.to_u64()].mass
+                mb / (r.bodies[au].mass + mb)
+            } else {
+                1.0
+            }
+            r.correction[au] = core.v3f_add(corr_a, core.v3f_scale(c.normal, offset * wa))
+            if c.idx_b >= 0i32 {
+                let bu = c.idx_b.to_u64()
+                r.correction[bu] = core.v3f_sub(corr_b, core.v3f_scale(c.normal, offset * (1.0 - wa)))
+            }
+            cj += 1u64
+        }
+        piter += 1i32
+    }
+    let bi: u64 = 0u64
+    while bi < nb {
+        r.bodies[bi].position = core.v3f_add(r.bodies[bi].position, r.correction[bi])
+        bi += 1u64
+    }
+}
+
+priv fn rigid_prep_buffers(mut r: SierraRigidBodySolver) {
+    let nb = r.bodies.len()
+    if nb > r.wakes.len() {
+        r.wakes.reserve(nb - r.wakes.len())
+        while r.wakes.len() < nb {
+            r.wakes.push(RigidWake.default())
+        }
+    }
+    if nb > r.order.len() {
+        r.order.reserve(nb - r.order.len())
+        while r.order.len() < nb {
+            r.order.push(r.order.len())
+        }
+    }
+    if nb > r.correction.len() {
+        r.correction.reserve(nb - r.correction.len())
+        while r.correction.len() < nb {
+            r.correction.push(core.vec3f_zero())
+        }
+    }
+    let i: u64 = 0u64
+    while i < nb {
+        r.order[i] = i
+        i += 1u64
+    }
+}
+
+/// Step rigid bodies under gravity and contacts only (zero-alloc when scratch fits).
+pub fn SierraRigidBodySolver.step(mut r: SierraRigidBodySolver, duration: f32) {
+    if !(duration > 0.0 && std.f32.is_finite(duration)) || r.bodies.is_empty() {
+        return
+    }
+    rigid_prep_buffers(mut r)
+    let empty_bed: [f32; 0] = []
+    let remaining = duration.to_f64()
+    while remaining > 1e-9 {
+        let dt = std.f32.min(1.0 / 120.0, remaining.to_f32())
+        remaining -= dt.to_f64()
+        let j: u64 = 0u64
+        while j < r.bodies.len() {
+            let b = r.bodies[j]
+            let force = core.vec3f(0.0, 0.0, -SIERRA_GRAVITY * b.mass)
+            body_finish_integrate(mut b, dt, force, core.vec3f_zero())
+            r.bodies[j] = b
+            j += 1u64
+        }
+        rigid_solve_substep_contacts(mut r, false, empty_bed, 0.0, 0.0, 1.0, 1.0, 0i32, 0i32)
+    }
+}
+
+/// Step rigid bodies coupled to 3D air drag.
+pub fn SierraRigidBodySolver.step_with_air(
+    mut r: SierraRigidBodySolver,
+    duration: f32,
+    air: SierraEulerianFluid3D,
+) {
+    if !(duration > 0.0 && std.f32.is_finite(duration)) || r.bodies.is_empty() {
+        return
+    }
+    rigid_prep_buffers(mut r)
+    let empty_bed: [f32; 0] = []
+    let remaining = duration.to_f64()
+    while remaining > 1e-9 {
+        let dt = std.f32.min(1.0 / 120.0, remaining.to_f32())
+        remaining -= dt.to_f64()
+        let j: u64 = 0u64
+        while j < r.bodies.len() {
+            let b = r.bodies[j]
+            let volume = 8.0 * b.half.x * b.half.y * b.half.z
+            let force = core.vec3f(0.0, 0.0, -SIERRA_GRAVITY * b.mass)
+            let rel = core.v3f_sub(air.velocity(b.position), b.velocity)
+            force = core.v3f_add(force, body_drag_force(b, volume, dt, rel, 1.2, 1.0))
+            body_finish_integrate(mut b, dt, force, core.vec3f_zero())
+            r.bodies[j] = b
+            j += 1u64
+        }
+        rigid_solve_substep_contacts(mut r, false, empty_bed, 0.0, 0.0, 1.0, 1.0, 0i32, 0i32)
+    }
+}
+
+/// Step rigid bodies coupled to shallow-water Archimedes buoyancy, drag, and wake impulse.
+pub fn SierraRigidBodySolver.step_with_water(
+    mut r: SierraRigidBodySolver,
+    duration: f32,
+    mut water: SierraHydroErosionSolver,
+) {
+    if !(duration > 0.0 && std.f32.is_finite(duration)) || r.bodies.is_empty() {
+        return
+    }
+    rigid_prep_buffers(mut r)
+    let n_w = water.cells.len()
+    if n_w > r.water_bed_buf.len() {
+        r.water_bed_buf.reserve(n_w - r.water_bed_buf.len())
+        while r.water_bed_buf.len() < n_w {
+            r.water_bed_buf.push(0.0)
+        }
+    }
+    let bi: u64 = 0u64
+    while bi < n_w {
+        r.water_bed_buf[bi] = water.cells[bi].bed_change
+        bi += 1u64
+    }
+    let inv_area = 1.0 / (water.dx * water.dy)
+    let remaining = duration.to_f64()
+    while remaining > 1e-9 {
+        let dt = std.f32.min(1.0 / 120.0, remaining.to_f32())
+        remaining -= dt.to_f64()
+        let j: u64 = 0u64
+        while j < r.bodies.len() {
+            let b = r.bodies[j]
+            let volume = 8.0 * b.half.x * b.half.y * b.half.z
+            let force = core.vec3f(0.0, 0.0, -SIERRA_GRAVITY * b.mass)
+            let torque = core.vec3f_zero()
+            let hydro = integrate_body_water_part(mut b, dt, water, volume, mut force, mut torque)
+            r.wakes[j] = hydro.1
+            body_finish_integrate(mut b, dt, force, torque)
+            r.bodies[j] = b
+            j += 1u64
+        }
+        let wi: u64 = 0u64
+        while wi < r.bodies.len() {
+            let w = r.wakes[wi]
+            if w.cell >= 0i32 {
+                let cu = w.cell.to_u64()
+                if water.cells[cu].depth > 0.01 {
+                    water.cells[cu].momentum.x += w.impulse.x * inv_area
+                    water.cells[cu].momentum.y += w.impulse.y * inv_area
+                    water.cells[cu].foam = core.saturate_f32(water.cells[cu].foam + w.foam)
+                }
+            }
+            wi += 1u64
+        }
+        let bed_v = r.water_bed_buf.view_of()
+        rigid_solve_substep_contacts(
+            mut r, true, bed_v,
+            water.field.min_xy.x, water.field.max_xy.y,
+            water.dx, water.dy, water.field.cols, water.field.rows,
+        )
+    }
+}
+
+/// Step rigid bodies coupled to both 3D Eulerian air and shallow-water hydro solver.
+pub fn SierraRigidBodySolver.step_coupled(
+    mut r: SierraRigidBodySolver,
+    duration: f32,
+    air: SierraEulerianFluid3D,
+    mut water: SierraHydroErosionSolver,
+) {
+    if !(duration > 0.0 && std.f32.is_finite(duration)) || r.bodies.is_empty() {
+        return
+    }
+    rigid_prep_buffers(mut r)
+    let n_w = water.cells.len()
+    if n_w > r.water_bed_buf.len() {
+        r.water_bed_buf.reserve(n_w - r.water_bed_buf.len())
+        while r.water_bed_buf.len() < n_w {
+            r.water_bed_buf.push(0.0)
+        }
+    }
+    let bi: u64 = 0u64
+    while bi < n_w {
+        r.water_bed_buf[bi] = water.cells[bi].bed_change
+        bi += 1u64
+    }
+    let inv_area = 1.0 / (water.dx * water.dy)
+    let remaining = duration.to_f64()
+    while remaining > 1e-9 {
+        let dt = std.f32.min(1.0 / 120.0, remaining.to_f32())
+        remaining -= dt.to_f64()
+        let j: u64 = 0u64
+        while j < r.bodies.len() {
+            let b = r.bodies[j]
+            let volume = 8.0 * b.half.x * b.half.y * b.half.z
+            let force = core.vec3f(0.0, 0.0, -SIERRA_GRAVITY * b.mass)
+            let torque = core.vec3f_zero()
+            let hydro = integrate_body_water_part(mut b, dt, water, volume, mut force, mut torque)
+            let wet = hydro.0
+            r.wakes[j] = hydro.1
+            let rel_air = core.v3f_sub(air.velocity(b.position), b.velocity)
+            force = core.v3f_add(force, body_drag_force(b, volume, dt, rel_air, 1.2, 1.0 - wet))
+            body_finish_integrate(mut b, dt, force, torque)
+            r.bodies[j] = b
+            j += 1u64
+        }
+        let wi: u64 = 0u64
+        while wi < r.bodies.len() {
+            let w = r.wakes[wi]
+            if w.cell >= 0i32 {
+                let cu = w.cell.to_u64()
+                if water.cells[cu].depth > 0.01 {
+                    water.cells[cu].momentum.x += w.impulse.x * inv_area
+                    water.cells[cu].momentum.y += w.impulse.y * inv_area
+                    water.cells[cu].foam = core.saturate_f32(water.cells[cu].foam + w.foam)
+                }
+            }
+            wi += 1u64
+        }
+        let bed_v = r.water_bed_buf.view_of()
+        rigid_solve_substep_contacts(
+            mut r, true, bed_v,
+            water.field.min_xy.x, water.field.max_xy.y,
+            water.dx, water.dy, water.field.cols, water.field.rows,
+        )
+    }
+}
+
+// ============================================================================
+// Structural Beams (`TubeGraph`, `BeamMaterial`, `Beam`) & Catenary `Cable`
+// ============================================================================
+
+/// Skeleton node (`sierra::TubeGraph::Node`).
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct SierraTubeNode {
+    pub pos: core.Vec3f
+    pub radius: f32
+    pub parent: i32
+    pub material: u32
+    pub part: u16
+    pub order: u8
+    pub pad: u8
+    pub age: f32
+    pub flare: f32
+}
+
+pub fn SierraTubeNode.new(pos: core.Vec3f, radius: f32, parent: i32) -> SierraTubeNode {
+    SierraTubeNode {
+        pos: pos,
+        radius: radius,
+        parent: parent,
+        material: 0u32,
+        part: 0u16,
+        order: 0u8,
+        pad: 0u8,
+        age: 1.0,
+        flare: 0.0,
+    }
+}
+
+/// Hierarchical connected beam/tree skeleton (`sierra::TubeGraph`).
+pub struct SierraTubeGraph {
+    pub name: str
+    pub nodes: Vec<SierraTubeNode>
+}
+
+pub fn SierraTubeGraph.new(name: str) -> SierraTubeGraph {
+    SierraTubeGraph { name: name.clone(), nodes: Vec.new() }
+}
+
+pub fn SierraTubeGraph.add_node(mut g: SierraTubeGraph, n: SierraTubeNode) -> i32 {
+    let id = g.nodes.len().to_i32()
+    g.nodes.push(n)
+    id
+}
+
+pub fn SierraTubeGraph.clone_graph(g: SierraTubeGraph) -> SierraTubeGraph {
+    let nodes: Vec<SierraTubeNode> = Vec.with_capacity(g.nodes.len())
+    let i: u64 = 0u64
+    while i < g.nodes.len() {
+        nodes.push(g.nodes[i])
+        i += 1u64
+    }
+    SierraTubeGraph { name: g.name.clone(), nodes: move nodes }
+}
+
+/// Beam elastic & rupture properties (`sierra::physics::BeamMaterial`).
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct SierraBeamMaterial {
+    pub young_pa: f32
+    pub rupture_pa: f32
+    pub density: f32
+    pub drag: f32
+}
+
+pub fn SierraBeamMaterial.default_wood() -> SierraBeamMaterial {
+    SierraBeamMaterial {
+        young_pa: 9e9,
+        rupture_pa: 48e6,
+        density: 550.0,
+        drag: 0.42,
+    }
+}
+
+/// Cantilever beam skeleton with flexural dynamics, char loss, and MOR fracture (`sierra::physics::Beam`).
+pub struct SierraBeam {
+    pub rest: SierraTubeGraph
+    pub deformed: SierraTubeGraph
+    pub material: SierraBeamMaterial
+    pub loads: Vec<core.Vec3f>
+    pub velocity: Vec<core.Vec3f>
+    pub plastic: Vec<core.Vec3f>
+    pub bend: Vec<core.Vec3f>
+    pub angular_rate: Vec<core.Vec3f>
+    pub area: Vec<f32>
+    pub char_loss: Vec<f32>
+    pub stress_pa: Vec<f32>
+    pub detached: Vec<i32>
+    pub frame: Vec<core.Mat4f>
+    pub body_local: Vec<core.Mat4f>
+    priv resultant_buf: Vec<core.Vec3f>
+    priv moment_buf: Vec<core.Vec3f>
+    priv step_loads_buf: Vec<core.Vec3f>
+    priv pending_peak: i32
+}
+
+pub fn SierraBeam.new(move graph: SierraTubeGraph, material: SierraBeamMaterial) -> SierraBeam {
+    let n = graph.nodes.len()
+    let deformed = graph.clone_graph()
+    let loads: Vec<core.Vec3f> = Vec.with_capacity(n)
+    let velocity: Vec<core.Vec3f> = Vec.with_capacity(n)
+    let plastic: Vec<core.Vec3f> = Vec.with_capacity(n)
+    let bend: Vec<core.Vec3f> = Vec.with_capacity(n)
+    let angular_rate: Vec<core.Vec3f> = Vec.with_capacity(n)
+    let area: Vec<f32> = Vec.with_capacity(n)
+    let char_loss: Vec<f32> = Vec.with_capacity(n)
+    let stress_pa: Vec<f32> = Vec.with_capacity(n)
+    let detached: Vec<i32> = Vec.with_capacity(n)
+    let frame: Vec<core.Mat4f> = Vec.with_capacity(n)
+    let body_local: Vec<core.Mat4f> = Vec.with_capacity(n)
+    let resultant_buf: Vec<core.Vec3f> = Vec.with_capacity(n)
+    let moment_buf: Vec<core.Vec3f> = Vec.with_capacity(n)
+    let step_loads_buf: Vec<core.Vec3f> = Vec.with_capacity(n)
+    let ident = core.mat4f_identity()
+    let zero3 = core.vec3f_zero()
+    let i: u64 = 0u64
+    while i < n {
+        loads.push(zero3)
+        velocity.push(zero3)
+        plastic.push(zero3)
+        bend.push(zero3)
+        angular_rate.push(zero3)
+        area.push(0.0)
+        char_loss.push(0.0)
+        stress_pa.push(0.0)
+        detached.push(-1i32)
+        frame.push(ident)
+        body_local.push(ident)
+        resultant_buf.push(zero3)
+        moment_buf.push(zero3)
+        step_loads_buf.push(zero3)
+        i += 1u64
+    }
+    SierraBeam {
+        rest: move graph,
+        deformed: move deformed,
+        material: material,
+        loads: move loads,
+        velocity: move velocity,
+        plastic: move plastic,
+        bend: move bend,
+        angular_rate: move angular_rate,
+        area: move area,
+        char_loss: move char_loss,
+        stress_pa: move stress_pa,
+        detached: move detached,
+        frame: move frame,
+        body_local: move body_local,
+        resultant_buf: move resultant_buf,
+        moment_buf: move moment_buf,
+        step_loads_buf: move step_loads_buf,
+        pending_peak: -1i32,
+    }
+}
+
+@inline
+priv fn beam_section_radius(b: SierraBeam, i: u64) -> f32 {
+    let n = b.rest.nodes[i]
+    let p = b.rest.nodes[n.parent.to_u64()]
+    let r = if p.order == n.order { p.radius } else { std.f32.min(p.radius, 1.14 * n.radius) }
+    std.f32.max(0.001, r)
+}
+
+@inline
+priv fn beam_stress_ratio(b: SierraBeam, i: u64) -> f32 {
+    b.stress_pa[i] / (b.material.rupture_pa * std.f32.max(0.001, 1.0 - b.char_loss[i]))
+}
+
+priv fn beam_equilibrium(mut b: SierraBeam, dt: f32, use_step_loads: bool) {
+    let count = b.rest.nodes.len()
+    let i: u64 = 0u64
+    while i < count {
+        b.resultant_buf[i] = if use_step_loads { b.step_loads_buf[i] } else { b.loads[i] }
+        b.moment_buf[i] = core.vec3f_zero()
+        b.stress_pa[i] = 0.0
+        i += 1u64
+    }
+    let rev = count.to_i32() - 1i32
+    while rev >= 0i32 {
+        let iu = rev.to_u64()
+        let j = b.rest.nodes[iu].parent
+        if j >= 0i32 && b.detached[iu] < 0i32 {
+            let ju = j.to_u64()
+            let arm = core.v3f_sub(b.rest.nodes[iu].pos, b.rest.nodes[ju].pos)
+            b.moment_buf[ju] = core.v3f_add(
+                b.moment_buf[ju],
+                core.v3f_add(b.moment_buf[iu], core.v3f_cross(arm, b.resultant_buf[iu])),
+            )
+            b.resultant_buf[ju] = core.v3f_add(b.resultant_buf[ju], b.resultant_buf[iu])
+        }
+        rev -= 1i32
+    }
+    let k: u64 = 0u64
+    while k < count {
+        let j = b.rest.nodes[k].parent
+        if j >= 0i32 && b.detached[k] < 0i32 {
+            let ju = j.to_u64()
+            let d = core.v3f_sub(b.rest.nodes[k].pos, b.rest.nodes[ju].pos)
+            let l = core.v3f_len(d)
+            let r = beam_section_radius(b, k)
+            let axis = core.v3f_norm(d)
+            let delta = core.v3f_cross(d, b.resultant_buf[k])
+            let mom = b.moment_buf[k]
+            let base = core.v3f_add(core.v3f_sub(mom, core.v3f_scale(axis, core.v3f_dot(axis, mom))), delta)
+            let inertia = core.PI_F32 * r * r * r * r * 0.25
+            b.stress_pa[k] = core.v3f_len(base) * r / inertia
+            let factor = l / (b.material.young_pa * inertia)
+            let target = core.v3f_scale(core.v3f_sub(base, core.v3f_scale(delta, 0.5)), factor)
+            let mean = core.v3f_scale(core.v3f_sub(core.v3f_scale(base, 0.5), core.v3f_scale(delta, 1.0 / 6.0)), factor)
+            if dt > 0.0 {
+                let load = beam_stress_ratio(b, k)
+                if load > 0.75 {
+                    b.plastic[k] = core.v3f_add(
+                        b.plastic[k],
+                        core.v3f_scale(target, std.f32.min(0.25, load - 0.75) * dt * 0.18),
+                    )
+                }
+                let ord_nonzero = b.rest.nodes[k].order != 0u8
+                let response = 1.0 - std.f32.exp(-dt * (if ord_nonzero { 7.0 } else { 4.0 }))
+                let omega: f32 = if ord_nonzero { 12.0 } else { 6.0 }
+                let err = core.v3f_sub(core.v3f_add(target, b.plastic[k]), b.bend[k])
+                b.angular_rate[k] = core.v3f_scale(
+                    core.v3f_add(b.angular_rate[k], core.v3f_scale(err, dt * omega * omega)),
+                    1.0 / (1.0 + dt * omega * (0.88 + dt * omega)),
+                )
+                b.bend[k] = core.v3f_add(b.bend[k], core.v3f_scale(b.angular_rate[k], dt))
+                if core.v3f_len(b.bend[k]) > 0.42 {
+                    b.bend[k] = core.v3f_scale(core.v3f_norm(b.bend[k]), 0.42)
+                }
+                mean = core.v3f_add(
+                    core.v3f_scale(b.bend[k], 0.5),
+                    core.v3f_scale(delta, factor * response / 12.0),
+                )
+                if core.v3f_len(mean) > 0.28 {
+                    mean = core.v3f_scale(core.v3f_norm(mean), 0.28)
+                }
+            } else {
+                b.bend[k] = target
+            }
+            let parent = b.frame[ju]
+            let rotated = core.mat4f_transform_dir(parent, core.mat4f_transform_dir(sierra_rotate_vec(mean), d))
+            let pos = core.v3f_add(b.deformed.nodes[ju].pos, rotated)
+            if dt > 0.0 {
+                b.velocity[k] = core.v3f_scale(core.v3f_sub(pos, b.deformed.nodes[k].pos), 1.0 / dt)
+            }
+            b.deformed.nodes[k].pos = pos
+            let orientation = core.mat4f_mul(parent, sierra_rotate_vec(b.bend[k]))
+            orientation.m03 = 0.0
+            orientation.m13 = 0.0
+            orientation.m23 = 0.0
+            b.frame[k] = core.mat4f_mul(
+                core.mat4f_mul(sierra_mat4_translation(pos), orientation),
+                sierra_mat4_translation(core.v3f_neg(b.rest.nodes[k].pos)),
+            )
+        }
+        k += 1u64
+    }
+}
+
+pub fn SierraBeam.solve_static(mut b: SierraBeam) {
+    beam_equilibrium(mut b, 0.0, false)
+}
+
+pub fn SierraBeam.peak_ratio(b: SierraBeam) -> f32 {
+    let r: f32 = 0.0
+    let i: u64 = 0u64
+    while i < b.stress_pa.len() {
+        r = std.f32.max(r, beam_stress_ratio(b, i))
+        i += 1u64
+    }
+    r
+}
+
+/// Apply wildfire char cross-section loss to a standing beam (`physics_world.cpp`).
+pub fn SierraBeam.apply_fire_char(
+    mut b: SierraBeam,
+    ground_z: f32,
+    intensity_kw_m: f32,
+    char_m: f32,
+) {
+    let flame = 0.0775 * std.f32.pow(intensity_kw_m, 0.46)
+    let lo = std.f32.max(1.0, flame)
+    let hi = std.f32.max(3.0, flame * 1.6)
+    let i: u64 = 0u64
+    while i < b.rest.nodes.len() {
+        let n = b.rest.nodes[i]
+        let height = n.pos.z - ground_z
+        let exposure = 1.0 - core.smoothstep_f32(lo, hi, height)
+        let remaining = core.saturate_f32(1.0 - char_m * exposure / std.f32.max(0.001, n.radius))
+        b.char_loss[i] = std.f32.max(b.char_loss[i], 1.0 - remaining * remaining * remaining)
+        i += 1u64
+    }
+}
+
+priv fn beam_detach(mut b: SierraBeam, root: i32, mut rigid: SierraRigidBodySolver) {
+    let ru = root.to_u64()
+    let parent = b.deformed.nodes[ru].parent
+    let start = b.deformed.nodes[parent.to_u64()].pos
+    let end_pt = b.deformed.nodes[ru].pos
+    let n = b.deformed.nodes.len()
+    let subtree: Vec<u64> = Vec.new()
+    let selected: Vec<u8> = Vec.with_capacity(n)
+    let si: u64 = 0u64
+    while si < n {
+        selected.push(0u8)
+        si += 1u64
+    }
+    let mass: f32 = 0.0
+    let momentum = core.vec3f_zero()
+    let i = ru
+    while i < n {
+        let j = b.deformed.nodes[i].parent
+        let keep = b.detached[i] < 0i32 && (i == ru || (j >= 0i32 && selected[j.to_u64()] != 0u8))
+        if keep {
+            selected[i] = 1u8
+            subtree.push(i)
+            let p = b.deformed.nodes[i].pos
+            if b.deformed.nodes[i].order == b.deformed.nodes[ru].order
+                && core.v3f_len_sq(core.v3f_sub(p, start)) > core.v3f_len_sq(core.v3f_sub(end_pt, start))
+            {
+                end_pt = p
+            }
+            let r = 0.5 * (beam_section_radius(b, i) + b.deformed.nodes[i].radius)
+            let seg_len = core.v3f_len(core.v3f_sub(p, b.deformed.nodes[j.to_u64()].pos))
+            let m = core.PI_F32 * r * r * seg_len * b.material.density
+            mass += m
+            momentum = core.v3f_add(momentum, core.v3f_scale(b.velocity[i], m))
+        }
+        i += 1u64
+    }
+    let d = core.v3f_sub(end_pt, start)
+    let l = std.f32.max(0.03, core.v3f_len(d))
+    let r = beam_section_radius(b, ru)
+    let basis = sierra_basis_from_normal(d)
+    let body = SierraRigidBody.new_default()
+    body.position = core.v3f_scale(core.v3f_add(start, end_pt), 0.5)
+    body.half = core.vec3f(r, r, 0.5 * l)
+    body.orientation = sierra_mat4_from_basis(basis.0, basis.1, basis.2, core.vec3f_zero())
+    body.mass = std.f32.max(0.05, mass)
+    body.velocity = core.v3f_scale(momentum, 1.0 / body.mass)
+    let impulse = core.v3f_scale(core.v3f_cross(b.bend[ru], basis.2), core.safe_sqrt_f32(SIERRA_GRAVITY * l))
+    body.velocity = core.v3f_add(body.velocity, impulse)
+    body.angular_velocity = core.v3f_scale(core.v3f_cross(d, body.velocity), 1.5 / (l * l))
+    let id = rigid.add(body).to_i32()
+    let inv = core.mat4f_inverse_affine(body.transform())
+    let k: u64 = 0u64
+    while k < subtree.len() {
+        let idx = subtree[k]
+        b.detached[idx] = id
+        b.body_local[idx] = core.mat4f_mul(inv, b.frame[idx])
+        k += 1u64
+    }
+}
+
+priv fn cable_catenary(a: core.Vec3f, b: core.Vec3f, load_in: core.Vec3f, tension: f32, t: f32) -> core.Vec3f {
+    let span = core.v3f_sub(b, a)
+    let dir = core.v3f_norm(span)
+    let load = core.v3f_sub(load_in, core.v3f_scale(dir, core.v3f_dot(dir, load_in)))
+    let mag = core.v3f_len(load)
+    if mag < 1e-6 {
+        return core.v3f_lerp(a, b, t)
+    }
+    let c = tension / mag
+    let u = std.f32.min(4.0, core.v3f_len(span) / c)
+    let sag = c * (std.f32.cosh(0.5 * u) - std.f32.cosh((t - 0.5) * u))
+    core.v3f_add(core.v3f_lerp(a, b, t), core.v3f_scale(core.v3f_norm(load), sag))
+}
+
+@inline
+priv fn cable_slack_arc(l: f64, axial_k: f64, force: f64, weight: f64) -> f64 {
+    let x = weight * l / (2.0 * force)
+    let arc: f64 = if x > 1e-8 { l * std.f64.sinh(std.f64.min(30.0, x)) / x } else { l }
+    arc / (1.0 + force / axial_k)
+}
+
+/// Suspended catenary conductor with ice/crosswind loading and tensile snap (`sierra::physics::Cable`).
+pub struct SierraCable {
+    pub a: core.Vec3f
+    pub b: core.Vec3f
+    pub radius: f32
+    pub kg_per_m: f32
+    pub tension_n: f32
+    pub break_n: f32
+    pub ice_m: f32
+    pub axial_stiffness_n: f32
+    pub support_tension_n: f32
+    pub displacement: core.Vec3f
+    pub velocity: core.Vec3f
+    pub points: Vec<core.Vec3f>
+    pub previous: Vec<core.Vec3f>
+    pub split: i32
+}
+
+pub fn SierraCable.new(a: core.Vec3f, b: core.Vec3f) -> SierraCable {
+    SierraCable {
+        a: a,
+        b: b,
+        radius: 0.008,
+        kg_per_m: 0.64,
+        tension_n: 2200.0,
+        break_n: 13000.0,
+        ice_m: 0.0,
+        axial_stiffness_n: 12e6,
+        support_tension_n: 0.0,
+        displacement: core.vec3f_zero(),
+        velocity: core.vec3f_zero(),
+        points: Vec.with_capacity(25u64),
+        previous: Vec.with_capacity(25u64),
+        split: -1i32,
+    }
+}
+
+priv fn cable_step_impl(
+    mut c: SierraCable,
+    dt: f32,
+    wind_in: core.Vec3f,
+    use_ground: bool,
+    ground: |core.Vec2f| -> f32,
+) {
+    let segments: i32 = 24i32
+    let seg_u: u64 = 24u64
+    let span = core.v3f_sub(c.b, c.a)
+    let l = core.v3f_len(span)
+    if !(l > 0.0 && c.tension_n > 0.0 && c.kg_per_m > 0.0 && c.axial_stiffness_n > 0.0 && dt > 0.0) {
+        return
+    }
+    let dir = core.v3f_norm(span)
+    let r = c.radius + c.ice_m
+    let mass = c.kg_per_m + 917.0 * core.PI_F32 * (r * r - c.radius * c.radius)
+    let wind = core.v3f_sub(wind_in, core.v3f_scale(dir, core.v3f_dot(wind_in, dir)))
+    let load = core.v3f_sub(
+        core.v3f_scale(wind, 1.2 * 1.1 * r * core.v3f_len(wind)),
+        core.vec3f(0.0, 0.0, SIERRA_GRAVITY * mass),
+    )
+
+    let l_d = l.to_f64()
+    let k_d = c.axial_stiffness_n.to_f64()
+    let dry_trans = core.v3f_len(core.v3f_cross(core.vec3f(0.0, 0.0, -c.kg_per_m * SIERRA_GRAVITY), dir)).to_f64()
+    let natural = cable_slack_arc(l_d, k_d, c.tension_n.to_f64(), dry_trans)
+    let weight = core.v3f_len(core.v3f_cross(load, dir))
+    let weight_d = weight.to_f64()
+    let lo: f64 = 1.0
+    let hi: f64 = std.f32.max(1e7, c.tension_n * 4.0).to_f64()
+    let j: i32 = 0i32
+    while j < 38i32 {
+        let mid = 0.5 * (lo + hi)
+        if cable_slack_arc(l_d, k_d, mid, weight_d) > natural {
+            lo = mid
+        } else {
+            hi = mid
+        }
+        j += 1i32
+    }
+    let horizontal = hi.to_f32()
+    c.support_tension_n = horizontal * std.f32.cosh(std.f32.min(4.0, weight * l / (2.0 * horizontal)))
+    if c.points.is_empty() {
+        let dry_load = core.vec3f(0.0, 0.0, -c.kg_per_m * SIERRA_GRAVITY)
+        let i: i32 = 0i32
+        while i <= segments {
+            c.points.push(cable_catenary(c.a, c.b, dry_load, c.tension_n, i.to_f32() / segments.to_f32()))
+            i += 1i32
+        }
+        c.displacement = core.v3f_sub(c.points[seg_u / 2u64], core.v3f_scale(core.v3f_add(c.a, c.b), 0.5))
+    }
+    if c.split < 0i32 {
+        let target = core.v3f_sub(
+            cable_catenary(c.a, c.b, load, horizontal, 0.5),
+            core.v3f_scale(core.v3f_add(c.a, c.b), 0.5),
+        )
+        let omega = core.PI_F32 / l * core.safe_sqrt_f32(horizontal / mass)
+        let steps_raw = std.f32.ceil(dt * omega * 4.0).to_i32()
+        let steps = if steps_raw > 1i32 { steps_raw } else { 1i32 }
+        let h = dt / steps.to_f32()
+        let s: i32 = 0i32
+        while s < steps {
+            let acc = core.v3f_sub(
+                core.v3f_scale(core.v3f_sub(target, c.displacement), omega * omega),
+                core.v3f_scale(c.velocity, 0.55 * omega),
+            )
+            c.velocity = core.v3f_add(c.velocity, core.v3f_scale(acc, h))
+            c.displacement = core.v3f_add(c.displacement, core.v3f_scale(c.velocity, h))
+            s += 1i32
+        }
+        let delta_disp = core.v3f_sub(c.displacement, target)
+        let i: i32 = 0i32
+        while i <= segments {
+            let t = i.to_f32() / segments.to_f32()
+            c.points[i.to_u64()] = core.v3f_add(
+                cable_catenary(c.a, c.b, load, horizontal, t),
+                core.v3f_scale(delta_disp, std.f32.sin(core.PI_F32 * t)),
+            )
+            i += 1i32
+        }
+        c.points[seg_u] = c.b
+        if c.support_tension_n <= c.break_n {
+            return
+        }
+        c.split = segments / 2i32
+        c.previous.clear()
+        let k: u64 = 0u64
+        while k < c.points.len() {
+            c.previous.push(c.points[k])
+            k += 1u64
+        }
+    }
+    let steps_raw = std.f32.ceil(dt * 90.0).to_i32()
+    let steps = if steps_raw > 1i32 { steps_raw } else { 1i32 }
+    let h = dt / steps.to_f32()
+    let rest_seg = l / segments.to_f32()
+    let s: i32 = 0i32
+    while s < steps {
+        let i: u64 = 1u64
+        while i < seg_u {
+            let p = c.points[i]
+            let spd = core.v3f_scale(core.v3f_sub(p, c.previous[i]), 1.0 / h)
+            let slip = core.v3f_sub(wind, spd)
+            let acc = core.v3f_sub(
+                core.v3f_scale(slip, 1.2 * 1.1 * r * core.v3f_len(slip) / mass),
+                core.vec3f(0.0, 0.0, SIERRA_GRAVITY),
+            )
+            c.points[i] = core.v3f_add(p, core.v3f_add(core.v3f_scale(spd, 0.997 * h), core.v3f_scale(acc, h * h)))
+            c.previous[i] = p
+            i += 1u64
+        }
+        let iter: i32 = 0i32
+        while iter < 12i32 {
+            let i: u64 = 1u64
+            while i <= seg_u {
+                if i.to_i32() != c.split {
+                    let d = core.v3f_sub(c.points[i], c.points[i - 1u64])
+                    let fix = core.v3f_sub(d, core.v3f_scale(core.v3f_norm(d), rest_seg))
+                    if i > 1u64 {
+                        let w: f32 = if i == seg_u { 1.0 } else { 0.5 }
+                        c.points[i - 1u64] = core.v3f_add(c.points[i - 1u64], core.v3f_scale(fix, w))
+                    }
+                    if i < seg_u {
+                        let w: f32 = if i == 1u64 { 1.0 } else { 0.5 }
+                        c.points[i] = core.v3f_sub(c.points[i], core.v3f_scale(fix, w))
+                    }
+                    if use_ground && i < seg_u {
+                        let gz = ground(core.vec2f(c.points[i].x, c.points[i].y))
+                        c.points[i].z = std.f32.max(c.points[i].z, gz + r)
+                    }
+                }
+                i += 1u64
+            }
+            iter += 1i32
+        }
+        s += 1i32
+    }
+}
+
+pub fn SierraCable.step(mut c: SierraCable, dt: f32, wind: core.Vec3f) {
+    cable_step_impl(mut c, dt, wind, false, { _ => 0.0 })
+}
+
+pub fn SierraCable.step_with_ground(
+    mut c: SierraCable,
+    dt: f32,
+    wind: core.Vec3f,
+    ground: |core.Vec2f| -> f32,
+) {
+    cable_step_impl(mut c, dt, wind, true, ground)
+}
+
+/// Coupled beam & cable structural dynamics solver (`sierra::physics::StructuralSolver`).
+pub struct SierraStructuralSolver {
+    pub beams: Vec<SierraBeam>
+    pub cables: Vec<SierraCable>
+    pub fractures: u64
+    pub snow_kg_m2: f32
+}
+
+pub fn SierraStructuralSolver.new() -> SierraStructuralSolver {
+    SierraStructuralSolver {
+        beams: Vec.new(),
+        cables: Vec.new(),
+        fractures: 0u64,
+        snow_kg_m2: 0.0,
+    }
+}
+
+priv fn solve_single_beam(
+    mut b: SierraBeam,
+    dt: f32,
+    snow_kg_m2: f32,
+    use_air: bool,
+    air: SierraEulerianFluid3D,
+) {
+    let n = b.loads.len()
+    let i: u64 = 0u64
+    while i < n {
+        let load = b.loads[i]
+        let node = b.deformed.nodes[i]
+        if node.parent >= 0i32 && b.detached[i] < 0i32 {
+            let d = core.v3f_sub(node.pos, b.deformed.nodes[node.parent.to_u64()].pos)
+            if use_air {
+                let flow = air.velocity(node.pos)
+                let v = core.v3f_sub(flow, core.v3f_scale(b.velocity[i], 0.2))
+                let proj = 2.0 * node.radius * core.v3f_len(core.v3f_cross(d, core.v3f_norm(v))) + b.area[i]
+                load = core.v3f_add(load, core.v3f_scale(v, 0.6 * b.material.drag * proj * core.v3f_len(v)))
+            }
+            load.z -= snow_kg_m2 * SIERRA_GRAVITY * b.area[i]
+        }
+        b.step_loads_buf[i] = load
+        i += 1u64
+    }
+    beam_equilibrium(mut b, dt, true)
+    let peak: i32 = -1i32
+    let worst: f32 = 1.0
+    let j: u64 = 0u64
+    while j < n {
+        let rn = b.rest.nodes[j]
+        if rn.parent >= 0i32 && b.detached[j] < 0i32 && rn.order <= 1u8 && beam_section_radius(b, j) >= 0.018 {
+            let r = beam_stress_ratio(b, j)
+            if r > worst {
+                peak = j.to_i32()
+                worst = r
+            }
+        }
+        j += 1u64
+    }
+    b.pending_peak = peak
+}
+
+pub fn SierraStructuralSolver.update_detached(
+    mut s: SierraStructuralSolver,
+    rigid: SierraRigidBodySolver,
+) {
+    let k: u64 = 0u64
+    while k < s.beams.len() {
+        let n = s.beams[k].detached.len()
+        let i: u64 = 0u64
+        while i < n {
+            let bid = s.beams[k].detached[i]
+            if bid >= 0i32 {
+                let body = rigid.bodies[bid.to_u64()]
+                let frm = core.mat4f_mul(body.transform(), s.beams[k].body_local[i])
+                s.beams[k].frame[i] = frm
+                let pos = core.mat4f_transform_point(frm, s.beams[k].rest.nodes[i].pos)
+                s.beams[k].deformed.nodes[i].pos = pos
+                s.beams[k].velocity[i] = body.velocity_at(pos)
+            }
+            i += 1u64
+        }
+        k += 1u64
+    }
+}
+
+/// Step structural beams & cables without air or surface-grid coupling (zero-alloc when unfractured).
+pub fn SierraStructuralSolver.step(
+    mut s: SierraStructuralSolver,
+    dt: f32,
+    mut rigid: SierraRigidBodySolver,
+) {
+    if !(dt > 0.0 && std.f32.is_finite(dt)) {
+        return
+    }
+    s.step_beams_no_air(dt, mut rigid)
+    let ci: u64 = 0u64
+    while ci < s.cables.len() {
+        let top = std.f32.max(s.cables[ci].a.z, s.cables[ci].b.z) + 10.0
+        s.cables[ci].step_with_ground(dt, core.vec3f_zero(), { p =>
+            let hit = rigid.ray(core.vec3f(p.x, p.y, top), core.vec3f(0.0, 0.0, -1.0), 100.0, true)
+            if hit is .Some(sh) { sh.position.z } else { rigid.floor_z }
+        })
+        ci += 1u64
+    }
+}
+
+/// Parallel coupled structural step via `std.tasks.par_for_chunks_mut` across beams
+/// followed by deterministic ordered rigid-body detachment.
+pub fn SierraStructuralSolver.step_par_coupled(
+    mut s: SierraStructuralSolver,
+    dt: f32,
+    mut rigid: SierraRigidBodySolver,
+    air: SierraEulerianFluid3D,
+    ground: SierraHydroErosionSolver,
+) needs { std.tasks.Tasks } {
+    if !(dt > 0.0 && std.f32.is_finite(dt)) {
+        return
+    }
+    let snow = s.snow_kg_m2
+    if !s.beams.is_empty() {
+        std.tasks.par_for_chunks_mut(mut s.beams, 4u64, { _, mut chunk =>
+            let k: u64 = 0u64
+            while k < chunk.len() {
+                solve_single_beam(mut chunk[k], dt, snow, true, air)
+                k += 1u64
+            }
+        })
+    }
+    let m: u64 = 0u64
+    while m < s.beams.len() {
+        let pk = s.beams[m].pending_peak
+        if pk >= 0i32 {
+            beam_detach(mut s.beams[m], pk, mut rigid)
+            s.fractures += 1u64
+        }
+        m += 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < s.cables.len() {
+        let mid = core.v3f_scale(core.v3f_add(s.cables[ci].a, s.cables[ci].b), 0.5)
+        let wind = air.velocity(mid)
+        let top = std.f32.max(s.cables[ci].a.z, s.cables[ci].b.z) + 10.0
+        s.cables[ci].step_with_ground(dt, wind, { p =>
+            let gi = ground.locate(p)
+            if gi >= 0i32 {
+                ground.ground(gi)
+            } else {
+                let hit = rigid.ray(core.vec3f(p.x, p.y, top), core.vec3f(0.0, 0.0, -1.0), 100.0, true)
+                if hit is .Some(sh) { sh.position.z } else { rigid.floor_z }
+            }
+        })
+        ci += 1u64
+    }
+    s.update_detached(rigid)
+}
+
+/// Step structural beams & cables coupled to 3D Eulerian air and shallow-water terrain height.
+pub fn SierraStructuralSolver.step_coupled(
+    mut s: SierraStructuralSolver,
+    dt: f32,
+    mut rigid: SierraRigidBodySolver,
+    air: SierraEulerianFluid3D,
+    ground: SierraHydroErosionSolver,
+) {
+    if !(dt > 0.0 && std.f32.is_finite(dt)) {
+        return
+    }
+    let k: u64 = 0u64
+    while k < s.beams.len() {
+        solve_single_beam(mut s.beams[k], dt, s.snow_kg_m2, true, air)
+        k += 1u64
+    }
+    let m: u64 = 0u64
+    while m < s.beams.len() {
+        let pk = s.beams[m].pending_peak
+        if pk >= 0i32 {
+            beam_detach(mut s.beams[m], pk, mut rigid)
+            s.fractures += 1u64
+        }
+        m += 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < s.cables.len() {
+        let mid = core.v3f_scale(core.v3f_add(s.cables[ci].a, s.cables[ci].b), 0.5)
+        let wind = air.velocity(mid)
+        let top = std.f32.max(s.cables[ci].a.z, s.cables[ci].b.z) + 10.0
+        s.cables[ci].step_with_ground(dt, wind, { p =>
+            let gi = ground.locate(p)
+            if gi >= 0i32 {
+                ground.ground(gi)
+            } else {
+                let hit = rigid.ray(core.vec3f(p.x, p.y, top), core.vec3f(0.0, 0.0, -1.0), 100.0, true)
+                if hit is .Some(sh) { sh.position.z } else { rigid.floor_z }
+            }
+        })
+        ci += 1u64
+    }
+    s.update_detached(rigid)
+}
+
+/// Zero-alloc beam-only step (no sentinel air allocation) for `@budget(max_heap_allocs: 0)` proofs.
+pub fn SierraStructuralSolver.step_beams_no_air(
+    mut s: SierraStructuralSolver,
+    dt: f32,
+    mut rigid: SierraRigidBodySolver,
+) {
+    if !(dt > 0.0 && std.f32.is_finite(dt)) {
+        return
+    }
+    let k: u64 = 0u64
+    while k < s.beams.len() {
+        let n = s.beams[k].loads.len()
+        let i: u64 = 0u64
+        while i < n {
+            let load = s.beams[k].loads[i]
+            let node = s.beams[k].deformed.nodes[i]
+            if node.parent >= 0i32 && s.beams[k].detached[i] < 0i32 {
+                load.z -= s.snow_kg_m2 * SIERRA_GRAVITY * s.beams[k].area[i]
+            }
+            s.beams[k].step_loads_buf[i] = load
+            i += 1u64
+        }
+        beam_equilibrium(mut s.beams[k], dt, true)
+        let peak: i32 = -1i32
+        let worst: f32 = 1.0
+        let j: u64 = 0u64
+        while j < n {
+            let rn = s.beams[k].rest.nodes[j]
+            if rn.parent >= 0i32 && s.beams[k].detached[j] < 0i32 && rn.order <= 1u8
+                && beam_section_radius(s.beams[k], j) >= 0.018
+            {
+                let r = beam_stress_ratio(s.beams[k], j)
+                if r > worst {
+                    peak = j.to_i32()
+                    worst = r
+                }
+            }
+            j += 1u64
+        }
+        s.beams[k].pending_peak = peak
+        k += 1u64
+    }
+    let m: u64 = 0u64
+    while m < s.beams.len() {
+        let pk = s.beams[m].pending_peak
+        if pk >= 0i32 {
+            beam_detach(mut s.beams[m], pk, mut rigid)
+            s.fractures += 1u64
+        }
+        m += 1u64
+    }
+    s.update_detached(rigid)
+}
+
+// ============================================================================
+// Terrain-Coupled Storm Configuration & Branched Lightning Bolt Generation
+// (`sierra::physics::StormConfig`, `sierra::LightningBolt`, `physics_world.cpp`)
+// ============================================================================
+
+@derive(Copy, Eq, Show, Default)
+pub enum SierraStormKind {
+    @std.Default(default)
+    Thunderstorm
+    Windstorm
+    Hailstorm
+    Blizzard
+}
+
+/// Terrain-coupled storm configuration (`sierra::physics::StormConfig`).
+@derive(Copy, Show)
+pub struct SierraStormConfig {
+    pub active: bool
+    pub kind: SierraStormKind
+    pub gust_factor: f32
+    pub precip_rate_mm_hr: f32
+    pub lightning_intensity: f32
+    pub hail_fraction: f32
+    pub enable_windthrow: bool
+    pub enable_puddles: bool
+}
+
+pub fn SierraStormConfig.default_thunderstorm() -> SierraStormConfig {
+    SierraStormConfig {
+        active: false,
+        kind: .Thunderstorm,
+        gust_factor: 1.45,
+        precip_rate_mm_hr: 48.0,
+        lightning_intensity: 0.0,
+        hail_fraction: 0.0,
+        enable_windthrow: true,
+        enable_puddles: true,
+    }
+}
+
+/// Sinusoidal storm wind gust modulation (`physics_world.cpp`).
+pub fn sierra_storm_gust_wind(
+    storm: SierraStormConfig,
+    base_wind: core.Vec3f,
+    time_s: f64,
+) -> core.Vec3f {
+    if !storm.active {
+        return base_wind
+    }
+    let phase = 0.5 - 0.5 * std.f32.cos(core.TAU_F32 * time_s.to_f32() / 5.0)
+    let gust = core.lerp_f32(1.0, storm.gust_factor, phase)
+    core.v3f_scale(base_wind, gust)
+}
+
+/// Single ionized segment of a stepped-leader lightning channel (`sierra::LightningBolt::Segment`).
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct SierraLightningSegment {
+    pub a: core.Vec3f
+    pub b: core.Vec3f
+    pub radius_m: f32
+    pub intensity: f32
+}
+
+/// Branched cloud-to-ground lightning discharge (`sierra::LightningBolt`).
+pub struct SierraLightningBolt {
+    pub segments: Vec<SierraLightningSegment>
+    pub color: core.Vec3f
+    pub radiance: f32
+    pub flash_center: core.Vec3f
+    pub point_light_power: f32
+}
+
+pub fn SierraLightningBolt.new() -> SierraLightningBolt {
+    SierraLightningBolt {
+        segments: Vec.new(),
+        color: core.vec3f(0.74, 0.85, 1.0),
+        radiance: 80.0,
+        flash_center: core.vec3f_zero(),
+        point_light_power: 0.0,
+    }
+}
+
+pub fn SierraLightningBolt.empty(bolt: SierraLightningBolt) -> bool {
+    bolt.segments.is_empty()
+}
+
+priv fn rng_range_i32(mut rng: core.Rng, lo: i32, hi: i32) -> i32 {
+    if hi <= lo {
+        return lo
+    }
+    let span = (hi - lo + 1i32).to_u64()
+    lo + (rng.next_u64() % span).to_i32()
+}
+
+/// Generate prominence-weighted branched cloud-to-ground lightning discharges
+/// (`PhysicsWorld::State::generate_lightning`, `src/physics/physics_world.cpp`).
+pub fn sierra_generate_lightning(
+    storm: SierraStormConfig,
+    water: SierraHydroErosionSolver,
+    fire: SierraThermalFireSolver,
+    box_bounds: core.Aabbf,
+    seed: u64,
+    time_s: f64,
+) -> Vec<SierraLightningBolt> {
+    let bolts: Vec<SierraLightningBolt> = Vec.new()
+    if !storm.active || storm.lightning_intensity <= 0.05 {
+        return bolts
+    }
+    let n = water.cells.len().to_i32()
+    let cols = water.field.cols
+    let rows = water.field.rows
+    let top_z: Vec<f32> = Vec.with_capacity(n.to_u64())
+    let weights: Vec<f32> = Vec.with_capacity(n.to_u64())
+    let z_min = std.f32.INFINITY
+
+    let i: i32 = 0i32
+    while i < n {
+        let iu = i.to_u64()
+        let gz = water.ground(i)
+        z_min = std.f32.min(z_min, gz)
+        let h = gz
+        if iu < fire.fuels.len() {
+            let f = fire.fuels[iu]
+            if f.structure >= 0i32
+                && !fire.structures[f.structure.to_u64()].collapsed
+                && std.f32.is_finite(f.roof_z)
+            {
+                h = std.f32.max(h, f.roof_z)
+            }
+            if f.canopy_height > 0.0 {
+                h = std.f32.max(h, gz + f.canopy_height)
+            }
+        }
+        top_z.push(h)
+        weights.push(0.0)
+        i += 1i32
+    }
+
+    let total_w: f64 = 0.0
+    let j: i32 = 0i32
+    while j < n {
+        let x = j % cols
+        let y = j / cols
+        if x > 0i32 && y > 0i32 && x + 1i32 < cols && y + 1i32 < rows {
+            let mean_nbr = 0.25 * (
+                water.ground(j - 1i32) + water.ground(j + 1i32)
+                + water.ground(j - cols) + water.ground(j + cols)
+            )
+            let ju = j.to_u64()
+            let prom = std.f32.max(0.0, top_z[ju] - mean_nbr)
+            let rel = std.f32.max(0.0, top_z[ju] - z_min)
+            let w = rel + 2.5 * prom + 0.5
+            let w2 = w * w
+            weights[ju] = w2
+            total_w += w2.to_f64()
+        }
+        j += 1i32
+    }
+    if total_w <= 0.0 {
+        return bolts
+    }
+
+    let tick_idx = std.f64.max(0.0, time_s * 10.0).to_u64()
+    let rng = core.Rng.from_seed(core.Seed.child(core.Seed.from_u64(seed), "lightning", tick_idx))
+    let count_raw = std.f32.round(storm.lightning_intensity * 2.0).to_i32()
+    let count = if count_raw > 1i32 { count_raw } else { 1i32 }
+    let ext = core.aabbf_extents(box_bounds)
+    let min_sep = 0.2 * std.f32.min(ext.x, ext.y)
+    let chosen: Vec<core.Vec2f> = Vec.new()
+
+    let b: i32 = 0i32
+    while b < count {
+        let strike_cell: i32 = -1i32
+        let attempt: i32 = 0i32
+        while attempt < 8i32 {
+            let u = rng.next_f32().to_f64() * total_w
+            let acc: f64 = 0.0
+            let cand: i32 = -1i32
+            let ci: i32 = 0i32
+            while ci < n {
+                acc += weights[ci.to_u64()].to_f64()
+                if acc >= u {
+                    cand = ci
+                    break
+                }
+                ci += 1i32
+            }
+            if cand >= 0i32 {
+                let xy = water.point(cand)
+                let far = true
+                let ch: u64 = 0u64
+                while ch < chosen.len() {
+                    let prev = chosen[ch]
+                    let dx = xy.x - prev.x
+                    let dy = xy.y - prev.y
+                    if core.safe_sqrt_f32(dx * dx + dy * dy) < min_sep {
+                        far = false
+                    }
+                    ch += 1u64
+                }
+                strike_cell = cand
+                if far {
+                    break
+                }
+            }
+            attempt += 1i32
+        }
+        if strike_cell >= 0i32 {
+            let strike = water.point(strike_cell)
+            chosen.push(strike)
+            let gz = top_z[strike_cell.to_u64()]
+            let cloud_z = gz + 420.0
+            let bolt = SierraLightningBolt.new()
+            let cur_x = strike.x + rng.range_f32(-25.0, 25.0)
+            let cur_y = strike.y + rng.range_f32(-25.0, 25.0)
+            let cur = core.vec3f(cur_x, cur_y, cloud_z)
+            let steps: i32 = 16i32
+            let k: i32 = 0i32
+            while k < steps {
+                let frac = (k + 1i32).to_f32() / steps.to_f32()
+                let jx = rng.range_f32(-12.0, 12.0) * (1.0 - frac)
+                let jy = rng.range_f32(-12.0, 12.0) * (1.0 - frac)
+                let next_p = core.vec3f(
+                    core.lerp_f32(cur.x, strike.x, frac) + jx,
+                    core.lerp_f32(cur.y, strike.y, frac) + jy,
+                    core.lerp_f32(cloud_z, gz, frac),
+                )
+                let rad = core.lerp_f32(0.19, 0.13, frac)
+                bolt.segments.push(SierraLightningSegment {
+                    a: cur, b: next_p, radius_m: rad, intensity: 1.0,
+                })
+                // Stepped-leader side branches in mid-air
+                if k >= 2i32 && k <= 11i32 && rng.next_f32() < 0.38 {
+                    let bcur = next_p
+                    let bx = rng.range_f32(-1.0, 1.0)
+                    let by = rng.range_f32(-1.0, 1.0)
+                    let bvx = bx + 1e-4
+                    let bv_len = std.f32.max(1e-5, core.safe_sqrt_f32(bvx * bvx + by * by))
+                    let bdx = bvx / bv_len
+                    let bdy = by / bv_len
+                    let bsteps = rng_range_i32(mut rng, 3i32, 5i32)
+                    let bs: i32 = 0i32
+                    while bs < bsteps {
+                        let bf = (bs + 1i32).to_f32() / bsteps.to_f32()
+                        let step_xy = rng.range_f32(10.0, 22.0)
+                        let step_z = rng.range_f32(14.0, 28.0)
+                        let jbx = rng.range_f32(-6.0, 6.0)
+                        let jby = rng.range_f32(-6.0, 6.0)
+                        let bnext = core.vec3f(
+                            bcur.x + bdx * step_xy + jbx,
+                            bcur.y + bdy * step_xy + jby,
+                            std.f32.max(gz + 8.0, bcur.z - step_z),
+                        )
+                        bolt.segments.push(SierraLightningSegment {
+                            a: bcur,
+                            b: bnext,
+                            radius_m: rad * core.lerp_f32(0.55, 0.22, bf),
+                            intensity: core.lerp_f32(0.65, 0.25, bf),
+                        })
+                        bcur = bnext
+                        bs += 1i32
+                    }
+                }
+                cur = next_p
+                k += 1i32
+            }
+            bolt.flash_center = core.vec3f(strike.x, strike.y, gz + 120.0)
+            bolt.point_light_power = 180000.0 * storm.lightning_intensity
+            bolts.push(move bolt)
+        }
+        b += 1i32
+    }
+    bolts
+}

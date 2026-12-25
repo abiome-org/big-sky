@@ -1,0 +1,386 @@
+namespace core
+
+// ============================================================================
+// Exact 1:1 Port of BigSky C++20 Math, ONB, & Procedural Noise Primitives
+// Reference: include/sierra/math.hpp & src/core/math.cpp
+// ============================================================================
+
+pub const SIERRA_PI: f32 = 3.14159265358979323846
+pub const SIERRA_TWO_PI: f32 = 6.28318530717958647692
+pub const SIERRA_INV_PI: f32 = 0.31830988618379067154
+pub const SIERRA_HALF_PI: f32 = 1.57079632679489661923
+
+priv const INV_2_24: f32 = 1.0 / 16777216.0
+priv const INV_1024: f32 = 1.0 / 1024.0
+
+// 12 Perlin gradient directions matching src/core/math.cpp::noise<true>.
+priv const SIERRA_GRAD_DIRS: [Vec3f; 12] = [
+    Vec3f { x:  1.0, y:  1.0, z:  0.0 },
+    Vec3f { x:  1.0, y: -1.0, z:  0.0 },
+    Vec3f { x: -1.0, y:  1.0, z:  0.0 },
+    Vec3f { x: -1.0, y: -1.0, z:  0.0 },
+    Vec3f { x:  1.0, y:  0.0, z:  1.0 },
+    Vec3f { x:  1.0, y:  0.0, z: -1.0 },
+    Vec3f { x: -1.0, y:  0.0, z:  1.0 },
+    Vec3f { x: -1.0, y:  0.0, z: -1.0 },
+    Vec3f { x:  0.0, y:  1.0, z:  1.0 },
+    Vec3f { x:  0.0, y:  1.0, z: -1.0 },
+    Vec3f { x:  0.0, y: -1.0, z:  1.0 },
+    Vec3f { x:  0.0, y: -1.0, z: -1.0 },
+]
+
+// ============================================================================
+// Scalar & Vector Helpers Matching include/sierra/math.hpp
+// ============================================================================
+
+@inline
+pub fn sierra_deg_to_rad(d: f32) -> f32 {
+    d * (SIERRA_PI / 180.0)
+}
+
+@inline
+pub fn sierra_rad_to_deg(r: f32) -> f32 {
+    r * (180.0 / SIERRA_PI)
+}
+
+@inline
+pub fn sierra_remap(v: f32, in0: f32, in1: f32, out0: f32, out1: f32) -> f32 {
+    let t: f32 = if in1 != in0 { (v - in0) / (in1 - in0) } else { 0.0 }
+    out0 + (out1 - out0) * t
+}
+
+@inline
+pub fn v2f_add(a: Vec2f, b: Vec2f) -> Vec2f {
+    Vec2f { x: a.x + b.x, y: a.y + b.y }
+}
+
+@inline
+pub fn v2f_sub(a: Vec2f, b: Vec2f) -> Vec2f {
+    Vec2f { x: a.x - b.x, y: a.y - b.y }
+}
+
+@inline
+pub fn v2f_mul(a: Vec2f, b: Vec2f) -> Vec2f {
+    Vec2f { x: a.x * b.x, y: a.y * b.y }
+}
+
+@inline
+pub fn v2f_scale(a: Vec2f, s: f32) -> Vec2f {
+    Vec2f { x: a.x * s, y: a.y * s }
+}
+
+@inline
+pub fn v2f_dot(a: Vec2f, b: Vec2f) -> f32 {
+    a.x * b.x + a.y * b.y
+}
+
+@inline
+pub fn v2f_len(v: Vec2f) -> f32 {
+    std.f32.sqrt(v2f_dot(v, v))
+}
+
+@inline
+pub fn v3f_abs(v: Vec3f) -> Vec3f {
+    Vec3f { x: std.f32.abs(v.x), y: std.f32.abs(v.y), z: std.f32.abs(v.z) }
+}
+
+@inline
+pub fn v3f_clamp(v: Vec3f, lo: f32, hi: f32) -> Vec3f {
+    Vec3f { x: clamp_f32(v.x, lo, hi), y: clamp_f32(v.y, lo, hi), z: clamp_f32(v.z, lo, hi) }
+}
+
+@inline
+pub fn v3f_max_component(v: Vec3f) -> f32 {
+    std.f32.max(v.x, std.f32.max(v.y, v.z))
+}
+
+@inline
+pub fn sierra_luminance(rgb: Vec3f) -> f32 {
+    0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z
+}
+
+// ============================================================================
+// Orthonormal Basis (Duff et al. 2017) — exact match to sierra::Basis
+// ============================================================================
+
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct SierraBasis {
+    pub tangent: Vec3f
+    pub bitangent: Vec3f
+    pub normal: Vec3f
+}
+
+pub fn SierraBasis.from_normal(n: Vec3f) -> SierraBasis {
+    let normal = v3f_norm(n)
+    let sign = std.f32.copysign(1.0, normal.z)
+    let a = -1.0 / (sign + normal.z)
+    let bb = normal.x * normal.y * a
+    let tangent = Vec3f {
+        x: 1.0 + sign * normal.x * normal.x * a,
+        y: sign * bb,
+        z: -sign * normal.x,
+    }
+    let bitangent = Vec3f {
+        x: bb,
+        y: sign + normal.y * normal.y * a,
+        z: -normal.y,
+    }
+    SierraBasis { tangent: tangent, bitangent: bitangent, normal: normal }
+}
+
+@inline
+pub fn SierraBasis.to_world(basis: SierraBasis, local: Vec3f) -> Vec3f {
+    v3f_add(
+        v3f_add(v3f_scale(basis.tangent, local.x), v3f_scale(basis.bitangent, local.y)),
+        v3f_scale(basis.normal, local.z),
+    )
+}
+
+@inline
+pub fn SierraBasis.to_local(basis: SierraBasis, world: Vec3f) -> Vec3f {
+    Vec3f {
+        x: v3f_dot(world, basis.tangent),
+        y: v3f_dot(world, basis.bitangent),
+        z: v3f_dot(world, basis.normal),
+    }
+}
+
+// ============================================================================
+// Deterministic Hash & Procedural Noise — exact 1:1 port of src/core/math.cpp
+// ============================================================================
+
+@overflow(wrap)
+@inline
+priv fn sierra_mix(x_in: u32) -> u32 {
+    let x = ((x_in >> 16u32) ^ x_in) * 0x45d9f3bu32
+    x = ((x >> 16u32) ^ x) * 0x45d9f3bu32
+    (x >> 16u32) ^ x
+}
+
+@overflow(wrap)
+@inline
+priv fn sierra_lattice(x: u32, y: u32, z: u32) -> u32 {
+    sierra_mix(x * 0x8da6b343u32 + y * 0xd8163841u32 + z * 0xcb1ab31fu32 + 0x976ab375u32)
+}
+
+@inline
+priv fn sierra_fade(t: f32) -> f32 {
+    t * t * t * (t * (6.0 * t - 15.0) + 10.0)
+}
+
+@derive(Copy)
+priv struct SierraCell {
+    pub x: u32
+    pub y: u32
+    pub z: u32
+    pub f: Vec3f
+}
+
+@overflow(wrap)
+@inline
+priv fn sierra_cell(p: Vec3f) -> SierraCell {
+    let bx = std.f32.floor(p.x)
+    let by = std.f32.floor(p.y)
+    let bz = std.f32.floor(p.z)
+    SierraCell {
+        x: bx.to_i64().to_u32(),
+        y: by.to_i64().to_u32(),
+        z: bz.to_i64().to_u32(),
+        f: Vec3f { x: p.x - bx, y: p.y - by, z: p.z - bz },
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn sample_value_corner(c: SierraCell, dx: i32, dy: i32, dz: i32) -> f32 {
+    let h = sierra_lattice(c.x + dx.to_u32(), c.y + dy.to_u32(), c.z + dz.to_u32())
+    (h >> 8u32).to_f32() * INV_2_24
+}
+
+@overflow(wrap)
+@inline
+priv fn sample_grad_corner(c: SierraCell, dx: i32, dy: i32, dz: i32) -> f32 {
+    let h = sierra_lattice(c.x + dx.to_u32(), c.y + dy.to_u32(), c.z + dz.to_u32())
+    let d = SIERRA_GRAD_DIRS[(h % 12u32).to_u64()]
+    d.x * (c.f.x - dx.to_f32()) + d.y * (c.f.y - dy.to_f32()) + d.z * (c.f.z - dz.to_f32())
+}
+
+@overflow(wrap)
+@inline
+pub fn hash_float(x: u32) -> f32 {
+    (sierra_mix(x) >> 8u32).to_f32() * INV_2_24
+}
+
+pub fn value_noise(p: Vec3f) -> f32 {
+    let c = sierra_cell(p)
+    let u = sierra_fade(c.f.x)
+    let v = sierra_fade(c.f.y)
+    let p00 = lerp_f32(sample_value_corner(c, 0, 0, 0), sample_value_corner(c, 1, 0, 0), u)
+    let p10 = lerp_f32(sample_value_corner(c, 0, 1, 0), sample_value_corner(c, 1, 1, 0), u)
+    let plane0 = lerp_f32(p00, p10, v)
+    let p01 = lerp_f32(sample_value_corner(c, 0, 0, 1), sample_value_corner(c, 1, 0, 1), u)
+    let p11 = lerp_f32(sample_value_corner(c, 0, 1, 1), sample_value_corner(c, 1, 1, 1), u)
+    let plane1 = lerp_f32(p01, p11, v)
+    lerp_f32(plane0, plane1, sierra_fade(c.f.z))
+}
+
+pub fn gradient_noise(p: Vec3f) -> f32 {
+    let c = sierra_cell(p)
+    let u = sierra_fade(c.f.x)
+    let v = sierra_fade(c.f.y)
+    let p00 = lerp_f32(sample_grad_corner(c, 0, 0, 0), sample_grad_corner(c, 1, 0, 0), u)
+    let p10 = lerp_f32(sample_grad_corner(c, 0, 1, 0), sample_grad_corner(c, 1, 1, 0), u)
+    let plane0 = lerp_f32(p00, p10, v)
+    let p01 = lerp_f32(sample_grad_corner(c, 0, 0, 1), sample_grad_corner(c, 1, 0, 1), u)
+    let p11 = lerp_f32(sample_grad_corner(c, 0, 1, 1), sample_grad_corner(c, 1, 1, 1), u)
+    let plane1 = lerp_f32(p01, p11, v)
+    lerp_f32(plane0, plane1, sierra_fade(c.f.z))
+}
+
+pub fn fbm_ex(p_in: Vec3f, octaves: i32, lacunarity: f32, gain: f32) -> f32 {
+    let p = p_in
+    let sum: f32 = 0.0
+    let weight: f32 = 1.0
+    let total: f32 = 0.0
+    let i: i32 = 0
+    while i < octaves {
+        let n = gradient_noise(p)
+        sum += weight * n
+        total += std.f32.abs(weight)
+        weight *= gain
+        // Rotate each octave to decorrelate lattice axes.
+        let nx = (0.8 * p.y - 0.6 * p.z) * lacunarity + 13.7
+        let ny = (0.6 * p.y + 0.8 * p.z) * lacunarity + 5.3
+        let nz = p.x * lacunarity + 9.2
+        p = Vec3f { x: nx, y: ny, z: nz }
+        i += 1
+    }
+    if total > 0.0 { sum / total } else { 0.0 }
+}
+
+pub fn fbm(p: Vec3f, octaves: i32) -> f32 {
+    fbm_ex(p, octaves, 2.02, 0.5)
+}
+
+pub fn ridged_fbm_ex(p_in: Vec3f, octaves: i32, lacunarity: f32, gain: f32) -> f32 {
+    let p = p_in
+    let sum: f32 = 0.0
+    let weight: f32 = 1.0
+    let total: f32 = 0.0
+    let i: i32 = 0
+    while i < octaves {
+        let n = saturate_f32(1.0 - std.f32.abs(gradient_noise(p)))
+        n = n * n
+        sum += weight * n
+        total += std.f32.abs(weight)
+        weight *= gain
+        let nx = (0.8 * p.y - 0.6 * p.z) * lacunarity + 13.7
+        let ny = (0.6 * p.y + 0.8 * p.z) * lacunarity + 5.3
+        let nz = p.x * lacunarity + 9.2
+        p = Vec3f { x: nx, y: ny, z: nz }
+        i += 1
+    }
+    if total > 0.0 { sum / total } else { 0.0 }
+}
+
+pub fn ridged_fbm(p: Vec3f, octaves: i32) -> f32 {
+    ridged_fbm_ex(p, octaves, 2.05, 0.5)
+}
+
+@overflow(wrap)
+@inline
+priv fn worley_dist_sq(c: SierraCell, x: i32, y: i32, z: i32) -> f32 {
+    let h = sierra_lattice(c.x + x.to_u32(), c.y + y.to_u32(), c.z + z.to_u32())
+    let sx = x.to_f32() + ((h & 1023u32).to_f32() + 0.5) * INV_1024
+    let sy = y.to_f32() + (((h >> 10u32) & 1023u32).to_f32() + 0.5) * INV_1024
+    let sz = z.to_f32() + ((h >> 22u32).to_f32() + 0.5) * INV_1024
+    let dx = sx - c.f.x
+    let dy = sy - c.f.y
+    let dz = sz - c.f.z
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Returns `(F1, F2)` distances to nearest Voronoi cell centers in 3D.
+pub fn worley_noise(p: Vec3f) -> Vec2f {
+    let c = sierra_cell(p)
+    let first: f32 = 4.0
+    let second: f32 = 4.0
+    let z: i32 = -1
+    while z <= 1 {
+        let y: i32 = -1
+        while y <= 1 {
+            let x: i32 = -1
+            while x <= 1 {
+                let d = worley_dist_sq(c, x, y, z)
+                second = std.f32.min(second, std.f32.max(first, d))
+                first = std.f32.min(first, d)
+                x += 1
+            }
+            y += 1
+        }
+        z += 1
+    }
+    // F2 can lie beyond the 27 adjacent cells. The home cell and the
+    // neighbor across its closest face each guarantee a site within sqrt(3).
+    if second > 1.0 {
+        let z2: i32 = -2
+        while z2 <= 2 {
+            let y2: i32 = -2
+            while y2 <= 2 {
+                let x2: i32 = -2
+                while x2 <= 2 {
+                    let ax = if x2 < 0 { -x2 } else { x2 }
+                    let ay = if y2 < 0 { -y2 } else { y2 }
+                    let az = if z2 < 0 { -z2 } else { z2 }
+                    let m = if ax > ay { ax } else { ay }
+                    let m2 = if m > az { m } else { az }
+                    if m2 == 2 {
+                        let dx = std.f32.max(0.0, std.f32.abs(x2.to_f32() + 0.5 - c.f.x) - 0.5)
+                        let dy = std.f32.max(0.0, std.f32.abs(y2.to_f32() + 0.5 - c.f.y) - 0.5)
+                        let dz = std.f32.max(0.0, std.f32.abs(z2.to_f32() + 0.5 - c.f.z) - 0.5)
+                        if dx * dx + dy * dy + dz * dz < second {
+                            let d = worley_dist_sq(c, x2, y2, z2)
+                            second = std.f32.min(second, std.f32.max(first, d))
+                            first = std.f32.min(first, d)
+                        }
+                    }
+                    x2 += 1
+                }
+                y2 += 1
+            }
+            z2 += 1
+        }
+    }
+    Vec2f { x: std.f32.sqrt(first), y: std.f32.sqrt(second) }
+}
+
+priv fn curl_potential(q: Vec3f) -> Vec3f {
+    Vec3f {
+        x: gradient_noise(q),
+        y: gradient_noise(v3f_add(q, Vec3f { x: 29.0, y: 17.0, z: 7.0 })),
+        z: gradient_noise(v3f_add(q, Vec3f { x: 5.0, y: 31.0, z: 13.0 })),
+    }
+}
+
+pub fn curl_noise(p: Vec3f, eps_in: f32) -> Vec3f {
+    let eps = std.f32.max(std.f32.abs(eps_in), 1e-5)
+    let dx = v3f_sub(
+        curl_potential(v3f_add(p, Vec3f { x: eps, y: 0.0, z: 0.0 })),
+        curl_potential(v3f_sub(p, Vec3f { x: eps, y: 0.0, z: 0.0 })),
+    )
+    let dy = v3f_sub(
+        curl_potential(v3f_add(p, Vec3f { x: 0.0, y: eps, z: 0.0 })),
+        curl_potential(v3f_sub(p, Vec3f { x: 0.0, y: eps, z: 0.0 })),
+    )
+    let dz = v3f_sub(
+        curl_potential(v3f_add(p, Vec3f { x: 0.0, y: 0.0, z: eps })),
+        curl_potential(v3f_sub(p, Vec3f { x: 0.0, y: 0.0, z: eps })),
+    )
+    let denom = 2.0 * eps
+    Vec3f {
+        x: (dy.z - dz.y) / denom,
+        y: (dz.x - dx.z) / denom,
+        z: (dx.y - dy.x) / denom,
+    }
+}

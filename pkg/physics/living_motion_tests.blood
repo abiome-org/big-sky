@@ -1,0 +1,537 @@
+namespace physics
+
+priv const LM_FRAME_S: f32 = 0.0333333333
+
+@overflow(wrap)
+priv fn lm_draw(row: u32, k: u32) -> f32 {
+    core.mm_hash_unit(core.mm_hash(row * 64u32 + k))
+}
+
+priv fn lm_gust() -> GustField {
+    gust_field(core.vec3f(8.0, 3.0, 0.0), 0.6, 11u32)
+}
+
+priv fn lm_plant(row: u32) -> SwayInstance {
+    let pos = core.vec3f(lm_draw(row, 2u32) * 400.0 - 200.0, lm_draw(row, 3u32) * 400.0 - 200.0, lm_draw(row, 4u32) * 10.0)
+    let size = lm_draw(row, 5u32)
+    if row % 3u32 == 0u32 {
+        sway_tree(pos, 4.0 + 28.0 * size, 1.0 + 4.0 * lm_draw(row, 6u32), row)
+    } else if row % 3u32 == 1u32 {
+        sway_shrub(pos, 0.5 + 2.0 * size, row)
+    } else {
+        sway_grass(pos, 0.1 + size, row)
+    }
+}
+
+priv fn lm_rotation(row: u32, k: u32) -> core.Quatf {
+    quatf_from_rotation(core.vec3f(
+        lm_draw(row, k) * 3.0 - 1.5, lm_draw(row, k + 1u32) * 3.0 - 1.5, lm_draw(row, k + 2u32) * 3.0 - 1.5,
+    ))
+}
+
+priv fn lm_mover(row: u32, tick: u32) -> MotionInstance {
+    let pos = core.vec3f(lm_draw(row, 2u32) * 400.0 - 200.0, lm_draw(row, 3u32) * 400.0 - 200.0, lm_draw(row, 4u32) * 10.0)
+    let turn = core.vec3f(0.0, 0.0, lm_draw(row, 17u32) * 2.0 - 1.0)
+    let vx = lm_draw(row, 15u32) - 0.5
+    let vy = lm_draw(row, 16u32) - 0.5
+    if row % 2u32 == 0u32 {
+        motion_vehicle(pos, lm_rotation(row, 12u32), core.vec3f(vx * 60.0, vy * 60.0, 0.0), turn, 0.33, LM_FRAME_S, tick, row)
+    } else {
+        motion_pedestrian(pos, lm_rotation(row, 12u32), core.vec3f(vx * 3.0, vy * 3.0, 0.0), turn, 0.88, LM_FRAME_S, tick, row)
+    }
+}
+
+priv fn lm_dist(a: core.Vec3f, b: core.Vec3f) -> f32 {
+    core.v3f_len(core.v3f_sub(a, b))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_motion(x: f32) -> f32 {
+    let g = lm_gust()
+    let tree = sway_tree(core.vec3f(x, 2.0, 0.0), 14.0, 3.0, 5u32)
+    let v = SwayVertex { rel: core.vec3f(1.0, 0.5, 9.0), branch_id: 3u32, branch: 0.8, leaf: 1.0 }
+    let moved = sway_displacement(tree, g, core.vec2f(8.0, 3.0), v, 70000u32)
+    let car = lm_mover(4u32, 1000u32)
+    motion_step(mut car)
+    moved.x + motion_pose(car, 0.4).pos.x + gait_pose(77u32, 0.9).bob_m
+}
+
+test "living_abi_and_allocations" {
+    assert std.mem.size_of<GustField>() == 96
+    assert std.mem.size_of<SwayInstance>() == 48
+    assert std.mem.size_of<MotionInstance>() == 112
+    assert std.f32.is_finite(zero_alloc_motion(3.0))
+}
+
+// Frequency, in Hz, of the strongest line of one displacement axis over 64 s.
+priv fn lm_peak_hz(s: SwayInstance, v: SwayVertex, base: SwayVertex, lo: f64, hi: f64) -> f64 {
+    let calm = lm_gust()
+    calm.intensity = 0.0
+    let wind = core.vec2f(9.0, 0.0)
+    let x: Vec<f64> = Vec.with_capacity(2048)
+    for i in 0..2048u32 {
+        let a = sway_displacement(s, calm, wind, v, i * 2048u32)
+        let b = sway_displacement(s, calm, wind, base, i * 2048u32)
+        x.push((a.z - b.z).to_f64())
+    }
+    let mean: f64 = 0.0
+    for a in x {
+        mean += a / 2048.0
+    }
+    let best: f64 = 0.0
+    let best_hz: f64 = 0.0
+    let hz = lo
+    while hz < hi {
+        let c: f64 = 0.0
+        let q: f64 = 0.0
+        let i: u64 = 0
+        while i < 2048 {
+            let ph = 6.283185307179586 * hz * i.to_f64() / 32.0
+            c += (x[i] - mean) * std.f64.cos(ph)
+            q += (x[i] - mean) * std.f64.sin(ph)
+            i += 1
+        }
+        if c * c + q * q > best {
+            best = c * c + q * q
+            best_hz = hz
+        }
+        hz += 0.0078125
+    }
+    best_hz
+}
+
+test "living_sway_hierarchy_has_the_right_frequencies" {
+    for id in 0..2000u32 {
+        let tree = sway_tree(core.vec3f_zero(), 3.0 + 0.02 * id.to_f32(), 3.0, id)
+        let trunk = tree.trunk_word.to_f32() / 65536.0
+        let branch = tree.branch_word.to_f32() / 65536.0
+        let flutter = tree.flutter_word.to_f32() / 65536.0
+        assert trunk >= 0.25 && trunk <= 0.5
+        // Each branch or leaf adds up to 1/16 or 1/4 Hz of its own.
+        assert branch >= 0.8 && branch + 0.0625 <= 1.8
+        assert flutter >= 3.0 && flutter + 0.25 <= 8.0
+    }
+
+    let s = sway_tree(core.vec3f_zero(), 16.0, 4.0, 12u32)
+    let wood = SwayVertex { rel: core.vec3f(2.0, 0.0, 10.0), branch_id: 7u32, branch: 1.0, leaf: 0.0 }
+    let stem = wood
+    stem.branch = 0.0
+    let branch_hz = lm_peak_hz(s, wood, stem, 0.2, 9.0)
+    assert branch_hz > 0.8 && branch_hz < 1.8
+    let leaf = wood
+    leaf.leaf = 1.0
+    // Vertical flutter is the second harmonic of the leaf's 3-8 Hz torsion.
+    let leaf_hz = lm_peak_hz(s, leaf, wood, 0.2, 15.9)
+    let word_hz = 2.0 * s.flutter_word.to_f64() / 65536.0
+    assert std.f64.abs(leaf_hz - word_hz) < 0.55 || std.f64.abs(32.0 - leaf_hz - word_hz) < 0.55
+}
+
+test "living_sway_is_a_rooted_cantilever" {
+    let g = lm_gust()
+    let wind = core.vec2f(8.0, 3.0)
+    for row in 0..600u32 {
+        let s = lm_plant(row)
+        let tick = core.mm_hash(row)
+        let root = sway_displacement(s, g, wind, SwayVertex { rel: core.vec3f_zero(), branch_id: 0u32, branch: 0.0, leaf: 0.0 }, tick)
+        assert core.v3f_len(root) == 0.0
+        let tip = core.v2f_len(sway_tip(s, g, wind, tick))
+        let last: f32 = 0.0
+        for k in 1..=8 {
+            let rel = core.vec3f(0.0, 0.0, s.height_m * k.to_f32() / 8.0)
+            let d = sway_displacement(s, g, wind, SwayVertex { rel: rel, branch_id: 0u32, branch: 0.0, leaf: 0.0 }, tick)
+            let side = core.v2f_len(core.vec2f(d.x, d.y))
+            assert side >= last && d.z <= 0.0
+            last = side
+        }
+        assert std.f32.abs(last - tip) <= 1e-5 * (1.0 + tip)
+        // Still air leaves the plant at rest.
+        let still = sway_tip(s, g, core.vec2f(0.0, 0.0), tick)
+        assert still.x == 0.0 && still.y == 0.0
+        // A hurricane folds it to its limit and no further.
+        let gale = core.v2f_len(sway_tip(s, g, core.vec2f(70.0, 0.0), tick))
+        assert gale < 1.25 * s.max_lean * s.height_m
+    }
+}
+
+test "living_gusts_travel_downwind" {
+    let g = lm_gust()
+    let tick: u32 = 40000u32
+    let seen: f32 = 0.0
+    for i in 0..500u32 {
+        let x = lm_draw(i, 0u32) * 300.0 - 150.0
+        let y = lm_draw(i, 1u32) * 300.0 - 150.0
+        let here = gust_at(g, x, y, tick)
+        // Two seconds on, the same front stands two seconds of wind further along.
+        let there = gust_at(g, x + 16.0, y + 6.0, tick + 131072u32)
+        assert std.f32.abs(here.x - there.x) < 2e-3 && std.f32.abs(here.y - there.y) < 4e-3
+        assert std.f32.abs(here.x) <= 1.0001
+        seen = std.f32.max(seen, std.f32.abs(gust_at(g, x, y, tick + 131072u32).x - here.x))
+    }
+    assert seen > 0.5
+}
+
+test "living_vortex_shedding_locks_in" {
+    let g = lm_gust()
+    g.intensity = 0.0
+    // Crosswind swing against downwind lean, at lock-in and far above it. Shedding has a
+    // random phase against the crown's own swing, so only a stand of trees shows it.
+    let power: [f32; 2] = [0.0, 0.0]
+    for id in 0..64u32 {
+        let s = sway_tree(core.vec3f_zero(), 12.0, 2.0, id)
+        // St = 0.2 meets the fundamental at U = f D / 0.2.
+        let lock = s.trunk_word.to_f32() / 65536.0 * s.shed_width_m / 0.2
+        for k in 0..2 {
+            let u = if k == 0 { lock } else { lock * 8.0 }
+            let across: f32 = 0.0
+            let along: f32 = 0.0
+            for i in 0..512u32 {
+                let tip = sway_tip(s, g, core.vec2f(u, 0.0), i * 1931u32)
+                across += tip.y * tip.y / 512.0
+                along += tip.x / 512.0
+            }
+            power[k] += across / (along * along)
+        }
+    }
+    assert power[0] > 1.8 * power[1]
+}
+
+test "living_sway_follows_the_coupled_air" {
+    let grid = SierraGrid3.uniform(core.vec3f_zero(), 16i32, 16i32, 12i32, 2.0)
+    let air = SierraEulerianFluid3D.new(move grid, core.vec3f(6.0, 1.0, 0.0))
+    let plants: Vec<SwayInstance> = Vec.with_capacity(19)
+    for i in 0..19u32 {
+        plants.push(sway_tree(core.vec3f(3.0 + 1.4 * i.to_f32(), 16.0, 0.0), 9.0, 2.0, i))
+    }
+    let before = sway_wind_from_air(air, plants[9])
+    assert std.f32.abs(before.x - 6.0) < 1e-4 && std.f32.abs(before.y - 1.0) < 1e-4
+    // A fire 4 m upwind of the plant draws air in from the side.
+    air.add_combustion(air.grid.index(5i32, 8i32, 3i32), 40000.0)
+    for _ in 0..8 {
+        air.step(0.1)
+    }
+    let after = sway_wind_from_air(air, plants[9])
+    assert core.v2f_len(core.v2f_sub(after, before)) > 0.05
+
+    let blocks = sway_blocks(plants.view_of(), core.vec2f(0.0, 0.0))
+    assert blocks.len() == 3
+    sway_blocks_sample_air(mut blocks, air, 0.0)
+    let g = lm_gust()
+    sway_blocks_step(mut blocks, g, 90000u32)
+    let i: u64 = 0
+    while i < 19 {
+        let want = sway_tip(plants[i], g, sway_wind_from_air(air, plants[i]), 90000u32)
+        assert std.f32.abs(blocks[i / 8].tip_x[i % 8] - want.x) < 1e-5
+        assert std.f32.abs(blocks[i / 8].tip_y[i % 8] - want.y) < 1e-5
+        i += 1
+    }
+}
+
+test "living_simd_and_parallel_match_scalar" {
+    let plants: Vec<SwayInstance> = Vec.with_capacity(4099)
+    for row in 0..4099u32 {
+        plants.push(lm_plant(row))
+    }
+    let g = lm_gust()
+    let wind = core.vec2f(8.0, -3.0)
+    let serial = sway_blocks(plants.view_of(), wind)
+    let par = sway_blocks(plants.view_of(), wind)
+    let movers: Vec<MotionInstance> = Vec.with_capacity(4099)
+    let movers_par: Vec<MotionInstance> = Vec.with_capacity(4099)
+    for row in 0..4099u32 {
+        movers.push(lm_mover(row, 7u32))
+        movers_par.push(lm_mover(row, 7u32))
+    }
+    let compared: u64 = 0
+    provide { std.tasks.PoolTasks } {
+        for f in 1..=3u32 {
+            let tick = f * 0x2f123457u32
+            sway_blocks_step(mut serial, g, tick)
+            sway_blocks_step_par(mut par, g, tick)
+            motion_step_all(mut movers)
+            motion_step_all_par(mut movers_par)
+            let i: u64 = 0
+            while i < 4099 {
+                let want = sway_tip(plants[i], g, wind, tick)
+                assert std.f32.abs(serial[i / 8].tip_x[i % 8] - want.x) < 2e-6
+                assert std.f32.abs(serial[i / 8].tip_y[i % 8] - want.y) < 2e-6
+                assert par[i / 8].tip_x[i % 8] == serial[i / 8].tip_x[i % 8]
+                assert par[i / 8].tip_y[i % 8] == serial[i / 8].tip_y[i % 8]
+                assert lm_dist(movers[i].pos1, movers_par[i].pos1) == 0.0
+                assert movers[i].cycle_phase == movers_par[i].cycle_phase
+                compared += 1
+                i += 1
+            }
+        }
+    }
+    assert compared == 3 * 4099
+}
+
+test "living_slerp_matches_double_precision" {
+    let worst: f64 = 0.0
+    for row in 0..4096u32 {
+        let a = lm_rotation(row, 20u32)
+        // Half the pairs are a single frame apart, where acos(dot) would fail.
+        let small = quatf_from_rotation(core.vec3f(0.0, 0.03 * lm_draw(row, 23u32), 0.03 * lm_draw(row, 24u32)))
+        let b = if row % 2u32 == 0u32 { quat_mul(small, a) } else { lm_rotation(row, 25u32) }
+        let t = lm_draw(row, 28u32)
+        let got = quatf_slerp_chord(a, b, t)
+        let ad = core.quatd_norm(core.Quatd { w: a.w.to_f64(), x: a.x.to_f64(), y: a.y.to_f64(), z: a.z.to_f64() })
+        let bd = core.quatd_norm(core.Quatd { w: b.w.to_f64(), x: b.x.to_f64(), y: b.y.to_f64(), z: b.z.to_f64() })
+        let want = core.quatd_slerp(ad, bd, t.to_f64())
+        worst = std.f64.max(worst, std.f64.abs(got.w.to_f64() - want.w))
+        worst = std.f64.max(worst, std.f64.abs(got.x.to_f64() - want.x))
+        worst = std.f64.max(worst, std.f64.abs(got.y.to_f64() - want.y))
+        worst = std.f64.max(worst, std.f64.abs(got.z.to_f64() - want.z))
+        let start = quatf_slerp_chord(a, b, 0.0)
+        assert std.f32.abs(start.w - a.w) < 1e-6 && std.f32.abs(start.x - a.x) < 1e-6
+    }
+    assert worst < 1e-6
+}
+
+test "living_motion_is_continuous_and_stays_on_its_arc" {
+    // 12 m/s at 0.8 rad/s drives a 15 m circle.
+    let car = motion_vehicle(
+        core.vec3f(15.0, 0.0, 0.4), quatf_from_rotation(core.vec3f(0.0, 0.0, 1.57079633)),
+        core.vec3f(0.0, 12.0, 0.0), core.vec3f(0.0, 0.0, 0.8), 0.33, LM_FRAME_S, 500u32, 144u32,
+    )
+    let start_phase = car.cycle_phase
+    for f in 0..240u32 {
+        let end = motion_pose(car, 1.0)
+        let mid = motion_pose(car, 0.5)
+        assert std.f32.abs(core.v2f_len(core.vec2f(mid.pos.x, mid.pos.y)) - 15.0) < 0.01
+        // The nose points along the direction of travel.
+        let nose = core.quatf_rotate(mid.rot, core.vec3f(1.0, 0.0, 0.0))
+        let travel = core.v3f_norm(core.v3f_sub(car.pos1, car.pos0))
+        assert core.v3f_dot(nose, travel) > 0.99999
+        motion_step(mut car)
+        let next = motion_pose(car, 0.0)
+        assert lm_dist(next.pos, end.pos) == 0.0
+        assert next.tick == end.tick && next.cycle_phase == end.cycle_phase
+        assert std.f32.abs(next.rot.w - end.rot.w) < 1e-6 && std.f32.abs(next.rot.z - end.rot.z) < 1e-6
+        assert next.tick == 500u32 + (f + 1u32) * car.dt_ticks
+    }
+    // The wheel rolls without slipping: 12 m/s over 0.33 m is 36.36 rad/s.
+    assert car.cycle_phase != start_phase
+    assert std.f32.abs(car.cycle_word.to_f32() / 65536.0 * 6.2831853 - 36.3636) < 0.01
+}
+
+test "living_shutter_times_and_shear" {
+    assert rolling_shutter_time(0.0, 1080.0, 0.6, 0.2, 0.0) == 0.0
+    assert std.f32.abs(rolling_shutter_time(540.0, 1080.0, 0.6, 0.2, 0.5) - 0.4) < 1e-6
+    assert rolling_shutter_time(1079.0, 1080.0, 1.0, 1.0, 1.0) == 1.0
+    let mean: f64 = 0.0
+    for i in 0..4096u32 {
+        let t = global_shutter_time(i, 16u32, lm_draw(i, 0u32), 0.5)
+        assert t >= 0.0 && t <= 0.5
+        // Stratified: sample i stays in its own sixteenth of the exposure.
+        let slot = t * 32.0 - (i % 16u32).to_f32()
+        assert slot >= -1e-5 && slot <= 1.00001
+        mean += t.to_f64() / 4096.0
+    }
+    assert std.f64.abs(mean - 0.25) < 0.002
+
+    // A passing car leans by speed x readout between the top and bottom rows.
+    let car = motion_vehicle(core.vec3f_zero(), core.quatf_identity(), core.vec3f(20.0, 0.0, 0.0), core.vec3f_zero(), 0.33, LM_FRAME_S, 0u32, 1u32)
+    let top = motion_pose(car, rolling_shutter_time(0.0, 1080.0, 0.75, 0.0, 0.0))
+    let bottom = motion_pose(car, rolling_shutter_time(1080.0, 1080.0, 0.75, 0.0, 0.0))
+    assert std.f32.abs(bottom.pos.x - top.pos.x - 20.0 * LM_FRAME_S * 0.75) < 1e-5
+}
+
+test "living_instances_invert_and_stay_in_bounds" {
+    let g = lm_gust()
+    for row in 0..2000u32 {
+        let m = lm_mover(row, core.mm_hash(row))
+        let t = lm_draw(row, 30u32)
+        let pose = motion_pose(m, t)
+        let local = core.vec3f(2.0 * lm_draw(row, 31u32), 0.9 * lm_draw(row, 32u32), 0.5)
+        let world = pose.point(local)
+        assert lm_dist(pose.inverse_point(world), local) < 1e-4
+        let box = motion_bounds(m, 2.3)
+        assert world.x >= box.min.x && world.y >= box.min.y && world.z >= box.min.z
+        assert world.x <= box.max.x && world.y <= box.max.y && world.z <= box.max.z
+
+        // The instance form of a plant carries its tip where the sway puts it.
+        let s = lm_plant(row)
+        let tick = core.mm_hash(row) >> 3u32
+        let plant = motion_sway(s, g, core.vec2f(8.0, 3.0), LM_FRAME_S, tick, row)
+        let tip = sway_tip(s, g, core.vec2f(8.0, 3.0), tick)
+        let carried = core.v3f_sub(motion_pose(plant, 0.0).point(core.vec3f(0.0, 0.0, s.height_m)), s.pos)
+        let chord = std.f32.sqrt(tip.x * tip.x + tip.y * tip.y + s.height_m * s.height_m)
+        assert std.f32.abs(carried.x - tip.x * s.height_m / chord) < 1e-4 * s.height_m
+        assert std.f32.abs(carried.y - tip.y * s.height_m / chord) < 1e-4 * s.height_m
+    }
+}
+
+test "living_gait_alternates" {
+    for i in 0..256u32 {
+        let phase = core.mm_hash(i)
+        let a = gait_pose(phase, 0.9)
+        let b = gait_pose(phase ^ 0x80000000u32, 0.9)
+        // Half a stride later the legs have swapped and the body is at the same height.
+        assert std.f32.abs(a.hip_left - b.hip_right) < 1e-6
+        assert std.f32.abs(a.knee_left - b.knee_right) < 1e-6
+        assert std.f32.abs(a.bob_m - b.bob_m) < 1e-6
+        assert a.knee_left >= 0.0 && a.hip_left * a.shoulder_left <= 0.0
+    }
+    // 1.4 m/s is a stride of about 1.56 m, 0.9 strides a second.
+    let walker = motion_pedestrian(core.vec3f_zero(), core.quatf_identity(), core.vec3f(1.4, 0.0, 0.0), core.vec3f_zero(), 0.88, LM_FRAME_S, 0u32, 3u32)
+    let cadence = walker.cycle_word.to_f32() / 65536.0
+    assert cadence > 0.8 && cadence < 1.0
+}
+
+// ----------------------------------------------------------------------------
+// Blood / CUDA parity export
+// ----------------------------------------------------------------------------
+
+priv fn lm_push3(mut out: Vec<f32>, v: core.Vec3f) {
+    out.push(v.x)
+    out.push(v.y)
+    out.push(v.z)
+}
+
+priv fn lm_push_quat(mut out: Vec<f32>, q: core.Quatf) {
+    out.push(q.w)
+    out.push(q.x)
+    out.push(q.y)
+    out.push(q.z)
+}
+
+// Mirrored line by line by `physics_row` in test_micro_materials_v2.cu.
+priv fn lm_parity_row(row: u32, g: GustField, mut out: Vec<f32>) {
+    let h = core.mm_hash(row)
+    let tick = h >> 4u32
+    let wind = core.vec2f(lm_draw(row, 0u32) * 24.0 - 12.0, lm_draw(row, 1u32) * 24.0 - 12.0)
+    let s = lm_plant(row)
+    let gust = gust_at(g, s.pos.x, s.pos.y, tick)
+    out.push(gust.x)
+    out.push(gust.y)
+    let tip = sway_tip(s, g, wind, tick)
+    out.push(tip.x)
+    out.push(tip.y)
+    let v = SwayVertex {
+        rel: core.vec3f((lm_draw(row, 7u32) - 0.5) * 4.0, (lm_draw(row, 8u32) - 0.5) * 4.0, lm_draw(row, 9u32) * s.height_m),
+        branch_id: h & 63u32,
+        branch: lm_draw(row, 10u32),
+        leaf: lm_draw(row, 11u32),
+    }
+    lm_push3(mut out, sway_displacement(s, g, wind, v, tick))
+
+    let t = rolling_shutter_time((h % 1080u32).to_f32(), 1080.0, 0.7, 0.3, lm_draw(row, 18u32))
+    out.push(t)
+    out.push(global_shutter_time(row, 16u32, lm_draw(row, 19u32), 0.5))
+    let m = lm_mover(row, tick)
+    motion_step(mut m)
+    let pose = motion_pose(m, t)
+    lm_push3(mut out, pose.pos)
+    lm_push_quat(mut out, pose.rot)
+    out.push(core.mm_sin_turns(pose.cycle_phase))
+    lm_push3(mut out, pose.point(core.vec3f(2.0, 0.9, 0.5)))
+    lm_push3(mut out, pose.inverse_dir(core.vec3f(0.6, 0.0, -0.8)))
+
+    let plant = motion_sway(s, g, wind, LM_FRAME_S, tick, row)
+    lm_push_quat(mut out, motion_pose(plant, t).rot)
+    lm_push_quat(mut out, quatf_slerp_chord(lm_rotation(row, 12u32), lm_rotation(row, 20u32), t))
+    let gait = gait_pose(h, 0.9)
+    out.push(gait.hip_left)
+    out.push(gait.knee_left)
+    out.push(gait.bob_m)
+    out.push(gait.lateral_m)
+}
+
+test "living_parity_export" {
+    let g = lm_gust()
+    let out: Vec<f32> = Vec.with_capacity(4096 * 35)
+    for row in 0..4096u32 {
+        lm_parity_row(row, g, mut out)
+    }
+    assert out.len() == 4096 * 35
+    for x in out {
+        assert std.f32.is_finite(x)
+    }
+    provide { std.sys.Host } {
+        if std.sys.Env.var("BIGSKY_PARITY_DIR") is .Some(dir) {
+            let b = std.bytes.Bytes.with_capacity(out.len() * 4)
+            for x in out {
+                b.push_u32_le(x.to_bits())
+            }
+            std.sys.Fs.write("$dir/physics.f32", std.bytes.Bytes.into_vec(move b))?
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 131,072 swaying plants and 131,072 moving instances
+// ----------------------------------------------------------------------------
+
+priv const LM_CROWD: u32 = 131072
+
+priv fn lm_forest() -> Vec<SwayBlock8> {
+    let plants: Vec<SwayInstance> = Vec.with_capacity(LM_CROWD.to_u64())
+    for row in 0..LM_CROWD {
+        plants.push(lm_plant(row))
+    }
+    sway_blocks(plants.view_of(), core.vec2f(8.0, 3.0))
+}
+
+priv fn lm_traffic() -> Vec<MotionInstance> {
+    let ms: Vec<MotionInstance> = Vec.with_capacity(LM_CROWD.to_u64())
+    for row in 0..LM_CROWD {
+        ms.push(lm_mover(row, 0u32))
+    }
+    ms
+}
+
+test "living_crowd_steps_within_a_frame" {
+    let forest = lm_forest()
+    let traffic = lm_traffic()
+    let g = lm_gust()
+    provide { std.tasks.PoolTasks } {
+        sway_blocks_step_par(mut forest, g, 0u32)
+        motion_step_all_par(mut traffic)
+        let best: u64 = 1000000000u64
+        for f in 1..=20u32 {
+            let t0 = std.perf.now_ns()
+            sway_blocks_step_par(mut forest, g, f * 2185u32)
+            motion_step_all_par(mut traffic)
+            let ns = std.perf.now_ns() - t0
+            if ns < best {
+                best = ns
+            }
+        }
+        // One 60 Hz frame for a quarter of a million entities.
+        assert best < 16666667u64
+    }
+}
+
+pub fn bench_living_sway_131k_simd(mut b: std.perf.Bencher) -> u64 {
+    let forest = lm_forest()
+    let g = lm_gust()
+    let tick: u32 = 0u32
+    while b.step() {
+        tick = tick.wrapping_add(2185u32)
+        sway_blocks_step(mut forest, g, tick)
+    }
+    forest[77].tip_x[3].to_bits().to_u64()
+}
+
+pub fn bench_living_motion_step_131k(mut b: std.perf.Bencher) -> u64 {
+    let traffic = lm_traffic()
+    while b.step() {
+        motion_step_all(mut traffic)
+    }
+    traffic[77].pos1.x.to_bits().to_u64()
+}
+
+pub fn bench_living_ray_time_pose_131k(mut b: std.perf.Bencher) -> u64 {
+    let traffic = lm_traffic()
+    let acc: u64 = 0u64
+    while b.step() {
+        let i: u64 = 0
+        while i < traffic.len() {
+            let t = rolling_shutter_time((i % 1080).to_f32(), 1080.0, 0.7, 0.3, 0.5)
+            acc = acc.wrapping_add(motion_pose(traffic[i], t).rot.z.to_bits().to_u64())
+            i += 1
+        }
+    }
+    acc
+}

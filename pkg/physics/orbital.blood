@@ -1,0 +1,782 @@
+namespace physics
+
+// ============================================================================
+// High-Precision f64 Astrodynamics & Satellite Attitude Dynamics
+//
+// Features:
+//  - 4th-order Runge-Kutta (RK4) propagator in Earth-Centered Inertial (ECI)
+//  - Central Earth gravity + exact analytical J2, J3, J4 zonal harmonics
+//  - Exponential upper-atmosphere aerodynamic drag co-rotating with Earth
+//  - Solar Radiation Pressure (SRP) with conical umbra/penumbra Earth eclipse
+//  - Body-frame thruster control with specific-impulse fuel burn
+//  - Keplerian <-> Cartesian ECI conversion & Sun-Synchronous orbit solver
+//  - ECI <-> ECEF rotation via GMST & analytical J2000 solar ephemeris
+//  - Reaction-wheel slew-rate-limited attitude modes + pushbroom micro-jitter
+// ============================================================================
+
+/// Mean Greenwich Sidereal Time at J2000.0 epoch (2000-01-01 12:00:00 TT) in radians.
+pub const GMST_J2000_RAD: f64 = 4.894961212823058
+
+/// Solar radiation pressure at 1 AU (N / m^2, 1361 W/m^2 / c).
+pub const SOLAR_PRESSURE_1AU_PA: f64 = 4.5398e-6
+
+/// Angular radius of the solar disk at 1 AU (radians, R_sun / 1 AU).
+pub const SOLAR_ANGULAR_RADIUS_RAD: f64 = 0.0046524726
+
+/// Tropical year duration in seconds (365.24219 days).
+pub const TROPICAL_YEAR_S: f64 = 31556925.216
+
+/// Required nodal precession rate for a sun-synchronous orbit (rad/s).
+pub const SUN_SYNC_RAAN_RATE_RAD_S: f64 = core.TAU / TROPICAL_YEAR_S
+
+@repr(C)
+@derive(Copy, Show, Default, core.DynamicsKernel, core.SimSpace, abi.C)
+pub struct OrbitalState {
+    pub pos_eci: core.Vec3d
+    pub vel_eci: core.Vec3d
+    pub att_q: core.Quatd
+    pub ang_vel_body: core.Vec3d
+    pub epoch_s: f64
+    pub gmst_rad: f64
+    pub mass_kg: f64
+    pub drag_area_m2: f64
+    pub cd: f64
+    pub srp_cr: f64
+    pub fuel_kg: f64
+}
+
+@repr(C)
+@derive(Copy, Show, Default, core.SimSpace, abi.C)
+pub struct KeplerElements {
+    pub a_m: f64
+    pub e: f64
+    pub inc_rad: f64
+    pub raan_rad: f64
+    pub argp_rad: f64
+    pub nu_rad: f64
+}
+
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct OrbitalConfig {
+    pub enable_j2: u32
+    pub enable_j3: u32
+    pub enable_j4: u32
+    pub enable_drag: u32
+    pub enable_srp: u32
+    pub pad: u32
+    pub isp_s: f64
+    pub srp_area_m2: f64
+    pub max_slew_rate_rad_s: f64
+    pub att_kp: f64
+    pub jitter_seed: u64
+    pub jitter_amp_urad: f32
+    pub pad2: u32
+}
+
+@derive(Copy, Show)
+pub enum AttitudeMode {
+    NadirTrack
+    TargetPoint { target_ecef: core.Vec3d }
+    SunPoint
+    RateCommand { rate_body: core.Vec3d }
+}
+
+/// Full-fidelity LEO perturbation configuration (J2+J3+J4 + drag + SRP).
+pub fn OrbitalConfig.full_leo() -> OrbitalConfig {
+    OrbitalConfig {
+        enable_j2: 1u32,
+        enable_j3: 1u32,
+        enable_j4: 1u32,
+        enable_drag: 1u32,
+        enable_srp: 1u32,
+        pad: 0u32,
+        isp_s: 230.0,
+        srp_area_m2: 6.0,
+        max_slew_rate_rad_s: 0.05235987756,
+        att_kp: 1.5,
+        jitter_seed: 7071u64,
+        jitter_amp_urad: 2.5,
+        pad2: 0u32,
+    }
+}
+
+/// Pure two-body Keplerian configuration (no perturbations, exact energy & H conservation).
+pub fn OrbitalConfig.two_body() -> OrbitalConfig {
+    OrbitalConfig {
+        enable_j2: 0u32,
+        enable_j3: 0u32,
+        enable_j4: 0u32,
+        enable_drag: 0u32,
+        enable_srp: 0u32,
+        pad: 0u32,
+        isp_s: 230.0,
+        srp_area_m2: 0.0,
+        max_slew_rate_rad_s: 0.05235987756,
+        att_kp: 1.5,
+        jitter_seed: 7071u64,
+        jitter_amp_urad: 0.0,
+        pad2: 0u32,
+    }
+}
+
+/// J2-only zonal gravity configuration (for analytical nodal precession verification).
+pub fn OrbitalConfig.j2_only() -> OrbitalConfig {
+    OrbitalConfig {
+        enable_j2: 1u32,
+        enable_j3: 0u32,
+        enable_j4: 0u32,
+        enable_drag: 0u32,
+        enable_srp: 0u32,
+        pad: 0u32,
+        isp_s: 230.0,
+        srp_area_m2: 0.0,
+        max_slew_rate_rad_s: 0.05235987756,
+        att_kp: 1.5,
+        jitter_seed: 7071u64,
+        jitter_amp_urad: 0.0,
+        pad2: 0u32,
+    }
+}
+
+// ============================================================================
+// Coordinate Frames, Time, Solar Ephemeris, & Shadow Model
+// ============================================================================
+
+/// Greenwich Mean Sidereal Time (radians in `[0, TAU)`) at `epoch_s` seconds past J2000.0.
+@inline
+pub fn gmst_at_epoch(epoch_s: f64) -> f64 {
+    wrap_2pi_rad(GMST_J2000_RAD + core.EARTH_OMEGA * epoch_s)
+}
+
+/// Rotate an ECI position or direction vector into ECEF using Greenwich Sidereal Time `gmst_rad`.
+@inline
+pub fn eci_to_ecef(v_eci: core.Vec3d, gmst_rad: f64) -> core.Vec3d {
+    let c = std.f64.cos(gmst_rad)
+    let s = std.f64.sin(gmst_rad)
+    core.Vec3d {
+        x: c * v_eci.x + s * v_eci.y,
+        y: -s * v_eci.x + c * v_eci.y,
+        z: v_eci.z,
+    }
+}
+
+/// Rotate an ECEF position or direction vector into ECI using Greenwich Sidereal Time `gmst_rad`.
+@inline
+pub fn ecef_to_eci(v_ecef: core.Vec3d, gmst_rad: f64) -> core.Vec3d {
+    let c = std.f64.cos(gmst_rad)
+    let s = std.f64.sin(gmst_rad)
+    core.Vec3d {
+        x: c * v_ecef.x - s * v_ecef.y,
+        y: s * v_ecef.x + c * v_ecef.y,
+        z: v_ecef.z,
+    }
+}
+
+/// Analytical J2000 unit Sun direction vector in ECI at `epoch_s` seconds past J2000.0.
+pub fn sun_dir_eci(epoch_s: f64) -> core.Vec3d {
+    let d_days = epoch_s / 86400.0
+    let mean_lon = wrap_2pi_rad((280.460 + 0.9856474 * d_days) * core.DEG_TO_RAD)
+    let mean_anom = wrap_2pi_rad((357.528 + 0.9856003 * d_days) * core.DEG_TO_RAD)
+    let ecl_lon = mean_lon
+        + (1.915 * core.DEG_TO_RAD) * std.f64.sin(mean_anom)
+        + (0.020 * core.DEG_TO_RAD) * std.f64.sin(2.0 * mean_anom)
+    let obliq = (23.439 - 0.0000004 * d_days) * core.DEG_TO_RAD
+    let sin_l = std.f64.sin(ecl_lon)
+    let cos_l = std.f64.cos(ecl_lon)
+    core.v3d_norm(core.Vec3d {
+        x: cos_l,
+        y: std.f64.cos(obliq) * sin_l,
+        z: std.f64.sin(obliq) * sin_l,
+    })
+}
+
+/// Conical Earth shadow illumination factor in `[0.0, 1.0]`:
+/// `0.0` = full umbra, `(0, 1)` = penumbra transition, `1.0` = full sunlight.
+pub fn eclipse_factor(pos_eci: core.Vec3d, sun_dir: core.Vec3d) -> f64 {
+    let s_hat = core.v3d_norm(sun_dir)
+    let proj = core.v3d_dot(pos_eci, s_hat)
+    if proj >= 0.0 {
+        return 1.0
+    }
+    let r2 = core.v3d_len_sq(pos_eci)
+    let d_perp = core.safe_sqrt_f64(r2 - proj * proj)
+    let behind = -proj
+    let tan_alpha = std.f64.tan(SOLAR_ANGULAR_RADIUS_RAD)
+    let re = core.WGS84_A
+    let r_umbra = re - behind * tan_alpha
+    let r_penumbra = re + behind * tan_alpha
+    if r_umbra > 0.0 && d_perp <= r_umbra {
+        return 0.0
+    }
+    if d_perp >= r_penumbra {
+        return 1.0
+    }
+    let lo = std.f64.max(0.0, r_umbra)
+    let span = r_penumbra - lo
+    if span <= 1e-9 {
+        return 0.0
+    }
+    let t = core.saturate_f64((d_perp - lo) / span)
+    t * t * (3.0 - 2.0 * t)
+}
+
+// ============================================================================
+// Keplerian <-> Cartesian ECI Conversion & Sun-Synchronous Orbit Design
+// ============================================================================
+
+/// Convert classical Keplerian orbital elements to Cartesian ECI `(pos_eci, vel_eci)`.
+pub fn kepler_to_eci(el: KeplerElements) -> (core.Vec3d, core.Vec3d) {
+    let e = core.clamp_f64(el.e, 0.0, 0.999999)
+    let p = el.a_m * (1.0 - e * e)
+    let cos_nu = std.f64.cos(el.nu_rad)
+    let sin_nu = std.f64.sin(el.nu_rad)
+    let r = p / (1.0 + e * cos_nu)
+
+    let rx_pqw = r * cos_nu
+    let ry_pqw = r * sin_nu
+    let v_scale = core.safe_sqrt_f64(core.EARTH_MU / p)
+    let vx_pqw = -v_scale * sin_nu
+    let vy_pqw = v_scale * (e + cos_nu)
+
+    let co = std.f64.cos(el.raan_rad)
+    let so = std.f64.sin(el.raan_rad)
+    let ci = std.f64.cos(el.inc_rad)
+    let si = std.f64.sin(el.inc_rad)
+    let cw = std.f64.cos(el.argp_rad)
+    let sw = std.f64.sin(el.argp_rad)
+
+    let p11 = co * cw - so * sw * ci
+    let p12 = -co * sw - so * cw * ci
+    let p21 = so * cw + co * sw * ci
+    let p22 = -so * sw + co * cw * ci
+    let p31 = sw * si
+    let p32 = cw * si
+
+    let pos = core.Vec3d {
+        x: p11 * rx_pqw + p12 * ry_pqw,
+        y: p21 * rx_pqw + p22 * ry_pqw,
+        z: p31 * rx_pqw + p32 * ry_pqw,
+    }
+    let vel = core.Vec3d {
+        x: p11 * vx_pqw + p12 * vy_pqw,
+        y: p21 * vx_pqw + p22 * vy_pqw,
+        z: p31 * vx_pqw + p32 * vy_pqw,
+    }
+    (pos, vel)
+}
+
+/// Convert Cartesian ECI `(pos, vel)` to classical Keplerian orbital elements.
+pub fn eci_to_kepler(pos: core.Vec3d, vel: core.Vec3d) -> KeplerElements {
+    let r = core.v3d_len(pos)
+    let v2 = core.v3d_len_sq(vel)
+    let h = core.v3d_cross(pos, vel)
+    let h_mag = core.v3d_len(h)
+    if r < 1.0 || h_mag < 1e-6 {
+        return KeplerElements.default()
+    }
+
+    // Node vector n = k_hat x h = (-hy, hx, 0)
+    let n_vec = core.Vec3d { x: -h.y, y: h.x, z: 0.0 }
+    let n_mag = core.v3d_len(n_vec)
+
+    let rv = core.v3d_dot(pos, vel)
+    let inv_mu = 1.0 / core.EARTH_MU
+    let c1 = v2 - core.EARTH_MU / r
+    let e_vec = core.Vec3d {
+        x: (c1 * pos.x - rv * vel.x) * inv_mu,
+        y: (c1 * pos.y - rv * vel.y) * inv_mu,
+        z: (c1 * pos.z - rv * vel.z) * inv_mu,
+    }
+    let e = core.v3d_len(e_vec)
+
+    let eps = 0.5 * v2 - core.EARTH_MU / r
+    let a_m = if std.f64.abs(eps) > 1e-12 {
+        -core.EARTH_MU / (2.0 * eps)
+    } else {
+        h_mag * h_mag * inv_mu
+    }
+
+    let inc_rad = std.f64.acos(core.clamp_f64(h.z / h_mag, -1.0, 1.0))
+
+    let raan_rad = if n_mag > 1e-10 {
+        let ra = std.f64.acos(core.clamp_f64(n_vec.x / n_mag, -1.0, 1.0))
+        if n_vec.y < 0.0 { core.TAU - ra } else { ra }
+    } else {
+        0.0
+    }
+
+    let argp_rad = if n_mag > 1e-10 && e > 1e-10 {
+        let w = std.f64.acos(core.clamp_f64(core.v3d_dot(n_vec, e_vec) / (n_mag * e), -1.0, 1.0))
+        if e_vec.z < 0.0 { core.TAU - w } else { w }
+    } else {
+        0.0
+    }
+
+    let nu_rad = if e > 1e-10 {
+        let nu = std.f64.acos(core.clamp_f64(core.v3d_dot(e_vec, pos) / (e * r), -1.0, 1.0))
+        if rv < 0.0 { core.TAU - nu } else { nu }
+    } else if n_mag > 1e-10 {
+        let u = std.f64.acos(core.clamp_f64(core.v3d_dot(n_vec, pos) / (n_mag * r), -1.0, 1.0))
+        if pos.z < 0.0 { core.TAU - u } else { u }
+    } else {
+        wrap_2pi_rad(std.f64.atan2(pos.y, pos.x))
+    }
+
+    KeplerElements {
+        a_m: a_m,
+        e: e,
+        inc_rad: inc_rad,
+        raan_rad: raan_rad,
+        argp_rad: argp_rad,
+        nu_rad: nu_rad,
+    }
+}
+
+/// Design a circular sun-synchronous LEO orbit at `alt_m` altitude and Local Time of Descending Node `ltdn_hours`
+/// (e.g. `10.5` for a 10:30 AM Earth-observation imaging satellite at J2000 equinox).
+pub fn sun_synchronous_elements(alt_m: f64, ltdn_hours: f64) -> KeplerElements {
+    sun_synchronous_elements_at(alt_m, ltdn_hours, 0.0)
+}
+
+/// Sun-synchronous Keplerian elements aligned with the solar ephemeris at `epoch_s` seconds past J2000.0.
+pub fn sun_synchronous_elements_at(alt_m: f64, ltdn_hours: f64, epoch_s: f64) -> KeplerElements {
+    let a = core.WGS84_A + alt_m
+    let n = core.safe_sqrt_f64(core.EARTH_MU / (a * a * a))
+    let re_over_a = core.WGS84_A / a
+    let denom = 1.5 * core.EARTH_J2 * re_over_a * re_over_a * n
+    let cos_inc = core.clamp_f64(-SUN_SYNC_RAAN_RATE_RAD_S / denom, -1.0, 1.0)
+    let inc_rad = std.f64.acos(cos_inc)
+
+    let sun = sun_dir_eci(epoch_s)
+    let sun_ra = wrap_2pi_rad(std.f64.atan2(sun.y, sun.x))
+    // Descending node is at sun_ra + (ltdn - 12) * 15 deg, so ascending node RAAN = sun_ra + ltdn * 15 deg
+    let raan_rad = wrap_2pi_rad(sun_ra + ltdn_hours * 15.0 * core.DEG_TO_RAD)
+
+    KeplerElements {
+        a_m: a,
+        e: 0.0,
+        inc_rad: inc_rad,
+        raan_rad: raan_rad,
+        argp_rad: 0.0,
+        nu_rad: 0.0,
+    }
+}
+
+/// Build an initialized `OrbitalState` from Keplerian elements.
+pub fn orbital_state_from_kepler(
+    el: KeplerElements,
+    epoch_s: f64,
+    mass_kg: f64,
+    fuel_kg: f64,
+) -> OrbitalState {
+    let rv = kepler_to_eci(el)
+    let pos = rv.0
+    let vel = rv.1
+    let gmst = gmst_at_epoch(epoch_s)
+    let nadir_q = target_attitude_nadir(pos, vel)
+    OrbitalState {
+        pos_eci: pos,
+        vel_eci: vel,
+        att_q: nadir_q,
+        ang_vel_body: core.vec3d_zero(),
+        epoch_s: epoch_s,
+        gmst_rad: gmst,
+        mass_kg: mass_kg,
+        drag_area_m2: 4.5,
+        cd: 2.2,
+        srp_cr: 1.3,
+        fuel_kg: fuel_kg,
+    }
+}
+
+// ============================================================================
+// Upper Atmosphere Density & Zonal Gravity + Perturbation Accelerations
+// ============================================================================
+
+/// Piecewise exponential upper-atmosphere density (kg/m^3) from 0 km to 1000+ km (Vallado/US76).
+pub fn upper_atmo_density_kg_m3(alt_m: f64) -> f64 {
+    let h_km = alt_m * 0.001
+    if h_km <= 0.0 {
+        return 1.225
+    }
+    if h_km < 100.0 {
+        return isa_air_density_kg_m3(alt_m)
+    }
+    if h_km < 150.0 {
+        return 5.297e-7 * std.f64.exp(-(h_km - 100.0) / 5.877)
+    }
+    if h_km < 200.0 {
+        return 2.070e-9 * std.f64.exp(-(h_km - 150.0) / 27.10)
+    }
+    if h_km < 250.0 {
+        return 2.789e-10 * std.f64.exp(-(h_km - 200.0) / 37.105)
+    }
+    if h_km < 300.0 {
+        return 7.248e-11 * std.f64.exp(-(h_km - 250.0) / 45.546)
+    }
+    if h_km < 350.0 {
+        return 2.418e-11 * std.f64.exp(-(h_km - 300.0) / 53.628)
+    }
+    if h_km < 400.0 {
+        return 9.518e-12 * std.f64.exp(-(h_km - 350.0) / 53.298)
+    }
+    if h_km < 450.0 {
+        return 3.725e-12 * std.f64.exp(-(h_km - 400.0) / 58.515)
+    }
+    if h_km < 500.0 {
+        return 1.585e-12 * std.f64.exp(-(h_km - 450.0) / 60.828)
+    }
+    if h_km < 600.0 {
+        return 6.967e-13 * std.f64.exp(-(h_km - 500.0) / 63.822)
+    }
+    if h_km < 700.0 {
+        return 1.454e-13 * std.f64.exp(-(h_km - 600.0) / 71.835)
+    }
+    if h_km < 800.0 {
+        return 3.614e-14 * std.f64.exp(-(h_km - 700.0) / 88.667)
+    }
+    if h_km < 1000.0 {
+        return 1.170e-14 * std.f64.exp(-(h_km - 800.0) / 124.64)
+    }
+    3.019e-15 * std.f64.exp(-(h_km - 1000.0) / 268.0)
+}
+
+/// Exact analytical Earth gravitational acceleration in ECI: central gravity + optional J2, J3, J4.
+pub fn gravity_accel_eci(pos: core.Vec3d, config: OrbitalConfig) -> core.Vec3d {
+    let r2 = core.v3d_len_sq(pos)
+    let r = core.safe_sqrt_f64(r2)
+    if r < 1000.0 {
+        return core.vec3d_zero()
+    }
+    let inv_r = 1.0 / r
+    let inv_r2 = inv_r * inv_r
+    let inv_r3 = inv_r2 * inv_r
+    let mu_r3 = -core.EARTH_MU * inv_r3
+
+    let ax = mu_r3 * pos.x
+    let ay = mu_r3 * pos.y
+    let az = mu_r3 * pos.z
+
+    let s = pos.z * inv_r
+    let s2 = s * s
+    let re = core.WGS84_A
+
+    if config.enable_j2 != 0u32 {
+        let re2 = re * re
+        let inv_r5 = inv_r3 * inv_r2
+        let k2 = -1.5 * core.EARTH_J2 * core.EARTH_MU * re2 * inv_r5
+        let xy_fac = 1.0 - 5.0 * s2
+        ax += k2 * pos.x * xy_fac
+        ay += k2 * pos.y * xy_fac
+        az += k2 * pos.z * (3.0 - 5.0 * s2)
+    }
+
+    if config.enable_j3 != 0u32 {
+        let re3 = re * re * re
+        let inv_r5 = inv_r3 * inv_r2
+        let inv_r7 = inv_r5 * inv_r2
+        let k3_xy = 2.5 * core.EARTH_J3 * core.EARTH_MU * re3 * inv_r7 * pos.z * (7.0 * s2 - 3.0)
+        ax += k3_xy * pos.x
+        ay += k3_xy * pos.y
+        az += 0.5 * core.EARTH_J3 * core.EARTH_MU * re3 * inv_r5 * (35.0 * s2 * s2 - 30.0 * s2 + 3.0)
+    }
+
+    if config.enable_j4 != 0u32 {
+        let re2 = re * re
+        let re4 = re2 * re2
+        let inv_r7 = inv_r3 * inv_r2 * inv_r2
+        let s4 = s2 * s2
+        let k4_xy = 1.875 * core.EARTH_J4 * core.EARTH_MU * re4 * inv_r7 * (21.0 * s4 - 14.0 * s2 + 1.0)
+        ax += k4_xy * pos.x
+        ay += k4_xy * pos.y
+        az += 0.625 * core.EARTH_J4 * core.EARTH_MU * re4 * inv_r7 * pos.z * (63.0 * s4 - 70.0 * s2 + 15.0)
+    }
+
+    core.Vec3d { x: ax, y: ay, z: az }
+}
+
+/// Evaluate total orbital acceleration in ECI (gravity + J2/J3/J4 + drag + SRP + thrust).
+pub fn orbital_total_accel_eci(
+    pos: core.Vec3d,
+    vel: core.Vec3d,
+    att_q: core.Quatd,
+    epoch_s: f64,
+    mass_kg: f64,
+    drag_area_m2: f64,
+    cd: f64,
+    srp_cr: f64,
+    fuel_kg: f64,
+    thrust_body_n: core.Vec3d,
+    config: OrbitalConfig,
+) -> core.Vec3d {
+    let a = gravity_accel_eci(pos, config)
+    let m = std.f64.max(1.0, mass_kg)
+
+    if config.enable_drag != 0u32 && drag_area_m2 > 0.0 && cd > 0.0 {
+        let alt_m = core.v3d_len(pos) - core.WGS84_A
+        if alt_m < 1500000.0 {
+            let rho = upper_atmo_density_kg_m3(alt_m)
+            // Co-rotating atmosphere velocity: omega_E x r = (-omega * y, omega * x, 0)
+            let v_rel = core.Vec3d {
+                x: vel.x + core.EARTH_OMEGA * pos.y,
+                y: vel.y - core.EARTH_OMEGA * pos.x,
+                z: vel.z,
+            }
+            let v_mag = core.v3d_len(v_rel)
+            let drag_fac = -0.5 * rho * (cd * drag_area_m2 / m) * v_mag
+            a = core.Vec3d {
+                x: a.x + drag_fac * v_rel.x,
+                y: a.y + drag_fac * v_rel.y,
+                z: a.z + drag_fac * v_rel.z,
+            }
+        }
+    }
+
+    if config.enable_srp != 0u32 && srp_cr > 0.0 && config.srp_area_m2 > 0.0 {
+        let sun = sun_dir_eci(epoch_s)
+        let vis = eclipse_factor(pos, sun)
+        if vis > 0.0 {
+            let srp_mag = -vis * SOLAR_PRESSURE_1AU_PA * srp_cr * (config.srp_area_m2 / m)
+            a = core.Vec3d {
+                x: a.x + srp_mag * sun.x,
+                y: a.y + srp_mag * sun.y,
+                z: a.z + srp_mag * sun.z,
+            }
+        }
+    }
+
+    if fuel_kg > 0.0 {
+        let f_mag = core.v3d_len(thrust_body_n)
+        if f_mag > 0.0 {
+            let f_eci = core.quatd_rotate(att_q, thrust_body_n)
+            let inv_m = 1.0 / m
+            a = core.Vec3d {
+                x: a.x + f_eci.x * inv_m,
+                y: a.y + f_eci.y * inv_m,
+                z: a.z + f_eci.z * inv_m,
+            }
+        }
+    }
+
+    a
+}
+
+// ============================================================================
+// Attitude Pointing Modes & Pushbroom Micro-Jitter PSD
+// ============================================================================
+
+/// Compute target body-to-ECI quaternion with boresight `+Z` along `z_dir` and `+X` aligned near `x_hint`.
+pub fn attitude_from_boresight(z_dir: core.Vec3d, x_hint: core.Vec3d) -> core.Quatd {
+    let bz = core.v3d_norm(z_dir)
+    let raw_y = core.v3d_cross(bz, x_hint)
+    let by = if core.v3d_len_sq(raw_y) > 1e-12 {
+        core.v3d_norm(raw_y)
+    } else {
+        let fallback = if std.f64.abs(bz.z) < 0.9 {
+            core.vec3d(0.0, 0.0, 1.0)
+        } else {
+            core.vec3d(1.0, 0.0, 0.0)
+        }
+        core.v3d_norm(core.v3d_cross(bz, fallback))
+    }
+    let bx = core.v3d_norm(core.v3d_cross(by, bz))
+    quatd_from_basis(bx, by, bz)
+}
+
+/// Nadir-pointing attitude: body `+Z` points to Earth center (`-pos`), `+X` along track (`vel`).
+pub fn target_attitude_nadir(pos_eci: core.Vec3d, vel_eci: core.Vec3d) -> core.Quatd {
+    attitude_from_boresight(core.v3d_neg(pos_eci), vel_eci)
+}
+
+/// Realistic multi-tone reaction-wheel + structural-resonance micro-jitter (radians) for pushbroom/TDI imaging.
+pub fn micro_jitter_rad(seed: u64, time_s: f64, amp_urad: f32) -> core.Vec3f {
+    if amp_urad <= 0.0 {
+        return core.vec3f_zero()
+    }
+    let freqs: [f64; 6] = [11.7, 29.3, 64.1, 112.5, 178.2, 263.8]
+    let weights: [f64; 6] = [0.42, 0.28, 0.16, 0.08, 0.04, 0.02]
+    let out_x: f64 = 0.0
+    let out_y: f64 = 0.0
+    let out_z: f64 = 0.0
+    let i: u64 = 0
+    while i < 6 {
+        let f = freqs[i]
+        let w = weights[i]
+        let h0 = core.splitmix64(seed ^ core.splitmix64(i * 3u64 + 1u64))
+        let h1 = core.splitmix64(seed ^ core.splitmix64(i * 3u64 + 2u64))
+        let h2 = core.splitmix64(seed ^ core.splitmix64(i * 3u64 + 3u64))
+        let ph0 = (h0 >> 11u64).to_f64() * (core.TAU / 9007199254740992.0)
+        let ph1 = (h1 >> 11u64).to_f64() * (core.TAU / 9007199254740992.0)
+        let ph2 = (h2 >> 11u64).to_f64() * (core.TAU / 9007199254740992.0)
+        let arg = core.TAU * f * time_s
+        out_x += w * std.f64.sin(arg + ph0)
+        out_y += w * std.f64.sin(arg + ph1)
+        out_z += w * std.f64.sin(arg + ph2)
+        i += 1
+    }
+    let scale = amp_urad.to_f64() * 1e-6
+    core.Vec3f {
+        x: (out_x * scale).to_f32(),
+        y: (out_y * scale).to_f32(),
+        z: (out_z * scale).to_f32(),
+    }
+}
+
+priv fn step_attitude(mut s: OrbitalState, mode: AttitudeMode, cfg: OrbitalConfig, dt: f64) {
+    let max_rate = std.f64.max(1e-6, cfg.max_slew_rate_rad_s)
+    match mode {
+        .RateCommand { rate_body } => {
+            let mag = core.v3d_len(rate_body)
+            let clamped = if mag > max_rate {
+                core.v3d_scale(rate_body, max_rate / mag)
+            } else {
+                rate_body
+            }
+            s.ang_vel_body = clamped
+            s.att_q = quatd_integrate_body(s.att_q, clamped, dt)
+        }
+        _ => {
+            let q_target = match mode {
+                .NadirTrack => target_attitude_nadir(s.pos_eci, s.vel_eci)
+                .TargetPoint { target_ecef } => {
+                    let tgt_eci = ecef_to_eci(target_ecef, s.gmst_rad)
+                    let los = core.v3d_sub(tgt_eci, s.pos_eci)
+                    attitude_from_boresight(los, s.vel_eci)
+                }
+                .SunPoint => {
+                    let sun = sun_dir_eci(s.epoch_s)
+                    attitude_from_boresight(sun, s.vel_eci)
+                }
+                .RateCommand { .. } => s.att_q
+            }
+            // Body-frame attitude error q_err = q_cur^* * q_target
+            let q_err = core.quatd_mul(core.quatd_conj(s.att_q), q_target)
+            let sign = if q_err.w < 0.0 { -1.0 } else { 1.0 }
+            let w_abs = core.clamp_f64(q_err.w * sign, -1.0, 1.0)
+            let v_err = core.Vec3d { x: q_err.x * sign, y: q_err.y * sign, z: q_err.z * sign }
+            let v_mag = core.v3d_len(v_err)
+            if v_mag < 1e-12 {
+                s.ang_vel_body = core.vec3d_zero()
+                s.att_q = q_target
+                return
+            }
+            let err_angle = 2.0 * std.f64.atan2(v_mag, w_abs)
+            let axis = core.v3d_scale(v_err, 1.0 / v_mag)
+            let desired_rate = std.f64.min(cfg.att_kp * err_angle, max_rate)
+            // Prevent overshoot within one step
+            let safe_rate = if dt > 1e-12 {
+                std.f64.min(desired_rate, err_angle / dt)
+            } else {
+                desired_rate
+            }
+            let omega = core.v3d_scale(axis, safe_rate)
+            s.ang_vel_body = omega
+            s.att_q = quatd_integrate_body(s.att_q, omega, dt)
+        }
+    }
+}
+
+// ============================================================================
+// 4th-Order Runge-Kutta Orbital Propagator & Conservation Diagnostics
+// ============================================================================
+
+/// Advance `OrbitalState` by `dt` seconds using 4th-order Runge-Kutta (zero heap allocation).
+pub fn orbital_step_rk4(
+    mut s: OrbitalState,
+    thrust_body_n: core.Vec3d,
+    mode: AttitudeMode,
+    config: OrbitalConfig,
+    dt: f64,
+) {
+    if dt == 0.0 {
+        return
+    }
+    let f_mag = if s.fuel_kg > 0.0 { core.v3d_len(thrust_body_n) } else { 0.0 }
+    let mdot = if f_mag > 0.0 && config.isp_s > 0.0 {
+        f_mag / (config.isp_s * core.GRAVITY_STD)
+    } else {
+        0.0
+    }
+    let half_dt = 0.5 * dt
+
+    // Stage 1
+    let r1 = s.pos_eci
+    let v1 = s.vel_eci
+    let a1 = orbital_total_accel_eci(
+        r1, v1, s.att_q, s.epoch_s, s.mass_kg,
+        s.drag_area_m2, s.cd, s.srp_cr, s.fuel_kg, thrust_body_n, config,
+    )
+
+    // Stage 2
+    let r2 = core.v3d_add(r1, core.v3d_scale(v1, half_dt))
+    let v2 = core.v3d_add(v1, core.v3d_scale(a1, half_dt))
+    let dm_half = std.f64.min(s.fuel_kg, mdot * half_dt)
+    let a2 = orbital_total_accel_eci(
+        r2, v2, s.att_q, s.epoch_s + half_dt, s.mass_kg - dm_half,
+        s.drag_area_m2, s.cd, s.srp_cr, s.fuel_kg - dm_half, thrust_body_n, config,
+    )
+
+    // Stage 3
+    let r3 = core.v3d_add(r1, core.v3d_scale(v2, half_dt))
+    let v3 = core.v3d_add(v1, core.v3d_scale(a2, half_dt))
+    let a3 = orbital_total_accel_eci(
+        r3, v3, s.att_q, s.epoch_s + half_dt, s.mass_kg - dm_half,
+        s.drag_area_m2, s.cd, s.srp_cr, s.fuel_kg - dm_half, thrust_body_n, config,
+    )
+
+    // Stage 4
+    let r4 = core.v3d_add(r1, core.v3d_scale(v3, dt))
+    let v4 = core.v3d_add(v1, core.v3d_scale(a3, dt))
+    let dm_full = std.f64.min(s.fuel_kg, mdot * dt)
+    let a4 = orbital_total_accel_eci(
+        r4, v4, s.att_q, s.epoch_s + dt, s.mass_kg - dm_full,
+        s.drag_area_m2, s.cd, s.srp_cr, s.fuel_kg - dm_full, thrust_body_n, config,
+    )
+
+    let sixth = dt / 6.0
+    s.pos_eci = core.Vec3d {
+        x: r1.x + sixth * (v1.x + 2.0 * v2.x + 2.0 * v3.x + v4.x),
+        y: r1.y + sixth * (v1.y + 2.0 * v2.y + 2.0 * v3.y + v4.y),
+        z: r1.z + sixth * (v1.z + 2.0 * v2.z + 2.0 * v3.z + v4.z),
+    }
+    s.vel_eci = core.Vec3d {
+        x: v1.x + sixth * (a1.x + 2.0 * a2.x + 2.0 * a3.x + a4.x),
+        y: v1.y + sixth * (a1.y + 2.0 * a2.y + 2.0 * a3.y + a4.y),
+        z: v1.z + sixth * (a1.z + 2.0 * a2.z + 2.0 * a3.z + a4.z),
+    }
+    s.fuel_kg -= dm_full
+    s.mass_kg = std.f64.max(1.0, s.mass_kg - dm_full)
+    s.epoch_s += dt
+    s.gmst_rad = gmst_at_epoch(s.epoch_s)
+
+    step_attitude(mut s, mode, config, dt)
+}
+
+/// Specific two-body mechanical energy `v^2 / 2 - mu / r` (J / kg).
+@inline
+pub fn specific_orbital_energy(s: OrbitalState) -> f64 {
+    let r = core.v3d_len(s.pos_eci)
+    let v2 = core.v3d_len_sq(s.vel_eci)
+    0.5 * v2 - core.EARTH_MU / r
+}
+
+/// Specific angular momentum vector `h = r x v` (m^2 / s).
+@inline
+pub fn specific_angular_momentum(s: OrbitalState) -> core.Vec3d {
+    core.v3d_cross(s.pos_eci, s.vel_eci)
+}
+
+/// Keplerian orbital period `2 * pi * sqrt(a^3 / mu)` in seconds.
+@inline
+pub fn orbital_period_s(a_m: f64) -> f64 {
+    core.TAU * core.safe_sqrt_f64((a_m * a_m * a_m) / core.EARTH_MU)
+}
+
+/// Analytical J2 secular nodal precession rate `dOmega/dt` (rad/s).
+pub fn j2_nodal_precession_rate(a_m: f64, e: f64, inc_rad: f64) -> f64 {
+    let n = core.safe_sqrt_f64(core.EARTH_MU / (a_m * a_m * a_m))
+    let p = a_m * (1.0 - e * e)
+    let re_p = core.WGS84_A / p
+    -1.5 * core.EARTH_J2 * re_p * re_p * n * std.f64.cos(inc_rad)
+}

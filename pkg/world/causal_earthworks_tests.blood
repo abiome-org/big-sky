@@ -1,0 +1,398 @@
+namespace world
+
+// ============================================================================
+// Behavioural tests for `causal_earthworks.blood`. They build a hillside tile with a
+// graded pad, a benched road, and a swale, then check the geometry with rays against the
+// terrain and the earthworks themselves.
+// ============================================================================
+
+priv const K_ROAD_Y: f32 = -14.0
+priv const K_SWALE_X: f32 = 16.0
+
+/// Hillside rising to the north, cut by a swale. The road and the pad are graded into it
+/// with a 1 m batter, which is what a real DEM of a built site shows.
+priv fn hillside_z(slope: f32, x: f32, y: f32) -> f32 {
+    let u = (x - K_SWALE_X) / 2.6
+    let swale = 2.7 * std.f32.exp(-u * u)
+    let z = slope * y - swale
+    let road = 1.0 - core.smoothstep_f32(4.3, 5.4, std.f32.abs(y - K_ROAD_Y))
+    z = core.lerp_f32(z, slope * K_ROAD_Y, road)
+    let dx = std.f32.max(0.0, std.f32.abs(x + 6.0) - 7.0)
+    let dy = std.f32.max(0.0, std.f32.abs(y - 10.0) - 5.0)
+    let pad = 1.0 - core.smoothstep_f32(0.1, 1.2, std.f32.sqrt(dx * dx + dy * dy))
+    core.lerp_f32(z, slope * 10.0, pad)
+}
+
+priv fn hillside_dem(slope: f32) -> SierraDemGrid {
+    let n: i32 = 129
+    let z: Vec<f32> = Vec.with_capacity(n.to_u64() * n.to_u64())
+    let lo = core.vec2f(-32.0, -32.0)
+    let hi = core.vec2f(32.0, 32.0)
+    for y in 0..n {
+        for x in 0..n {
+            let p = tile_node_xy(lo, hi, n, n, x, y)
+            z.push(hillside_z(slope, p.x, p.y))
+        }
+    }
+    SierraDemGrid.new(lo, hi, n, n, move z)
+}
+
+priv fn hillside_pad(slope: f32) -> EarthworkPad {
+    EarthworkPad {
+        id: 7u32,
+        outline: [core.vec2f(-13.0, 5.0), core.vec2f(1.0, 5.0), core.vec2f(1.0, 15.0), core.vec2f(-13.0, 15.0)],
+        grade_z: slope * 10.0,
+    }
+}
+
+priv fn hillside_site(slope: f32) -> EarthworkSite {
+    let site = EarthworkSite.new()
+    site.pads.push(hillside_pad(slope))
+    site
+}
+
+priv fn hillside_network() -> SierraRoadNetwork {
+    let network = SierraRoadNetwork.new()
+    let road = SierraRoadInput.paved_collector(3u32, [core.vec2f(-31.0, K_ROAD_Y), core.vec2f(31.0, K_ROAD_Y)], 7.0)
+    road.has_curb = true
+    network.roads.push(move road)
+    network
+}
+
+priv fn mesh_scene(meshes: [SierraMesh]) -> WorldScene {
+    let scene = WorldScene.new(core.tangent_frame_at(core.Geodetic { lat_deg: 39.0, lon_deg: -120.0, alt_m: 1500.0 }))
+    for i in 0..meshes.len() {
+        let id = scene.add_blas(sierra_mesh_to_blas(meshes[i]))
+        let _ = scene.add_instance(id, core.vec3d_zero(), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), OVERRIDE_NONE, OVERRIDE_NONE)
+    }
+    scene.build_tlas()
+    scene
+}
+
+priv fn terrain_scene(dem: SierraDemGrid, cutouts: [SierraCutoutVolume]) -> WorldScene {
+    let lib = core.SierraMaterialLibrary.default_library()
+    let terrain = build_terrain_mesh_1to1(dem, mut lib)
+    apply_cutouts(mut terrain, cutouts)
+    mesh_scene([terrain])
+}
+
+/// Ray length to the first hit, or infinity.
+priv fn cast(scene: WorldScene, from: core.Vec3f, dir: core.Vec3f, reach: f32) -> f32 {
+    let hit = scene.trace_ray(core.rayf_new(from, core.v3f_norm(dir), 0.001, reach, 0.0))
+    if hit.hit == 1u32 { hit.t } else { std.f32.INFINITY }
+}
+
+@overflow(wrap)
+priv fn hash_f32(h: u64, v: f32) -> u64 {
+    core.splitmix64(h ^ std.f32.to_bits(v).to_u64())
+}
+
+priv fn geometry_hash(g: SierraAssetGeometry) -> u64 {
+    let h: u64 = 1469598103934665603
+    for i in 0..g.meshes.len() {
+        for k in 0..g.meshes[i].positions.len() {
+            let p = g.meshes[i].positions[k]
+            h = hash_f32(hash_f32(hash_f32(h, p.x), p.y), p.z)
+        }
+        for k in 0..g.meshes[i].attrs.len() {
+            h = hash_f32(hash_f32(h, g.meshes[i].attrs[k].moisture), g.meshes[i].attrs[k].color_jitter)
+        }
+    }
+    for i in 0..g.instances.len() {
+        h = core.splitmix64(h ^ g.instances[i].prototype_index.to_u64())
+        for k in 0..g.instances[i].transforms.len() {
+            let t = g.instances[i].transforms[k]
+            h = hash_f32(hash_f32(hash_f32(hash_f32(h, t.m03), t.m13), t.m23), t.m00)
+        }
+    }
+    h
+}
+
+priv fn assert_finished(m: SierraMesh) {
+    assert_sierra_mesh_valid(m)
+    assert m.attrs.len() == m.positions.len()
+    assert m.uvs.len() == m.positions.len()
+    for i in 0..m.attrs.len() {
+        let a = m.attrs[i]
+        assert a.ao >= 0.0 && a.ao <= 1.0
+        assert a.moisture >= 0.0 && a.moisture <= 1.0
+        assert a.height_above_ground >= 0.0 && std.f32.is_finite(a.height_above_ground)
+    }
+}
+
+test "earthworks_leave_level_ground_alone" {
+    let dem = hillside_dem(0.0)
+    // Only the swale breaks this level tile, and it is far from the pad.
+    let site = hillside_site(0.0)
+    let cuts = detect_earthwork_cuts(dem, SierraRoadNetwork.new(), site, [], EarthworkConfig.standard())
+    assert cuts.is_empty()
+    let built = build_causal_earthworks(dem, SierraRoadNetwork.new(), site, EarthworkConfig.standard(), core.Seed.from_u64(1u64))
+    assert built.geometry.meshes.is_empty()
+    assert built.geometry.instances.is_empty()
+}
+
+test "earthworks_find_uphill_cuts_and_downhill_fills" {
+    let slope: f32 = 0.3
+    let dem = hillside_dem(slope)
+    let config = EarthworkConfig.standard()
+    let cuts = detect_earthwork_cuts(dem, hillside_network(), hillside_site(slope), [], config)
+    let pad_cut = false
+    let pad_fill = false
+    let road_cut = false
+    let road_fill = false
+    for i in 0..cuts.len() {
+        let c = cuts[i]
+        assert c.stations.len() >= 2u64
+        let harsh: u64 = 0
+        for k in 0..c.stations.len() {
+            let s = c.stations[k]
+            let step = s.terrain_z - s.grade_z
+            if std.f32.abs(step) > config.min_step_m || s.slope > config.max_slope {
+                assert (step < 0.0) == c.is_fill
+                harsh += 1u64
+            }
+        }
+        // At most the one tapering station at either end is not harsh.
+        assert harsh + 2u64 >= c.stations.len()
+        assert c.source_id == (if c.source == EarthworkSource.Pad { 7u32 } else { 3u32 })
+        let mid = c.stations[c.stations.len() / 2u64]
+        if c.source == EarthworkSource.Pad {
+            pad_cut = pad_cut || (!c.is_fill && mid.edge.y > 10.0)
+            pad_fill = pad_fill || (c.is_fill && mid.edge.y < 10.0)
+        } else {
+            road_cut = road_cut || (!c.is_fill && mid.outward.y > 0.9)
+            road_fill = road_fill || (c.is_fill && mid.outward.y < -0.9)
+        }
+    }
+    assert pad_cut && pad_fill && road_cut && road_fill
+}
+
+test "earthworks_flag_a_short_steep_step_below_the_height_threshold" {
+    let n: i32 = 81
+    let z: Vec<f32> = []
+    for _ in 0..n {
+        for x in 0..n {
+            // 0.3 m kerb over one 0.25 m cell, 0.5 m beyond the pad edge at x = 0.
+            z.push(if x.to_f32() * 0.25 - 10.0 > 0.6 { 0.3 } else { 0.0 })
+        }
+    }
+    let dem = SierraDemGrid.new(core.vec2f(-10.0, -10.0), core.vec2f(10.0, 10.0), n, n, move z)
+    let site = EarthworkSite.new()
+    site.pads.push(EarthworkPad {
+        id: 1u32, grade_z: 0.0,
+        outline: [core.vec2f(-6.0, -4.0), core.vec2f(0.0, -4.0), core.vec2f(0.0, 4.0), core.vec2f(-6.0, 4.0)],
+    })
+    let cuts = detect_earthwork_cuts(dem, SierraRoadNetwork.new(), site, [], EarthworkConfig.standard())
+    assert cuts.len() == 1u64
+    assert !cuts[0].is_fill
+    for k in 0..cuts[0].stations.len() {
+        assert cuts[0].stations[k].edge.x > -1.3
+    }
+}
+
+priv fn assert_walls_retain(style: EarthworkWallStyle, slope: f32) {
+    let dem = hillside_dem(slope)
+    let config = EarthworkConfig.standard()
+    config.pad_wall = style
+    let site = hillside_site(slope)
+    let built = build_causal_earthworks(dem, SierraRoadNetwork.new(), site, config, core.Seed.from_u64(11u64))
+    assert built.cuts.len() == built.geometry.meshes.len()
+    let walls = mesh_scene(built.geometry.meshes.view_of())
+    let ground = terrain_scene(dem, [])
+    let checked: u64 = 0
+    for i in 0..built.cuts.len() {
+        let c = built.cuts[i]
+        assert_finished(built.geometry.meshes[i])
+        for k in 1..c.stations.len() - 1u64 {
+            let s = c.stations[k]
+            let step = std.f32.abs(s.terrain_z - s.grade_z)
+            if step > 0.7 && core.v2f_len(s.outward) < 1.02 {
+                // Look at the wall from its low side: the pad for a cut, downhill for a fill.
+                let low = std.f32.min(s.terrain_z, s.grade_z)
+                let eye = if c.is_fill { v2f_along(s.edge, s.outward, s.ramp_m + 1.0) } else { v2f_along(s.edge, s.outward, -1.0) }
+                let look = v3f_at(if c.is_fill { core.v2f_scale(s.outward, -1.0) } else { s.outward }, 0.0)
+                // Aim beside the station line, where two panels meet.
+                eye = v2f_along(eye, sierra_v2f_left(sierra_v2f_unit(s.outward)), 0.07)
+                let seen = v3f_at(eye, low + 0.35)
+                let wall_t = cast(walls, seen, look, 12.0)
+                assert std.f32.is_finite(wall_t)
+                assert cast(ground, seen, look, 12.0) > wall_t
+                // The footing carries on `embed_m` under the ground in front of it.
+                let foot = v2f_along(eye, core.vec2f(look.x, look.y), wall_t - 0.08)
+                let buried = v3f_at(foot, dem.elevation_at(foot) - config.embed_m + 0.03)
+                assert cast(walls, buried, look, 0.4) < 0.4
+                checked += 1u64
+            }
+        }
+    }
+    assert checked > 8u64
+}
+
+test "concrete_walls_hide_the_cut_and_stay_embedded" {
+    assert_walls_retain(EarthworkWallStyle.BoardFormedConcrete, 0.3)
+}
+
+test "stone_walls_hide_the_cut_and_stay_embedded" {
+    assert_walls_retain(EarthworkWallStyle.DryStackStone, 0.3)
+}
+
+/// Level ground that climbs 4.2 m east of x = 0 at the given steepness.
+priv fn batter_dem(rise: f32) -> SierraDemGrid {
+    let n: i32 = 121
+    let z: Vec<f32> = []
+    for _ in 0..n {
+        for x in 0..n {
+            z.push(core.clamp_f32((x.to_f32() * 0.25 - 15.0) * rise, 0.0, 4.2))
+        }
+    }
+    SierraDemGrid.new(core.vec2f(-15.0, -15.0), core.vec2f(15.0, 15.0), n, n, move z)
+}
+
+priv fn batter_site() -> EarthworkSite {
+    let site = EarthworkSite.new()
+    site.pads.push(EarthworkPad {
+        id: 1u32, grade_z: 0.0,
+        outline: [core.vec2f(-8.0, -6.0), core.vec2f(0.0, -6.0), core.vec2f(0.0, 6.0), core.vec2f(-8.0, 6.0)],
+    })
+    site
+}
+
+test "tall_batters_become_terraces_and_sheer_ones_do_not" {
+    let config = EarthworkConfig.standard()
+    let ramps: [f32; 2] = [1.0, 12.0]
+    for r in 0..2u64 {
+        let dem = batter_dem(ramps[r])
+        let site = batter_site()
+        let cuts = detect_earthwork_cuts(dem, SierraRoadNetwork.new(), site, [], config)
+        assert cuts.len() == 1u64
+        let sections: Vec<SlopeSection> = []
+        for k in 0..cuts[0].stations.len() {
+            sections.push(slope_section(cuts[0].stations[k], false, config))
+        }
+        let tiers = plan_wall_tiers(dem, sections.view_of(), false, 0.3, config)
+        if r == 0u64 {
+            assert tiers.len() == 3u64
+            let mid = tiers[0].built.len() / 2u64
+            for j in 0..tiers.len() {
+                assert tiers[j].built[mid]
+                assert tiers[j].top[mid] - tiers[j].ground[mid] <= config.tier_height_m + 0.1
+            }
+            assert tiers[2].top[mid] > 4.0
+        } else {
+            assert tiers.len() == 1u64
+        }
+    }
+}
+
+test "road_over_swale_gets_an_open_culvert" {
+    let slope: f32 = 0.3
+    let dem = hillside_dem(slope)
+    let built = build_causal_earthworks(
+        dem, hillside_network(), EarthworkSite.new(), EarthworkConfig.standard(), core.Seed.from_u64(5u64),
+    )
+    assert built.culverts.len() == 1u64
+    let c = built.culverts[0]
+    assert std.f32.abs(c.center.x - K_SWALE_X) < 1.5
+    assert std.f32.abs(c.center.y - K_ROAD_Y) < 0.1
+    // The hill rises to the north, so the stream runs south.
+    assert c.flow.y < -0.99
+    assert built.geometry.cutouts.len() == 1u64
+    let tunnel = built.geometry.cutouts[0]
+    assert tunnel.kind == SierraCutoutKind.TunnelHole
+
+    let solids = mesh_scene(built.geometry.meshes.view_of())
+    let ground = terrain_scene(dem, built.geometry.cutouts.view_of())
+    let inlet = core.v3f_sub(tunnel.center, core.v3f_scale(tunnel.axis_x, tunnel.half_extents.x + 0.6))
+    let through = 2.0 * tunnel.half_extents.x + 1.0
+    // Water can run the whole length, and there is a wall right beside the hole.
+    assert !std.f32.is_finite(cast(solids, inlet, tunnel.axis_x, through))
+    assert !std.f32.is_finite(cast(ground, inlet, tunnel.axis_x, through))
+    let beside = core.v3f_add(inlet, core.v3f_scale(tunnel.axis_y, tunnel.radius + 0.25))
+    assert cast(solids, beside, tunnel.axis_x, through) < 0.75
+
+    // Deep in the pipe everything is black.
+    let inside = cast(solids, tunnel.center, core.vec3f(0.0, 0.0, 1.0), 2.0)
+    assert std.f32.abs(inside - tunnel.radius) < 0.02
+    let hit = solids.trace_ray(core.rayf_new(tunnel.center, core.vec3f(0.0, 0.0, 1.0), 0.001, 2.0, 0.0))
+    assert hit.material_id == core.SIERRA_BUILTIN_DARK_INTERIOR
+}
+
+test "culvert_spans_are_honoured_on_flat_ground" {
+    let dem = hillside_dem(0.0)
+    let network = SierraRoadNetwork.new()
+    let road = SierraRoadInput.paved_collector(4u32, [core.vec2f(-30.0, K_ROAD_Y), core.vec2f(8.0, K_ROAD_Y)], 6.0)
+    road.spans.push(SierraRoadSpan { s0: 14.0, s1: 16.0, kind: SierraSpanKind.Culvert })
+    network.roads.push(move road)
+    let found = find_culvert_crossings(dem, network, EarthworkConfig.standard())
+    assert found.len() == 1u64
+    assert std.f32.abs(found[0].center.x + 15.0) < 1.01
+
+    // With no valley to drop into, the pipe goes down instead of the headwall going up.
+    let built = build_causal_earthworks(dem, network, EarthworkSite.new(), EarthworkConfig.standard(), core.Seed.from_u64(2u64))
+    assert built.geometry.meshes.len() == 1u64
+    assert_finished(built.geometry.meshes[0])
+    assert compute_mesh_bounds(built.geometry.meshes[0]).max.z <= found[0].deck_z
+    let tunnel = built.geometry.cutouts[0]
+    let ground = terrain_scene(dem, built.geometry.cutouts.view_of())
+    let from = core.v3f_sub(tunnel.center, core.v3f_scale(tunnel.axis_x, tunnel.half_extents.x + 1.2))
+    assert !std.f32.is_finite(cast(ground, from, tunnel.axis_x, 2.0 * tunnel.half_extents.x + 2.4))
+}
+
+test "riprap_and_weeds_are_rooted" {
+    let slope: f32 = 0.3
+    let dem = hillside_dem(slope)
+    let built = build_causal_earthworks(
+        dem, hillside_network(), hillside_site(slope), EarthworkConfig.standard(), core.Seed.from_u64(5u64),
+    )
+    let g = built.geometry
+    for i in 0..g.prototypes.len() {
+        assert_finished(g.prototypes[i].meshes[0])
+    }
+    let solids = mesh_scene(g.meshes.view_of())
+    let rocks: u64 = 0
+    let clumps: u64 = 0
+    for i in 0..g.instances.len() {
+        let proto = g.instances[i].prototype_index.to_u64()
+        assert g.instances[i].states.len() == g.instances[i].transforms.len()
+        for k in 0..g.instances[i].count() {
+            let xf = g.instances[i].transforms[k]
+            let at = core.vec2f(xf.m03, xf.m13)
+            if proto < K_ROCK_PROTOTYPES {
+                let buried = false
+                let shown = false
+                for v in 0..g.prototypes[proto].meshes[0].positions.len() {
+                    let p = core.mat4f_transform_point(xf, g.prototypes[proto].meshes[0].positions[v])
+                    let above = p.z - dem.elevation_at(core.vec2f(p.x, p.y))
+                    buried = buried || above < -0.02
+                    shown = shown || above > 0.01
+                }
+                assert buried && shown
+                rocks += 1u64
+            } else {
+                // Roots sit on the DEM, on a bench, or in a wall joint, never in the air.
+                let above = xf.m23 - dem.elevation_at(at)
+                if above > 0.03 {
+                    let from = core.vec3f(at.x, at.y, xf.m23 + 0.05)
+                    let below = cast(solids, from, core.vec3f(0.0, 0.0, -1.0), 1.0)
+                    // A clump in a stone joint may look down a gap one 0.2 m course deep.
+                    assert below < 0.3
+                }
+                assert above > -0.35
+                clumps += 1u64
+            }
+        }
+    }
+    assert rocks > 200u64
+    assert clumps > 40u64
+}
+
+test "earthworks_replay_from_their_seed" {
+    let slope: f32 = 0.3
+    let dem = hillside_dem(slope)
+    let config = EarthworkConfig.standard()
+    let a = build_causal_earthworks(dem, hillside_network(), hillside_site(slope), config, core.Seed.from_u64(99u64))
+    let b = build_causal_earthworks(dem, hillside_network(), hillside_site(slope), config, core.Seed.from_u64(99u64))
+    let c = build_causal_earthworks(dem, hillside_network(), hillside_site(slope), config, core.Seed.from_u64(100u64))
+    assert geometry_hash(a.geometry) == geometry_hash(b.geometry)
+    assert geometry_hash(a.geometry) != geometry_hash(c.geometry)
+}

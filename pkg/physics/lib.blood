@@ -1,0 +1,158 @@
+namespace physics
+
+// ============================================================================
+// Layer C — Stateful Pluggable Dynamics Solvers & Coupled Granular Multi-Physics
+//
+// Consumes Layer-A contracts (`core.Vec3d`, `core.Quatd`, `core.SurfaceQuery`,
+// `core.AirSample`, `core.CorridorSample`, `core.MicroEntity`) with zero
+// upward dependency on `world` or `atmo`.
+// ============================================================================
+
+pub fn physics_pkg_ready() -> bool {
+    true
+}
+
+/// Wrap angle in radians to `[-PI, PI)`.
+@inline
+pub fn wrap_angle_rad(a: f64) -> f64 {
+    let x = std.f64.rem_euclid(a + core.PI, core.TAU)
+    x - core.PI
+}
+
+/// Wrap angle in radians to `[0, TAU)`.
+@inline
+pub fn wrap_2pi_rad(a: f64) -> f64 {
+    std.f64.rem_euclid(a, core.TAU)
+}
+
+/// Multiply 3x3 double matrix `m` by column vector `v`.
+@inline
+pub fn mat3d_mul_v3d(m: core.Mat3d, v: core.Vec3d) -> core.Vec3d {
+    core.Vec3d {
+        x: m.m00 * v.x + m.m01 * v.y + m.m02 * v.z,
+        y: m.m10 * v.x + m.m11 * v.y + m.m12 * v.z,
+        z: m.m20 * v.x + m.m21 * v.y + m.m22 * v.z,
+    }
+}
+
+/// Multiply transpose of 3x3 double matrix `m` by column vector `v`.
+@inline
+pub fn mat3d_transpose_mul_v3d(m: core.Mat3d, v: core.Vec3d) -> core.Vec3d {
+    core.Vec3d {
+        x: m.m00 * v.x + m.m10 * v.y + m.m20 * v.z,
+        y: m.m01 * v.x + m.m11 * v.y + m.m21 * v.z,
+        z: m.m02 * v.x + m.m12 * v.y + m.m22 * v.z,
+    }
+}
+
+/// Convert an orthonormal right-handed 3x3 rotation matrix (body -> world) to a unit quaternion.
+pub fn quatd_from_mat3d(m: core.Mat3d) -> core.Quatd {
+    let tr = m.m00 + m.m11 + m.m22
+    if tr > 0.0 {
+        let s = core.safe_sqrt_f64(tr + 1.0) * 2.0
+        let inv = 1.0 / s
+        return core.quatd_norm(core.Quatd {
+            w: 0.25 * s,
+            x: (m.m21 - m.m12) * inv,
+            y: (m.m02 - m.m20) * inv,
+            z: (m.m10 - m.m01) * inv,
+        })
+    }
+    if m.m00 > m.m11 && m.m00 > m.m22 {
+        let s = core.safe_sqrt_f64(1.0 + m.m00 - m.m11 - m.m22) * 2.0
+        let inv = 1.0 / s
+        return core.quatd_norm(core.Quatd {
+            w: (m.m21 - m.m12) * inv,
+            x: 0.25 * s,
+            y: (m.m01 + m.m10) * inv,
+            z: (m.m02 + m.m20) * inv,
+        })
+    }
+    if m.m11 > m.m22 {
+        let s = core.safe_sqrt_f64(1.0 + m.m11 - m.m00 - m.m22) * 2.0
+        let inv = 1.0 / s
+        return core.quatd_norm(core.Quatd {
+            w: (m.m02 - m.m20) * inv,
+            x: (m.m01 + m.m10) * inv,
+            y: 0.25 * s,
+            z: (m.m12 + m.m21) * inv,
+        })
+    }
+    let s = core.safe_sqrt_f64(1.0 + m.m22 - m.m00 - m.m11) * 2.0
+    let inv = 1.0 / s
+    core.quatd_norm(core.Quatd {
+        w: (m.m10 - m.m01) * inv,
+        x: (m.m02 + m.m20) * inv,
+        y: (m.m12 + m.m21) * inv,
+        z: 0.25 * s,
+    })
+}
+
+/// Build an orthonormal rotation quaternion from body basis columns `(bx, by, bz)` expressed in world frame.
+pub fn quatd_from_basis(bx: core.Vec3d, by: core.Vec3d, bz: core.Vec3d) -> core.Quatd {
+    let m = core.Mat3d {
+        m00: bx.x, m01: by.x, m02: bz.x,
+        m10: bx.y, m11: by.y, m12: bz.y,
+        m20: bx.z, m21: by.z, m22: bz.z,
+    }
+    quatd_from_mat3d(m)
+}
+
+/// Quaternion time derivative `dq/dt = 0.5 * q * (0, omega_body)` for body-to-world quaternion `q`.
+@inline
+pub fn quatd_deriv_body(q: core.Quatd, omega_body: core.Vec3d) -> core.Quatd {
+    let wq = core.Quatd { w: 0.0, x: omega_body.x, y: omega_body.y, z: omega_body.z }
+    let dq = core.quatd_mul(q, wq)
+    core.Quatd { w: 0.5 * dq.w, x: 0.5 * dq.x, y: 0.5 * dq.y, z: 0.5 * dq.z }
+}
+
+/// Exact exponential-map quaternion integration over `dt` with constant body angular rate `omega_body`.
+pub fn quatd_integrate_body(q: core.Quatd, omega_body: core.Vec3d, dt: f64) -> core.Quatd {
+    let wmag = core.v3d_len(omega_body)
+    let angle = wmag * dt
+    if angle < 1e-12 {
+        let half = 0.5 * dt
+        let dq = core.Quatd {
+            w: 1.0,
+            x: omega_body.x * half,
+            y: omega_body.y * half,
+            z: omega_body.z * half,
+        }
+        return core.quatd_norm(core.quatd_mul(q, dq))
+    }
+    let dq = core.quatd_from_axis_angle(omega_body, angle)
+    core.quatd_norm(core.quatd_mul(q, dq))
+}
+
+/// Extract ZYX Euler angles `(yaw_z, pitch_y, roll_x)` in radians from a unit body-to-world quaternion.
+pub fn quatd_to_euler_zyx(q: core.Quatd) -> core.Vec3d {
+    let sinr_cosp = 2.0 * (q.w * q.x + q.y * q.z)
+    let cosr_cosp = 1.0 - 2.0 * (q.x * q.x + q.y * q.y)
+    let roll = std.f64.atan2(sinr_cosp, cosr_cosp)
+
+    let sinp = core.clamp_f64(2.0 * (q.w * q.y - q.z * q.x), -1.0, 1.0)
+    let pitch = std.f64.asin(sinp)
+
+    let siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
+    let cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+    let yaw = std.f64.atan2(siny_cosp, cosy_cosp)
+
+    core.Vec3d { x: yaw, y: pitch, z: roll }
+}
+
+/// Standard ISA air density (kg/m^3) from altitude in meters (-500 m .. 86 km).
+pub fn isa_air_density_kg_m3(alt_m: f64) -> f64 {
+    let h = core.clamp_f64(alt_m, -500.0, 86000.0)
+    if h <= 11000.0 {
+        let t = 288.15 - 0.0065 * h
+        return 1.225 * std.f64.pow(t / 288.15, 4.255876)
+    }
+    if h <= 20000.0 {
+        return 0.363918 * std.f64.exp(-(h - 11000.0) / 6341.62)
+    }
+    if h <= 32000.0 {
+        let t = 216.65 + 0.001 * (h - 20000.0)
+        return 0.088035 * std.f64.pow(216.65 / t, 35.1632)
+    }
+    0.013225 * std.f64.exp(-(h - 32000.0) / 6800.0)
+}

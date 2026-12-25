@@ -1,0 +1,1817 @@
+namespace atmo
+
+// ============================================================================
+// Volumetric Weather — Drifting Cloud Shadows, Valley Mist, God-Rays, & Fire Plumes
+//
+//   1. `CloudShadowMap`: the 1:1 `SierraClouds` deck integrated along the sun ray into
+//      a cascaded 2D transmittance + ambient map, with an exact raymarch above cloud base
+//   2. `MistField`: cold-air drainage pooling, height-exponential mist, and a
+//      crepuscular march through terrain, canopy, and cloud shadow
+//   3. `PlumeVolume`: heterogeneous smoke, dust, and incandescent flame voxels
+//
+// Every `@repr(C)` struct here matches `cuda/sierra_volumetrics.cuh` byte for byte. The
+// descriptors carry no `physics` or `world` types, so any caller can fill them.
+//
+// Units follow `SierraSky`: `sun_rgb` is irradiance on a sun-facing plane, `sky_rgb` is
+// mean sky radiance, extinction is 1/m, lengths are local ENU meters.
+// ============================================================================
+
+/// Mean angular radius of the solar disk (0.53 deg diameter).
+pub const SOLAR_ANGULAR_RADIUS_RAD: f32 = 0.00462512
+pub const CLOUD_SHADOW_MAX_CASCADES: u64 = 3
+/// Full-resolution texels per ambient block edge.
+pub const CLOUD_SHADOW_AMBIENT_BLOCK: u64 = 8
+pub const FLAME_LUT_SIZE: u64 = 64
+
+priv const CLOUD_SHADOW_AMBIENT_TAPS: u64 = 48
+priv const CLOUD_SHADOW_MAX_KERNEL: i32 = 6
+priv const CLOUD_SHADOW_MIN_SUN_Z: f32 = 0.03
+priv const GOLDEN_ANGLE: f32 = 2.39996323
+priv const FLAME_LUT_T0: f32 = 900.0
+priv const FLAME_LUT_T1: f32 = 2200.0
+
+// ============================================================================
+// Shared Lighting, Clear-Air Medium, & Segment Results
+// ============================================================================
+
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct VolumetricLight {
+    pub sun: core.Vec3f
+    pub sun_rgb: core.Vec3f
+    pub sky_rgb: core.Vec3f
+}
+
+/// Radiance added along a segment and the transmittance left for whatever lies behind it.
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct VolumetricSegment {
+    pub radiance: core.Vec3f
+    pub transmittance: core.Vec3f
+}
+
+pub fn volumetric_segment_clear() -> VolumetricSegment {
+    VolumetricSegment { radiance: core.vec3f_zero(), transmittance: core.vec3f_splat(1.0) }
+}
+
+/// Composite `near` in front of `far`.
+@inline
+pub fn VolumetricSegment.over(near: VolumetricSegment, far: VolumetricSegment) -> VolumetricSegment {
+    VolumetricSegment {
+        radiance: core.v3f_add(near.radiance, core.v3f_mul(near.transmittance, far.radiance)),
+        transmittance: core.v3f_mul(near.transmittance, far.transmittance),
+    }
+}
+
+/// Apply the segment to the radiance `background` arriving from behind it.
+@inline
+pub fn VolumetricSegment.apply(seg: VolumetricSegment, background: core.Vec3f) -> core.Vec3f {
+    core.v3f_add(seg.radiance, core.v3f_mul(seg.transmittance, background))
+}
+
+/// Exponential Rayleigh + Mie clear air. Zero both betas when `SierraSky.segment` already
+/// supplies aerial perspective for the same ray.
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct AerialMedium {
+    pub rayleigh: core.Vec3f
+    pub inv_rayleigh_h: f32
+    pub mie: core.Vec3f
+    pub inv_mie_h: f32
+    pub mie_ssa: f32
+    pub mie_g_fwd: f32
+    pub mie_g_back: f32
+    pub mie_w_fwd: f32
+    pub inv_2r: f32
+}
+
+pub fn AerialMedium.from_spec(p: SierraAtmoSpec) -> AerialMedium {
+    let nm = core.vec3f(610.0, 550.0, 465.0)
+    let site = p.site_elevation_m
+    let ray_h: f32 = 8000.0
+    let thin = std.f32.exp(-site / ray_h) / ray_h
+    let mie_h = p.pbl_height_m
+    let aod = p.pbl_aod_550 / mie_h
+    let a = -p.angstrom_alpha
+    AerialMedium {
+        rayleigh: core.vec3f(
+            sierra_rayleigh_depth(nm.x) * thin,
+            sierra_rayleigh_depth(nm.y) * thin,
+            sierra_rayleigh_depth(nm.z) * thin,
+        ),
+        inv_rayleigh_h: 1.0 / ray_h,
+        mie: core.vec3f(
+            aod * std.f32.pow(nm.x / 550.0, a),
+            aod * std.f32.pow(nm.y / 550.0, a),
+            aod * std.f32.pow(nm.z / 550.0, a),
+        ),
+        inv_mie_h: 1.0 / mie_h,
+        mie_ssa: p.ssa_550,
+        mie_g_fwd: p.g_forward,
+        mie_g_back: p.g_back,
+        mie_w_fwd: p.forward_weight,
+        inv_2r: (1.0 / (2.0 * (SIERRA_EARTH_RADIUS_M + site.to_f64()))).to_f32(),
+    }
+}
+
+/// Altitude above the curved-Earth datum.
+@inline
+priv fn vol_altitude(p: core.Vec3f, inv_2r: f32) -> f32 {
+    p.z + (p.x * p.x + p.y * p.y) * inv_2r
+}
+
+@inline
+priv fn vol_exp3(v: core.Vec3f) -> core.Vec3f {
+    core.vec3f(std.f32.exp(v.x), std.f32.exp(v.y), std.f32.exp(v.z))
+}
+
+@inline
+priv fn vol_along(o: core.Vec3f, d: core.Vec3f, t: f32) -> core.Vec3f {
+    core.vec3f(o.x + d.x * t, o.y + d.y * t, o.z + d.z * t)
+}
+
+/// `(1 - exp(-s * len)) / s`, the energy-conserving weight of a constant source over a step.
+@inline
+priv fn vol_step_weight(sigma: f32, len: f32) -> f32 {
+    let tau = sigma * len
+    if tau < 1e-3 {
+        return len * (1.0 - 0.5 * tau)
+    }
+    (1.0 - std.f32.exp(-tau)) / sigma
+}
+
+@inline
+priv fn vol_step_weight3(s: core.Vec3f, len: f32) -> core.Vec3f {
+    core.vec3f(vol_step_weight(s.x, len), vol_step_weight(s.y, len), vol_step_weight(s.z, len))
+}
+
+/// Mean of `exp(-max(0, z) * inv_h)` over a span whose altitude runs linearly from `z0` to `z1`.
+@inline
+priv fn vol_mean_exp(z0: f32, z1: f32, inv_h: f32) -> f32 {
+    let lo = std.f32.min(z0, z1)
+    let hi = std.f32.max(z0, z1)
+    if hi <= 0.0 {
+        return 1.0
+    }
+    // The share of the span below the datum sits in full-density air.
+    let under: f32 = if lo < 0.0 { lo / (lo - hi) } else { 0.0 }
+    let a = std.f32.max(0.0, lo) * inv_h
+    let b = hi * inv_h
+    let d = b - a
+    let mean = if d < 1e-2 { std.f32.exp(-0.5 * (a + b)) } else { (std.f32.exp(-a) - std.f32.exp(-b)) / d }
+    under + (1.0 - under) * mean
+}
+
+/// Closed-form Rayleigh + Mie aerial perspective over `dist` meters.
+pub fn AerialMedium.segment(
+    m: AerialMedium,
+    light: VolumetricLight,
+    origin: core.Vec3f,
+    dir: core.Vec3f,
+    dist: f32,
+    sun_tr: f32,
+    ambient: f32,
+) -> VolumetricSegment {
+    let z0 = vol_altitude(origin, m.inv_2r)
+    let z1 = vol_altitude(vol_along(origin, dir, dist), m.inv_2r)
+    let ray = core.v3f_scale(m.rayleigh, vol_mean_exp(z0, z1, m.inv_rayleigh_h))
+    let mie = core.v3f_scale(m.mie, vol_mean_exp(z0, z1, m.inv_mie_h))
+    let sigma = core.v3f_add(ray, mie)
+    let mu = core.v3f_dot(dir, light.sun)
+    let ph_r = 0.05968310366 * (1.0 + mu * mu)
+    let ph_m = cloud_dual_hg(m.mie_g_fwd, m.mie_g_back, m.mie_w_fwd, mu)
+    let scat = core.v3f_add(ray, core.v3f_scale(mie, m.mie_ssa))
+    let phase = core.v3f_add(core.v3f_scale(ray, ph_r), core.v3f_scale(mie, m.mie_ssa * ph_m))
+    let src = core.v3f_add(
+        core.v3f_mul(core.v3f_scale(light.sun_rgb, sun_tr), phase),
+        core.v3f_mul(core.v3f_scale(light.sky_rgb, ambient), scat),
+    )
+    VolumetricSegment {
+        radiance: core.v3f_mul(src, vol_step_weight3(sigma, dist)),
+        transmittance: vol_exp3(core.v3f_scale(sigma, -dist)),
+    }
+}
+
+/// Interleaved-gradient blue-noise offset in `[0, 1)`, advanced by the golden ratio per frame.
+pub fn march_jitter(px: u32, py: u32, frame: u32) -> f32 {
+    let a = 0.06711056 * (px & 4095u32).to_f32() + 0.00583715 * (py & 4095u32).to_f32()
+    let b = 52.9829189 * (a - std.f32.floor(a))
+    let c = (b - std.f32.floor(b)) + 0.61803399 * (frame & 1023u32).to_f32()
+    c - std.f32.floor(c)
+}
+
+@overflow(wrap)
+@inline
+priv fn vol_mix32(x_in: u32) -> u32 {
+    let x = x_in
+    x = (x ^ (x >> 16u32)) * 0x7feb352du32
+    x = (x ^ (x >> 15u32)) * 0x846ca68bu32
+    x ^ (x >> 16u32)
+}
+
+@overflow(wrap)
+@inline
+priv fn vol_hash3(x: i32, y: i32, z: i32, seed: u32) -> f32 {
+    let k = std.i32.cast_unsigned(x) * 0x8da6b343u32
+        ^ std.i32.cast_unsigned(y) * 0xd8163841u32
+        ^ std.i32.cast_unsigned(z) * 0xcb1ab31fu32
+    (vol_mix32(k ^ seed) >> 8u32).to_f32() * 5.9604644775390625e-8
+}
+
+/// Quintic value noise in `[0, 1]`.
+@overflow(wrap)
+priv fn vol_noise3(p: core.Vec3f, seed: u32) -> f32 {
+    let fx = std.f32.floor(p.x)
+    let fy = std.f32.floor(p.y)
+    let fz = std.f32.floor(p.z)
+    let x = fx.to_i32()
+    let y = fy.to_i32()
+    let z = fz.to_i32()
+    let u = cloud_fade5(p.x - fx)
+    let v = cloud_fade5(p.y - fy)
+    let w = cloud_fade5(p.z - fz)
+    let a = core.lerp_f32(vol_hash3(x, y, z, seed), vol_hash3(x + 1i32, y, z, seed), u)
+    let b = core.lerp_f32(vol_hash3(x, y + 1i32, z, seed), vol_hash3(x + 1i32, y + 1i32, z, seed), u)
+    let c = core.lerp_f32(vol_hash3(x, y, z + 1i32, seed), vol_hash3(x + 1i32, y, z + 1i32, seed), u)
+    let d = core.lerp_f32(vol_hash3(x, y + 1i32, z + 1i32, seed), vol_hash3(x + 1i32, y + 1i32, z + 1i32, seed), u)
+    core.lerp_f32(core.lerp_f32(a, b, v), core.lerp_f32(c, d, v), w)
+}
+
+/// Sunlight reaching a scatterer through optical depth `tau`: the directly transmitted beam
+/// keeps the sharp phase, and what that beam lost returns through widened, shallower octaves.
+/// The two shares never sum above the incident beam.
+@inline
+priv fn vol_sun_scatter(tau: f32, ph0: f32, ph1: f32, ph2: f32, gain: f32) -> f32 {
+    let direct = std.f32.exp(-tau)
+    let deep = 0.66666667 * std.f32.exp(-0.5 * tau) * ph1 + 0.33333333 * std.f32.exp(-0.25 * tau) * ph2
+    direct * ph0 + (1.0 - direct) * gain * deep
+}
+
+// ============================================================================
+// 1. Cloud Shadow Transmittance Map
+// ============================================================================
+
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct CloudShadowTexel {
+    /// Penumbra-filtered direct-sun transmittance.
+    pub sun_tr: f32
+    /// Multiplier on clear-sky ambient: cloud occlusion of the sky plus bounce off cloud bases.
+    pub ambient: f32
+}
+
+/// Caller-facing bake request.
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct CloudShadowSpec {
+    pub center: core.Vec2f
+    pub wind_mps: core.Vec2f
+    pub z_ref: f32
+    pub time_s: f32
+    /// Clear-sky horizontal sun irradiance over sky irradiance.
+    pub sun_to_sky: f32
+    pub ground_albedo: f32
+    /// Half extents, finest first. A zero entry ends the list.
+    pub half_extent_m: [f32; 3]
+    pub resolution: u32
+}
+
+/// 16 km near cascade plus an 80 km regional cascade.
+pub fn CloudShadowSpec.default_spec() -> CloudShadowSpec {
+    CloudShadowSpec {
+        center: core.vec2f(0.0, 0.0),
+        wind_mps: core.vec2f(0.0, 0.0),
+        z_ref: 0.0,
+        time_s: 0.0,
+        sun_to_sky: 5.0,
+        ground_albedo: 0.14,
+        half_extent_m: [8000.0, 40000.0, 0.0],
+        resolution: 512,
+    }
+}
+
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct CloudShadowCascade {
+    pub center: core.Vec2f
+    pub half_extent_m: f32
+    pub texel_m: f32
+    pub inv_texel: f32
+    /// Texel offset of this cascade in the shared buffer.
+    pub offset: u32
+    pub resolution: u32
+    /// Rays per texel edge, so coarse texels average the clouds inside them.
+    pub supersample: u32
+}
+
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct CloudShadowHeader {
+    pub sun: core.Vec3f
+    pub z_ref: f32
+    /// Horizontal meters travelled toward the sun per meter climbed.
+    pub slope: core.Vec2f
+    pub wind_mps: core.Vec2f
+    pub time_s: f32
+    /// The map holds only below this altitude; higher receivers raymarch.
+    pub ceiling_z: f32
+    pub deck_z: f32
+    pub inv_2r: f32
+    pub sun_to_sky: f32
+    pub ground_albedo: f32
+    pub cascade_count: u32
+    pub valid: u32
+    pub cascades: [CloudShadowCascade; 3]
+}
+
+pub struct CloudShadowMap {
+    pub hdr: CloudShadowHeader
+    pub texels: Vec<CloudShadowTexel>
+}
+
+/// `valid` is false where the map does not apply and the caller must raymarch.
+@derive(Copy, Show)
+pub struct CloudShadowSample {
+    pub sun_tr: f32
+    pub ambient: f32
+    pub valid: bool
+}
+
+/// Re-express a world ray in the frame carried by the cloud field after `drift` meters.
+/// The shell correction is linear along the ray, so the result is still a straight ray and
+/// sees every shell at its undrifted altitude.
+@inline
+priv fn cloud_frame_ray(
+    inv_2r: f32,
+    origin: core.Vec3f,
+    dir: core.Vec3f,
+    drift: core.Vec2f,
+) -> (core.Vec3f, core.Vec3f) {
+    let lift = 2.0 * (origin.x * drift.x + origin.y * drift.y) - (drift.x * drift.x + drift.y * drift.y)
+    let tilt = 2.0 * (dir.x * drift.x + dir.y * drift.y) * inv_2r
+    let o = core.vec3f(origin.x - drift.x, origin.y - drift.y, origin.z + lift * inv_2r)
+    (o, core.v3f_norm(core.vec3f(dir.x, dir.y, dir.z + tilt)))
+}
+
+/// Exact direct-sun transmittance at any point, inside or above the deck, at `time_s`.
+pub fn SierraClouds.sun_transmittance_at(
+    c: SierraClouds,
+    pos: core.Vec3f,
+    sun: core.Vec3f,
+    wind_mps: core.Vec2f,
+    time_s: f32,
+) -> f32 {
+    let (o, d) = cloud_frame_ray(c.inv_2r.to_f32(), pos, sun, core.vec2f(wind_mps.x * time_s, wind_mps.y * time_s))
+    c.cloud_direct(o, d)
+}
+
+/// `sun_transmittance_at` averaged over `rays` equal-area points of the solar disk.
+pub fn SierraClouds.sun_transmittance_soft(
+    c: SierraClouds,
+    pos: core.Vec3f,
+    sun: core.Vec3f,
+    wind_mps: core.Vec2f,
+    time_s: f32,
+    rays: u32,
+) -> f32 {
+    let b = SierraBasis.from_normal(sun)
+    let sum: f32 = 0.0
+    let n = std.num.max(1u32, rays)
+    let i: u32 = 0
+    while i < n {
+        let r = SOLAR_ANGULAR_RADIUS_RAD * std.f32.sqrt((i.to_f32() + 0.5) / n.to_f32())
+        let phi = GOLDEN_ANGLE * i.to_f32()
+        let d = core.v3f_norm(b.to_world(core.vec3f(r * std.f32.cos(phi), r * std.f32.sin(phi), 1.0)))
+        sum += c.sun_transmittance_at(pos, d, wind_mps, time_s)
+        i += 1
+    }
+    sum / n.to_f32()
+}
+
+pub fn CloudShadowHeader.plan(c: SierraClouds, spec: CloudShadowSpec) -> CloudShadowHeader {
+    let valid = c.sun.z > CLOUD_SHADOW_MIN_SUN_Z
+    let hdr = CloudShadowHeader {
+        sun: c.sun,
+        z_ref: spec.z_ref,
+        slope: if valid { core.vec2f(c.sun.x / c.sun.z, c.sun.y / c.sun.z) } else { core.vec2f(0.0, 0.0) },
+        wind_mps: spec.wind_mps,
+        time_s: spec.time_s,
+        ceiling_z: if c.has_cumulus { c.base_z } else { c.cirrus_z - 0.5 * c.cirrus_thick },
+        deck_z: if c.has_cumulus { c.base_z + 0.3 * c.thick } else { c.cirrus_z },
+        inv_2r: c.inv_2r.to_f32(),
+        sun_to_sky: spec.sun_to_sky,
+        ground_albedo: core.saturate_f32(spec.ground_albedo),
+        cascade_count: 0,
+        valid: if valid { 1 } else { 0 },
+        cascades: [CloudShadowCascade.default(); 3],
+    }
+    // The ambient pass works on 8x8 blocks.
+    let block = CLOUD_SHADOW_AMBIENT_BLOCK.to_u32()
+    let res = std.num.max(block, spec.resolution / block * block)
+    let offset: u32 = 0
+    let k: u64 = 0
+    while k < CLOUD_SHADOW_MAX_CASCADES && spec.half_extent_m[k] > 0.0 {
+        let half = spec.half_extent_m[k]
+        let texel = 2.0 * half / res.to_f32()
+        hdr.cascades[k] = CloudShadowCascade {
+            center: spec.center,
+            half_extent_m: half,
+            texel_m: texel,
+            inv_texel: 1.0 / texel,
+            offset: offset,
+            resolution: res,
+            supersample: if texel > 0.35 * c.scale { 2u32 } else { 1u32 },
+        }
+        offset += res * res
+        k += 1
+    }
+    hdr.cascade_count = k.to_u32()
+    hdr
+}
+
+/// Raw slant transmittance of one texel.
+priv fn cloud_shadow_bake_texel(c: SierraClouds, hdr: CloudShadowHeader, cas: CloudShadowCascade, ix: u32, iy: u32) -> f32 {
+    let n = cas.supersample
+    let sum: f32 = 0.0
+    let s: u32 = 0
+    while s < n * n {
+        let ux = ix.to_f32() + ((s % n).to_f32() + 0.5) / n.to_f32()
+        let uy = iy.to_f32() + ((s / n).to_f32() + 0.5) / n.to_f32()
+        let p = core.vec3f(
+            cas.center.x - cas.half_extent_m + ux * cas.texel_m,
+            cas.center.y - cas.half_extent_m + uy * cas.texel_m,
+            hdr.z_ref,
+        )
+        sum += c.sun_transmittance_at(p, hdr.sun, hdr.wind_mps, hdr.time_s)
+        s += 1
+    }
+    sum / (n * n).to_f32()
+}
+
+/// Solar-disk blur of the raw map. A uniform disk of angular radius `a` seen through a deck at
+/// slant distance `d` has variance `(a d)^2 / 4` across the sun azimuth and `1 / sun.z^2` more
+/// along it.
+priv fn cloud_shadow_filter_texel(raw: [f32], hdr: CloudShadowHeader, cas: CloudShadowCascade, ix: u32, iy: u32) -> f32 {
+    let height = std.f32.max(0.0, hdr.deck_z - hdr.z_ref)
+    let across = 0.5 * SOLAR_ANGULAR_RADIUS_RAD * height / hdr.sun.z * cas.inv_texel
+    let along = across / hdr.sun.z
+    let reach = std.f32.ceil(2.5 * along).to_i32()
+    let r = if reach > CLOUD_SHADOW_MAX_KERNEL { CLOUD_SHADOW_MAX_KERNEL } else { reach }
+    let ia = 0.5 / (along * along + 1e-4)
+    let ic = 0.5 / (across * across + 1e-4)
+    let flat = std.f32.sqrt(hdr.sun.x * hdr.sun.x + hdr.sun.y * hdr.sun.y)
+    let ax: f32 = if flat > 1e-5 { hdr.sun.x / flat } else { 1.0 }
+    let ay: f32 = if flat > 1e-5 { hdr.sun.y / flat } else { 0.0 }
+    let max_i = cas.resolution.to_i32() - 1i32
+    let sum: f32 = 0.0
+    let wsum: f32 = 0.0
+    let dy = -r
+    while dy <= r {
+        let row = clamp_i32_to_u64(iy.to_i32() + dy, max_i) * cas.resolution.to_u64()
+        let dx = -r
+        while dx <= r {
+            let u = dx.to_f32() * ax + dy.to_f32() * ay
+            let v = dy.to_f32() * ax - dx.to_f32() * ay
+            let w = std.f32.exp(-(u * u * ia + v * v * ic))
+            sum += w * raw[row + clamp_i32_to_u64(ix.to_i32() + dx, max_i)]
+            wsum += w
+            dx += 1i32
+        }
+        dy += 1i32
+    }
+    sum / wsum
+}
+
+/// Two-stream split of one block: diffuse sky transmission and sunlight scattered downward.
+priv fn cloud_shadow_block(raw: [f32], hdr: CloudShadowHeader, cas: CloudShadowCascade, bx: u32, by: u32) -> core.Vec2f {
+    let b = CLOUD_SHADOW_AMBIENT_BLOCK.to_u32()
+    let sky: f32 = 0.0
+    let sun: f32 = 0.0
+    let y: u32 = 0
+    while y < b {
+        let x: u32 = 0
+        while x < b {
+            let tr = raw[((by * b + y) * cas.resolution + bx * b + x).to_u64()]
+            let tau = -std.f32.ln(std.f32.max(tr, 1e-7)) * hdr.sun.z
+            let diffuse = 1.0 / (1.0 + 0.75 * (1.0 - CLOUD_WATER_G_EFF) * tau)
+            sky += diffuse
+            sun += std.f32.max(0.0, diffuse - tr)
+            x += 1
+        }
+        y += 1
+    }
+    let inv = 1.0 / (b * b).to_f32()
+    core.vec2f(sky * inv, sun * inv)
+}
+
+/// Bilinear fetch of a block field at continuous block coordinates, clamped to the edge.
+priv fn cloud_shadow_block_fetch(blocks: [core.Vec2f], n: u32, x: f32, y: f32) -> core.Vec2f {
+    let hi = n.to_f32() - 1.0
+    let fx = core.clamp_f32(x, 0.0, hi)
+    let fy = core.clamp_f32(y, 0.0, hi)
+    let x0 = fx.to_u32()
+    let y0 = fy.to_u32()
+    let x1 = std.num.min(x0 + 1, n - 1)
+    let y1 = std.num.min(y0 + 1, n - 1)
+    let tx = fx - x0.to_f32()
+    let ty = fy - y0.to_f32()
+    let a = blocks[(y0 * n + x0).to_u64()]
+    let b = blocks[(y0 * n + x1).to_u64()]
+    let c = blocks[(y1 * n + x0).to_u64()]
+    let d = blocks[(y1 * n + x1).to_u64()]
+    core.vec2f(
+        core.lerp_f32(core.lerp_f32(a.x, b.x, tx), core.lerp_f32(c.x, d.x, tx), ty),
+        core.lerp_f32(core.lerp_f32(a.y, b.y, tx), core.lerp_f32(c.y, d.y, tx), ty),
+    )
+}
+
+/// Cosine-weighted hemisphere gather of the deck above block `(bx, by)`. The slab scatters
+/// conservatively, so `1 - sky` is its reflectance for light bounced up from the ground.
+priv fn cloud_shadow_ambient(blocks: [core.Vec2f], hdr: CloudShadowHeader, cas: CloudShadowCascade, bx: u32, by: u32) -> f32 {
+    let n = cas.resolution / CLOUD_SHADOW_AMBIENT_BLOCK.to_u32()
+    let inv_block = cas.inv_texel / CLOUD_SHADOW_AMBIENT_BLOCK.to_f32()
+    let height = std.f32.max(1.0, hdr.deck_z - hdr.z_ref)
+    let sky: f32 = 0.0
+    let sun: f32 = 0.0
+    let i: u64 = 0
+    while i < CLOUD_SHADOW_AMBIENT_TAPS {
+        let u = (i.to_f32() + 0.5) / CLOUD_SHADOW_AMBIENT_TAPS.to_f32()
+        let reach = height * std.f32.sqrt(u / (1.0 - u))
+        let phi = GOLDEN_ANGLE * i.to_f32()
+        // The deck straight overhead was recorded where its shadow lands.
+        let x = bx.to_f32() + (reach * std.f32.cos(phi) - hdr.slope.x * height) * inv_block
+        let y = by.to_f32() + (reach * std.f32.sin(phi) - hdr.slope.y * height) * inv_block
+        let v = cloud_shadow_block_fetch(blocks, n, x, y)
+        sky += v.x
+        sun += v.y
+        i += 1
+    }
+    let inv = 1.0 / CLOUD_SHADOW_AMBIENT_TAPS.to_f32()
+    sky *= inv
+    sun *= inv
+    (sky + hdr.sun_to_sky * sun) / (1.0 - hdr.ground_albedo * (1.0 - sky))
+}
+
+priv fn cloud_shadow_resolve(
+    raw: [f32],
+    ambient: [core.Vec2f],
+    hdr: CloudShadowHeader,
+    cas: CloudShadowCascade,
+    ix: u32,
+    iy: u32,
+) -> CloudShadowTexel {
+    let inv = 1.0 / CLOUD_SHADOW_AMBIENT_BLOCK.to_f32()
+    let n = cas.resolution / CLOUD_SHADOW_AMBIENT_BLOCK.to_u32()
+    let a = cloud_shadow_block_fetch(ambient, n, (ix.to_f32() + 0.5) * inv - 0.5, (iy.to_f32() + 0.5) * inv - 0.5)
+    CloudShadowTexel { sun_tr: cloud_shadow_filter_texel(raw, hdr, cas, ix, iy), ambient: a.x }
+}
+
+priv fn zeroed_f32(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        v.push(0.0)
+    }
+    v
+}
+
+/// Bake every cascade across the caller's task pool.
+pub fn CloudShadowMap.build(c: SierraClouds, spec: CloudShadowSpec) -> CloudShadowMap needs { std.tasks.Tasks } {
+    let hdr = CloudShadowHeader.plan(c, spec)
+    let texels: Vec<CloudShadowTexel> = []
+    if hdr.valid == 0u32 {
+        return CloudShadowMap { hdr: hdr, texels: move texels }
+    }
+    let k: u64 = 0
+    while k < hdr.cascade_count.to_u64() {
+        let cas = hdr.cascades[k]
+        let res = cas.resolution.to_u64()
+        let raw = zeroed_f32(res * res)
+        std.tasks.par_for_chunks_mut(mut raw, res, { y, mut row =>
+            let x: u64 = 0
+            while x < row.len() {
+                row[x] = cloud_shadow_bake_texel(c, hdr, cas, x.to_u32(), y.to_u32())
+                x += 1
+            }
+        })
+        let nb = (res / CLOUD_SHADOW_AMBIENT_BLOCK).to_u32()
+        let blocks: Vec<core.Vec2f> = Vec.with_capacity(nb.to_u64() * nb.to_u64())
+        for i in 0..nb * nb {
+            blocks.push(cloud_shadow_block(raw, hdr, cas, i % nb, i / nb))
+        }
+        let ambient: Vec<core.Vec2f> = Vec.with_capacity(nb.to_u64() * nb.to_u64())
+        for i in 0..nb * nb {
+            ambient.push(core.vec2f(cloud_shadow_ambient(blocks, hdr, cas, i % nb, i / nb), 0.0))
+        }
+        for i in 0..cas.resolution * cas.resolution {
+            texels.push(cloud_shadow_resolve(raw, ambient, hdr, cas, i % cas.resolution, i / cas.resolution))
+        }
+        k += 1
+    }
+    CloudShadowMap { hdr: hdr, texels: move texels }
+}
+
+/// Bilinear fetch at grid coordinates already inside `[0, resolution - 1)`.
+@overflow(wrap)
+@inline
+priv fn cloud_shadow_bilinear(texels: [CloudShadowTexel], offset: u32, res: u32, gx: f32, gy: f32) -> (f32, f32) {
+    let x0 = gx.to_u32()
+    let y0 = gy.to_u32()
+    let i = (offset + y0 * res + x0).to_u64()
+    let w = res.to_u64()
+    let tx = gx - x0.to_f32()
+    let ty = gy - y0.to_f32()
+    let w11 = tx * ty
+    let w10 = tx - w11
+    let w01 = ty - w11
+    let w00 = 1.0 - tx - w01
+    let q = texels[i..i + w + 2]
+    (
+        w00 * q[0].sun_tr + w10 * q[1].sun_tr + w01 * q[w].sun_tr + w11 * q[w + 1].sun_tr,
+        w00 * q[0].ambient + w10 * q[1].ambient + w01 * q[w].ambient + w11 * q[w + 1].ambient,
+    )
+}
+
+/// Blend `(sun_tr, ambient)` toward the next cascade, which spans the same center.
+priv fn cloud_shadow_dissolve(m: CloudShadowMap, next: u64, x: f32, y: f32, near: (f32, f32), fade: f32) -> (f32, f32) {
+    let cas = m.hdr.cascades[next]
+    let hi = cas.resolution.to_f32() - 1.001
+    let gx = core.clamp_f32((x - cas.center.x + cas.half_extent_m) * cas.inv_texel - 0.5, 0.0, hi)
+    let gy = core.clamp_f32((y - cas.center.y + cas.half_extent_m) * cas.inv_texel - 0.5, 0.0, hi)
+    let (tr, ambient) = cloud_shadow_bilinear(m.texels, cas.offset, cas.resolution, gx, gy)
+    let (near_tr, near_ambient) = near
+    (core.lerp_f32(tr, near_tr, fade), core.lerp_f32(ambient, near_ambient, fade))
+}
+
+/// Bilinear shadow lookup at a world point below cloud base. Moving `time_s` past the bake
+/// time slides the map downwind, so frames between bakes stay continuous.
+@inline
+pub fn CloudShadowMap.sample(m: CloudShadowMap, pos: core.Vec3f, time_s: f32) -> CloudShadowSample {
+    let out = CloudShadowSample { sun_tr: 1.0, ambient: 1.0, valid: false }
+    if m.hdr.valid == 0u32 || vol_altitude(pos, m.hdr.inv_2r) > m.hdr.ceiling_z {
+        return out
+    }
+    let dz = pos.z - m.hdr.z_ref
+    let dt = time_s - m.hdr.time_s
+    let x = pos.x - m.hdr.slope.x * dz - m.hdr.wind_mps.x * dt
+    let y = pos.y - m.hdr.slope.y * dz - m.hdr.wind_mps.y * dt
+    let count = m.hdr.cascade_count.to_u64()
+    let k: u64 = 0
+    let gx: f32 = 0.0
+    let gy: f32 = 0.0
+    let hi: f32 = 0.0
+    while k < count {
+        // Field reads rather than a copy of the cascade: this is the hot path of every ray.
+        let half = m.hdr.cascades[k].half_extent_m
+        let inv = m.hdr.cascades[k].inv_texel
+        gx = (x - m.hdr.cascades[k].center.x + half) * inv - 0.5
+        gy = (y - m.hdr.cascades[k].center.y + half) * inv - 0.5
+        hi = m.hdr.cascades[k].resolution.to_f32() - 1.0
+        if gx >= 0.0 && gy >= 0.0 && gx < hi && gy < hi {
+            break
+        }
+        k += 1
+    }
+    if k == count {
+        return out
+    }
+    let (tr, ambient) = cloud_shadow_bilinear(m.texels, m.hdr.cascades[k].offset, m.hdr.cascades[k].resolution, gx, gy)
+    out.sun_tr = tr
+    out.ambient = ambient
+    out.valid = true
+    // Dissolve the outer 1/16 into the next cascade.
+    let rim = 0.0625 * (hi + 1.0)
+    if k + 1 < count && (gx < rim || gy < rim || hi - gx < rim || hi - gy < rim) {
+        let edge = std.f32.min(std.f32.min(gx, gy), hi - std.f32.max(gx, gy))
+        let (far_tr, far_ambient) = cloud_shadow_dissolve(m, k + 1, x, y, (tr, ambient), edge / rim)
+        out.sun_tr = far_tr
+        out.ambient = far_ambient
+    }
+    out
+}
+
+/// Shadow at any point: the map where it holds, otherwise an exact raymarch for peaks above
+/// cloud base, aircraft, and points outside every cascade.
+pub fn CloudShadowMap.visibility(m: CloudShadowMap, c: SierraClouds, pos: core.Vec3f, time_s: f32) -> CloudShadowSample {
+    let s = m.sample(pos, time_s)
+    if s.valid {
+        return s
+    }
+    CloudShadowSample {
+        sun_tr: c.sun_transmittance_at(pos, m.hdr.sun, m.hdr.wind_mps, time_s),
+        ambient: 1.0,
+        valid: true,
+    }
+}
+
+// ============================================================================
+// 2a. Terrain & Canopy Sun Shadow Mask
+// ============================================================================
+
+/// Uniform horizontal grid with cell centers at `min_xy + (i + 0.5) * cell_m`.
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct WeatherGrid2 {
+    pub min_xy: core.Vec2f
+    pub cell_m: f32
+    pub inv_cell: f32
+    pub cols: u32
+    pub rows: u32
+}
+
+pub fn weather_grid2(min_xy: core.Vec2f, cell_m: f32, cols: u32, rows: u32) -> WeatherGrid2 {
+    WeatherGrid2 { min_xy: min_xy, cell_m: cell_m, inv_cell: 1.0 / cell_m, cols: cols, rows: rows }
+}
+
+@derive(Copy)
+priv struct Grid2Tap {
+    pub i00: u64
+    pub i10: u64
+    pub i01: u64
+    pub i11: u64
+    pub tx: f32
+    pub ty: f32
+}
+
+@inline
+priv fn grid2_tap(g: WeatherGrid2, x: f32, y: f32) -> Grid2Tap {
+    let fx = core.clamp_f32((x - g.min_xy.x) * g.inv_cell - 0.5, 0.0, g.cols.to_f32() - 1.0)
+    let fy = core.clamp_f32((y - g.min_xy.y) * g.inv_cell - 0.5, 0.0, g.rows.to_f32() - 1.0)
+    let x0 = fx.to_u32()
+    let y0 = fy.to_u32()
+    let x1 = std.num.min(x0 + 1, g.cols - 1)
+    let y1 = std.num.min(y0 + 1, g.rows - 1)
+    Grid2Tap {
+        i00: (y0 * g.cols + x0).to_u64(),
+        i10: (y0 * g.cols + x1).to_u64(),
+        i01: (y1 * g.cols + x0).to_u64(),
+        i11: (y1 * g.cols + x1).to_u64(),
+        tx: fx - x0.to_f32(),
+        ty: fy - y0.to_f32(),
+    }
+}
+
+@inline
+priv fn grid2_mix(t: Grid2Tap, a: f32, b: f32, c: f32, d: f32) -> f32 {
+    core.lerp_f32(core.lerp_f32(a, b, t.tx), core.lerp_f32(c, d, t.tx), t.ty)
+}
+
+/// Everything below `terrain_z` in this column is behind a ridge. Between `terrain_z` and
+/// `canopy_z` the beam crosses foliage, down to `canopy_tr` at the forest floor.
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct SunShadowTexel {
+    pub terrain_z: f32
+    pub terrain_soft_m: f32
+    pub canopy_z: f32
+    pub canopy_tr: f32
+}
+
+/// Fixed-sun shadow ceilings, so each god-ray step costs one lookup and no occlusion ray.
+pub struct SunShadowMask {
+    pub grid: WeatherGrid2
+    pub canopy_depth_m: f32
+    pub texels: Vec<SunShadowTexel>
+}
+
+pub fn SunShadowMask.open() -> SunShadowMask {
+    SunShadowMask { grid: WeatherGrid2.default(), canopy_depth_m: 1.0, texels: [] }
+}
+
+priv fn sun_shadow_texel(
+    g: WeatherGrid2,
+    ground: [f32],
+    canopy_h: [f32],
+    canopy_sigma: f32,
+    sun: core.Vec3f,
+    max_z: f32,
+    ix: u32,
+    iy: u32,
+) -> SunShadowTexel {
+    let flat = std.f32.sqrt(sun.x * sun.x + sun.y * sun.y)
+    let x = g.min_xy.x + (ix.to_f32() + 0.5) * g.cell_m
+    let y = g.min_xy.y + (iy.to_f32() + 0.5) * g.cell_m
+    let here = (iy * g.cols + ix).to_u64()
+    let z0 = ground[here]
+    let out = SunShadowTexel { terrain_z: z0 - 1.0, terrain_soft_m: 1.0, canopy_z: z0, canopy_tr: 1.0 }
+    let has_canopy = canopy_h.len() > 0
+    if has_canopy {
+        out.canopy_z = z0 + canopy_h[here]
+    }
+    if flat < 1e-4 {
+        if has_canopy {
+            out.canopy_tr = std.f32.exp(-canopy_sigma * canopy_h[here])
+        }
+        return out
+    }
+    let ux = sun.x / flat
+    let uy = sun.y / flat
+    let rise = std.f32.max(1e-3, sun.z / flat)
+    let slant = std.f32.sqrt(1.0 + rise * rise)
+    let leaf_path: f32 = 0.0
+    let x_max = g.min_xy.x + g.cols.to_f32() * g.cell_m
+    let y_max = g.min_xy.y + g.rows.to_f32() * g.cell_m
+    let i: u32 = 0
+    while i < 4096 {
+        // Fine near the receiver where canopy gaps matter, coarser with distance.
+        let s = g.cell_m * i.to_f32() * (1.0 + 0.01 * i.to_f32())
+        let ds = g.cell_m * (1.0 + 0.02 * i.to_f32())
+        let px = x + ux * s
+        let py = y + uy * s
+        let ray_z = z0 + 1.5 + s * rise
+        if ray_z > max_z || px < g.min_xy.x || py < g.min_xy.y || px > x_max || py > y_max {
+            break
+        }
+        let t = grid2_tap(g, px, py)
+        let h = grid2_mix(t, ground[t.i00], ground[t.i10], ground[t.i01], ground[t.i11])
+        if i > 0 && h - s * rise > out.terrain_z {
+            out.terrain_z = h - s * rise
+            out.terrain_soft_m = std.f32.max(1.0, SOLAR_ANGULAR_RADIUS_RAD * s * slant * slant)
+        }
+        if has_canopy {
+            let top = grid2_mix(t, canopy_h[t.i00], canopy_h[t.i10], canopy_h[t.i01], canopy_h[t.i11])
+            if top > 0.5 {
+                out.canopy_z = std.f32.max(out.canopy_z, h + top - s * rise)
+                if ray_z < h + top && ray_z >= h {
+                    leaf_path += ds * slant
+                }
+            }
+        }
+        i += 1
+    }
+    out.canopy_tr = std.f32.exp(-canopy_sigma * leaf_path)
+    out
+}
+
+/// Bake shadow ceilings from ground heights and optional canopy heights above ground.
+/// `canopy_sigma` is foliage extinction in 1/m.
+pub fn SunShadowMask.build(
+    grid: WeatherGrid2,
+    ground: [f32],
+    canopy_h: [f32],
+    canopy_sigma: f32,
+    sun: core.Vec3f,
+) -> SunShadowMask {
+    let n = grid.cols * grid.rows
+    let max_z: f32 = -1e30
+    let depth: f32 = 0.0
+    let covered: f32 = 0.0
+    for i in 0..n.to_u64() {
+        let top: f32 = if canopy_h.len() > 0 { canopy_h[i] } else { 0.0 }
+        max_z = std.f32.max(max_z, ground[i] + top)
+        if top > 0.5 {
+            depth += top
+            covered += 1.0
+        }
+    }
+    let texels: Vec<SunShadowTexel> = Vec.with_capacity(n.to_u64())
+    for i in 0..n {
+        texels.push(sun_shadow_texel(grid, ground, canopy_h, canopy_sigma, sun, max_z, i % grid.cols, i / grid.cols))
+    }
+    SunShadowMask {
+        grid: grid,
+        canopy_depth_m: if covered > 0.0 { depth / covered } else { 1.0 },
+        texels: move texels,
+    }
+}
+
+/// Sun visibility past terrain and through foliage at a 3D point.
+pub fn SunShadowMask.visibility(m: SunShadowMask, pos: core.Vec3f) -> f32 {
+    if m.texels.is_empty() {
+        return 1.0
+    }
+    let fx = (pos.x - m.grid.min_xy.x) * m.grid.inv_cell
+    let fy = (pos.y - m.grid.min_xy.y) * m.grid.inv_cell
+    if fx < 0.0 || fy < 0.0 || fx > m.grid.cols.to_f32() || fy > m.grid.rows.to_f32() {
+        return 1.0
+    }
+    let t = grid2_tap(m.grid, pos.x, pos.y)
+    let a = m.texels[t.i00]
+    let b = m.texels[t.i10]
+    let c = m.texels[t.i01]
+    let d = m.texels[t.i11]
+    let terrain_z = grid2_mix(t, a.terrain_z, b.terrain_z, c.terrain_z, d.terrain_z)
+    let soft = grid2_mix(t, a.terrain_soft_m, b.terrain_soft_m, c.terrain_soft_m, d.terrain_soft_m)
+    let canopy_z = grid2_mix(t, a.canopy_z, b.canopy_z, c.canopy_z, d.canopy_z)
+    let canopy_tr = grid2_mix(t, a.canopy_tr, b.canopy_tr, c.canopy_tr, d.canopy_tr)
+    let lit = core.smoothstep_f32(terrain_z - soft, terrain_z + soft, pos.z)
+    let above = core.saturate_f32(1.0 - (canopy_z - pos.z) / m.canopy_depth_m)
+    lit * std.f32.pow(std.f32.max(canopy_tr, 1e-6), 1.0 - above)
+}
+
+// ============================================================================
+// 2b. Valley Mist Field
+// ============================================================================
+
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct MistColumn {
+    pub ground_z: f32
+    /// Depth of pooled cold air above the ground.
+    pub pool_m: f32
+}
+
+/// Uniform voxel grid with cell centers at `origin + (i + 0.5) * cell`.
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct WeatherGrid3 {
+    pub origin: core.Vec3f
+    pub cell: core.Vec3f
+    pub nx: u32
+    pub ny: u32
+    pub nz: u32
+}
+
+/// Cell layout of `physics.SierraAirCell`, so its slice can be passed straight in.
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct WeatherAirCell {
+    pub velocity: core.Vec3f
+    pub temperature_k: f32
+}
+
+/// Height-exponential, drainage-pooled, wind-advected mist parameters.
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct ValleyMistVolume {
+    pub grid: WeatherGrid2
+    pub air_grid: WeatherGrid3
+    pub has_air: u32
+    /// Extinction at 550 nm in saturated pool air.
+    pub sigma_550: f32
+    /// Pool depth at which mist reaches full density.
+    pub pool_ref_m: f32
+    /// Scale height of the mist above the pool surface.
+    pub falloff_m: f32
+    /// Share of `sigma_550` present as ground fog where nothing pools.
+    pub background: f32
+    pub lid_z: f32
+    pub lid_width_m: f32
+    pub patch_scale_m: f32
+    pub patch_amount: f32
+    pub wind_mps: core.Vec2f
+    /// Period of the two-phase advection that stops local winds stretching the noise.
+    pub flow_period_s: f32
+    pub ssa: f32
+    pub g_fwd: f32
+    pub g_back: f32
+    pub w_fwd: f32
+    pub ms_gain: f32
+    pub seed: u32
+}
+
+pub fn ValleyMistVolume.default_params() -> ValleyMistVolume {
+    ValleyMistVolume {
+        sigma_550: 0.0035,
+        pool_ref_m: 35.0,
+        falloff_m: 18.0,
+        background: 0.06,
+        lid_z: 1.0e6,
+        lid_width_m: 40.0,
+        patch_scale_m: 180.0,
+        patch_amount: 0.45,
+        flow_period_s: 90.0,
+        ssa: 0.995,
+        g_fwd: 0.78,
+        g_back: -0.25,
+        w_fwd: 0.74,
+        ms_gain: 0.85,
+        seed: 0x4d495354u32,
+        ..ValleyMistVolume.default()
+    }
+}
+
+pub struct MistField {
+    pub vol: ValleyMistVolume
+    pub columns: Vec<MistColumn>
+    /// Wind velocity in `xyz` and relative humidity in `w`. Empty without a fluid grid.
+    pub air: Vec<core.Vec4f>
+}
+
+/// Outflow of one cold-air cell toward lower neighbours, before the volume limit.
+@inline
+priv fn mist_pool_flow(h: f32, other: f32) -> f32 {
+    std.f32.max(0.0, h - other)
+}
+
+@derive(Copy)
+priv struct PoolCell {
+    pub level: f32
+    pub depth: f32
+    pub total: f32
+    pub scale: f32
+}
+
+priv fn mist_pool_cell(g: WeatherGrid2, ground: [f32], pool: [f32], x: i32, y: i32) -> PoolCell {
+    let cx = clamp_i32_to_u64(x, g.cols.to_i32() - 1i32)
+    let cy = clamp_i32_to_u64(y, g.rows.to_i32() - 1i32)
+    let w = g.cols.to_u64()
+    let i = cy * w + cx
+    let level = ground[i] + pool[i]
+    let l = if cx > 0 { i - 1 } else { i }
+    let r = if cx + 1 < w { i + 1 } else { i }
+    let d = if cy > 0 { i - w } else { i }
+    let u = if cy + 1 < g.rows.to_u64() { i + w } else { i }
+    let total = mist_pool_flow(level, ground[l] + pool[l])
+        + mist_pool_flow(level, ground[r] + pool[r])
+        + mist_pool_flow(level, ground[d] + pool[d])
+        + mist_pool_flow(level, ground[u] + pool[u])
+    // A fifth of each head difference is the explicit stability limit for four neighbours.
+    let scale: f32 = if total > 1e-9 { std.f32.min(0.2, 0.9 * pool[i] / total) } else { 0.0 }
+    PoolCell { level: level, depth: pool[i], total: total, scale: scale }
+}
+
+/// One Jacobi step of the cold-air layer: uniform radiative cooling adds `source_m`, gravity
+/// drains it downhill, and entrainment removes the fraction `loss`.
+priv fn mist_pool_step(g: WeatherGrid2, ground: [f32], pool: [f32], source_m: f32, loss: f32, x: i32, y: i32) -> f32 {
+    let c = mist_pool_cell(g, ground, pool, x, y)
+    let gain: f32 = 0.0
+    let k: i32 = 0
+    while k < 4i32 {
+        let dx: i32 = if k == 0i32 { -1i32 } else if k == 1i32 { 1i32 } else { 0i32 }
+        let dy: i32 = if k == 2i32 { -1i32 } else if k == 3i32 { 1i32 } else { 0i32 }
+        let nx = x + dx
+        let ny = y + dy
+        if nx >= 0i32 && ny >= 0i32 && nx < g.cols.to_i32() && ny < g.rows.to_i32() {
+            let n = mist_pool_cell(g, ground, pool, nx, ny)
+            gain += n.scale * mist_pool_flow(n.level, c.level)
+        }
+        k += 1i32
+    }
+    (c.depth + gain - c.scale * c.total) * (1.0 - loss) + source_m
+}
+
+/// Relax the cold-air drainage layer over `ground` into pooled depths.
+pub fn mist_drainage_pool(grid: WeatherGrid2, ground: [f32], source_m: f32, loss: f32, steps: u32) -> Vec<f32> {
+    let n = grid.cols * grid.rows
+    let a = zeroed_f32(n.to_u64())
+    let b = zeroed_f32(n.to_u64())
+    for _ in 0..steps {
+        for i in 0..n {
+            b[i.to_u64()] = mist_pool_step(
+                grid, ground, a, source_m, loss, (i % grid.cols).to_i32(), (i / grid.cols).to_i32(),
+            )
+        }
+        std.mem.swap(mut a, mut b)
+    }
+    a
+}
+
+/// Build mist over a terrain grid. Set `vol.pool_ref_m`, `vol.sigma_550`, and the rest first.
+pub fn MistField.build(vol: ValleyMistVolume, grid: WeatherGrid2, ground: [f32], source_m: f32, loss: f32, steps: u32) -> MistField {
+    let pool = mist_drainage_pool(grid, ground, source_m, loss, steps)
+    let columns: Vec<MistColumn> = Vec.with_capacity(ground.len())
+    for i in 0..ground.len() {
+        columns.push(MistColumn { ground_z: ground[i], pool_m: pool[i] })
+    }
+    let v = vol
+    v.grid = grid
+    v.has_air = 0u32
+    MistField { vol: v, columns: move columns, air: [] }
+}
+
+/// Saturation specific humidity over water (kg/kg).
+pub fn saturation_humidity(temperature_k: f32, pressure_pa: f32) -> f32 {
+    let c = temperature_k - 273.15
+    let es = 610.94 * std.f32.exp(17.625 * c / (c + 243.04))
+    0.622 * es / std.f32.max(1.0, pressure_pa - 0.378 * es)
+}
+
+/// Fractional layer of altitude `z` in a solver grid: uniform when `edges` is empty.
+priv fn solver_layer(origin_z: f32, dz: f32, nz: u32, edges: [f32], z: f32) -> f32 {
+    let hi = nz.to_f32() - 1.0
+    if edges.len() == 0 {
+        return core.clamp_f32((z - origin_z) / dz - 0.5, 0.0, hi)
+    }
+    let k: u64 = 0
+    while k + 1 < nz.to_u64() && z >= 0.5 * (edges[k + 1] + edges[k + 2]) {
+        k += 1
+    }
+    if k + 1 >= nz.to_u64() {
+        return hi
+    }
+    let a = 0.5 * (edges[k] + edges[k + 1])
+    let b = 0.5 * (edges[k + 1] + edges[k + 2])
+    k.to_f32() + core.saturate_f32((z - a) / std.f32.max(1e-5, b - a))
+}
+
+/// Attach an Eulerian fluid grid: local wind advects the mist and relative humidity gates it.
+/// `cells` and `moisture` (specific humidity, kg/kg) are x-fastest; `z_edges` is empty for a
+/// uniform grid. Stretched layers are resampled to `air_nz` even ones.
+pub fn MistField.attach_air(
+    mut m: MistField,
+    solver: WeatherGrid3,
+    z_edges: [f32],
+    cells: [WeatherAirCell],
+    moisture: [f32],
+    site_elevation_m: f32,
+    air_nz: u32,
+) {
+    let top = if z_edges.len() > 0 { z_edges[z_edges.len() - 1] } else { solver.origin.z + solver.nz.to_f32() * solver.cell.z }
+    let g = solver
+    g.nz = air_nz
+    g.cell.z = (top - solver.origin.z) / air_nz.to_f32()
+    let layer = solver.nx.to_u64() * solver.ny.to_u64()
+    let out: Vec<core.Vec4f> = Vec.with_capacity(layer * air_nz.to_u64())
+    for k in 0..air_nz {
+        let z = g.origin.z + (k.to_f32() + 0.5) * g.cell.z
+        let f = solver_layer(solver.origin.z, solver.cell.z, solver.nz, z_edges, z)
+        let k0 = std.num.min(f.to_u32(), solver.nz - 1).to_u64()
+        let k1 = std.num.min(k0 + 1, solver.nz.to_u64() - 1)
+        let t = f - k0.to_f32()
+        let pressure = 101325.0 * sierra_pressure((site_elevation_m + z).to_f64()).to_f32()
+        for i in 0..layer {
+            let a = cells[k0 * layer + i]
+            let b = cells[k1 * layer + i]
+            let v = core.v3f_lerp(a.velocity, b.velocity, t)
+            let temp = core.lerp_f32(a.temperature_k, b.temperature_k, t)
+            let rh: f32 = if moisture.len() > 0 {
+                core.lerp_f32(moisture[k0 * layer + i], moisture[k1 * layer + i], t) / saturation_humidity(temp, pressure)
+            } else {
+                1.0
+            }
+            out.push(core.vec4f(v.x, v.y, v.z, core.clamp_f32(rh, 0.0, 1.2)))
+        }
+    }
+    m.vol.air_grid = g
+    m.vol.has_air = 1u32
+    m.air = move out
+}
+
+@derive(Copy)
+priv struct Grid3Tap {
+    pub i: [u64; 8]
+    pub t: core.Vec3f
+}
+
+/// Trilinear corners of `p`, or `None` outside the box.
+priv fn grid3_tap(g: WeatherGrid3, p: core.Vec3f) -> Option<Grid3Tap> {
+    let fx = (p.x - g.origin.x) / g.cell.x
+    let fy = (p.y - g.origin.y) / g.cell.y
+    let fz = (p.z - g.origin.z) / g.cell.z
+    if !(fx >= 0.0 && fy >= 0.0 && fz >= 0.0 && fx <= g.nx.to_f32() && fy <= g.ny.to_f32() && fz <= g.nz.to_f32()) {
+        return .None
+    }
+    let cx = core.clamp_f32(fx - 0.5, 0.0, g.nx.to_f32() - 1.0)
+    let cy = core.clamp_f32(fy - 0.5, 0.0, g.ny.to_f32() - 1.0)
+    let cz = core.clamp_f32(fz - 0.5, 0.0, g.nz.to_f32() - 1.0)
+    let x0 = cx.to_u32()
+    let y0 = cy.to_u32()
+    let z0 = cz.to_u32()
+    let dx: u64 = if x0 + 1 < g.nx { 1 } else { 0 }
+    let dy: u64 = if y0 + 1 < g.ny { g.nx.to_u64() } else { 0 }
+    let dz: u64 = if z0 + 1 < g.nz { g.nx.to_u64() * g.ny.to_u64() } else { 0 }
+    let i = ((z0 * g.ny + y0) * g.nx + x0).to_u64()
+    .Some(Grid3Tap {
+        i: [i, i + dx, i + dy, i + dx + dy, i + dz, i + dx + dz, i + dy + dz, i + dx + dy + dz],
+        t: core.vec3f(cx - x0.to_f32(), cy - y0.to_f32(), cz - z0.to_f32()),
+    })
+}
+
+@inline
+priv fn v4f_lerp(a: core.Vec4f, b: core.Vec4f, t: f32) -> core.Vec4f {
+    core.vec4f(core.lerp_f32(a.x, b.x, t), core.lerp_f32(a.y, b.y, t), core.lerp_f32(a.z, b.z, t), core.lerp_f32(a.w, b.w, t))
+}
+
+priv fn mist_air(m: MistField, p: core.Vec3f) -> core.Vec4f {
+    let calm = core.vec4f(m.vol.wind_mps.x, m.vol.wind_mps.y, 0.0, 1.0)
+    if m.vol.has_air == 0u32 {
+        return calm
+    }
+    let .Some(k) = grid3_tap(m.vol.air_grid, p) else {
+        return calm
+    }
+    let a = v4f_lerp(v4f_lerp(m.air[k.i[0]], m.air[k.i[1]], k.t.x), v4f_lerp(m.air[k.i[2]], m.air[k.i[3]], k.t.x), k.t.y)
+    let b = v4f_lerp(v4f_lerp(m.air[k.i[4]], m.air[k.i[5]], k.t.x), v4f_lerp(m.air[k.i[6]], m.air[k.i[7]], k.t.x), k.t.y)
+    v4f_lerp(a, b, k.t.z)
+}
+
+@inline
+priv fn mist_billow(v: ValleyMistVolume, q: core.Vec3f) -> f32 {
+    let s = 1.0 / v.patch_scale_m
+    // Fog layers shear into flat sheets, so vertical structure is finer than horizontal.
+    let a = core.vec3f(q.x * s, q.y * s, q.z * s * 2.5)
+    let b = core.vec3f(a.x * 2.9 + 7.3, a.y * 2.9 - 3.1, a.z * 2.9 + 1.7)
+    0.67 * vol_noise3(a, v.seed) + 0.33 * vol_noise3(b, v.seed ^ 0x9e3779b9u32)
+}
+
+/// Density and the optical depth straight up from the point, both for `sigma_550`.
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct MistSample {
+    pub sigma: f32
+    pub depth_above: f32
+}
+
+pub fn MistField.sample(m: MistField, p: core.Vec3f, time_s: f32) -> MistSample {
+    let v = m.vol
+    if m.columns.is_empty() || v.sigma_550 <= 0.0 {
+        return MistSample { sigma: 0.0, depth_above: 0.0 }
+    }
+    let t = grid2_tap(v.grid, p.x, p.y)
+    let a = m.columns[t.i00]
+    let b = m.columns[t.i10]
+    let c = m.columns[t.i01]
+    let d = m.columns[t.i11]
+    let ground = grid2_mix(t, a.ground_z, b.ground_z, c.ground_z, d.ground_z)
+    let pool = grid2_mix(t, a.pool_m, b.pool_m, c.pool_m, d.pool_m)
+    let top = ground + pool
+    // Ten scale heights up nothing is left, so skip the noise.
+    if p.z > top + 10.0 * v.falloff_m {
+        return MistSample { sigma: 0.0, depth_above: 0.0 }
+    }
+    let air = mist_air(m, p)
+    let n: f32 = if v.has_air == 1u32 {
+        // Two half-period-offset phases cross-fade so noise carried by sheared wind never tears.
+        let ph = time_s / v.flow_period_s
+        let f0 = ph - std.f32.floor(ph)
+        let f1 = f0 + 0.5 - std.f32.floor(f0 + 0.5)
+        let w = std.f32.abs(2.0 * f0 - 1.0)
+        let adv = core.vec3f(air.x, air.y, air.z)
+        let q0 = vol_along(p, adv, -(f0 - 0.5) * v.flow_period_s)
+        let q1 = vol_along(p, adv, -(f1 - 0.5) * v.flow_period_s)
+        core.lerp_f32(mist_billow(v, q0), mist_billow(v, q1), w)
+    } else {
+        mist_billow(v, core.vec3f(p.x - v.wind_mps.x * time_s, p.y - v.wind_mps.y * time_s, p.z))
+    }
+    let swing = v.patch_amount * (2.0 * n - 1.0)
+    let h = p.z - top - 2.0 * swing * v.falloff_m
+    let fill = core.saturate_f32(pool / v.pool_ref_m)
+    let decay = std.f32.exp(-std.f32.max(0.0, h) / v.falloff_m)
+    let ground_fog = v.background * std.f32.exp(-std.f32.max(0.0, p.z - ground) / v.falloff_m)
+    let lid = 1.0 - core.smoothstep_f32(v.lid_z - v.lid_width_m, v.lid_z + v.lid_width_m, p.z)
+    let damp = core.smoothstep_f32(0.88, 1.0, air.w)
+    let gate = v.sigma_550 * lid * damp
+    MistSample {
+        sigma: gate * (1.0 + swing) * std.f32.max(fill * decay, ground_fog),
+        depth_above: gate * (fill * (std.f32.max(0.0, -h) + v.falloff_m * decay) + v.falloff_m * ground_fog),
+    }
+}
+
+// ============================================================================
+// 2c. Crepuscular God-Ray March
+// ============================================================================
+
+/// Step edges cluster toward the eye: `u^1.5` of the range.
+@inline
+priv fn mist_step_edge(i: u32, n: u32, t0: f32, t1: f32) -> f32 {
+    let u = i.to_f32() / n.to_f32()
+    t0 + (t1 - t0) * u * std.f32.sqrt(u)
+}
+
+@derive(Copy)
+priv struct MistPhase {
+    pub m0: f32
+    pub m1: f32
+    pub m2: f32
+    pub rayleigh: f32
+    pub mie: f32
+}
+
+@inline
+priv fn mist_phase(v: ValleyMistVolume, air: AerialMedium, mu: f32) -> MistPhase {
+    MistPhase {
+        m0: cloud_dual_hg(v.g_fwd, v.g_back, v.w_fwd, mu),
+        m1: cloud_dual_hg(0.5 * v.g_fwd, 0.5 * v.g_back, v.w_fwd, mu),
+        m2: cloud_dual_hg(0.25 * v.g_fwd, 0.25 * v.g_back, v.w_fwd, mu),
+        rayleigh: 0.05968310366 * (1.0 + mu * mu),
+        mie: cloud_dual_hg(air.mie_g_fwd, air.mie_g_back, air.mie_w_fwd, mu),
+    }
+}
+
+/// What one point of a medium does to a ray: extinction and in-scattered plus emitted source.
+@derive(Copy)
+priv struct MediumPoint {
+    pub sigma: core.Vec3f
+    pub src: core.Vec3f
+}
+
+/// Mist, haze, and Rayleigh air at `p`. `sun_tint` is what already filtered the sunlight.
+@inline
+priv fn mist_point(
+    m: MistField,
+    air: AerialMedium,
+    light: VolumetricLight,
+    ph: MistPhase,
+    mask: SunShadowMask,
+    shadows: CloudShadowMap,
+    p: core.Vec3f,
+    time_s: f32,
+    sun_tint: core.Vec3f,
+) -> MediumPoint {
+    let mist = m.sample(p, time_s)
+    let z = std.f32.max(0.0, vol_altitude(p, air.inv_2r))
+    let ray = core.v3f_scale(air.rayleigh, std.f32.exp(-z * air.inv_rayleigh_h))
+    let mie = core.v3f_scale(air.mie, std.f32.exp(-z * air.inv_mie_h))
+    let cloud = shadows.sample(p, time_s)
+    let sun = cloud.sun_tr * mask.visibility(p)
+    let beam = vol_sun_scatter(mist.depth_above / std.f32.max(light.sun.z, 0.08), ph.m0, ph.m1, ph.m2, m.vol.ms_gain)
+    let mist_scat = mist.sigma * m.vol.ssa
+    let lit = core.v3f_add(
+        core.vec3f_splat(mist_scat * beam),
+        core.v3f_add(core.v3f_scale(ray, ph.rayleigh), core.v3f_scale(mie, air.mie_ssa * ph.mie)),
+    )
+    let scat = core.v3f_add(core.vec3f_splat(mist_scat), core.v3f_add(ray, core.v3f_scale(mie, air.mie_ssa)))
+    MediumPoint {
+        sigma: core.v3f_add(core.vec3f_splat(mist.sigma), core.v3f_add(ray, mie)),
+        src: core.v3f_add(
+            core.v3f_mul(core.v3f_scale(core.v3f_mul(light.sun_rgb, sun_tint), sun), lit),
+            core.v3f_mul(core.v3f_scale(light.sky_rgb, cloud.ambient), scat),
+        ),
+    }
+}
+
+/// Extend `seg` through `ds` meters of a medium held at one point's values.
+@inline
+priv fn VolumetricSegment.extend(mut seg: VolumetricSegment, c: MediumPoint, ds: f32) {
+    let gain = core.v3f_mul(c.src, vol_step_weight3(c.sigma, ds))
+    seg.radiance = core.v3f_add(seg.radiance, core.v3f_mul(seg.transmittance, gain))
+    seg.transmittance = core.v3f_mul(seg.transmittance, vol_exp3(core.v3f_scale(c.sigma, -ds)))
+}
+
+/// March mist, haze, and Rayleigh air together from `t0` to `t1`, testing terrain, canopy,
+/// and cloud shadow at every step. `jitter` in `[0, 1)` places samples inside their steps.
+pub fn MistField.march(
+    m: MistField,
+    air: AerialMedium,
+    light: VolumetricLight,
+    mask: SunShadowMask,
+    shadows: CloudShadowMap,
+    origin: core.Vec3f,
+    dir: core.Vec3f,
+    t0: f32,
+    t1: f32,
+    time_s: f32,
+    jitter: f32,
+    steps: u32,
+) -> VolumetricSegment {
+    let seg = volumetric_segment_clear()
+    if t1 <= t0 {
+        return seg
+    }
+    let ph = mist_phase(m.vol, air, core.v3f_dot(dir, light.sun))
+    let i: u32 = 0
+    while i < steps {
+        let a = mist_step_edge(i, steps, t0, t1)
+        let ds = mist_step_edge(i + 1, steps, t0, t1) - a
+        let p = vol_along(origin, dir, a + ds * jitter)
+        VolumetricSegment.extend(mut seg, mist_point(m, air, light, ph, mask, shadows, p, time_s, core.vec3f_splat(1.0)), ds)
+        i += 1
+    }
+    seg
+}
+
+// ============================================================================
+// 3. Wildfire Smoke, Dust, & Flame Plumes
+// ============================================================================
+
+/// One plume cell: mass densities in g/m^3, `soot_albedo` the smoke single-scattering albedo at
+/// 550 nm (about 0.3 for black soot, 0.95 for organic haze).
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct PlumeVoxel {
+    pub smoke_density: f32
+    pub temperature_k: f32
+    pub soot_albedo: f32
+    pub dust_density: f32
+    pub velocity: core.Vec3f
+    pub reserved: f32
+}
+
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct VolumetricPlumeGrid {
+    pub grid: WeatherGrid3
+    pub ambient_k: f32
+    pub curl_period_m: f32
+    pub curl_amp_m: f32
+    /// Smoke density at which curl displacement halves, so ragged edges wrap a steady core.
+    pub curl_core_g_m3: f32
+    /// Upward drift of the turbulence relative to the resolved wind.
+    pub loft_mps: f32
+    pub flow_period_s: f32
+    pub sun_steps: u32
+}
+
+/// Spectral extinction (m^2/g) at RGB plus phase, flame, and emission terms.
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct PlumeOptics {
+    pub smoke_ext: core.Vec3f
+    /// Absorption per unit `1 - soot_albedo` for black carbon and for brown organic carbon.
+    pub black_abs: core.Vec3f
+    pub brown_abs: core.Vec3f
+    pub dust_ext: core.Vec3f
+    pub dust_ssa: core.Vec3f
+    pub g_fwd: f32
+    pub g_back: f32
+    pub w_fwd: f32
+    pub ms_gain: f32
+    pub powder: f32
+    /// Luminous-soot absorption (1/m) once a cell is fully alight.
+    pub flame_kappa: f32
+    pub flame_start_k: f32
+    pub flame_full_k: f32
+    pub emission_gain: f32
+    /// Blackbody linear sRGB radiance from 900 K to 2200 K in even steps.
+    pub flame_lut: [core.Vec3f; 64]
+}
+
+/// Wood-smoke optics: 4.4 m^2/g at 550 nm with a 1.6 Angstrom exponent, brown-carbon
+/// absorption steepening toward blue, and mineral dust.
+pub fn PlumeOptics.wildfire() -> PlumeOptics {
+    let r: f32 = 610.0 / 550.0
+    let b: f32 = 465.0 / 550.0
+    let k: f32 = 4.4
+    let o = PlumeOptics {
+        smoke_ext: core.vec3f(k * std.f32.pow(r, -1.6), k, k * std.f32.pow(b, -1.6)),
+        black_abs: core.vec3f(k * std.f32.pow(r, -1.0), k, k * std.f32.pow(b, -1.0)),
+        brown_abs: core.vec3f(k * std.f32.pow(r, -4.5), k, k * std.f32.pow(b, -4.5)),
+        dust_ext: core.vec3f(0.57, 0.58, 0.6),
+        dust_ssa: core.vec3f(0.97, 0.93, 0.81),
+        g_fwd: 0.66,
+        g_back: -0.2,
+        w_fwd: 0.84,
+        ms_gain: 0.9,
+        powder: 0.6,
+        flame_kappa: 0.4,
+        flame_start_k: 900.0,
+        flame_full_k: 1500.0,
+        emission_gain: 1.0,
+        flame_lut: [core.vec3f_zero(); 64],
+    }
+    for i in 0..FLAME_LUT_SIZE {
+        let t = FLAME_LUT_T0 + (FLAME_LUT_T1 - FLAME_LUT_T0) * i.to_f32() / (FLAME_LUT_SIZE - 1).to_f32()
+        o.flame_lut[i] = core.v3f_max(core.sierra_blackbody_radiance_12(t).to_linear_srgb(), core.vec3f_zero())
+    }
+    o
+}
+
+/// Blackbody linear sRGB radiance, zero below the 900 K Draper-point cutoff.
+pub fn PlumeOptics.flame_radiance(o: PlumeOptics, temperature_k: f32) -> core.Vec3f {
+    if temperature_k < FLAME_LUT_T0 {
+        return core.vec3f_zero()
+    }
+    let last = (FLAME_LUT_SIZE - 1).to_f32()
+    let f = std.f32.min(last, (temperature_k - FLAME_LUT_T0) / (FLAME_LUT_T1 - FLAME_LUT_T0) * last)
+    let i = std.num.min(f.to_u64(), FLAME_LUT_SIZE - 2)
+    core.v3f_lerp(o.flame_lut[i], o.flame_lut[i + 1], f - i.to_f32())
+}
+
+pub struct PlumeVolume {
+    pub hdr: VolumetricPlumeGrid
+    pub voxels: Vec<PlumeVoxel>
+    /// 32^3 divergence-free unit-RMS turbulence, tiled every `curl_period_m`.
+    pub curl: Vec<core.Vec3f>
+}
+
+/// The curl field `SierraClouds` bakes for the same seed.
+pub fn plume_curl_lut(seed: u64) -> Vec<core.Vec3f> {
+    let n = SIERRA_CLOUD_CN
+    let s0 = core.splitmix64(seed ^ 0x88889999aaaabbbbu64)
+    let s1 = core.splitmix64(seed ^ 0x9999aaaabbbbccccu64)
+    let s2 = core.splitmix64(seed ^ 0xaaaabbbbccccddddu64)
+    let pot: Vec<core.Vec3f> = Vec.with_capacity(n * n * n)
+    let inv = 1.0 / n.to_f32()
+    for i in 0..n * n * n {
+        let u = ((i % n).to_f32() + 0.5) * inv
+        let v = ((i / n % n).to_f32() + 0.5) * inv
+        let w = ((i / (n * n)).to_f32() + 0.5) * inv
+        pot.push(core.vec3f(
+            tileable_perlin3_fbm(u, v, w, 4i32, 2i32, s0),
+            tileable_perlin3_fbm(u, v, w, 4i32, 2i32, s1),
+            tileable_perlin3_fbm(u, v, w, 4i32, 2i32, s2),
+        ))
+    }
+    finalize_curl_from_pot(pot)
+}
+
+/// Turbulence settings scaled to a solver cell.
+pub fn VolumetricPlumeGrid.for_grid(grid: WeatherGrid3, ambient_k: f32) -> VolumetricPlumeGrid {
+    VolumetricPlumeGrid {
+        grid: grid,
+        ambient_k: ambient_k,
+        curl_period_m: 9.0 * grid.cell.x,
+        curl_amp_m: 0.7 * grid.cell.x,
+        curl_core_g_m3: 0.4,
+        loft_mps: 1.5,
+        flow_period_s: 8.0,
+        sun_steps: 8,
+    }
+}
+
+/// Assemble a plume from solver fields on an x-fastest grid. `cells` has the layout of
+/// `physics.SierraAirCell`. `soot_albedo` and `dust` may be empty (0.85 and none), and
+/// `z_edges` may give stretched layers, which are resampled to `out_nz` even ones.
+pub fn PlumeVolume.ingest(
+    solver: WeatherGrid3,
+    z_edges: [f32],
+    cells: [WeatherAirCell],
+    smoke: [f32],
+    soot_albedo: [f32],
+    dust: [f32],
+    ambient_k: f32,
+    out_nz: u32,
+    curl_seed: u64,
+) -> PlumeVolume {
+    let top = if z_edges.len() > 0 { z_edges[z_edges.len() - 1] } else { solver.origin.z + solver.nz.to_f32() * solver.cell.z }
+    let g = solver
+    g.nz = out_nz
+    g.cell.z = (top - solver.origin.z) / out_nz.to_f32()
+    let layer = solver.nx.to_u64() * solver.ny.to_u64()
+    let voxels: Vec<PlumeVoxel> = Vec.with_capacity(layer * out_nz.to_u64())
+    for k in 0..out_nz {
+        let z = g.origin.z + (k.to_f32() + 0.5) * g.cell.z
+        let f = solver_layer(solver.origin.z, solver.cell.z, solver.nz, z_edges, z)
+        let k0 = std.num.min(f.to_u32(), solver.nz - 1).to_u64()
+        let k1 = std.num.min(k0 + 1, solver.nz.to_u64() - 1)
+        let t = f - k0.to_f32()
+        for i in 0..layer {
+            let a = k0 * layer + i
+            let b = k1 * layer + i
+            voxels.push(PlumeVoxel {
+                smoke_density: std.f32.max(0.0, core.lerp_f32(smoke[a], smoke[b], t)),
+                temperature_k: core.lerp_f32(cells[a].temperature_k, cells[b].temperature_k, t),
+                soot_albedo: if soot_albedo.len() > 0 { core.saturate_f32(core.lerp_f32(soot_albedo[a], soot_albedo[b], t)) } else { 0.85 },
+                dust_density: if dust.len() > 0 { std.f32.max(0.0, core.lerp_f32(dust[a], dust[b], t)) } else { 0.0 },
+                velocity: core.v3f_lerp(cells[a].velocity, cells[b].velocity, t),
+                reserved: 0.0,
+            })
+        }
+    }
+    PlumeVolume { hdr: VolumetricPlumeGrid.for_grid(g, ambient_k), voxels: move voxels, curl: plume_curl_lut(curl_seed) }
+}
+
+@inline
+priv fn plume_voxel_lerp(a: PlumeVoxel, b: PlumeVoxel, t: f32) -> PlumeVoxel {
+    PlumeVoxel {
+        smoke_density: core.lerp_f32(a.smoke_density, b.smoke_density, t),
+        temperature_k: core.lerp_f32(a.temperature_k, b.temperature_k, t),
+        soot_albedo: core.lerp_f32(a.soot_albedo, b.soot_albedo, t),
+        dust_density: core.lerp_f32(a.dust_density, b.dust_density, t),
+        velocity: core.v3f_lerp(a.velocity, b.velocity, t),
+        reserved: 0.0,
+    }
+}
+
+/// Trilinear voxel fetch; clear ambient air outside the box.
+pub fn PlumeVolume.fetch(pv: PlumeVolume, p: core.Vec3f) -> PlumeVoxel {
+    let .Some(k) = grid3_tap(pv.hdr.grid, p) else {
+        return PlumeVoxel { temperature_k: pv.hdr.ambient_k, soot_albedo: 0.85, ..PlumeVoxel.default() }
+    }
+    let i = k.i
+    let a = plume_voxel_lerp(
+        plume_voxel_lerp(pv.voxels[i[0]], pv.voxels[i[1]], k.t.x),
+        plume_voxel_lerp(pv.voxels[i[2]], pv.voxels[i[3]], k.t.x), k.t.y,
+    )
+    let b = plume_voxel_lerp(
+        plume_voxel_lerp(pv.voxels[i[4]], pv.voxels[i[5]], k.t.x),
+        plume_voxel_lerp(pv.voxels[i[6]], pv.voxels[i[7]], k.t.x), k.t.y,
+    )
+    plume_voxel_lerp(a, b, k.t.z)
+}
+
+/// Fetch through curl turbulence carried downwind and lofted by the local flow.
+pub fn PlumeVolume.sample(pv: PlumeVolume, p: core.Vec3f, time_s: f32) -> PlumeVoxel {
+    let h = pv.hdr
+    let base = pv.fetch(p)
+    if h.curl_amp_m <= 0.0 {
+        return base
+    }
+    let flow = core.vec3f(base.velocity.x, base.velocity.y, base.velocity.z + h.loft_mps)
+    let ph = time_s / h.flow_period_s
+    let f0 = ph - std.f32.floor(ph)
+    let f1 = f0 + 0.5 - std.f32.floor(f0 + 0.5)
+    let w1 = std.f32.abs(2.0 * f0 - 1.0)
+    let inv = 1.0 / h.curl_period_m
+    let q0 = core.v3f_scale(vol_along(p, flow, -(f0 - 0.5) * h.flow_period_s), inv)
+    let q1 = core.v3f_scale(vol_along(p, flow, -(f1 - 0.5) * h.flow_period_s), inv)
+    let c = core.v3f_lerp(
+        core.v3f_add(sample_curl3(pv.curl, q0), core.v3f_scale(sample_curl3(pv.curl, core.v3f_scale(q0, 3.1)), 0.4)),
+        core.v3f_add(sample_curl3(pv.curl, q1), core.v3f_scale(sample_curl3(pv.curl, core.v3f_scale(q1, 3.1)), 0.4)),
+        w1,
+    )
+    let amp = h.curl_amp_m / (1.0 + (base.smoke_density + base.dust_density) / h.curl_core_g_m3)
+    pv.fetch(vol_along(p, c, amp))
+}
+
+/// Per-channel extinction, scattering, and emission of one plume sample.
+@derive(Copy, Show)
+pub struct PlumeCoeffs {
+    pub extinction: core.Vec3f
+    pub scattering: core.Vec3f
+    pub emission: core.Vec3f
+}
+
+/// Kirchhoff-consistent coefficients: whatever absorbs at flame temperature also emits.
+pub fn PlumeOptics.coeffs(o: PlumeOptics, s: PlumeVoxel) -> PlumeCoeffs {
+    let smoke = core.v3f_scale(o.smoke_ext, s.smoke_density)
+    let soot = core.v3f_lerp(o.black_abs, o.brown_abs, s.soot_albedo)
+    let smoke_abs = core.v3f_min(smoke, core.v3f_scale(soot, (1.0 - s.soot_albedo) * s.smoke_density))
+    let dust = core.v3f_scale(o.dust_ext, s.dust_density)
+    let flame = o.flame_kappa * core.smoothstep_f32(o.flame_start_k, o.flame_full_k, s.temperature_k)
+    let hot = core.v3f_add(smoke_abs, core.vec3f_splat(flame))
+    PlumeCoeffs {
+        extinction: core.v3f_add(core.v3f_add(smoke, dust), core.vec3f_splat(flame)),
+        scattering: core.v3f_add(core.v3f_sub(smoke, smoke_abs), core.v3f_mul(dust, o.dust_ssa)),
+        emission: core.v3f_scale(core.v3f_mul(hot, o.flame_radiance(s.temperature_k)), o.emission_gain),
+    }
+}
+
+/// Entry and exit distances of a ray through the plume box.
+pub fn VolumetricPlumeGrid.span(h: VolumetricPlumeGrid, origin: core.Vec3f, dir: core.Vec3f, t_max: f32) -> (bool, f32, f32) {
+    let lo = h.grid.origin
+    let hi = core.vec3f(
+        lo.x + h.grid.cell.x * h.grid.nx.to_f32(),
+        lo.y + h.grid.cell.y * h.grid.ny.to_f32(),
+        lo.z + h.grid.cell.z * h.grid.nz.to_f32(),
+    )
+    let ix = 1.0 / (if std.f32.abs(dir.x) > 1e-9 { dir.x } else { 1e-9 })
+    let iy = 1.0 / (if std.f32.abs(dir.y) > 1e-9 { dir.y } else { 1e-9 })
+    let iz = 1.0 / (if std.f32.abs(dir.z) > 1e-9 { dir.z } else { 1e-9 })
+    let ax = (lo.x - origin.x) * ix
+    let bx = (hi.x - origin.x) * ix
+    let ay = (lo.y - origin.y) * iy
+    let by = (hi.y - origin.y) * iy
+    let az = (lo.z - origin.z) * iz
+    let bz = (hi.z - origin.z) * iz
+    let t0 = std.f32.max(std.f32.max(0.0, std.f32.min(ax, bx)), std.f32.max(std.f32.min(ay, by), std.f32.min(az, bz)))
+    let t1 = std.f32.min(std.f32.min(t_max, std.f32.max(ax, bx)), std.f32.min(std.f32.max(ay, by), std.f32.max(az, bz)))
+    (t1 > t0, t0, t1)
+}
+
+/// RGB optical depth of the plume toward the sun. Steps lengthen away from the start.
+pub fn PlumeVolume.sun_depth(pv: PlumeVolume, o: PlumeOptics, p: core.Vec3f, sun: core.Vec3f) -> core.Vec3f {
+    let (hit, t0, t1) = pv.hdr.span(p, sun, 1e9)
+    if !hit {
+        return core.vec3f_zero()
+    }
+    let smoke: f32 = 0.0
+    let dust: f32 = 0.0
+    let n = pv.hdr.sun_steps
+    let i: u32 = 0
+    while i < n {
+        let u0 = i.to_f32() / n.to_f32()
+        let u1 = (i + 1).to_f32() / n.to_f32()
+        let a = t0 + (t1 - t0) * u0 * u0
+        let ds = t0 + (t1 - t0) * u1 * u1 - a
+        let s = pv.fetch(vol_along(p, sun, a + 0.5 * ds))
+        smoke += s.smoke_density * ds
+        dust += s.dust_density * ds
+        i += 1
+    }
+    core.v3f_add(core.v3f_scale(o.smoke_ext, smoke), core.v3f_scale(o.dust_ext, dust))
+}
+
+/// Direct sunlight left after the plume, for shading ground, trees, and aircraft. Blue is
+/// removed first, so thin smoke casts orange light.
+pub fn PlumeVolume.sun_transmittance(pv: PlumeVolume, o: PlumeOptics, p: core.Vec3f, sun: core.Vec3f) -> core.Vec3f {
+    vol_exp3(core.v3f_neg(pv.sun_depth(o, p, sun)))
+}
+
+@derive(Copy)
+priv struct PlumePhase {
+    pub p0: f32
+    pub p1: f32
+    pub p2: f32
+    pub powder: f32
+}
+
+priv fn plume_phase(o: PlumeOptics, mu: f32) -> PlumePhase {
+    PlumePhase {
+        p0: cloud_dual_hg(o.g_fwd, o.g_back, o.w_fwd, mu),
+        p1: cloud_dual_hg(0.5 * o.g_fwd, 0.5 * o.g_back, o.w_fwd, mu),
+        p2: cloud_dual_hg(0.25 * o.g_fwd, 0.25 * o.g_back, o.w_fwd, mu),
+        // Powder darkening belongs to views away from the sun; forward views keep the silver lining.
+        powder: o.powder * core.saturate_f32(0.5 - 0.5 * mu),
+    }
+}
+
+/// Smoke, dust, and flame coefficients `c` lit through sun optical depth `tau`.
+@inline
+priv fn plume_point(
+    o: PlumeOptics,
+    light: VolumetricLight,
+    ph: PlumePhase,
+    c: PlumeCoeffs,
+    tau: core.Vec3f,
+    sun_tr: f32,
+    ambient: f32,
+) -> MediumPoint {
+    let edge = 1.0 - ph.powder * std.f32.exp(-2.0 * tau.y)
+    let beam = core.v3f_scale(core.vec3f(
+        vol_sun_scatter(tau.x, ph.p0, ph.p1, ph.p2, o.ms_gain),
+        vol_sun_scatter(tau.y, ph.p0, ph.p1, ph.p2, o.ms_gain),
+        vol_sun_scatter(tau.z, ph.p0, ph.p1, ph.p2, o.ms_gain),
+    ), sun_tr * edge)
+    let shade = ambient * (0.3 + 0.7 * std.f32.exp(-0.25 * tau.y))
+    let lit = core.v3f_add(core.v3f_mul(light.sun_rgb, beam), core.v3f_scale(light.sky_rgb, shade))
+    MediumPoint { sigma: c.extinction, src: core.v3f_add(core.v3f_mul(c.scattering, lit), c.emission) }
+}
+
+/// March the plume alone between `t0` and `t1`. `sun_tr` and `ambient` carry cloud shadow into it.
+pub fn PlumeVolume.march(
+    pv: PlumeVolume,
+    o: PlumeOptics,
+    light: VolumetricLight,
+    origin: core.Vec3f,
+    dir: core.Vec3f,
+    t0: f32,
+    t1: f32,
+    sun_tr: f32,
+    ambient: f32,
+    time_s: f32,
+    jitter: f32,
+    steps: u32,
+) -> VolumetricSegment {
+    let seg = volumetric_segment_clear()
+    if t1 <= t0 {
+        return seg
+    }
+    let ph = plume_phase(o, core.v3f_dot(dir, light.sun))
+    let ds = (t1 - t0) / steps.to_f32()
+    let i: u32 = 0
+    while i < steps {
+        let p = vol_along(origin, dir, t0 + (i.to_f32() + jitter) * ds)
+        let c = o.coeffs(pv.sample(p, time_s))
+        if c.extinction.y > 1e-7 {
+            VolumetricSegment.extend(mut seg, plume_point(o, light, ph, c, pv.sun_depth(o, p, light.sun), sun_tr, ambient), ds)
+            if core.v3f_max_component(seg.transmittance) < 1e-3 {
+                seg.transmittance = core.vec3f_zero()
+                return seg
+            }
+        }
+        i += 1
+    }
+    seg
+}
+
+/// One ray through mist, clear air, and a plume. The plume's box is stepped evenly
+/// `plume_steps` times and holds both media; `mist_steps` are shared over the rest of the ray,
+/// at least four on each side. Smoke tints the sunlight reaching the mist around it.
+pub fn march_weather(
+    mist: MistField,
+    plume: PlumeVolume,
+    optics: PlumeOptics,
+    air: AerialMedium,
+    light: VolumetricLight,
+    mask: SunShadowMask,
+    shadows: CloudShadowMap,
+    origin: core.Vec3f,
+    dir: core.Vec3f,
+    dist: f32,
+    time_s: f32,
+    jitter: f32,
+    mist_steps: u32,
+    plume_steps: u32,
+) -> VolumetricSegment {
+    let seg = volumetric_segment_clear()
+    let (hit, a, b) = plume.hdr.span(origin, dir, dist)
+    let enter = if hit { a } else { dist }
+    let leave = if hit { b } else { dist }
+    let share = if hit {
+        std.num.min(mist_steps, (mist_steps.to_f32() * enter / std.f32.max(1.0, enter + dist - leave)).to_u32())
+    } else {
+        mist_steps
+    }
+    let n0 = std.num.max(4u32, share)
+    let n1 = if hit { n0 + plume_steps } else { n0 }
+    let n2 = if leave < dist { n1 + std.num.max(4u32, mist_steps - share) } else { n1 }
+    let mu = core.v3f_dot(dir, light.sun)
+    let mist_ph = mist_phase(mist.vol, air, mu)
+    let plume_ph = plume_phase(optics, mu)
+    let box_ds = (leave - enter) / std.num.max(1u32, plume_steps).to_f32()
+    let i: u32 = 0
+    while i < n2 {
+        let inside = i >= n0 && i < n1
+        let t: f32 = 0.0
+        let ds = box_ds
+        if inside {
+            t = enter + (i - n0).to_f32() * box_ds
+        } else if i < n0 {
+            t = mist_step_edge(i, n0, 0.0, enter)
+            ds = mist_step_edge(i + 1, n0, 0.0, enter) - t
+        } else {
+            t = mist_step_edge(i - n1, n2 - n1, leave, dist)
+            ds = mist_step_edge(i - n1 + 1, n2 - n1, leave, dist) - t
+        }
+        let p = vol_along(origin, dir, t + ds * jitter)
+        let tau = plume.sun_depth(optics, p, light.sun)
+        let c = mist_point(mist, air, light, mist_ph, mask, shadows, p, time_s, vol_exp3(core.v3f_neg(tau)))
+        if inside {
+            let k = optics.coeffs(plume.sample(p, time_s))
+            if k.extinction.y > 1e-7 {
+                let cloud = shadows.sample(p, time_s)
+                let q = plume_point(optics, light, plume_ph, k, tau, cloud.sun_tr, cloud.ambient)
+                c.sigma = core.v3f_add(c.sigma, q.sigma)
+                c.src = core.v3f_add(c.src, q.src)
+            }
+        }
+        VolumetricSegment.extend(mut seg, c, ds)
+        if core.v3f_max_component(seg.transmittance) < 1e-3 {
+            seg.transmittance = core.vec3f_zero()
+            return seg
+        }
+        i += 1
+    }
+    seg
+}

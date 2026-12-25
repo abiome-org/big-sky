@@ -1,0 +1,129 @@
+namespace core
+
+// ============================================================================
+// Shared Cross-Package Field & Surface Query ABI Contracts
+//
+// Allows `world`, `atmo`, and `physics` to compile and run independently as
+// clean siblings while sharing exact zero-overhead `@repr(C)` sample structs
+// with `optics`, `kernel`, and the optional CUDA GPU backend.
+// ============================================================================
+
+/// Terrain / track surface query result at a local ENU `(x, y)` coordinate.
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct SurfaceQuery {
+    pub height_m: f32
+    pub normal_x: f32
+    pub normal_y: f32
+    pub normal_z: f32
+    pub roughness: f32
+    pub grip: f32
+    pub wetness: f32
+    pub fuel_load_kg_m2: f32
+    pub material_id: u32
+    pub semantic_id: u32
+}
+
+/// Atmospheric wind, temperature, density, and cloud liquid-water sample at a 3D point.
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct AirSample {
+    pub wind_x: f32
+    pub wind_y: f32
+    pub wind_z: f32
+    pub density_kg_m3: f32
+    pub pressure_pa: f32
+    pub temperature_k: f32
+    pub cloud_lwc_g_m3: f32
+    pub visibility_m: f32
+}
+
+/// Compact per-pixel/per-ray hit payload shared between CPU BVH and CUDA tracer.
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct RayHit {
+    pub t: f32
+    pub u: f32
+    pub v: f32
+    pub hit: u32
+    pub pos: Vec3f
+    pub geom_normal: Vec3f
+    pub shade_normal: Vec3f
+    pub material_id: u32
+    pub semantic_id: u32
+    pub instance_id: u32
+    pub prim_id: u32
+    pub uv: Vec2f
+    pub temperature_k: f32
+    pub moisture: f32
+    pub scorch: f32
+}
+
+pub fn ray_hit_miss() -> RayHit {
+    RayHit {
+        t: 1e30,
+        u: 0.0,
+        v: 0.0,
+        hit: 0u32,
+        pos: vec3f_zero(),
+        geom_normal: vec3f(0.0, 0.0, 1.0),
+        shade_normal: vec3f(0.0, 0.0, 1.0),
+        material_id: MAT_DEFAULT,
+        semantic_id: SEM_BACKGROUND,
+        instance_id: 0u32,
+        prim_id: 0u32,
+        uv: vec2f(0.0, 0.0),
+        temperature_k: 293.0,
+        moisture: 0.0,
+        scorch: 0.0,
+    }
+}
+
+/// Track / spline contact query for racing & runway corridors.
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct CorridorSample {
+    pub s_m: f64
+    pub lateral_offset_m: f32
+    pub center_x: f64
+    pub center_y: f64
+    pub center_z: f64
+    pub tangent: Vec3f
+    pub normal: Vec3f
+    pub banking_rad: f32
+    pub half_width_m: f32
+    pub grip: f32
+    pub wetness: f32
+    pub roughness: f32
+    pub on_kerb: u32
+    pub off_track: u32
+}
+
+/// Compact GPU/CPU SoA state for a single granular micro-entity (swaying tree, vehicle, ember, buoy).
+@repr(C)
+@derive(Copy, Show, Default, std.SoA, abi.C)
+pub struct MicroEntity {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub vx: f32
+    pub vy: f32
+    pub vz: f32
+    pub yaw: f32
+    pub sway_x: f32
+    pub sway_y: f32
+    pub scale: f32
+    pub temp_k: f32
+    pub scorch: f32
+    pub kind: u32
+    pub proto_id: u32
+    pub instance_id: u32
+    pub phase: f32
+}
+
+pub const MICRO_ENTITY_TREE: u32 = 1
+pub const MICRO_ENTITY_VEHICLE: u32 = 2
+pub const MICRO_ENTITY_EMBER: u32 = 3
+pub const MICRO_ENTITY_VESSEL: u32 = 4
+pub const MICRO_ENTITY_AIRCRAFT: u32 = 5
+pub const MICRO_ENTITY_PEDESTRIAN: u32 = 6

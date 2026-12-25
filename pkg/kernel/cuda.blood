@@ -1,0 +1,939 @@
+namespace kernel
+
+// ============================================================================
+// Optional Dynamic CUDA Bridge (`libbigsky_cuda.so`)
+//
+// Backed by lazy `dlopen` in `pkg/kernel/cuda_bridge.c` (`BIGSKY_CUDA=auto|1|0`).
+// Never imported by `kernel.wasm` so WebAssembly builds stay zero-import pure.
+// ============================================================================
+
+pub const GPU_SHUTTER_GLOBAL: u32 = 0u32
+pub const GPU_SHUTTER_ROLLING: u32 = 1u32
+pub const GPU_SHUTTER_PUSHBROOM_TDI: u32 = 2u32
+
+pub const GPU_LENS_PINHOLE: u32 = 0u32
+pub const GPU_LENS_ORTHO: u32 = 1u32
+pub const GPU_LENS_BROWN_CONRADY: u32 = 2u32
+pub const GPU_LENS_FISHEYE: u32 = 3u32
+
+pub const GPU_ATMO_FLAG_NO_CLOUDS: u32 = 1u32
+pub const GPU_ATMO_FLAG_FLAT_SKY: u32 = 2u32
+
+pub const GPU_TONEMAP_LINEAR: u32 = 0u32
+pub const GPU_TONEMAP_AGX: u32 = 1u32
+pub const GPU_TONEMAP_MAXAR: u32 = 2u32
+pub const GPU_TONEMAP_MAXAR_PAN: u32 = 3u32
+
+pub const GPU_SIERRA_FLAG_OUTPUT_GUIDE_AOVS: u32 = 1u32
+pub const GPU_SIERRA_FLAG_VIGNETTE: u32 = 2u32
+pub const GPU_SIERRA_FLAG_ORTHOGRAPHIC: u32 = 4u32
+pub const GPU_SIERRA_FLAG_DISABLE_AIR_EXP: u32 = 8u32
+pub const GPU_SIERRA_FLAG_WAVEFRONT: u32 = 16u32
+pub const GPU_SIERRA_FLAG_RESTIR_DI: u32 = 32u32
+pub const GPU_SIERRA_FLAG_RESTIR_GI: u32 = 64u32
+pub const GPU_SIERRA_FLAG_SPECTRAL16: u32 = 128u32
+pub const GPU_SIERRA_FLAG_REALISM_ULTRA: u32 = 256u32
+
+pub const GPU_WAVE_PRESET_OFF: i32 = -1i32
+pub const GPU_WAVE_PRESET_STREET_DSLR: i32 = 0i32
+pub const GPU_WAVE_PRESET_OBLIQUE_AERIAL: i32 = 1i32
+pub const GPU_WAVE_PRESET_ORBITAL_WV3: i32 = 2i32
+pub const GPU_WAVE_PRESET_DRONE: i32 = 3i32
+
+/// 232-byte GPU Sierra view configuration matching `BigskyGpuSierraViewParams`.
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct GpuSierraViewParams {
+    pub width: u32
+    pub height: u32
+    pub spp: u32
+    pub max_bounces: u32
+    pub seed: u64
+    pub cam_pos: core.Vec3d
+    pub cam_look: core.Vec3d
+    pub anchor: core.Vec3d
+    pub cam_up: core.Vec3f
+    pub vfov_deg: f32
+    pub gsd_meters: f32
+    pub aperture_radius: f32
+    pub focus_dist: f32
+    pub pad_focus: u32
+    pub sensor_altitude_m: f64
+    pub atmo_preset: i32
+    pub has_sun_elev: i32
+    pub sun_elev_deg: f32
+    pub has_sun_azim: i32
+    pub sun_azim_deg: f32
+    pub has_turbidity: i32
+    pub turbidity: f32
+    pub site_elevation_m: f32
+    pub datum_z_m: f64
+    pub sierra_flags: u32
+    pub use_ultra: i32
+    pub wave_optics_preset: i32
+    pub wave_color_profile: u32
+    pub use_oidn: i32
+    pub has_exposure_ev: i32
+    pub exposure_ev: f32
+    pub contrast: f32
+    pub ultra_time_s: f32
+    pub ultra_puddle_wetness: f32
+    pub ultra_cloud_shadows: f32
+    pub ultra_valley_mist: f32
+    pub ultra_foliage_season: f32
+    pub pad0: u32
+}
+
+/// 136-byte camera parameter block matching `BigskyCameraParams` in `cuda/bigsky_cuda.h`.
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct GpuCameraParams {
+    pub width: u32
+    pub height: u32
+    pub spp: u32
+    pub max_bounces: u32
+    pub cam_pos: core.Vec3f
+    pub cam_right: core.Vec3f
+    pub cam_up: core.Vec3f
+    pub cam_fwd: core.Vec3f
+    pub vfov_rad: f32
+    pub ortho_gsd_m: f32
+    pub cam_alt_m: f32
+    pub shutter_mode: u32
+    pub exposure_s: f32
+    pub vel: core.Vec3f
+    pub jitter_urad: f32
+    pub lens_model: u32
+    pub k1: f32
+    pub k2: f32
+    pub p1: f32
+    pub p2: f32
+    pub k3: f32
+    pub time_s: f32
+    pub seed: u64
+}
+
+/// 104-byte atmosphere parameter block matching `BigskyAtmoParams` in `cuda/bigsky_cuda.h`.
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct GpuAtmoParams {
+    pub sun_dir: core.Vec3f
+    pub haze_od: f32
+    pub sun_rgb: core.Vec3f
+    pub sun_nir: f32
+    pub sun_swir1: f32
+    pub sun_swir2: f32
+    pub sky_rgb: core.Vec3f
+    pub sky_nir: f32
+    pub cloud_cov: f32
+    pub cloud_alt_m: f32
+    pub cloud_thick_m: f32
+    pub cloud_scale_m: f32
+    pub cloud_od: f32
+    pub cloud_wind_x: f32
+    pub cloud_wind_y: f32
+    pub earth_radius_m: f32
+    pub datum_elev_m: f32
+    pub flags: u32
+    pub cloud_seed: u64
+}
+
+/// 80-byte coupled hydro-fire solver parameters matching `BigskyHydroFireParams`.
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct GpuHydroFireParams {
+    pub nx: u32
+    pub ny: u32
+    pub n_substeps: u32
+    pub boundary_mode: u32
+    pub dx_m: f32
+    pub dt_s: f32
+    pub gravity: f32
+    pub manning_n: f32
+    pub rainfall_mps: f32
+    pub infil_mps: f32
+    pub erosion_rate: f32
+    pub deposition_rate: f32
+    pub wind_x: f32
+    pub wind_y: f32
+    pub ambient_temp_k: f32
+    pub ignition_temp_k: f32
+    pub rothermel_base_ros: f32
+    pub heat_transfer_k: f32
+    pub cooling_rate: f32
+    pub extinguish_depth_m: f32
+}
+
+/// 64-byte granular micro-entity swarm parameters matching `BigskyMicroEntityParams`.
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct GpuMicroEntityParams {
+    pub dt_s: f32
+    pub time_s: f32
+    pub wind_x: f32
+    pub wind_y: f32
+    pub wind_z: f32
+    pub gust_amp: f32
+    pub gust_freq_hz: f32
+    pub ambient_temp_k: f32
+    pub fire_x: f32
+    pub fire_y: f32
+    pub fire_radius_m: f32
+    pub domain_half_extent_m: f32
+    pub n_substeps: u32
+    pub pad: u32
+    pub seed: u64
+}
+
+/// 88-byte detector/optics post-processing parameters matching `BigskySensorPostParams`.
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct GpuSensorPostParams {
+    pub width: u32
+    pub height: u32
+    pub bit_depth: u32
+    pub tone_map_mode: u32
+    pub mtf_nyquist: f32
+    pub pansharpen_ratio: f32
+    pub sharpen_strength: f32
+    pub adjacency_frac: f32
+    pub adjacency_sigma_px: f32
+    pub snr_ref: f32
+    pub read_noise_e: f32
+    pub prnu_sigma: f32
+    pub exposure_gain: f32
+    pub path_rgb: core.Vec3f
+    pub path_nir: f32
+    pub max_radiance_rgb: f32
+    pub max_radiance_nir: f32
+    pub pad: u32
+    pub seed: u64
+}
+
+/// Primary CUDA device metadata returned by `gpu_device_info()`.
+@derive(Show)
+pub struct GpuDeviceInfo {
+    pub available: bool
+    pub name: str
+    pub vram_bytes: u64
+    pub sm_count: i32
+}
+
+/// Multispectral path-traced frame downloaded from `bigsky_cuda_trace_spectral`.
+pub struct GpuSpectralFrame {
+    pub width: u32
+    pub height: u32
+    pub status: i32
+    pub rgb: Vec<f32>
+    pub nir: Vec<f32>
+    pub swir1: Vec<f32>
+    pub swir2: Vec<f32>
+    pub mwir: Vec<f32>
+    pub lwir_k: Vec<f32>
+    pub albedo: Vec<f32>
+    pub normal: Vec<f32>
+    pub depth: Vec<f32>
+    pub sem_id: Vec<u32>
+    pub inst_id: Vec<u32>
+}
+
+/// LiDAR ray-bundle hit returns downloaded from `bigsky_cuda_lidar_trace`.
+pub struct GpuLidarReturns {
+    pub n_rays: u64
+    pub status: i32
+    pub range_m: Vec<f32>
+    pub intensity: Vec<f32>
+    pub sem_id: Vec<u32>
+    pub inst_id: Vec<u32>
+}
+
+/// Detector post-processed buffers downloaded from `bigsky_cuda_sensor_post`.
+pub struct GpuSensorPostOutput {
+    pub width: u32
+    pub height: u32
+    pub status: i32
+    pub rgb_lin: Vec<f32>
+    pub nir_lin: Vec<f32>
+    pub srgb_u8: Vec<u8>
+    pub adc_u16: Vec<u16>
+}
+
+/// Process-local atomic slot service (`pkg/kernel/cabi_slot.c`) for session and cache tables.
+extern service CabiSlots {
+    fn cache_load() -> u64 = "bigsky_cabi_cache_load";
+    fn cache_cas(expected: u64, desired: u64) -> i32 = "bigsky_cabi_cache_cas";
+    fn slot_load(slot: u32) -> u64 = "bigsky_cabi_slot_load";
+    fn slot_store(slot: u32, value: u64) = "bigsky_cabi_slot_store";
+    fn slot_cas(slot: u32, expected: u64, desired: u64) -> i32 = "bigsky_cabi_slot_cas";
+    fn next_id() -> u64 = "bigsky_cabi_next_id";
+}
+
+/// Lazy-dlopen CUDA bridge service (`pkg/kernel/cuda_bridge.c`).
+extern service CudaBridge {
+    fn mode() -> i32 = "bigsky_gpu_mode";
+    fn available() -> i32 = "bigsky_gpu_available";
+    fn device_info(
+        mut name_out: [u8],
+        mut vram_out: [u64],
+        mut sm_out: [i32],
+    ) -> i32 = "bigsky_gpu_device_info";
+    fn sync() = "bigsky_gpu_sync";
+    fn last_error(mut out_buf: [u8]) -> i32 = "bigsky_gpu_last_error";
+
+    fn scene_upload(
+        tris: [world.TriPrim],
+        blas_nodes: [world.BvhNode],
+        blas_node_offsets: [u32],
+        blas_tri_offsets: [u32],
+        mats: [core.PhysicalMaterial],
+    ) -> u64 = "bigsky_gpu_scene_upload";
+
+    fn scene_update_tlas(
+        scene_handle: u64,
+        instances: [world.InstanceDesc],
+        tlas_nodes: [world.BvhNode],
+        tlas_inst_indices: [u32],
+    ) -> i32 = "bigsky_gpu_scene_update_tlas";
+
+    fn scene_free(scene_handle: u64) = "bigsky_gpu_scene_free";
+
+    fn trace_spectral(
+        scene_handle: u64,
+        cam: [GpuCameraParams],
+        atmo: [GpuAtmoParams],
+        mut out_rgb: [f32],
+        mut out_nir: [f32],
+        mut out_swir1: [f32],
+        mut out_swir2: [f32],
+        mut out_mwir: [f32],
+        mut out_lwir_k: [f32],
+        mut out_albedo: [f32],
+        mut out_normal: [f32],
+        mut out_depth: [f32],
+        mut out_sem_id: [u32],
+        mut out_inst_id: [u32],
+    ) -> i32 = "bigsky_gpu_trace_spectral";
+
+    fn lidar_trace(
+        scene_handle: u64,
+        ray_origins: [f32],
+        ray_dirs: [f32],
+        tmin: f32,
+        tmax: f32,
+        beam_wavelength_nm: f32,
+        mut out_range: [f32],
+        mut out_intensity: [f32],
+        mut out_sem_id: [u32],
+        mut out_inst_id: [u32],
+    ) -> i32 = "bigsky_gpu_lidar_trace";
+
+    fn hydro_fire_step(
+        params: [GpuHydroFireParams],
+        mut depth: [f32],
+        mut mom_x: [f32],
+        mut mom_y: [f32],
+        mut bed_z: [f32],
+        mut sediment: [f32],
+        mut foam: [f32],
+        mut fuel_kg_m2: [f32],
+        mut moisture: [f32],
+        mut temp_k: [f32],
+        mut burn_frac: [f32],
+        mut flame_intensity: [f32],
+    ) -> i32 = "bigsky_gpu_hydro_fire_step";
+
+    fn micro_entities_step(
+        params: [GpuMicroEntityParams],
+        mut x: [f32],
+        mut y: [f32],
+        mut z: [f32],
+        mut vx: [f32],
+        mut vy: [f32],
+        mut vz: [f32],
+        mut yaw: [f32],
+        mut sway_x: [f32],
+        mut sway_y: [f32],
+        mut temp_k: [f32],
+        mut scorch: [f32],
+        kind: [u32],
+        mut phase: [f32],
+    ) -> i32 = "bigsky_gpu_micro_entities_step";
+
+    fn micro_upload(
+        x: [f32],
+        y: [f32],
+        z: [f32],
+        vx: [f32],
+        vy: [f32],
+        vz: [f32],
+        yaw: [f32],
+        sway_x: [f32],
+        sway_y: [f32],
+        temp_k: [f32],
+        scorch: [f32],
+        kind: [u32],
+        phase: [f32],
+    ) -> u64 = "bigsky_gpu_micro_upload";
+
+    fn micro_step_resident(
+        micro_handle: u64,
+        params: [GpuMicroEntityParams],
+    ) -> i32 = "bigsky_gpu_micro_step_resident";
+
+    fn micro_download(
+        micro_handle: u64,
+        mut x: [f32],
+        mut y: [f32],
+        mut z: [f32],
+        mut vx: [f32],
+        mut vy: [f32],
+        mut vz: [f32],
+        mut yaw: [f32],
+        mut sway_x: [f32],
+        mut sway_y: [f32],
+        mut temp_k: [f32],
+        mut scorch: [f32],
+        mut phase: [f32],
+    ) -> i32 = "bigsky_gpu_micro_download";
+
+    fn micro_free(micro_handle: u64) = "bigsky_gpu_micro_free";
+
+    fn sensor_post(
+        params: [GpuSensorPostParams],
+        in_rgb: [f32],
+        in_nir: [f32],
+        mut out_rgb_lin: [f32],
+        mut out_nir_lin: [f32],
+        mut out_srgb_u8: [u8],
+        mut out_adc_u16: [u16],
+    ) -> i32 = "bigsky_gpu_sensor_post";
+
+    fn sierra_ready() -> i32 = "bigsky_gpu_sierra_ready";
+
+    fn sierra_upload_from_scene(
+        scene_h: u64,
+        is_tile: i32,
+        anchor: [f64],
+    ) -> u64 = "bigsky_gpu_sierra_upload_from_scene";
+
+    fn sierra_free(gpu_scene: u64) = "bigsky_gpu_sierra_free";
+
+    fn sierra_render_view(
+        gpu_scene: u64,
+        params: [GpuSierraViewParams],
+        mut out_rgb_hdr: [f32],
+        mut out_nir: [f32],
+        mut out_depth: [f32],
+        mut out_srgb_u8: [u8],
+        mut out_stats: [f64],
+    ) -> i32 = "bigsky_gpu_sierra_render_view";
+}
+
+// ============================================================================
+// Ergonomic Blood Constructors & High-Level GPU Wrappers
+// ============================================================================
+
+/// Default daytime atmosphere parameters suitable for GPU spectral rendering.
+pub fn gpu_atmo_params_default() -> GpuAtmoParams {
+    let s = core.v3f_norm(core.vec3f(0.55, 0.35, 0.75))
+    GpuAtmoParams {
+        sun_dir: s,
+        haze_od: 0.12,
+        sun_rgb: core.vec3f(3.2, 3.1, 2.9),
+        sun_nir: 2.1,
+        sun_swir1: 0.65,
+        sun_swir2: 0.25,
+        sky_rgb: core.vec3f(0.18, 0.36, 0.72),
+        sky_nir: 0.08,
+        cloud_cov: 0.35,
+        cloud_alt_m: 2200.0,
+        cloud_thick_m: 900.0,
+        cloud_scale_m: 1200.0,
+        cloud_od: 6.0,
+        cloud_wind_x: 10.0,
+        cloud_wind_y: 3.0,
+        earth_radius_m: 6371008.7714,
+        datum_elev_m: 900.0,
+        flags: 0u32,
+        cloud_seed: 0x123456789abcdef0u64,
+    }
+}
+
+/// Build a `GpuAtmoParams` directly from an `atmo.AtmosphereTable`.
+pub fn gpu_atmo_params_from_table(tbl: atmo.AtmosphereTable) -> GpuAtmoParams {
+    let sun_sp = tbl.direct_sun_radiance(tbl.spec.site_elevation_m)
+    let sky_sp = tbl.sky_radiance(tbl.spec.site_elevation_m, core.vec3f(0.0, 0.0, 1.0))
+    let sun_rgb = core.v3f_scale(sun_sp.to_linear_srgb(), 0.0022)
+    let sky_rgb = core.v3f_scale(sky_sp.to_linear_srgb(), 0.0022)
+    let flags: u32 = if tbl.spec.has_clouds() { 0u32 } else { GPU_ATMO_FLAG_NO_CLOUDS }
+    GpuAtmoParams {
+        sun_dir: tbl.sun_dir,
+        haze_od: tbl.spec.pbl_aod_550 + tbl.spec.tropo_aod_550,
+        sun_rgb: sun_rgb,
+        sun_nir: sun_sp.nir_850() * 0.0022,
+        sun_swir1: sun_sp.swir1_1610() * 0.0022,
+        sun_swir2: sun_sp.swir2_2200() * 0.0022,
+        sky_rgb: sky_rgb,
+        sky_nir: sky_sp.nir_850() * 0.0022,
+        cloud_cov: tbl.spec.cumulus_coverage,
+        cloud_alt_m: tbl.spec.cumulus_altitude_m,
+        cloud_thick_m: tbl.spec.cumulus_thickness_m,
+        cloud_scale_m: tbl.spec.cumulus_scale_m,
+        cloud_od: tbl.spec.cumulus_od,
+        cloud_wind_x: tbl.spec.cloud_wind_x_mps,
+        cloud_wind_y: tbl.spec.cloud_wind_y_mps,
+        earth_radius_m: tbl.earth_radius_m.to_f32(),
+        datum_elev_m: tbl.spec.site_elevation_m,
+        flags: flags,
+        cloud_seed: tbl.spec.cloud_seed,
+    }
+}
+
+/// Build a pinhole look-at `GpuCameraParams`.
+pub fn gpu_camera_look_at(
+    width: u32,
+    height: u32,
+    spp: u32,
+    max_bounces: u32,
+    eye: core.Vec3f,
+    target: core.Vec3f,
+    up_hint: core.Vec3f,
+    vfov_deg: f32,
+    seed: u64,
+) -> GpuCameraParams {
+    let fwd = core.v3f_norm(core.v3f_sub(target, eye))
+    let right = core.v3f_norm(core.v3f_cross(fwd, up_hint))
+    let up = core.v3f_norm(core.v3f_cross(right, fwd))
+    GpuCameraParams {
+        width: width,
+        height: height,
+        spp: spp,
+        max_bounces: max_bounces,
+        cam_pos: eye,
+        cam_right: right,
+        cam_up: up,
+        cam_fwd: fwd,
+        vfov_rad: vfov_deg * core.DEG_TO_RAD_F32,
+        ortho_gsd_m: 0.0,
+        cam_alt_m: std.f32.max(0.0, eye.z),
+        shutter_mode: GPU_SHUTTER_GLOBAL,
+        exposure_s: 0.004,
+        vel: core.vec3f_zero(),
+        jitter_urad: 0.0,
+        lens_model: GPU_LENS_PINHOLE,
+        k1: 0.0,
+        k2: 0.0,
+        p1: 0.0,
+        p2: 0.0,
+        k3: 0.0,
+        time_s: 0.0,
+        seed: seed,
+    }
+}
+
+/// Default calibrated parameters for GPU micro-entity swarm stepping.
+pub fn gpu_micro_params_default(dt_s: f32, n_substeps: u32, seed: u64) -> GpuMicroEntityParams {
+    GpuMicroEntityParams {
+        dt_s: dt_s,
+        time_s: 0.0,
+        wind_x: 7.5,
+        wind_y: 2.2,
+        wind_z: 0.0,
+        gust_amp: 2.8,
+        gust_freq_hz: 0.35,
+        ambient_temp_k: 293.15,
+        fire_x: 0.0,
+        fire_y: 0.0,
+        fire_radius_m: 0.0,
+        domain_half_extent_m: 2000.0,
+        n_substeps: n_substeps,
+        pad: 0u32,
+        seed: seed,
+    }
+}
+
+/// Default calibrated parameters for GPU hydro-fire stepping.
+pub fn gpu_hydro_fire_params_default(nx: u32, ny: u32, dx_m: f32, dt_s: f32, n_substeps: u32) -> GpuHydroFireParams {
+    GpuHydroFireParams {
+        nx: nx,
+        ny: ny,
+        n_substeps: n_substeps,
+        boundary_mode: 0u32,
+        dx_m: dx_m,
+        dt_s: dt_s,
+        gravity: 9.80665,
+        manning_n: 0.032,
+        rainfall_mps: 0.0,
+        infil_mps: 0.0,
+        erosion_rate: 0.000015,
+        deposition_rate: 0.018,
+        wind_x: 6.0,
+        wind_y: 1.5,
+        ambient_temp_k: 295.0,
+        ignition_temp_k: 560.0,
+        rothermel_base_ros: 0.14,
+        heat_transfer_k: 0.85,
+        cooling_rate: 0.12,
+        extinguish_depth_m: 0.08,
+    }
+}
+
+/// Default calibrated parameters for GPU detector/optics post-processing.
+pub fn gpu_sensor_post_params_default(width: u32, height: u32, tone_map_mode: u32, seed: u64) -> GpuSensorPostParams {
+    GpuSensorPostParams {
+        width: width,
+        height: height,
+        bit_depth: 12u32,
+        tone_map_mode: tone_map_mode,
+        mtf_nyquist: 0.28,
+        pansharpen_ratio: 1.0,
+        sharpen_strength: 0.20,
+        adjacency_frac: 0.04,
+        adjacency_sigma_px: 2.0,
+        snr_ref: 160.0,
+        read_noise_e: 4.5,
+        prnu_sigma: 0.004,
+        exposure_gain: 1.0,
+        path_rgb: core.vec3f(0.01, 0.02, 0.04),
+        path_nir: 0.005,
+        max_radiance_rgb: 1.5,
+        max_radiance_nir: 1.5,
+        pad: 0u32,
+        seed: seed,
+    }
+}
+
+/// Returns active `BIGSKY_CUDA` mode: `0`=CPU forced, `1`=auto, `2`=GPU forced.
+pub fn gpu_mode() -> i32 needs { CudaBridge } {
+    CudaBridge.mode()
+}
+
+/// Returns `true` when an RTX/CUDA GPU is available and enabled.
+pub fn gpu_available() -> bool needs { CudaBridge } {
+    CudaBridge.available() == 1i32
+}
+
+/// Query primary CUDA device name, VRAM size, and SM count.
+pub fn gpu_device_info() -> GpuDeviceInfo needs { CudaBridge } {
+    let name_buf: Vec<u8> = Vec.filled(256u64, 0u8)
+    let vram_buf: Vec<u64> = Vec.filled(1u64, 0u64)
+    let sm_buf: Vec<i32> = Vec.filled(1u64, 0i32)
+    let n = CudaBridge.device_info(mut name_buf, mut vram_buf, mut sm_buf)
+    if n < 0i32 {
+        return GpuDeviceInfo {
+            available: false,
+            name: "",
+            vram_bytes: 0u64,
+            sm_count: 0i32,
+        }
+    }
+    let name = std.text.from_utf8_slice(name_buf.view_of()[0..n.to_u64()]) catch {
+        Malformed { .. } => "CUDA Device"
+    }
+    GpuDeviceInfo {
+        available: true,
+        name: name,
+        vram_bytes: vram_buf[0],
+        sm_count: sm_buf[0],
+    }
+}
+
+/// Synchronize the CUDA device stream.
+pub fn gpu_sync() needs { CudaBridge } {
+    CudaBridge.sync()
+}
+
+/// Retrieve thread-safe last CUDA error string (empty if no error).
+pub fn gpu_last_error() -> str needs { CudaBridge } {
+    let buf: Vec<u8> = Vec.filled(512u64, 0u8)
+    let n = CudaBridge.last_error(mut buf)
+    if n <= 0i32 {
+        return ""
+    }
+    std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) catch {
+        Malformed { .. } => "<non-utf8 cuda error>"
+    }
+}
+
+/// Upload a `world.WorldScene` (static BLAS geometry + BVH + materials + initial TLAS) to GPU VRAM.
+/// Returns non-zero opaque VRAM scene handle on success, or `0` on failure.
+pub fn gpu_upload_world_scene(scene: world.WorldScene) -> u64 needs { CudaBridge } {
+    let tris = scene.flatten_blas_tris()
+    let blas_nodes = scene.flatten_blas_nodes()
+    let offs = scene.blas_offsets()
+    let h = CudaBridge.scene_upload(
+        tris.view_of(),
+        blas_nodes.view_of(),
+        offs.node_offsets.view_of(),
+        offs.tri_offsets.view_of(),
+        scene.materials_view(),
+    )
+    if h == 0u64 {
+        return 0u64
+    }
+    if scene.tlas_nodes.len() > 0u64 && scene.instances.len() > 0u64 {
+        let rc = CudaBridge.scene_update_tlas(
+            h,
+            scene.instances_view(),
+            scene.tlas_nodes_view(),
+            scene.tlas_inst_indices_view(),
+        )
+        if rc != 0i32 {
+            CudaBridge.scene_free(h)
+            return 0u64
+        }
+    }
+    h
+}
+
+/// Update dynamic per-frame instances and TLAS BVH in GPU VRAM.
+pub fn gpu_update_world_tlas(scene_handle: u64, scene: world.WorldScene) -> i32 needs { CudaBridge } {
+    CudaBridge.scene_update_tlas(
+        scene_handle,
+        scene.instances_view(),
+        scene.tlas_nodes_view(),
+        scene.tlas_inst_indices_view(),
+    )
+}
+
+/// Release GPU VRAM associated with `scene_handle`.
+pub fn gpu_scene_free(scene_handle: u64) needs { CudaBridge } {
+    CudaBridge.scene_free(scene_handle)
+}
+
+/// Trace a full multispectral frame (VIS RGB + NIR + SWIR1/2 + MWIR + LWIR K + AOVs) on GPU.
+pub fn gpu_trace_spectral(
+    scene_handle: u64,
+    cam: GpuCameraParams,
+    atmo: GpuAtmoParams,
+) -> GpuSpectralFrame needs { CudaBridge } {
+    let npx = cam.width.to_u64() * cam.height.to_u64()
+    let rgb: Vec<f32> = Vec.filled(npx * 3u64, 0.0f32)
+    let nir: Vec<f32> = Vec.filled(npx, 0.0f32)
+    let swir1: Vec<f32> = Vec.filled(npx, 0.0f32)
+    let swir2: Vec<f32> = Vec.filled(npx, 0.0f32)
+    let mwir: Vec<f32> = Vec.filled(npx, 0.0f32)
+    let lwir_k: Vec<f32> = Vec.filled(npx, 0.0f32)
+    let albedo: Vec<f32> = Vec.filled(npx * 3u64, 0.0f32)
+    let normal: Vec<f32> = Vec.filled(npx * 3u64, 0.0f32)
+    let depth: Vec<f32> = Vec.filled(npx, 1.0e30f32)
+    let sem_id: Vec<u32> = Vec.filled(npx, 0u32)
+    let inst_id: Vec<u32> = Vec.filled(npx, 0u32)
+    let cam_arr: [GpuCameraParams; 1] = [cam]
+    let atmo_arr: [GpuAtmoParams; 1] = [atmo]
+    let rc = CudaBridge.trace_spectral(
+        scene_handle,
+        cam_arr,
+        atmo_arr,
+        mut rgb,
+        mut nir,
+        mut swir1,
+        mut swir2,
+        mut mwir,
+        mut lwir_k,
+        mut albedo,
+        mut normal,
+        mut depth,
+        mut sem_id,
+        mut inst_id,
+    )
+    GpuSpectralFrame {
+        width: cam.width,
+        height: cam.height,
+        status: rc,
+        rgb: rgb,
+        nir: nir,
+        swir1: swir1,
+        swir2: swir2,
+        mwir: mwir,
+        lwir_k: lwir_k,
+        albedo: albedo,
+        normal: normal,
+        depth: depth,
+        sem_id: sem_id,
+        inst_id: inst_id,
+    }
+}
+
+/// Trace an arbitrary LiDAR ray bundle (`ray_origins`, `ray_dirs` of length `3 * n_rays`) on GPU.
+pub fn gpu_lidar_trace(
+    scene_handle: u64,
+    ray_origins: [f32],
+    ray_dirs: [f32],
+    tmin: f32,
+    tmax: f32,
+    beam_wavelength_nm: f32,
+) -> GpuLidarReturns needs { CudaBridge } {
+    let n_rays = std.num.min(ray_origins.len(), ray_dirs.len()) / 3u64
+    let range_m: Vec<f32> = Vec.filled(n_rays, -1.0f32)
+    let intensity: Vec<f32> = Vec.filled(n_rays, 0.0f32)
+    let sem_id: Vec<u32> = Vec.filled(n_rays, 0u32)
+    let inst_id: Vec<u32> = Vec.filled(n_rays, 0u32)
+    let rc = CudaBridge.lidar_trace(
+        scene_handle,
+        ray_origins,
+        ray_dirs,
+        tmin,
+        tmax,
+        beam_wavelength_nm,
+        mut range_m,
+        mut intensity,
+        mut sem_id,
+        mut inst_id,
+    )
+    GpuLidarReturns {
+        n_rays: n_rays,
+        status: rc,
+        range_m: range_m,
+        intensity: intensity,
+        sem_id: sem_id,
+        inst_id: inst_id,
+    }
+}
+
+/// Step coupled 2D shallow-water hydro-erosion (`HydroGrid2D`) + Rothermel wildfire (`WildfireGrid2D`) on GPU.
+pub fn gpu_hydro_fire_step(
+    params: GpuHydroFireParams,
+    mut hydro: physics.HydroGrid2D,
+    mut fire: physics.WildfireGrid2D,
+) -> i32 needs { CudaBridge } {
+    let p_arr: [GpuHydroFireParams; 1] = [params]
+    CudaBridge.hydro_fire_step(
+        p_arr,
+        mut hydro.depth,
+        mut hydro.mom_x,
+        mut hydro.mom_y,
+        mut hydro.bed_z,
+        mut hydro.sediment,
+        mut hydro.foam,
+        mut fire.fuel_kg_m2,
+        mut fire.moisture,
+        mut fire.temp_k,
+        mut fire.burn_frac,
+        mut fire.flame_intensity,
+    )
+}
+
+/// Step a flat SoA micro-entity swarm (`physics.MicroFlatSoA`) on GPU in-place.
+pub fn gpu_micro_flat_step(
+    params: GpuMicroEntityParams,
+    mut soa: physics.MicroFlatSoA,
+) -> i32 needs { CudaBridge } {
+    let p_arr: [GpuMicroEntityParams; 1] = [params]
+    CudaBridge.micro_entities_step(
+        p_arr,
+        mut soa.x,
+        mut soa.y,
+        mut soa.z,
+        mut soa.vx,
+        mut soa.vy,
+        mut soa.vz,
+        mut soa.yaw,
+        mut soa.sway_x,
+        mut soa.sway_y,
+        mut soa.temp_k,
+        mut soa.scorch,
+        soa.kind.view_of(),
+        mut soa.phase,
+    )
+}
+
+/// Upload a `physics.MicroFlatSoA` swarm into persistent GPU VRAM for zero-PCIe per-step execution.
+pub fn gpu_micro_upload(soa: physics.MicroFlatSoA) -> u64 needs { CudaBridge } {
+    CudaBridge.micro_upload(
+        soa.x.view_of(),
+        soa.y.view_of(),
+        soa.z.view_of(),
+        soa.vx.view_of(),
+        soa.vy.view_of(),
+        soa.vz.view_of(),
+        soa.yaw.view_of(),
+        soa.sway_x.view_of(),
+        soa.sway_y.view_of(),
+        soa.temp_k.view_of(),
+        soa.scorch.view_of(),
+        soa.kind.view_of(),
+        soa.phase.view_of(),
+    )
+}
+
+/// Step a VRAM-resident micro-entity swarm without host PCIe transfers.
+pub fn gpu_micro_step_resident(
+    micro_handle: u64,
+    params: GpuMicroEntityParams,
+) -> i32 needs { CudaBridge } {
+    let p_arr: [GpuMicroEntityParams; 1] = [params]
+    CudaBridge.micro_step_resident(micro_handle, p_arr)
+}
+
+/// Download updated state from a VRAM-resident micro-entity swarm into `soa`.
+pub fn gpu_micro_download(
+    micro_handle: u64,
+    mut soa: physics.MicroFlatSoA,
+) -> i32 needs { CudaBridge } {
+    CudaBridge.micro_download(
+        micro_handle,
+        mut soa.x,
+        mut soa.y,
+        mut soa.z,
+        mut soa.vx,
+        mut soa.vy,
+        mut soa.vz,
+        mut soa.yaw,
+        mut soa.sway_x,
+        mut soa.sway_y,
+        mut soa.temp_k,
+        mut soa.scorch,
+        mut soa.phase,
+    )
+}
+
+/// Free VRAM for a persistent micro-entity swarm handle.
+pub fn gpu_micro_free(micro_handle: u64) needs { CudaBridge } {
+    CudaBridge.micro_free(micro_handle)
+}
+
+/// Step a `physics.MicroEntitySystem` on GPU via flat SoA export/import.
+pub fn gpu_micro_system_step(
+    params: GpuMicroEntityParams,
+    mut sys: physics.MicroEntitySystem,
+) -> i32 needs { CudaBridge } {
+    let soa = sys.export_flat_soa()
+    let rc = gpu_micro_flat_step(params, mut soa)
+    if rc == 0i32 {
+        sys.import_flat_soa(soa)
+    }
+    rc
+}
+
+/// Run GPU Optics & Detector v2 post-processing (MTF, adjacency, noise, ADC, AgX/Maxar tone map).
+pub fn gpu_sensor_post(
+    params: GpuSensorPostParams,
+    in_rgb: [f32],
+    in_nir: [f32],
+) -> GpuSensorPostOutput needs { CudaBridge } {
+    let npx = params.width.to_u64() * params.height.to_u64()
+    let rgb_lin: Vec<f32> = Vec.filled(npx * 3u64, 0.0f32)
+    let nir_lin: Vec<f32> = if in_nir.len() >= npx { Vec.filled(npx, 0.0f32) } else { [] }
+    let srgb_u8: Vec<u8> = Vec.filled(npx * 3u64, 0u8)
+    let adc_u16: Vec<u16> = Vec.filled(npx * 4u64, 0u16)
+    let p_arr: [GpuSensorPostParams; 1] = [params]
+    let rc = CudaBridge.sensor_post(
+        p_arr,
+        in_rgb,
+        in_nir,
+        mut rgb_lin,
+        mut nir_lin,
+        mut srgb_u8,
+        mut adc_u16,
+    )
+    GpuSensorPostOutput {
+        width: params.width,
+        height: params.height,
+        status: rc,
+        rgb_lin: rgb_lin,
+        nir_lin: nir_lin,
+        srgb_u8: srgb_u8,
+        adc_u16: adc_u16,
+    }
+}

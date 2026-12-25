@@ -1,0 +1,1730 @@
+namespace physics
+
+// ============================================================================
+// Pre-Simulated Physical History (`CausalHistoryField`)
+//
+// Bakes what water, sun, and traffic did to a tile into one compact grid the
+// path tracer samples per hit:
+//   1. `bake_hydro_moisture`      storm drain-down (`SierraHydroErosionSolver`),
+//                                 multi-flow drainage, volume-limited puddles
+//   2. `bake_solar_insolation`    24 h sun arc, cast shadows, sky occlusion, moss,
+//                                 and a surface energy balance for LWIR
+//   3. `bake_traffic_urban_wear`  wheel paths, oil, braking, cracks, gutter litter,
+//                                 and rooftop streaks
+//
+// Right-handed Z-up metres with north-up rows: node (col, row) is at
+// (origin_x + col * cell_m, origin_y - row * cell_m), the same row order as
+// `SierraTerrainEventField` and `world.SierraDemGrid`.
+//
+// `sample_causal_field` and `apply_causal_weathering` have a C/CUDA twin in
+// `cuda/sierra_causal_field.cuh`. Both files must keep the same statements in the
+// same order: the tests pin one hash of the output bits for both.
+// ============================================================================
+
+pub const CAUSAL_HAS_HYDRO: u32 = 1
+pub const CAUSAL_HAS_SOLAR: u32 = 2
+pub const CAUSAL_HAS_TRAFFIC: u32 = 4
+
+// `mat_class` accepts the raw `core.SIERRA_MAT_CLASS_*` values 0..4 or these finer classes.
+pub const CAUSAL_SURFACE_SOIL: u32 = 16
+pub const CAUSAL_SURFACE_ASPHALT: u32 = 17
+pub const CAUSAL_SURFACE_MASONRY: u32 = 18
+pub const CAUSAL_SURFACE_TIMBER: u32 = 19
+pub const CAUSAL_SURFACE_ROOF: u32 = 20
+pub const CAUSAL_SURFACE_GRASS: u32 = 21
+pub const CAUSAL_SURFACE_ROAD_PAINT: u32 = 22
+
+// ============================================================================
+// 1. GPU-Facing Field (`@repr(C)`)
+// ============================================================================
+
+/// Grid placement and contents. `origin_x`/`origin_y` is the north-west node.
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct CausalFieldHeader {
+    pub origin_x: f32
+    pub origin_y: f32
+    pub cell_m: f32
+    pub nx: u32
+    pub ny: u32
+    pub min_z: f32
+    pub max_z: f32
+    pub flags: u32
+}
+
+/// Physical history of one grid node (64 B).
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct CausalCell {
+    /// Valley convergence, riparian and foundation wetness, 0..1.
+    pub soil_moisture: f32
+    /// Log-scaled upstream drainage area, 0 (one cell) to 1 (the whole tile).
+    pub flow_accum: f32
+    /// Standing water left after the storm, in metres.
+    pub puddle_depth: f32
+    /// Day's solar energy relative to a surface tilted at the day's mean sun, 0..1.
+    pub insolation_24h: f32
+    /// Share of the sky hidden by terrain and buildings, 0..1.
+    pub sky_occlusion: f32
+    /// Moss growth potential, 0..1.
+    pub moss_factor: f32
+    /// Surface minus air temperature at `CausalBakeConfig.thermal_hour`, in kelvin.
+    pub thermal_inertia_k: f32
+    /// Tyre polishing and paint abrasion, 0..1.
+    pub road_wear: f32
+    /// Oil plus litter on roads, soot and condensate streaks on roofs, 0..1.
+    pub oil_grime: f32
+    /// Tar-sealed alligator cracking, 0..1.
+    pub crack_density: f32
+    /// Accumulated bed change in metres: rills negative, gravel bars positive.
+    pub bed_change_m: f32
+    /// The leaf-and-gravel share of `oil_grime`, 0..1.
+    pub litter: f32
+    /// Signed distance to a lane centre, continuous across the road. Interpolates exactly, so
+    /// shading can place the 0.85 m wheel paths more finely than the grid.
+    pub lane_offset_m: f32
+    pub lane_width_m: f32
+    /// 1 where traffic keeps to lanes, 0 inside junctions and off the road.
+    pub lane_weight: f32
+    /// Direction of the shaded pole along world Y: +1 north of the equator, -1 south of it.
+    pub pole_y: f32
+}
+
+/// `apply_causal_weathering` result (32 B).
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct CausalSurface {
+    pub albedo: core.Vec3f
+    pub roughness: f32
+    pub nir: f32
+    /// Water film over the material. Combine with the material's own coat by maximum.
+    pub coat_weight: f32
+    pub coat_roughness: f32
+    pub thermal_offset_k: f32
+}
+
+pub struct CausalHistoryField {
+    pub header: CausalFieldHeader
+    pub cells: Vec<CausalCell>
+}
+
+@inline
+pub fn CausalFieldHeader.node_xy(h: CausalFieldHeader, col: u64, row: u64) -> core.Vec2f {
+    core.vec2f(h.origin_x + col.to_f32() * h.cell_m, h.origin_y - row.to_f32() * h.cell_m)
+}
+
+@inline
+pub fn CausalFieldHeader.node_count(h: CausalFieldHeader) -> u64 {
+    h.nx.to_u64() * h.ny.to_u64()
+}
+
+// ============================================================================
+// 2. Bake Inputs
+// ============================================================================
+
+/// The elevation grid cannot carry a causal field: under 2 nodes a side, a node count that
+/// does not match, a non-finite height, or cells that are not square.
+pub struct CausalGridError {
+    pub reason: str
+}
+
+pub struct CausalTerrain {
+    pub header: CausalFieldHeader
+    pub elevation_m: Vec<f32>
+}
+
+/// Wrap a north-up, edge-inclusive elevation grid (`world.SierraDemGrid` layout).
+pub fn CausalTerrain.from_dem(
+    min_xy: core.Vec2f,
+    max_xy: core.Vec2f,
+    rows: i32,
+    cols: i32,
+    move elevation_m: Vec<f32>,
+) -> CausalTerrain fails { CausalGridError } {
+    if rows < 2 || cols < 2 {
+        fail CausalGridError { reason: "needs at least 2 x 2 nodes" }
+    }
+    if elevation_m.len() != rows.to_u64() * cols.to_u64() {
+        fail CausalGridError { reason: "elevation count differs from rows * cols" }
+    }
+    let dx = (max_xy.x - min_xy.x) / (cols - 1).to_f32()
+    let dy = (max_xy.y - min_xy.y) / (rows - 1).to_f32()
+    if !(dx > 0.0 && dy > 0.0 && std.f32.abs(dx - dy) <= 1e-3 * dx) {
+        fail CausalGridError { reason: "cells must be square" }
+    }
+    let lo: f32 = std.f32.INFINITY
+    let hi: f32 = -std.f32.INFINITY
+    for z in elevation_m {
+        if !std.f32.is_finite(z) {
+            fail CausalGridError { reason: "non-finite elevation" }
+        }
+        lo = std.f32.min(lo, z)
+        hi = std.f32.max(hi, z)
+    }
+    CausalTerrain {
+        header: CausalFieldHeader {
+            origin_x: min_xy.x,
+            origin_y: max_xy.y,
+            cell_m: dx,
+            nx: cols.to_u32(),
+            ny: rows.to_u32(),
+            min_z: lo,
+            max_z: hi,
+            flags: 0,
+        },
+        elevation_m: move elevation_m,
+    }
+}
+
+pub struct CausalRoad {
+    pub points: Vec<core.Vec2f>
+    pub half_width_m: f32
+    pub lanes: i32
+    /// Traffic load, 0 (disused) to 1 (busy arterial).
+    pub traffic: f32
+    /// Pavement age, 0 (new) to 1 (due for replacement).
+    pub age: f32
+    pub has_curb: bool
+    pub paved: bool
+}
+
+@derive(Copy, Show)
+pub struct CausalIntersection {
+    pub center: core.Vec2f
+    pub radius_m: f32
+    pub has_crosswalk: bool
+}
+
+pub struct CausalBuilding {
+    pub outline: Vec<core.Vec2f>
+    pub height_m: f32
+    /// Rooftop HVAC units and chimneys that leave downwind streaks.
+    pub rooftop_units: i32
+}
+
+pub struct CausalUrban {
+    pub roads: Vec<CausalRoad>
+    pub intersections: Vec<CausalIntersection>
+    pub buildings: Vec<CausalBuilding>
+}
+
+pub fn CausalUrban.new() -> CausalUrban {
+    CausalUrban { roads: [], intersections: [], buildings: [] }
+}
+
+@derive(Copy, Show)
+pub struct CausalBakeConfig {
+    /// Negative south of the equator.
+    pub latitude_deg: f32
+    pub day_of_year: i32
+    /// Evenly spaced over 24 h; those with the sun up are ray-marched (14 of 24 in midsummer).
+    pub solar_samples: i32
+    /// Local solar hour of `thermal_inertia_k`.
+    pub thermal_hour: f32
+    pub hydro_steps: i32
+    /// Longest side of the storm solver's grid. Drainage and puddles always use the full grid.
+    pub hydro_max_cells: i32
+    /// Water standing on the ground when the drain-down starts.
+    pub storm_depth_m: f32
+    pub rain_mm_hr: f32
+    /// Storms of this size since the ground was last disturbed; scales `bed_change_m`.
+    pub storm_repeats: f32
+    /// Prevailing wind, blowing toward this direction.
+    pub wind_xy: core.Vec2f
+}
+
+pub fn CausalBakeConfig.temperate_summer() -> CausalBakeConfig {
+    CausalBakeConfig {
+        latitude_deg: 38.0,
+        day_of_year: 196,
+        solar_samples: 24,
+        thermal_hour: 14.0,
+        hydro_steps: 200,
+        hydro_max_cells: 48,
+        storm_depth_m: 0.02,
+        rain_mm_hr: 30.0,
+        storm_repeats: 25.0,
+        wind_xy: core.vec2f(3.0, 1.0),
+    }
+}
+
+@derive(Copy, Show, Default)
+pub struct CausalBakeTimings {
+    pub raster_ms: f64
+    pub hydro_ms: f64
+    pub solar_ms: f64
+    pub traffic_ms: f64
+    pub total_ms: f64
+}
+
+pub struct CausalBake {
+    pub field: CausalHistoryField
+    pub timings: CausalBakeTimings
+}
+
+// ============================================================================
+// 3. Urban Raster (Nearest Road, Junction, and Building per Node)
+// ============================================================================
+
+priv const GROUND: u32 = 0
+priv const PAVED: u32 = 1
+priv const UNPAVED: u32 = 2
+priv const ROOF: u32 = 3
+priv const FAR_M: f32 = 1e6
+
+@derive(Copy)
+priv struct UrbanNode {
+    pub surface: u32
+    /// Roof height above the ground, 0 off buildings.
+    pub roof_m: f32
+    /// Distance to the nearest building wall for nodes outside it.
+    pub wall_m: f32
+    /// Signed distance from the road centreline; the band reaches past the road's edge.
+    pub offset: f32
+    /// Distance outside the road edge, negative on the carriageway.
+    pub edge: f32
+    pub half_width: f32
+    pub lane_width: f32
+    pub lane_shift: f32
+    pub traffic: f32
+    pub age: f32
+    pub curb: f32
+    /// Distance outside the nearest junction, negative inside it.
+    pub junction: f32
+    pub crosswalk: f32
+}
+
+pub struct CausalUrbanRaster {
+    priv nodes: Vec<UrbanNode>
+}
+
+@derive(Copy)
+priv struct NodeBox {
+    pub x0: u64
+    pub x1: u64
+    pub y0: u64
+    pub y1: u64
+}
+
+/// Nodes within `reach` of the box `lo..hi`. Empty when `x0 >= x1` or `y0 >= y1`.
+priv fn node_box(h: CausalFieldHeader, lo: core.Vec2f, hi: core.Vec2f, reach: f32) -> NodeBox {
+    let inv = 1.0 / h.cell_m
+    let mx = h.nx.to_f32()
+    let my = h.ny.to_f32()
+    NodeBox {
+        x0: core.clamp_f32(std.f32.floor((lo.x - reach - h.origin_x) * inv), 0.0, mx).to_u64(),
+        x1: core.clamp_f32(std.f32.floor((hi.x + reach - h.origin_x) * inv) + 1.0, 0.0, mx).to_u64(),
+        y0: core.clamp_f32(std.f32.floor((h.origin_y - hi.y - reach) * inv), 0.0, my).to_u64(),
+        y1: core.clamp_f32(std.f32.floor((h.origin_y - lo.y + reach) * inv) + 1.0, 0.0, my).to_u64(),
+    }
+}
+
+priv fn raster_road(h: CausalFieldHeader, road: CausalRoad, mut nodes: Vec<UrbanNode>) {
+    let np = road.points.len()
+    let hw = road.half_width_m
+    if np < 2 || !(hw > 0.0) {
+        return
+    }
+    let lanes = if road.lanes < 1 { 1i32 } else { road.lanes }
+    let lane_width = 2.0 * hw / lanes.to_f32()
+    let lane_shift: f32 = if lanes % 2 == 0 { 0.5 * lane_width } else { 0.0 }
+    let reach = hw + 2.0 * h.cell_m
+    for s in 1..np {
+        let a = road.points[s - 1]
+        let b = road.points[s]
+        let d = core.v2f_sub(b, a)
+        let len = core.v2f_len(d)
+        if len > 1e-4 {
+            let dir = core.v2f_scale(d, 1.0 / len)
+            let lo = core.vec2f(std.f32.min(a.x, b.x), std.f32.min(a.y, b.y))
+            let hi = core.vec2f(std.f32.max(a.x, b.x), std.f32.max(a.y, b.y))
+            let bx = node_box(h, lo, hi, reach)
+            for y in bx.y0..bx.y1 {
+                for x in bx.x0..bx.x1 {
+                    let r = core.v2f_sub(h.node_xy(x, y), a)
+                    let along = core.v2f_dot(r, dir)
+                    // Flat ends: a road stops at its last station instead of rounding past it.
+                    let past = (s == 1 && along < -0.5 * h.cell_m) || (s + 1 == np && along > len + 0.5 * h.cell_m)
+                    let foot = core.v2f_scale(dir, core.clamp_f32(along, 0.0, len))
+                    let dist = core.v2f_len(core.v2f_sub(r, foot))
+                    let edge = dist - hw
+                    let i = y * h.nx.to_u64() + x
+                    if !past && dist < reach && edge < nodes[i].edge {
+                        let left = dir.x * r.y - dir.y * r.x
+                        nodes[i].offset = if left >= 0.0 { dist } else { -dist }
+                        nodes[i].edge = edge
+                        nodes[i].half_width = hw
+                        nodes[i].lane_width = lane_width
+                        nodes[i].lane_shift = lane_shift
+                        nodes[i].traffic = core.saturate_f32(road.traffic)
+                        nodes[i].age = core.saturate_f32(road.age)
+                        nodes[i].curb = if road.has_curb { 1.0 } else { 0.0 }
+                        if edge <= 0.0 {
+                            nodes[i].surface = if road.paved { PAVED } else { UNPAVED }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv const BRAKE_REACH_M: f32 = 28.0
+
+priv fn raster_junction(h: CausalFieldHeader, j: CausalIntersection, mut nodes: Vec<UrbanNode>) {
+    let bx = node_box(h, j.center, j.center, j.radius_m + BRAKE_REACH_M)
+    for y in bx.y0..bx.y1 {
+        for x in bx.x0..bx.x1 {
+            let out = core.v2f_len(core.v2f_sub(h.node_xy(x, y), j.center)) - j.radius_m
+            let i = y * h.nx.to_u64() + x
+            if out < nodes[i].junction {
+                nodes[i].junction = out
+                nodes[i].crosswalk = if j.has_crosswalk { 1.0 } else { 0.0 }
+            }
+        }
+    }
+}
+
+/// Signed distance to a closed outline, negative inside.
+priv fn outline_distance(p: [core.Vec2f], q: core.Vec2f) -> f32 {
+    let best: f32 = FAR_M * FAR_M
+    let inside = false
+    let n = p.len()
+    let j = n - 1
+    for i in 0..n {
+        let a = p[i]
+        let b = p[j]
+        let e = core.v2f_sub(b, a)
+        let r = core.v2f_sub(q, a)
+        let t = core.saturate_f32(core.v2f_dot(r, e) / std.f32.max(1e-10, core.v2f_dot(e, e)))
+        let w = core.v2f_sub(r, core.v2f_scale(e, t))
+        best = std.f32.min(best, core.v2f_dot(w, w))
+        if (a.y > q.y) != (b.y > q.y) && q.x < a.x + (b.x - a.x) * (q.y - a.y) / (b.y - a.y) {
+            inside = !inside
+        }
+        j = i
+    }
+    if inside { -std.f32.sqrt(best) } else { std.f32.sqrt(best) }
+}
+
+priv const WICK_REACH_M: f32 = 1.6
+
+priv fn outline_box(p: [core.Vec2f]) -> (core.Vec2f, core.Vec2f) {
+    let lo = p[0]
+    let hi = p[0]
+    for q in p {
+        lo = core.vec2f(std.f32.min(lo.x, q.x), std.f32.min(lo.y, q.y))
+        hi = core.vec2f(std.f32.max(hi.x, q.x), std.f32.max(hi.y, q.y))
+    }
+    (lo, hi)
+}
+
+priv fn raster_building(h: CausalFieldHeader, b: CausalBuilding, mut nodes: Vec<UrbanNode>) {
+    if b.outline.len() < 3 {
+        return
+    }
+    let (lo, hi) = outline_box(b.outline.view_of())
+    let bx = node_box(h, lo, hi, WICK_REACH_M + h.cell_m)
+    for y in bx.y0..bx.y1 {
+        for x in bx.x0..bx.x1 {
+            let d = outline_distance(b.outline.view_of(), h.node_xy(x, y))
+            let i = y * h.nx.to_u64() + x
+            if d <= 0.0 {
+                nodes[i].surface = ROOF
+                nodes[i].roof_m = std.f32.max(nodes[i].roof_m, b.height_m)
+            }
+            nodes[i].wall_m = std.f32.min(nodes[i].wall_m, std.f32.max(0.0, d))
+        }
+    }
+}
+
+/// Rasterize roads, then junctions, then buildings (which cover any road beneath them).
+pub fn CausalUrbanRaster.new(terrain: CausalTerrain, urban: CausalUrban) -> CausalUrbanRaster {
+    let h = terrain.header
+    let blank = UrbanNode {
+        surface: GROUND,
+        roof_m: 0.0,
+        wall_m: FAR_M,
+        offset: 0.0,
+        edge: FAR_M,
+        half_width: 0.0,
+        lane_width: 0.0,
+        lane_shift: 0.0,
+        traffic: 0.0,
+        age: 0.0,
+        curb: 0.0,
+        junction: FAR_M,
+        crosswalk: 0.0,
+    }
+    let nodes: Vec<UrbanNode> = Vec.filled(h.node_count(), blank)
+    for r in urban.roads {
+        raster_road(h, r, mut nodes)
+    }
+    for j in urban.intersections {
+        raster_junction(h, j, mut nodes)
+    }
+    for b in urban.buildings {
+        raster_building(h, b, mut nodes)
+    }
+    CausalUrbanRaster { nodes: move nodes }
+}
+
+pub fn CausalHistoryField.new(terrain: CausalTerrain) -> CausalHistoryField {
+    let cells: Vec<CausalCell> = Vec.filled(terrain.header.node_count(), CausalCell.default())
+    CausalHistoryField { header: terrain.header, cells: move cells }
+}
+
+// ============================================================================
+// 4. Hydrology
+// ============================================================================
+
+priv const NEIGHBOR_DX: [i64; 8] = [-1, 0, 1, -1, 1, -1, 0, 1]
+priv const NEIGHBOR_DY: [i64; 8] = [-1, -1, -1, 0, 0, 1, 1, 1]
+priv const NEIGHBOR_DIST: [f32; 8] = [1.41421356, 1.0, 1.41421356, 1.0, 1.0, 1.41421356, 1.0, 1.41421356]
+priv const NO_NODE: u32 = 0xffffffff
+
+/// Index of neighbour `k`, or `NO_NODE` off the grid.
+@inline
+priv fn neighbor(i: u64, k: u64, nx: i64, ny: i64) -> u32 {
+    let x = (i.to_i64() % nx) + NEIGHBOR_DX[k]
+    let y = (i.to_i64() / nx) + NEIGHBOR_DY[k]
+    if x < 0 || y < 0 || x >= nx || y >= ny { NO_NODE } else { (y * nx + x).to_u32() }
+}
+
+/// Bare ground plus roofs, crowned roads, and the shallow settlement that holds road puddles.
+priv fn drainage_surface(terrain: CausalTerrain, raster: CausalUrbanRaster, seed: core.Seed) -> Vec<f32> {
+    let h = terrain.header
+    let rng = core.Rng.from_seed(seed.child("settlement", 0))
+    let sx = rng.range_f32(0.0, 512.0)
+    let sy = rng.range_f32(0.0, 512.0)
+    let out: Vec<f32> = Vec.with_capacity(terrain.elevation_m.len())
+    let lo: f32 = std.f32.INFINITY
+    for i in 0..terrain.elevation_m.len() {
+        let z = terrain.elevation_m[i] - h.min_z
+        let u = raster.nodes[i]
+        if u.surface == ROOF {
+            z += u.roof_m
+        } else if u.surface == PAVED || u.surface == UNPAVED {
+            let p = h.node_xy(i % h.nx.to_u64(), i / h.nx.to_u64())
+            let across = u.offset / u.half_width
+            let sag = causal_noise((p.x + sx) * 0.21, (p.y + sy) * 0.21)
+            z += 0.025 * (1.0 - across * across) - 0.035 * sag
+        }
+        lo = std.f32.min(lo, z)
+        out.push(z)
+    }
+    for z in mut out {
+        z -= lo
+    }
+    out
+}
+
+priv struct Drainage {
+    /// Water surface once every pit is brim-full.
+    pub filled: Vec<f32>
+    /// Nodes from outlets upward: everything downstream of a node comes before it.
+    pub order: Vec<u32>
+    pub parent: Vec<u32>
+    /// 1-based pit of a flooded node, 0 on drained ground.
+    pub pit: Vec<u32>
+    pub pit_count: u64
+}
+
+/// Priority-flood (Barnes et al. 2014) from the open tile edge.
+priv fn flood_pits(z: [f32], nx: i64, ny: i64) -> Drainage {
+    let n = z.len()
+    let filled: Vec<f32> = Vec.filled(n, 0.0f32)
+    let parent: Vec<u32> = Vec.filled(n, NO_NODE)
+    let pit: Vec<u32> = Vec.filled(n, 0u32)
+    let seen: Vec<u8> = Vec.filled(n, 0u8)
+    let order: Vec<u32> = Vec.with_capacity(n)
+    // Max-heap over complemented (level, node) keys: the lowest level comes first and equal
+    // levels go by index. Levels are non-negative, so their bits sort like the values.
+    let open: std.BinaryHeap<u64> = std.BinaryHeap.with_capacity(4 * (nx + ny).to_u64())
+    let flat: Vec<u32> = []
+    let head: u64 = 0
+    for i in 0..n {
+        let x = i.to_i64() % nx
+        let y = i.to_i64() / nx
+        if x == 0 || y == 0 || x == nx - 1 || y == ny - 1 {
+            filled[i] = z[i]
+            seen[i] = 1
+            open.push(std.u64.MAX - ((z[i].to_bits().to_u64() << 32) | i))
+        }
+    }
+    let pits: u32 = 0
+    while true {
+        let c: u64 = 0
+        if head < flat.len() {
+            c = flat[head].to_u64()
+            head += 1
+        } else {
+            flat.clear()
+            head = 0
+            let .Some(key) = open.pop() else { break }
+            c = (std.u64.MAX - key) & 0xffffffff
+        }
+        order.push(c.to_u32())
+        let level = filled[c]
+        let here = pit[c]
+        for k in 0..8u64 {
+            let m = neighbor(c, k, nx, ny)
+            if m != NO_NODE && seen[m.to_u64()] == 0 {
+                let mi = m.to_u64()
+                seen[mi] = 1
+                parent[mi] = c.to_u32()
+                if z[mi] < level {
+                    // Nodes flooded from one spill point share its pool.
+                    if here == 0 {
+                        pits += 1
+                        here = pits
+                    }
+                    pit[mi] = here
+                    filled[mi] = level
+                    flat.push(m)
+                } else {
+                    filled[mi] = z[mi]
+                    open.push(std.u64.MAX - ((z[mi].to_bits().to_u64() << 32) | mi))
+                }
+            }
+        }
+    }
+    Drainage { filled: move filled, order: move order, parent: move parent, pit: move pit, pit_count: pits.to_u64() }
+}
+
+@inline
+priv fn runoff_share(surface: u32) -> f32 {
+    if surface == ROOF {
+        0.95
+    } else if surface == PAVED {
+        0.88
+    } else if surface == UNPAVED {
+        0.45
+    } else {
+        0.14
+    }
+}
+
+priv struct Drained {
+    pub area_m2: Vec<f32>
+    pub puddle_m: Vec<f32>
+}
+
+priv fn drain_tile(z: [f32], raster: CausalUrbanRaster, h: CausalFieldHeader, storm_m: f32) -> Drained {
+    let drains = flood_pits(z, h.nx.to_i64(), h.ny.to_i64())
+    let runoff = route_runoff(z, drains, raster, h, storm_m)
+    let puddle = fill_puddles(z, drains, runoff.pit_m3.view_of(), h.cell_m * h.cell_m)
+    Drained { area_m2: move runoff.area_m2, puddle_m: move puddle }
+}
+
+priv struct Runoff {
+    /// Upstream area including the node itself, m^2.
+    pub area_m2: Vec<f32>
+    /// Water reaching each pit, m^3, indexed by pit id.
+    pub pit_m3: Vec<f64>
+}
+
+/// Send each node's water downstream, split between lower neighbours by slope.
+priv fn route_runoff(z: [f32], d: Drainage, raster: CausalUrbanRaster, h: CausalFieldHeader, storm_m: f32) -> Runoff {
+    let n = z.len()
+    let nx = h.nx.to_i64()
+    let ny = h.ny.to_i64()
+    let node_m2 = h.cell_m * h.cell_m
+    let area: Vec<f32> = Vec.filled(n, node_m2)
+    let water: Vec<f32> = Vec.with_capacity(n)
+    for u in raster.nodes {
+        water.push(node_m2 * storm_m * runoff_share(u.surface))
+    }
+    let pit_m3: Vec<f64> = Vec.filled(d.pit_count + 1, 0.0f64)
+    for i in 0..n {
+        if d.pit[i] != 0 {
+            pit_m3[d.pit[i].to_u64()] += water[i].to_f64()
+        }
+    }
+    let k = n
+    while k > 0 {
+        k -= 1
+        let c = d.order[k].to_u64()
+        let to: [u32; 8] = [NO_NODE, NO_NODE, NO_NODE, NO_NODE, NO_NODE, NO_NODE, NO_NODE, NO_NODE]
+        let share: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        let total: f32 = 0.0
+        for q in 0..8u64 {
+            let m = neighbor(c, q, nx, ny)
+            if m != NO_NODE {
+                let drop = (d.filled[c] - d.filled[m.to_u64()]) / NEIGHBOR_DIST[q]
+                if drop > 0.0 {
+                    to[q] = m
+                    share[q] = drop
+                    total += drop
+                }
+            }
+        }
+        if !(total > 0.0) {
+            to[0] = d.parent[c]
+            share[0] = 1.0
+            total = 1.0
+        }
+        for q in 0..8u64 {
+            if to[q] != NO_NODE && share[q] > 0.0 {
+                let m = to[q].to_u64()
+                let f = share[q] / total
+                area[m] += area[c] * f
+                water[m] += water[c] * f
+                if d.pit[m] != 0 && d.pit[m] != d.pit[c] {
+                    pit_m3[d.pit[m].to_u64()] += (water[c] * f).to_f64()
+                }
+            }
+        }
+    }
+    Runoff { area_m2: move area, pit_m3: move pit_m3 }
+}
+
+/// Fill each pit only as far as its own catchment's runoff reaches.
+priv fn fill_puddles(z: [f32], d: Drainage, pit_m3: [f64], node_m2: f32) -> Vec<f32> {
+    let depth: Vec<f32> = Vec.filled(z.len(), 0.0f32)
+    // Group nodes by pit with a counting sort.
+    let start: Vec<u64> = Vec.filled(d.pit_count + 2, 0u64)
+    for p in d.pit {
+        start[p.to_u64() + 1] += 1
+    }
+    for p in 1..start.len() {
+        start[p] += start[p - 1]
+    }
+    let next: Vec<u64> = start.clone()
+    let member: Vec<u32> = Vec.filled(z.len(), 0u32)
+    for i in 0..z.len() {
+        let p = d.pit[i].to_u64()
+        member[next[p]] = i.to_u32()
+        next[p] += 1
+    }
+    for p in 1..d.pit_count + 1 {
+        let group = member.view_of()[start[p]..start[p + 1]]
+        let brim = d.filled[group[0].to_u64()]
+        let floor = brim
+        for m in group {
+            floor = std.f32.min(floor, z[m.to_u64()])
+        }
+        let lo = floor
+        let hi = brim
+        if pool_volume(z, group, brim, node_m2) <= pit_m3[p] {
+            lo = brim
+        } else {
+            for _ in 0..22u64 {
+                let mid = 0.5 * (lo + hi)
+                if pool_volume(z, group, mid, node_m2) <= pit_m3[p] {
+                    lo = mid
+                } else {
+                    hi = mid
+                }
+            }
+        }
+        for m in group {
+            depth[m.to_u64()] = std.f32.max(0.0, lo - z[m.to_u64()])
+        }
+    }
+    depth
+}
+
+priv fn pool_volume(z: [f32], group: [u32], level: f32, node_m2: f32) -> f64 {
+    let v: f64 = 0.0
+    for m in group {
+        v += std.f32.max(0.0, level - z[m.to_u64()]).to_f64()
+    }
+    v * node_m2.to_f64()
+}
+
+/// Noon sun halfway through the winter half-year, when low sun misses poleward slopes and moss
+/// and soil moisture get their chance.
+priv fn low_season_sun(latitude_deg: f32) -> core.Vec3f {
+    let zenith = core.clamp_f32(std.f32.abs(latitude_deg) + 12.0, 0.0, 78.0) * core.DEG_TO_RAD_F32
+    let equatorward: f32 = if latitude_deg >= 0.0 { -1.0 } else { 1.0 }
+    core.vec3f(0.0, equatorward * std.f32.sin(zenith), std.f32.cos(zenith))
+}
+
+/// Low-season sun on a slope relative to level ground: 0 in its own shade, 1 when level.
+@inline
+priv fn aspect_sun(normal: core.Vec3f, sun: core.Vec3f) -> f32 {
+    core.clamp_f32(core.v3f_dot(normal, sun) / sun.z, 0.0, 1.6)
+}
+
+/// Run the storm drain-down on a grid of at most `config.hydro_max_cells` a side.
+priv fn run_storm(
+    terrain: CausalTerrain,
+    raster: CausalUrbanRaster,
+    surface: [f32],
+    config: CausalBakeConfig,
+) -> SierraHydroErosionSolver needs { std.tasks.Tasks } {
+    let h = terrain.header
+    let limit = if config.hydro_max_cells < 4 { 4u32 } else { config.hydro_max_cells.to_u32() }
+    let long_side = if h.nx > h.ny { h.nx } else { h.ny }
+    let stride = std.f32.max(1.0, (long_side - 1).to_f32() / (limit - 1).to_f32())
+    let cols = std.f32.round((h.nx - 1).to_f32() / stride).to_i32() + 1
+    let rows = std.f32.round((h.ny - 1).to_f32() / stride).to_i32() + 1
+    let far = h.node_xy(h.nx.to_u64() - 1, h.ny.to_u64() - 1)
+    // The solver is cell-centred. Grow its box by half a cell so its outer centres land on
+    // the terrain's edge nodes.
+    let cx = (far.x - h.origin_x) / (cols - 1).to_f32()
+    let cy = (h.origin_y - far.y) / (rows - 1).to_f32()
+    let s = SierraHydroErosionSolver.new(
+        core.vec2f(h.origin_x - 0.5 * cx, far.y - 0.5 * cy),
+        core.vec2f(far.x + 0.5 * cx, h.origin_y + 0.5 * cy),
+        cols,
+        rows,
+    )
+    s.open_boundaries = true
+    s.rain_mm_hr = config.rain_mm_hr
+    let nx = h.nx.to_u64()
+    let half = std.f32.floor(0.5 * stride).to_u64()
+    for i in 0..s.cells.len() {
+        let gx = std.f32.round((i % cols.to_u64()).to_f32() * cx / h.cell_m).to_u64()
+        let gy = std.f32.round((i / cols.to_u64()).to_f32() * cy / h.cell_m).to_u64()
+        let x0 = if gx > half { gx - half } else { 0u64 }
+        let y0 = if gy > half { gy - half } else { 0u64 }
+        let x1 = std.num.min(gx + half + 1, nx)
+        let y1 = std.num.min(gy + half + 1, h.ny.to_u64())
+        let sum: f32 = 0.0
+        let count: f32 = 0.0
+        let roofs: f32 = 0.0
+        let runoff: f32 = 0.0
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let j = y * nx + x
+                if raster.nodes[j].surface == ROOF {
+                    roofs += 1.0
+                } else {
+                    sum += surface[j]
+                    count += 1.0
+                    runoff += runoff_share(raster.nodes[j].surface)
+                }
+            }
+        }
+        if roofs > count {
+            s.solid[i] = 1
+        } else {
+            s.bed[i] = sum / count
+            s.cells[i].depth = config.storm_depth_m * (0.4 + 0.6 * runoff / count)
+        }
+    }
+
+    // `step_par` takes an air field; with this 2-cell one it skips wind coupling.
+    let still = SierraEulerianFluid3D.new(
+        SierraGrid3.uniform(core.vec3f_zero(), 2, 2, 2, 1.0),
+        core.vec3f_zero(),
+    )
+    let spacing = std.f32.min(s.dx, s.dy)
+    for _ in 0..config.hydro_steps {
+        // Just inside the solver's own stability limit, so each call is exactly one step.
+        let speed: f32 = 0.01
+        for c in s.cells {
+            if c.depth > 0.0 {
+                speed = std.f32.max(speed, core.v2f_len(c.velocity()) + core.safe_sqrt_f32(SIERRA_GRAVITY * c.depth))
+            }
+        }
+        s.step_par(0.38 * spacing / speed, still)
+    }
+    s
+}
+
+/// Widen `v` in place so each value falls off linearly to 0 over `reach` cells.
+priv fn spread_max(mut v: Vec<f32>, nx: u64, ny: u64, reach: f32) {
+    let side = 1.0 / std.f32.max(1.0, reach)
+    let diag = 1.41421356 * side
+    for y in 0..ny {
+        for x in 0..nx {
+            let i = y * nx + x
+            let b = v[i]
+            if x > 0 {
+                b = std.f32.max(b, v[i - 1] - side)
+            }
+            if y > 0 {
+                b = std.f32.max(b, v[i - nx] - side)
+                if x > 0 {
+                    b = std.f32.max(b, v[i - nx - 1] - diag)
+                }
+                if x + 1 < nx {
+                    b = std.f32.max(b, v[i - nx + 1] - diag)
+                }
+            }
+            v[i] = b
+        }
+    }
+    let i = nx * ny
+    while i > 0 {
+        i -= 1
+        let x = i % nx
+        let b = v[i]
+        if x + 1 < nx {
+            b = std.f32.max(b, v[i + 1] - side)
+        }
+        if i + nx < nx * ny {
+            b = std.f32.max(b, v[i + nx] - side)
+            if x > 0 {
+                b = std.f32.max(b, v[i + nx - 1] - diag)
+            }
+            if x + 1 < nx {
+                b = std.f32.max(b, v[i + nx + 1] - diag)
+            }
+        }
+        v[i] = b
+    }
+}
+
+/// Bake `soil_moisture`, `flow_accum`, `puddle_depth`, and `bed_change_m`.
+pub fn bake_hydro_moisture(
+    terrain: CausalTerrain,
+    raster: CausalUrbanRaster,
+    config: CausalBakeConfig,
+    seed: core.Seed,
+    mut field: CausalHistoryField,
+) needs { std.tasks.Tasks } {
+    let h = terrain.header
+    let nx = h.nx.to_u64()
+    let ny = h.ny.to_u64()
+    let n = h.node_count()
+    let node_m2 = h.cell_m * h.cell_m
+    let z = drainage_surface(terrain, raster, seed)
+    // Drainage is one serial pass and the storm is many short parallel ones, so they overlap.
+    let (drained, storm) = all {
+        drain_tile(z.view_of(), raster, h, config.storm_depth_m)
+        run_storm(terrain, raster, z.view_of(), config)
+    }
+
+    let film: Vec<f32> = Vec.with_capacity(storm.cells.len())
+    let bed: Vec<f32> = Vec.with_capacity(storm.cells.len())
+    for c in storm.cells {
+        film.push(c.depth)
+        bed.push(c.bed_change)
+    }
+
+    let low_sun = low_season_sun(config.latitude_deg)
+    let log_tile = std.f32.ln(n.to_f32())
+    let bank: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let flow = core.saturate_f32(std.f32.ln(drained.area_m2[i] / node_m2) / log_tile)
+        field.cells[i].flow_accum = flow
+        bank.push(core.smoothstep_f32(0.52, 0.78, flow))
+    }
+    spread_max(mut bank, nx, ny, 9.0 / h.cell_m)
+
+    for i in 0..n {
+        let x = i % nx
+        let y = i / nx
+        let u = raster.nodes[i]
+        let p = h.node_xy(x, y)
+        let depth = storm.field.sample(film.view_of(), p, 0.0)
+        let soaked = core.smoothstep_f32(0.3, 3.0, depth / std.f32.max(1e-4, config.storm_depth_m))
+        let moist: f32 = 0.0
+        if u.surface == ROOF {
+            moist = 0.3
+        } else {
+            // Topographic wetness index: upstream area per contour width over slope.
+            let xl = if x > 0 { i - 1 } else { i }
+            let xr = if x + 1 < nx { i + 1 } else { i }
+            let yu = if y > 0 { i - nx } else { i }
+            let yd = if y + 1 < ny { i + nx } else { i }
+            let gx = (terrain.elevation_m[xr] - terrain.elevation_m[xl]) / ((xr - xl).to_f32() * h.cell_m)
+            let gy = (terrain.elevation_m[yu] - terrain.elevation_m[yd]) / (((yd - yu) / nx).to_f32() * h.cell_m)
+            let slope = std.f32.sqrt(gx * gx + gy * gy)
+            let twi = std.f32.ln(drained.area_m2[i] / h.cell_m / (slope + 0.01))
+            let valley = core.saturate_f32((twi - 2.5) / 7.5)
+            moist = if u.surface == PAVED {
+                0.06 + 0.30 * soaked + 0.20 * valley
+            } else {
+                let normal = core.v3f_norm(core.vec3f(-gx, -gy, 1.0))
+                0.08 + 0.42 * valley + 0.22 * soaked + 0.42 * bank[i] + 0.16 * (1.0 - aspect_sun(normal, low_sun))
+            }
+            moist += 0.38 * core.saturate_f32(1.0 - u.wall_m / WICK_REACH_M)
+            moist = std.f32.max(moist, core.smoothstep_f32(0.0, 0.006, drained.puddle_m[i]))
+        }
+        field.cells[i].soil_moisture = core.saturate_f32(moist)
+        field.cells[i].puddle_depth = if u.surface == ROOF { 0.0 } else { drained.puddle_m[i] }
+        // Pavement and roofs do not erode.
+        field.cells[i].bed_change_m = if u.surface == GROUND || u.surface == UNPAVED {
+            core.clamp_f32(config.storm_repeats * storm.field.sample(bed.view_of(), p, 0.0), -0.25, 0.25)
+        } else {
+            0.0
+        }
+    }
+    field.header.flags = field.header.flags | CAUSAL_HAS_HYDRO
+}
+
+// ============================================================================
+// 5. Sun, Sky, and Surface Temperature
+// ============================================================================
+
+@derive(Copy)
+priv struct SunSample {
+    /// Unit vector to the sun (east, north, up).
+    pub dir: core.Vec3f
+    pub beam_w_m2: f32
+    pub diffuse_w_m2: f32
+}
+
+/// Clear-sky sun at evenly spaced local solar times over 24 h.
+priv fn sun_arc(config: CausalBakeConfig) -> Vec<SunSample> {
+    let count = std.num.max(config.solar_samples, 4)
+    let lat = config.latitude_deg * core.DEG_TO_RAD_F32
+    let season = core.TAU_F32 * (284 + config.day_of_year).to_f32() / 365.0
+    let decl = 23.44 * core.DEG_TO_RAD_F32 * std.f32.sin(season)
+    let sl = std.f32.sin(lat)
+    let cl = std.f32.cos(lat)
+    let sd = std.f32.sin(decl)
+    let cd = std.f32.cos(decl)
+    let out: Vec<SunSample> = []
+    for k in 0..count {
+        let hour_angle = core.TAU_F32 * ((k.to_f32() + 0.5) / count.to_f32() - 0.5)
+        let ch = std.f32.cos(hour_angle)
+        let dir = core.vec3f(-cd * std.f32.sin(hour_angle), cl * sd - sl * cd * ch, sl * sd + cl * cd * ch)
+        if dir.z > 0.01 {
+            // Meinel clear-sky beam, with an air-mass offset that stays finite at the horizon.
+            let mass = 1.0 / (dir.z + 0.025)
+            let beam = 1361.0 * std.f32.pow(0.7, std.f32.pow(mass, 0.678))
+            out.push(SunSample { dir: dir, beam_w_m2: beam, diffuse_w_m2: 110.0 * std.f32.sqrt(dir.z) })
+        } else {
+            out.push(SunSample { dir: dir, beam_w_m2: 0.0, diffuse_w_m2: 0.0 })
+        }
+    }
+    out
+}
+
+/// March across the heightfield toward the sun. Steps grow with distance past 16 cells, where
+/// the sun's half-degree disc has already blurred finer detail out of the shadow edge.
+priv fn sun_visible(top: [f32], nx: u64, ny: u64, cell: f32, highest: f32, x: f32, y: f32, z: f32, dir: core.Vec3f) -> bool {
+    let run = std.f32.sqrt(dir.x * dir.x + dir.y * dir.y)
+    if run < 1e-4 {
+        return true
+    }
+    let sx = dir.x / run
+    let sy = -dir.y / run
+    let rise = dir.z / run * cell
+    let mx = (nx - 1).to_f32()
+    let my = (ny - 1).to_f32()
+    let t: f32 = 1.0
+    while true {
+        let px = x + sx * t
+        let py = y + sy * t
+        let ray = z + rise * t
+        if ray > highest || px < 0.0 || py < 0.0 || px >= mx || py >= my {
+            return true
+        }
+        let ix = px.to_u64()
+        let iy = py.to_u64()
+        let fx = px - ix.to_f32()
+        let fy = py - iy.to_f32()
+        let i = iy * nx + ix
+        let a = core.lerp_f32(top[i], top[i + 1], fx)
+        let b = core.lerp_f32(top[i + nx], top[i + nx + 1], fx)
+        if core.lerp_f32(a, b, fy) > ray {
+            return false
+        }
+        t += std.f32.max(1.0, t * 0.0625)
+    }
+    true
+}
+
+/// Cosine-weighted share of the sky behind the horizon, over 8 azimuths.
+priv fn horizon_occlusion(top: [f32], nx: i64, ny: i64, cell: f32, highest: f32, i: u64, z: f32) -> f32 {
+    let x = i.to_i64() % nx
+    let y = i.to_i64() / nx
+    let hidden: f32 = 0.0
+    for k in 0..8u64 {
+        let steepest: f32 = 0.0
+        let step: i64 = 1
+        while step <= 96 {
+            let px = x + NEIGHBOR_DX[k] * step
+            let py = y + NEIGHBOR_DY[k] * step
+            let dist = step.to_f32() * NEIGHBOR_DIST[k] * cell
+            if px < 0 || py < 0 || px >= nx || py >= ny || highest - z <= steepest * dist {
+                break
+            }
+            steepest = std.f32.max(steepest, (top[(py * nx + px).to_u64()] - z) / dist)
+            step += std.num.max(1i64, step / 6)
+        }
+        hidden += steepest * steepest / (1.0 + steepest * steepest)
+    }
+    hidden * 0.125
+}
+
+@derive(Copy)
+priv struct ThermalSkin {
+    pub absorptivity: f32
+    /// Heat stored per kelvin over the daily damping depth, J/(m^2 K).
+    pub capacity: f32
+    /// Evaporative loss at noon-level sun, W/m^2.
+    pub evaporation: f32
+}
+
+priv fn thermal_skin(surface: u32, moisture: f32) -> ThermalSkin {
+    if surface == PAVED {
+        ThermalSkin { absorptivity: 0.92, capacity: 1.0e5 * (1.0 + moisture), evaporation: 230.0 * moisture }
+    } else if surface == ROOF {
+        ThermalSkin { absorptivity: 0.80, capacity: 0.45e5, evaporation: 0.0 }
+    } else {
+        ThermalSkin {
+            absorptivity: 0.80,
+            capacity: 0.7e5 * (1.0 + 1.8 * moisture),
+            evaporation: 60.0 + 430.0 * moisture,
+        }
+    }
+}
+
+/// Convection at 3 m/s plus linearized longwave exchange, W/(m^2 K).
+priv const SURFACE_LOSS: f32 = 23.0
+
+/// Implicit daily energy balance, run for two days so the start does not matter.
+priv fn surface_offset_k(skin: ThermalSkin, flux: [f32], occlusion: f32, moisture: f32, step_s: f32, at: u64) -> f32 {
+    let store = skin.capacity / step_s
+    let sky_loss = 75.0 * (1.0 - occlusion)
+    let t: f32 = 0.0
+    for k in 0..flux.len() + at + 1 {
+        let g = flux[k % flux.len()]
+        let evaporated = 70.0 * moisture + skin.evaporation * core.saturate_f32(g / 900.0)
+        t = (store * t + skin.absorptivity * g - sky_loss - evaporated) / (store + SURFACE_LOSS)
+    }
+    t
+}
+
+/// Bake `insolation_24h`, `sky_occlusion`, `thermal_inertia_k`, `moss_factor`, and `pole_y`.
+/// Reads the moisture `bake_hydro_moisture` left in `field`.
+pub fn bake_solar_insolation(
+    terrain: CausalTerrain,
+    raster: CausalUrbanRaster,
+    config: CausalBakeConfig,
+    mut field: CausalHistoryField,
+) needs { std.tasks.Tasks } {
+    let h = terrain.header
+    let nx = h.nx.to_u64()
+    let ny = h.ny.to_u64()
+    let cell = h.cell_m
+    let top: Vec<f32> = Vec.with_capacity(h.node_count())
+    let highest: f32 = -std.f32.INFINITY
+    for i in 0..h.node_count() {
+        let z = terrain.elevation_m[i] + raster.nodes[i].roof_m
+        highest = std.f32.max(highest, z)
+        top.push(z)
+    }
+    let arc = sun_arc(config)
+    let toward = core.vec3f_zero()
+    let diffuse_total: f32 = 0.0
+    for s in arc {
+        toward = core.v3f_add(toward, core.v3f_scale(s.dir, s.beam_w_m2))
+        diffuse_total += s.diffuse_w_m2
+    }
+    // Energy a fixed plane facing the day's mean sun would collect.
+    let best = std.f32.max(1.0, core.v3f_len(toward) + diffuse_total)
+    let pole: f32 = if config.latitude_deg >= 0.0 { 1.0 } else { -1.0 }
+    let low_sun = low_season_sun(config.latitude_deg)
+    let step_s = 86400.0 / arc.len().to_f32()
+    let at = (std.f32.rem_euclid(config.thermal_hour, 24.0) * 3600.0 / step_s).to_u64() % arc.len()
+
+    let ground = terrain.elevation_m.view_of()
+    let tops = top.view_of()
+    let suns = arc.view_of()
+    let nodes = raster.nodes.view_of()
+    let chunk = 2 * nx
+    std.tasks.par_for_chunks_mut(mut field.cells, chunk, { ci, mut out =>
+        let flux: Vec<f32> = Vec.filled(suns.len(), 0.0f32)
+        for m in 0..out.len() {
+            let i = ci * chunk + m
+            let x = i % nx
+            let y = i / nx
+            let u = nodes[i]
+            let roof = u.surface == ROOF
+            let xl = if x > 0 { i - 1 } else { i }
+            let xr = if x + 1 < nx { i + 1 } else { i }
+            let yu = if y > 0 { i - nx } else { i }
+            let yd = if y + 1 < ny { i + nx } else { i }
+            let gx = (ground[xr] - ground[xl]) / ((xr - xl).to_f32() * cell)
+            let gy = (ground[yu] - ground[yd]) / (((yd - yu) / nx).to_f32() * cell)
+            let normal = if roof { core.vec3f(0.0, 0.0, 1.0) } else { core.v3f_norm(core.vec3f(-gx, -gy, 1.0)) }
+            // Moss on a roof answers to its shaded pitch, which the grid cannot see.
+            let shaded_side = if roof { core.vec3f(0.0, 0.5 * pole, 0.8660254) } else { normal }
+            let z = tops[i] + 0.03
+            let occlusion = horizon_occlusion(tops, nx.to_i64(), ny.to_i64(), cell, highest, i, z)
+            let energy: f32 = 0.0
+            let shaded_energy: f32 = 0.0
+            for k in 0..suns.len() {
+                let s = suns[k]
+                let diffuse = s.diffuse_w_m2 * (1.0 - occlusion)
+                let g = diffuse
+                let gs = diffuse
+                if s.beam_w_m2 > 0.0 {
+                    let facing = std.f32.max(0.0, core.v3f_dot(normal, s.dir))
+                    let facing_shaded = std.f32.max(0.0, core.v3f_dot(shaded_side, s.dir))
+                    if (facing > 0.0 || facing_shaded > 0.0)
+                        && sun_visible(tops, nx, ny, cell, highest, x.to_f32(), y.to_f32(), z, s.dir) {
+                        g += s.beam_w_m2 * facing
+                        gs += s.beam_w_m2 * facing_shaded
+                    }
+                }
+                flux[k] = g
+                energy += g
+                shaded_energy += gs
+            }
+            let moist = out[m].soil_moisture
+            let slope = std.f32.sqrt(gx * gx + gy * gy)
+            let aspect: f32 = if roof { 1.0 } else { pole * normal.y / std.f32.max(0.05, core.safe_sqrt_f32(1.0 - normal.z * normal.z)) }
+            let light = shaded_energy / best * std.f32.min(1.0, aspect_sun(shaded_side, low_sun))
+            let dim = 1.0 - core.smoothstep_f32(0.35, 0.90, light)
+            let damp = core.smoothstep_f32(0.15, 0.65, moist + 0.35 * occlusion)
+            let hold: f32 = if roof { 1.0 } else {
+                (0.55 + 0.45 * core.smoothstep_f32(0.02, 0.25, slope)) * (1.0 - core.smoothstep_f32(1.2, 2.6, slope))
+            }
+            let skin = thermal_skin(u.surface, moist)
+            out[m].insolation_24h = core.saturate_f32(energy / best)
+            out[m].sky_occlusion = core.saturate_f32(occlusion)
+            out[m].moss_factor = core.saturate_f32(1.3 * dim * damp * hold * (0.7 + 0.3 * core.clamp_f32(aspect, -1.0, 1.0)))
+            out[m].thermal_inertia_k = surface_offset_k(skin, flux.view_of(), occlusion, moist, step_s, at)
+            out[m].pole_y = pole
+        }
+    })
+    field.header.flags = field.header.flags | CAUSAL_HAS_SOLAR
+}
+
+// ============================================================================
+// 6. Traffic and Urban Wear
+// ============================================================================
+
+/// Lateral tyre and drip profiles averaged over the width of one cell.
+priv fn lane_profile(offset: f32, lane_width: f32, cell: f32) -> (f32, f32) {
+    let track: f32 = 0.0
+    let strip: f32 = 0.0
+    for k in 0..8i32 {
+        let d = causal_lane_distance(offset + cell * ((k.to_f32() + 0.5) * 0.125 - 0.5), lane_width)
+        track += causal_wheel_track(d)
+        strip += causal_oil_strip(d)
+    }
+    (track * 0.125, strip * 0.125)
+}
+
+priv fn wear_road_cell(u: UrbanNode, h: CausalFieldHeader, p: core.Vec2f, shift: core.Vec2f, mut c: CausalCell) {
+    let lane_offset = u.offset - u.lane_shift
+    c.lane_offset_m = lane_offset
+    c.lane_width_m = u.lane_width
+    c.lane_weight = core.smoothstep_f32(-0.5, 1.5, u.junction)
+    let on_road = core.saturate_f32(0.5 - u.edge / h.cell_m)
+    let (track_lane, strip_lane) = lane_profile(lane_offset, u.lane_width, h.cell_m)
+    // Turning traffic inside a junction has no fixed wheel path.
+    let track = core.lerp_f32(0.55, track_lane, c.lane_weight)
+    let strip = core.lerp_f32(0.35, strip_lane, c.lane_weight)
+    let near = 1.0 - core.saturate_f32(std.f32.max(0.0, u.junction) / BRAKE_REACH_M)
+    let braking = near * near
+    let patch = causal_noise((p.x + shift.x) * 0.13, (p.y + shift.y) * 0.13)
+    let speck = causal_noise((p.x + shift.x) * 0.7, (p.y + shift.y) * 0.7)
+
+    let wear = u.traffic * (0.12 + 0.78 * track + 0.30 * braking * (0.4 + 0.6 * track))
+    if u.crosswalk > 0.0 && u.junction > 0.5 && u.junction < 4.0 {
+        wear = std.f32.max(wear, u.traffic * (0.35 + 0.65 * track))
+    }
+    c.road_wear = core.saturate_f32(wear) * on_road
+
+    // Leaves and grit collect where tyres never sweep: against the curb, more so in the
+    // sags that runoff carries them to.
+    let gutter = 1.0 - core.smoothstep_f32(0.10, 0.75 + 0.35 * h.cell_m, std.f32.abs(u.edge + 0.20))
+    let litter = gutter * core.lerp_f32(0.35, 0.95, u.curb) * (0.35 + 0.65 * speck) * (1.0 - 0.35 * u.traffic)
+        * (0.75 + 0.5 * c.flow_accum)
+    c.litter = core.saturate_f32(litter)
+
+    if u.surface == UNPAVED {
+        c.oil_grime = c.litter
+        return
+    }
+    let oil = u.traffic * (0.62 * strip * (0.55 + 0.45 * speck) * (1.0 + 0.8 * braking) + 0.34 * braking)
+    c.oil_grime = core.saturate_f32(c.litter + core.saturate_f32(oil) * on_road)
+
+    // Fatigue under the wheels, frost where the pavement stays wet and shaded, and a
+    // block-to-block patchiness from the base course.
+    let fatigue = 0.75 * u.traffic * track
+    let frost = 0.9 * c.soil_moisture * (1.0 - 0.6 * c.insolation_24h)
+    let base = core.smoothstep_f32(0.25, 0.75, patch)
+    c.crack_density = core.saturate_f32(u.age * (0.10 + fatigue + frost) * (0.35 + 0.85 * base)) * on_road
+}
+
+/// Soot and condensate streaks running downwind of HVAC units and chimneys.
+priv fn streak_roof(
+    b: CausalBuilding,
+    raster: CausalUrbanRaster,
+    wind: core.Vec2f,
+    seed: core.Seed,
+    mut field: CausalHistoryField,
+) {
+    if b.outline.len() < 3 {
+        return
+    }
+    let h = field.header
+    let (lo, hi) = outline_box(b.outline.view_of())
+    let speed = core.v2f_len(wind)
+    let dir = if speed > 1e-4 { core.v2f_scale(wind, 1.0 / speed) } else { core.vec2f(1.0, 0.0) }
+    let reach: f32 = 7.0
+    for k in 0..b.rooftop_units {
+        let rng = core.Rng.from_seed(seed.child("rooftop_unit", k.to_u64()))
+        let at = lo
+        let found = false
+        for _ in 0..32u64 {
+            let px = rng.range_f32(lo.x, hi.x)
+            let py = rng.range_f32(lo.y, hi.y)
+            if !found && outline_distance(b.outline.view_of(), core.vec2f(px, py)) < -0.8 {
+                at = core.vec2f(px, py)
+                found = true
+            }
+        }
+        if found {
+            let strength = rng.range_f32(0.55, 0.95)
+            let bx = node_box(h, at, at, reach)
+            for y in bx.y0..bx.y1 {
+                for x in bx.x0..bx.x1 {
+                    let i = y * h.nx.to_u64() + x
+                    let r = core.v2f_sub(h.node_xy(x, y), at)
+                    let along = core.v2f_dot(r, dir)
+                    let across = std.f32.abs(dir.x * r.y - dir.y * r.x)
+                    let width = std.f32.max(0.6 * h.cell_m, 0.35 + 0.12 * along)
+                    if raster.nodes[i].surface == ROOF && along > -0.6 * h.cell_m && along < reach && across < width {
+                        let s = strength * (1.0 - std.f32.max(0.0, along) / reach) * (1.0 - across / width)
+                        field.cells[i].oil_grime = std.f32.max(field.cells[i].oil_grime, s)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Bake `road_wear`, `oil_grime`, `crack_density`, `litter`, and the lane coordinates.
+/// Reads the moisture, drainage, and insolation the first two passes left in `field`.
+pub fn bake_traffic_urban_wear(
+    urban: CausalUrban,
+    raster: CausalUrbanRaster,
+    config: CausalBakeConfig,
+    seed: core.Seed,
+    mut field: CausalHistoryField,
+) {
+    let h = field.header
+    let rng = core.Rng.from_seed(seed.child("pavement", 0))
+    let sx = rng.range_f32(0.0, 512.0)
+    let sy = rng.range_f32(0.0, 512.0)
+    for i in 0..h.node_count() {
+        let u = raster.nodes[i]
+        if u.surface != ROOF && u.edge < FAR_M {
+            let p = h.node_xy(i % h.nx.to_u64(), i / h.nx.to_u64())
+            wear_road_cell(u, h, p, core.vec2f(sx, sy), mut field.cells[i])
+        }
+    }
+    for b in 0..urban.buildings.len() {
+        streak_roof(urban.buildings[b], raster, config.wind_xy, seed.child("roof", b), mut field)
+    }
+    field.header.flags = field.header.flags | CAUSAL_HAS_TRAFFIC
+}
+
+@inline
+priv fn ms_since(t0: u64) -> f64 {
+    (std.perf.now_ns() - t0).to_f64() * 1e-6
+}
+
+/// Bake a tile's full history. The same inputs and seed give the same field at any thread count.
+pub fn bake_causal_history(
+    terrain: CausalTerrain,
+    urban: CausalUrban,
+    config: CausalBakeConfig,
+    seed: core.Seed,
+) -> CausalBake needs { std.tasks.Tasks } {
+    let start = std.perf.now_ns()
+    let raster = CausalUrbanRaster.new(terrain, urban)
+    let field = CausalHistoryField.new(terrain)
+    let raster_ms = ms_since(start)
+
+    let t1 = std.perf.now_ns()
+    bake_hydro_moisture(terrain, raster, config, seed.child("hydro", 0), mut field)
+    let hydro_ms = ms_since(t1)
+
+    let t2 = std.perf.now_ns()
+    bake_solar_insolation(terrain, raster, config, mut field)
+    let solar_ms = ms_since(t2)
+
+    let t3 = std.perf.now_ns()
+    bake_traffic_urban_wear(urban, raster, config, seed.child("traffic", 0), mut field)
+    let traffic_ms = ms_since(t3)
+    CausalBake {
+        field: move field,
+        timings: CausalBakeTimings {
+            raster_ms: raster_ms,
+            hydro_ms: hydro_ms,
+            solar_ms: solar_ms,
+            traffic_ms: traffic_ms,
+            total_ms: ms_since(start),
+        },
+    }
+}
+
+// ============================================================================
+// 7. Sampling and Shading (Twin of `cuda/sierra_causal_field.cuh`)
+// ============================================================================
+
+@inline
+priv fn causal_sat(x: f32) -> f32 {
+    if x > 0.0 { if x < 1.0 { x } else { 1.0 } } else { 0.0 }
+}
+
+@inline
+priv fn causal_step(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = causal_sat((x - e0) / (e1 - e0))
+    t * t * (3.0 - 2.0 * t)
+}
+
+@inline
+priv fn causal_abs(x: f32) -> f32 {
+    if x < 0.0 { -x } else { x }
+}
+
+@inline
+priv fn causal_max(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+@inline
+priv fn causal_mix3(a: core.Vec3f, x: f32, y: f32, z: f32, t: f32) -> core.Vec3f {
+    core.vec3f(core.lerp_f32(a.x, x, t), core.lerp_f32(a.y, y, t), core.lerp_f32(a.z, z, t))
+}
+
+@overflow(wrap)
+@inline
+priv fn causal_hash2(x: u32, y: u32) -> u32 {
+    let h = x * 0x8da6b343 + y * 0xd8163841 + 0x976ab375
+    h = ((h >> 16) ^ h) * 0x45d9f3b
+    h = ((h >> 16) ^ h) * 0x45d9f3b
+    (h >> 16) ^ h
+}
+
+@inline
+priv fn causal_corner(x: u32, y: u32) -> f32 {
+    (causal_hash2(x, y) >> 8).to_f32() * (1.0 / 16777216.0)
+}
+
+/// Value noise in [0, 1).
+@overflow(wrap)
+priv fn causal_noise(px: f32, py: f32) -> f32 {
+    let bx = std.f32.floor(px)
+    let by = std.f32.floor(py)
+    let cx = bx.to_i64().to_u32()
+    let cy = by.to_i64().to_u32()
+    let fx = px - bx
+    let fy = py - by
+    let u = fx * fx * (3.0 - 2.0 * fx)
+    let v = fy * fy * (3.0 - 2.0 * fy)
+    let a = core.lerp_f32(causal_corner(cx, cy), causal_corner(cx + 1, cy), u)
+    let b = core.lerp_f32(causal_corner(cx, cy + 1), causal_corner(cx + 1, cy + 1), u)
+    core.lerp_f32(a, b, v)
+}
+
+/// Distance in metres from the nearest lane centre.
+@inline
+priv fn causal_lane_distance(lane_offset_m: f32, lane_width_m: f32) -> f32 {
+    let w = causal_max(lane_width_m, 1.0)
+    causal_abs(lane_offset_m - w * std.f32.floor(lane_offset_m / w + 0.5))
+}
+
+/// Tyre contact profile: 1 at 0.85 m either side of the lane centre.
+@inline
+priv fn causal_wheel_track(lane_distance_m: f32) -> f32 {
+    1.0 - causal_step(0.10, 0.46, causal_abs(lane_distance_m - 0.85))
+}
+
+/// Sump-drip strip midway between the two wheel paths.
+@inline
+priv fn causal_oil_strip(lane_distance_m: f32) -> f32 {
+    1.0 - causal_step(0.10, 0.44, lane_distance_m)
+}
+
+/// Tar-sealed alligator cracking: coverage of sealant along Voronoi cell edges.
+@overflow(wrap)
+priv fn causal_alligator(wx: f32, wy: f32, density: f32) -> f32 {
+    if density <= 0.0 {
+        return 0.0
+    }
+    let patch = 0.7 * causal_noise(wx * 0.31 + 17.3, wy * 0.31 - 9.1) + 0.3 * causal_noise(wx * 1.1, wy * 1.1)
+    let zone = causal_step(1.0 - density, 1.18 - density, patch)
+    if zone <= 0.0 {
+        return 0.0
+    }
+    let qx = wx * 3.4
+    let qy = wy * 3.4
+    let bx = std.f32.floor(qx)
+    let by = std.f32.floor(qy)
+    let cx = bx.to_i64().to_u32()
+    let cy = by.to_i64().to_u32()
+    let fx = qx - bx
+    let fy = qy - by
+    let best: f32 = 8.0
+    let ax: f32 = 0.0
+    let ay: f32 = 0.0
+    let hx: i32 = 0
+    let hy: i32 = 0
+    let j: i32 = -1
+    while j <= 1 {
+        let i: i32 = -1
+        while i <= 1 {
+            let h = causal_hash2(cx + i.to_u32(), cy + j.to_u32())
+            let dx = i.to_f32() + (h & 65535).to_f32() * (1.0 / 65536.0) - fx
+            let dy = j.to_f32() + (h >> 16).to_f32() * (1.0 / 65536.0) - fy
+            let d = dx * dx + dy * dy
+            if d < best {
+                best = d
+                ax = dx
+                ay = dy
+                hx = i
+                hy = j
+            }
+            i += 1
+        }
+        j += 1
+    }
+    let edge: f32 = 8.0
+    j = hy - 2
+    while j <= hy + 2 {
+        let i = hx - 2
+        while i <= hx + 2 {
+            if i != hx || j != hy {
+                let h = causal_hash2(cx + i.to_u32(), cy + j.to_u32())
+                let dx = i.to_f32() + (h & 65535).to_f32() * (1.0 / 65536.0) - fx
+                let dy = j.to_f32() + (h >> 16).to_f32() * (1.0 / 65536.0) - fy
+                let ex = dx - ax
+                let ey = dy - ay
+                let len = std.f32.sqrt(ex * ex + ey * ey)
+                if len > 1e-5 {
+                    let d = (0.5 * (ax + dx) * ex + 0.5 * (ay + dy) * ey) / len
+                    if d < edge {
+                        edge = d
+                    }
+                }
+            }
+            i += 1
+        }
+        j += 1
+    }
+    let metres = edge / 3.4 + 0.006 * causal_noise(wx * 23.0, wy * 23.0)
+    zone * (1.0 - causal_step(0.013, 0.021, metres))
+}
+
+/// Causal surface class of a `core.SierraMaterial` from its `id`, `mat_class`, `micro_detail`,
+/// and `flags`.
+pub fn causal_surface_class(id: u32, mat_class: u32, micro: u32, flags: u32) -> u32 {
+    if (flags & core.SIERRA_FLAG_ROAD_PAINT) != 0 {
+        return CAUSAL_SURFACE_ROAD_PAINT
+    }
+    if id == core.SIERRA_BUILTIN_LIVE_GRASS || id == core.SIERRA_BUILTIN_DRY_GRASS || (flags & core.SIERRA_FLAG_GROUND_LAWN) != 0 {
+        return CAUSAL_SURFACE_GRASS
+    }
+    if mat_class != core.SIERRA_MAT_CLASS_OPAQUE_DIELECTRIC {
+        return mat_class
+    }
+    if micro == core.SIERRA_MICRO_ASPHALT_PAVING {
+        return CAUSAL_SURFACE_ASPHALT
+    }
+    if micro == core.SIERRA_MICRO_SOIL_GRAVEL || micro == core.SIERRA_MICRO_FOREST_DUFF {
+        return CAUSAL_SURFACE_SOIL
+    }
+    if micro == core.SIERRA_MICRO_WOOD_GRAIN || micro == core.SIERRA_MICRO_CLAPBOARD_SIDING || micro == core.SIERRA_MICRO_BOARD_AND_BATTEN {
+        return CAUSAL_SURFACE_TIMBER
+    }
+    if micro == core.SIERRA_MICRO_SHINGLE_ROOF || micro == core.SIERRA_MICRO_MEMBRANE_ROOF || micro == core.SIERRA_MICRO_CEDAR_SHAKE {
+        return CAUSAL_SURFACE_ROOF
+    }
+    if (micro >= core.SIERRA_MICRO_BRICK_MASONRY && micro <= core.SIERRA_MICRO_GRANITE_MINERAL)
+        || micro == core.SIERRA_MICRO_STUCCO_TROWEL
+        || micro == core.SIERRA_MICRO_STONE_VENEER
+        || micro == core.SIERRA_MICRO_RUNNING_BOND_BRICK {
+        return CAUSAL_SURFACE_MASONRY
+    }
+    core.SIERRA_MAT_CLASS_OPAQUE_DIELECTRIC
+}
+
+priv fn causal_mix_cell(a: CausalCell, b: CausalCell, t: f32) -> CausalCell {
+    CausalCell {
+        soil_moisture: core.lerp_f32(a.soil_moisture, b.soil_moisture, t),
+        flow_accum: core.lerp_f32(a.flow_accum, b.flow_accum, t),
+        puddle_depth: core.lerp_f32(a.puddle_depth, b.puddle_depth, t),
+        insolation_24h: core.lerp_f32(a.insolation_24h, b.insolation_24h, t),
+        sky_occlusion: core.lerp_f32(a.sky_occlusion, b.sky_occlusion, t),
+        moss_factor: core.lerp_f32(a.moss_factor, b.moss_factor, t),
+        thermal_inertia_k: core.lerp_f32(a.thermal_inertia_k, b.thermal_inertia_k, t),
+        road_wear: core.lerp_f32(a.road_wear, b.road_wear, t),
+        oil_grime: core.lerp_f32(a.oil_grime, b.oil_grime, t),
+        crack_density: core.lerp_f32(a.crack_density, b.crack_density, t),
+        bed_change_m: core.lerp_f32(a.bed_change_m, b.bed_change_m, t),
+        litter: core.lerp_f32(a.litter, b.litter, t),
+        lane_offset_m: core.lerp_f32(a.lane_offset_m, b.lane_offset_m, t),
+        lane_width_m: core.lerp_f32(a.lane_width_m, b.lane_width_m, t),
+        lane_weight: core.lerp_f32(a.lane_weight, b.lane_weight, t),
+        pole_y: core.lerp_f32(a.pole_y, b.pole_y, t),
+    }
+}
+
+/// Bilinear sample at a world position, clamped to the field's edge.
+pub fn sample_causal_field(field: CausalHistoryField, wx: f32, wy: f32) -> CausalCell {
+    let h = field.header
+    let mx = (h.nx - 1).to_f32()
+    let my = (h.ny - 1).to_f32()
+    let gx = (wx - h.origin_x) / h.cell_m
+    let gy = (h.origin_y - wy) / h.cell_m
+    gx = if gx > 0.0 { if gx < mx { gx } else { mx } } else { 0.0 }
+    gy = if gy > 0.0 { if gy < my { gy } else { my } } else { 0.0 }
+    let ix = gx.to_u32()
+    let iy = gy.to_u32()
+    if ix > h.nx - 2 {
+        ix = h.nx - 2
+    }
+    if iy > h.ny - 2 {
+        iy = h.ny - 2
+    }
+    let fx = gx - ix.to_f32()
+    let fy = gy - iy.to_f32()
+    let i = iy.to_u64() * h.nx.to_u64() + ix.to_u64()
+    let s = i + h.nx.to_u64()
+    causal_mix_cell(
+        causal_mix_cell(field.cells[i], field.cells[i + 1], fx),
+        causal_mix_cell(field.cells[s], field.cells[s + 1], fx),
+        fy,
+    )
+}
+
+/// Weather a material by its place's physical history. `mat_class` is a `CAUSAL_SURFACE_*`
+/// from `causal_surface_class`; metal, foliage, glass, and water pass through unchanged.
+pub fn apply_causal_weathering(
+    base_albedo: core.Vec3f,
+    base_roughness: f32,
+    base_nir: f32,
+    mat_class: u32,
+    n: core.Vec3f,
+    c: CausalCell,
+    wx: f32,
+    wy: f32,
+) -> CausalSurface {
+    let s = CausalSurface {
+        albedo: base_albedo,
+        roughness: base_roughness,
+        nir: base_nir,
+        coat_weight: 0.0,
+        coat_roughness: 0.12,
+        thermal_offset_k: c.thermal_inertia_k,
+    }
+    // Metal, foliage, glass and water keep their own response.
+    if mat_class >= 1 && mat_class <= 4 {
+        return s
+    }
+
+    let up = causal_sat(n.z)
+    let poleward = n.y * c.pole_y
+    let moist = causal_sat(c.soil_moisture)
+    let sun = causal_sat(c.insolation_24h)
+    let broad = causal_noise(wx * 0.43, wy * 0.43)
+    // Two octaves on rotated lattices, so patch edges do not line up with the world axes.
+    let fine = 0.6 * causal_noise(4.1 * wx + 3.3 * wy, 4.1 * wy - 3.3 * wx)
+        + 0.4 * causal_noise(15.7 * wx - 9.2 * wy, 15.7 * wy + 9.2 * wx)
+    let lum = 0.2126 * s.albedo.x + 0.7152 * s.albedo.y + 0.0722 * s.albedo.z
+
+    let porosity: f32 = 0.6
+    let moss_gain: f32 = 0.5
+
+    if mat_class == CAUSAL_SURFACE_GRASS {
+        porosity = 0.3
+        moss_gain = 0.0
+        let vigor = causal_sat(0.9 * moist + 0.35 * causal_sat(c.sky_occlusion) + 0.25 * (1.0 - sun) + 0.24 * (broad - 0.5))
+        let golden = 0.85 * (1.0 - causal_step(0.22, 0.52, vigor)) * causal_step(0.45, 0.85, sun)
+        let lush = 0.7 * causal_step(0.48, 0.86, vigor)
+        s.albedo = causal_mix3(s.albedo, 1.62 * lum, 1.16 * lum, 0.50 * lum, golden)
+        s.albedo = causal_mix3(s.albedo, 0.47 * lum, 1.09 * lum, 0.36 * lum, lush)
+        s.nir = s.nir * (1.0 - 0.14 * golden + 0.06 * lush)
+        s.roughness = s.roughness + 0.1 * golden
+    } else if mat_class == CAUSAL_SURFACE_TIMBER {
+        porosity = 0.8
+        moss_gain = 0.55
+        let bleach = 0.75 * sun * causal_sat(0.25 * up + 0.9 * causal_sat(-poleward)) * (0.7 + 0.3 * broad)
+        s.albedo = causal_mix3(s.albedo, 1.42 * lum, 1.36 * lum, 1.24 * lum, bleach)
+        s.nir = s.nir * (1.0 - 0.1 * bleach)
+        s.roughness = s.roughness + 0.08 * bleach
+    } else if mat_class == CAUSAL_SURFACE_SOIL {
+        porosity = 1.0
+        moss_gain = 0.45
+        let rill = causal_max(causal_sat(-c.bed_change_m * 50.0), 0.6 * causal_step(0.55, 0.9, c.flow_accum))
+        let bar = 0.8 * causal_sat(c.bed_change_m * 50.0) * causal_step(0.35, 0.65, fine + 0.3 * broad)
+        s.albedo = core.v3f_scale(s.albedo, 1.0 - 0.26 * rill)
+        s.nir = s.nir * (1.0 - 0.2 * rill)
+        s.albedo = causal_mix3(s.albedo, 0.185, 0.162, 0.134, bar)
+        s.nir = core.lerp_f32(s.nir, 0.219, bar)
+    } else if mat_class == CAUSAL_SURFACE_ASPHALT || mat_class == CAUSAL_SURFACE_ROAD_PAINT {
+        porosity = 0.75
+        moss_gain = 0.18
+        let lane = causal_sat(c.lane_weight)
+        let d = causal_lane_distance(c.lane_offset_m, c.lane_width_m)
+        let wear = causal_sat(c.road_wear * core.lerp_f32(1.0, 0.45 + 1.1 * causal_wheel_track(d), lane))
+        let oil = causal_sat((c.oil_grime - c.litter) * core.lerp_f32(1.0, 0.4 + 1.3 * causal_oil_strip(d), lane))
+        if mat_class == CAUSAL_SURFACE_ROAD_PAINT {
+            porosity = 0.3
+            let fade = 0.88 * causal_sat(wear * (0.75 + 0.7 * fine))
+            s.albedo = causal_mix3(s.albedo, 0.062, 0.061, 0.059, fade)
+            s.nir = core.lerp_f32(s.nir, 0.065, fade)
+            s.roughness = core.lerp_f32(s.roughness, 0.86, fade)
+        } else {
+            s.albedo = core.v3f_scale(s.albedo, 1.0 + 0.1 * wear)
+            s.nir = s.nir * (1.0 + 0.1 * wear)
+            s.roughness = s.roughness - 0.26 * wear
+        }
+        let stain = 1.0 - 0.42 * oil * (0.7 + 0.6 * fine)
+        s.albedo = core.v3f_scale(s.albedo, stain)
+        s.nir = s.nir * stain
+        s.roughness = s.roughness - 0.12 * oil
+        let tar = 0.92 * causal_alligator(wx, wy, causal_sat(c.crack_density))
+        s.albedo = causal_mix3(s.albedo, 0.021, 0.020, 0.019, tar)
+        s.nir = core.lerp_f32(s.nir, 0.022, tar)
+        s.roughness = core.lerp_f32(s.roughness, 0.42, tar)
+    } else if mat_class == CAUSAL_SURFACE_ROOF {
+        moss_gain = 1.0
+        let streak = 1.0 - 0.45 * causal_sat(c.oil_grime) * (0.75 + 0.5 * fine)
+        s.albedo = core.v3f_scale(s.albedo, streak)
+        s.nir = s.nir * streak
+    } else if mat_class == CAUSAL_SURFACE_MASONRY {
+        porosity = 0.7
+        moss_gain = 1.0
+    }
+
+    // Blown leaves and grit lie on hard, upward-facing ground.
+    if mat_class == CAUSAL_SURFACE_ASPHALT || mat_class == CAUSAL_SURFACE_ROAD_PAINT || mat_class == CAUSAL_SURFACE_MASONRY {
+        let litter = causal_sat(c.litter)
+        let drift = 0.9 * up * causal_step(1.0 - litter, 1.25 - litter, 0.6 * fine + 0.4 * broad)
+        s.albedo = causal_mix3(s.albedo, 0.112, 0.071, 0.036, drift)
+        s.nir = core.lerp_f32(s.nir, 0.205, drift)
+        s.roughness = core.lerp_f32(s.roughness, 0.93, drift)
+    }
+
+    // Moss on the shaded, poleward side; a paler lichen fringe around each patch on hard surfaces.
+    let moss = moss_gain * causal_sat(c.moss_factor) * causal_sat(0.45 + 0.9 * poleward + 0.25 * up)
+    if moss > 0.0 {
+        let growth = 0.45 * broad + 0.55 * fine
+        let cover = causal_step(1.0 - moss, 1.3 - moss, growth)
+        let halo = causal_step(0.88 - moss, 1.1 - moss, growth) * causal_sat(4.0 * moss)
+        let lichen = if mat_class == CAUSAL_SURFACE_SOIL { 0.0 } else { 0.4 * causal_sat(halo - cover) }
+        s.albedo = causal_mix3(s.albedo, 0.155, 0.163, 0.118, lichen)
+        s.nir = core.lerp_f32(s.nir, 0.29, lichen)
+        s.albedo = causal_mix3(s.albedo, 0.064, 0.083, 0.029, 0.88 * cover)
+        s.nir = core.lerp_f32(s.nir, 0.355, 0.88 * cover)
+        s.roughness = core.lerp_f32(s.roughness, 0.95, 0.88 * cover)
+    }
+
+    // Pore water darkens; free water fills the surface and mirrors the sky.
+    let level = causal_step(0.9, 0.97, n.z)
+    let puddle = level * causal_step(0.002, 0.008, c.puddle_depth)
+    let shore = 0.8 * level * causal_sat(c.puddle_depth * 500.0)
+    let soaked = causal_step(0.35, 0.95, moist) * core.lerp_f32(0.35, 1.0, up)
+    let wet = causal_max(soaked, causal_max(shore, puddle))
+    s.albedo = core.v3f_scale(s.albedo, 1.0 - 0.55 * porosity * wet)
+    s.nir = s.nir * (1.0 - 0.62 * porosity * wet)
+    s.roughness = core.lerp_f32(s.roughness, 0.15, 0.85 * wet * wet)
+    s.roughness = core.lerp_f32(s.roughness, 0.08, puddle)
+    s.coat_weight = puddle
+    s.coat_roughness = core.lerp_f32(0.12, 0.02, puddle)
+
+    s.albedo.x = causal_sat(s.albedo.x)
+    s.albedo.y = causal_sat(s.albedo.y)
+    s.albedo.z = causal_sat(s.albedo.z)
+    s.nir = causal_sat(s.nir)
+    s.roughness = if s.roughness > 0.08 { if s.roughness < 1.0 { s.roughness } else { 1.0 } } else { 0.08 }
+    s
+}

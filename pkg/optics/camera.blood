@@ -1,0 +1,724 @@
+namespace optics
+
+// ============================================================================
+// Optics Sim v2 — Camera Models, Lens Distortion, Thin-Lens DoF, Vignetting,
+// Temporal Shutter Kinematics (Global / Rolling CMOS / Pushbroom TDI),
+// Forward Projection, & 1:1 CUDA ABI Parameter Conversion
+// ============================================================================
+
+// Lens projection & optical distortion models
+pub const LENS_PINHOLE: u32 = 0u32
+pub const LENS_ORTHO: u32 = 1u32
+pub const LENS_BROWN_CONRADY: u32 = 2u32
+pub const LENS_FISHEYE_EQUIDISTANT: u32 = 3u32
+pub const LENS_FISHEYE_KANNALA: u32 = 4u32
+
+// Temporal shutter & line-scan kinematics
+pub const SHUTTER_GLOBAL: u32 = 0u32
+pub const SHUTTER_ROLLING_CMOS: u32 = 1u32
+pub const SHUTTER_PUSHBROOM_TDI: u32 = 2u32
+
+// Multi-tier viewport fidelity modes
+pub const TIER_FAST_PROBE: u32 = 0u32
+pub const TIER_REFERENCE: u32 = 1u32
+
+// CUDA atmosphere flags (matches cuda/bigsky_cuda.h BIGSKY_ATMO_FLAG_*)
+pub const CUDA_ATMO_FLAG_NO_CLOUDS: u32 = 1u32
+pub const CUDA_ATMO_FLAG_FLAT_SKY: u32 = 2u32
+
+/// Optics v2 camera specification with planetary f64 pose, 5 lens models,
+/// thin-lens aperture DoF, natural cosine-fourth vignetting, and 3 shutter modes.
+@repr(C)
+@derive(Copy, Show, Default, core.SensorModel, abi.C)
+pub struct CameraSpec {
+    pub pos_enu: core.Vec3d
+    pub look_at_enu: core.Vec3d
+    pub up: core.Vec3f
+    pub width: u32
+    pub height: u32
+    pub vfov_deg: f32
+    pub ortho_gsd_m: f32
+    pub altitude_asl_m: f64
+    pub lens_model: u32
+    pub k1: f32
+    pub k2: f32
+    pub p1: f32
+    pub p2: f32
+    pub k3: f32
+    pub aperture_radius_m: f32
+    pub focus_dist_m: f32
+    pub vignette: u32
+    pub shutter_mode: u32
+    pub exposure_s: f32
+    pub vel_enu: core.Vec3f
+    pub ang_vel_rad_s: core.Vec3f
+    pub jitter_urad: f32
+    pub time_s: f32
+    pub seed: u64
+}
+
+/// Precomputed orthonormal camera frame, focal geometry, GSD, and camera-local origin.
+@repr(C)
+@derive(Copy, Show, Default, core.SensorModel, abi.C)
+pub struct CameraBasis {
+    pub origin_enu: core.Vec3d
+    pub local_origin: core.Vec3f
+    pub right: core.Vec3f
+    pub up: core.Vec3f
+    pub fwd: core.Vec3f
+    pub focal_px: f32
+    pub tan_half_vfov: f32
+    pub aspect: f32
+    pub target_dist_m: f32
+    pub gsd_m: f32
+    pub altitude_asl_m: f64
+}
+
+/// Exact 136-byte C-ABI struct matching `BigskyCameraParams` in `cuda/bigsky_cuda.h`.
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct CudaCameraParams {
+    pub width: u32
+    pub height: u32
+    pub spp: u32
+    pub max_bounces: u32
+    pub cam_pos: [f32; 3]
+    pub cam_right: [f32; 3]
+    pub cam_up: [f32; 3]
+    pub cam_fwd: [f32; 3]
+    pub vfov_rad: f32
+    pub ortho_gsd_m: f32
+    pub cam_alt_m: f32
+    pub shutter_mode: u32
+    pub exposure_s: f32
+    pub vel: [f32; 3]
+    pub jitter_urad: f32
+    pub lens_model: u32
+    pub k1: f32
+    pub k2: f32
+    pub p1: f32
+    pub p2: f32
+    pub k3: f32
+    pub time_s: f32
+    pub seed: u64
+}
+
+/// Exact 104-byte C-ABI struct matching `BigskyAtmoParams` in `cuda/bigsky_cuda.h`.
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct CudaAtmoParams {
+    pub sun_dir: [f32; 3]
+    pub haze_od: f32
+    pub sun_rgb: [f32; 3]
+    pub sun_nir: f32
+    pub sun_swir1: f32
+    pub sun_swir2: f32
+    pub sky_rgb: [f32; 3]
+    pub sky_nir: f32
+    pub cloud_cov: f32
+    pub cloud_alt_m: f32
+    pub cloud_thick_m: f32
+    pub cloud_scale_m: f32
+    pub cloud_od: f32
+    pub cloud_wind_x: f32
+    pub cloud_wind_y: f32
+    pub earth_radius_m: f32
+    pub datum_elev_m: f32
+    pub flags: u32
+    pub cloud_seed: u64
+}
+
+/// Exact 88-byte C-ABI struct matching `BigskySensorPostParams` in `cuda/bigsky_cuda.h`.
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct CudaSensorPostParams {
+    pub width: u32
+    pub height: u32
+    pub bit_depth: u32
+    pub tone_map_mode: u32
+    pub mtf_nyquist: f32
+    pub pansharpen_ratio: f32
+    pub sharpen_strength: f32
+    pub adjacency_frac: f32
+    pub adjacency_sigma_px: f32
+    pub snr_ref: f32
+    pub read_noise_e: f32
+    pub prnu_sigma: f32
+    pub exposure_gain: f32
+    pub path_rgb: [f32; 3]
+    pub path_nir: f32
+    pub max_radiance_rgb: f32
+    pub max_radiance_nir: f32
+    pub pad: u32
+    pub seed: u64
+}
+
+// ============================================================================
+// CameraSpec Constructors
+// ============================================================================
+
+/// Default nadir/oblique perspective camera specification.
+pub fn CameraSpec.default_spec() -> CameraSpec {
+    CameraSpec {
+        pos_enu: core.vec3d(0.0, -50.0, 20.0),
+        look_at_enu: core.vec3d(0.0, 0.0, 0.0),
+        up: core.vec3f(0.0, 0.0, 1.0),
+        width: 256u32,
+        height: 256u32,
+        vfov_deg: 45.0,
+        ortho_gsd_m: 1.0,
+        altitude_asl_m: 20.0,
+        lens_model: LENS_PINHOLE,
+        k1: 0.0,
+        k2: 0.0,
+        p1: 0.0,
+        p2: 0.0,
+        k3: 0.0,
+        aperture_radius_m: 0.0,
+        focus_dist_m: 50.0,
+        vignette: 0u32,
+        shutter_mode: SHUTTER_GLOBAL,
+        exposure_s: 0.0,
+        vel_enu: core.vec3f_zero(),
+        ang_vel_rad_s: core.vec3f_zero(),
+        jitter_urad: 0.0,
+        time_s: 0.0,
+        seed: 0x51a7c0deu64,
+    }
+}
+
+/// Construct a pinhole perspective camera from ENU pose and vertical field of view.
+pub fn CameraSpec.pinhole(
+    pos_enu: core.Vec3d,
+    look_at_enu: core.Vec3d,
+    width: u32,
+    height: u32,
+    vfov_deg: f32,
+) -> CameraSpec {
+    let cam = CameraSpec.default_spec()
+    cam.pos_enu = pos_enu
+    cam.look_at_enu = look_at_enu
+    cam.width = width
+    cam.height = height
+    cam.vfov_deg = vfov_deg
+    cam.altitude_asl_m = std.f64.max(0.0, pos_enu.z)
+    cam.lens_model = LENS_PINHOLE
+    cam
+}
+
+/// Construct a GSD-calibrated orthographic camera (e.g., nadir EO satellite / aerial orthomosaic).
+pub fn CameraSpec.ortho(
+    pos_enu: core.Vec3d,
+    look_at_enu: core.Vec3d,
+    width: u32,
+    height: u32,
+    gsd_m: f32,
+) -> CameraSpec {
+    let cam = CameraSpec.default_spec()
+    cam.pos_enu = pos_enu
+    cam.look_at_enu = look_at_enu
+    cam.up = core.vec3f(0.0, 1.0, 0.0)
+    cam.width = width
+    cam.height = height
+    cam.ortho_gsd_m = gsd_m
+    cam.altitude_asl_m = std.f64.max(0.0, pos_enu.z)
+    cam.lens_model = LENS_ORTHO
+    cam
+}
+
+// ============================================================================
+// Orthonormal Camera Basis & Rodrigues Angular Rotation
+// ============================================================================
+
+/// Precompute orthonormal camera right/up/forward basis, focal length in pixels,
+/// target GSD, and floating-origin camera-local anchor.
+pub fn camera_basis(cam: CameraSpec) -> CameraBasis {
+    let diff = core.v3d_sub(cam.look_at_enu, cam.pos_enu)
+    let dist = core.v3d_len(diff)
+    let fwd = if dist > 1e-9 {
+        core.v3d_to_f(core.v3d_scale(diff, 1.0 / dist))
+    } else {
+        core.vec3f(0.0, 1.0, 0.0)
+    }
+
+    let up_in = if core.v3f_len_sq(cam.up) > 1e-8 {
+        core.v3f_norm(cam.up)
+    } else {
+        core.vec3f(0.0, 0.0, 1.0)
+    }
+
+    // Avoid gimbal degeneracy when looking straight nadir or straight zenith
+    let up_ref = if std.f32.abs(core.v3f_dot(fwd, up_in)) > 0.999 {
+        if std.f32.abs(fwd.y) < 0.9 {
+            core.vec3f(0.0, 1.0, 0.0)
+        } else {
+            core.vec3f(1.0, 0.0, 0.0)
+        }
+    } else {
+        up_in
+    }
+
+    let right = core.v3f_norm(core.v3f_cross(fwd, up_ref))
+    let ortho_up = core.v3f_norm(core.v3f_cross(right, fwd))
+
+    let w = std.f32.max(1.0, cam.width.to_f32())
+    let h = std.f32.max(1.0, cam.height.to_f32())
+    let aspect = w / h
+    let vfov_deg = core.clamp_f32(if cam.vfov_deg > 0.0 { cam.vfov_deg } else { 45.0 }, 0.1, 178.0)
+    let vfov_rad = vfov_deg * core.DEG_TO_RAD_F32
+    let tan_half = std.f32.tan(0.5 * vfov_rad)
+    let focal_px = (0.5 * h) / std.f32.max(1e-6, tan_half)
+    let target_dist = std.f32.max(1e-3, dist.to_f32())
+
+    let gsd_m = if cam.lens_model == LENS_ORTHO {
+        if cam.ortho_gsd_m > 0.0 { cam.ortho_gsd_m } else { 1.0 }
+    } else {
+        (2.0 * target_dist * tan_half) / h
+    }
+
+    CameraBasis {
+        origin_enu: cam.pos_enu,
+        local_origin: core.vec3f_zero(),
+        right: right,
+        up: ortho_up,
+        fwd: fwd,
+        focal_px: focal_px,
+        tan_half_vfov: tan_half,
+        aspect: aspect,
+        target_dist_m: target_dist,
+        gsd_m: gsd_m,
+        altitude_asl_m: cam.altitude_asl_m,
+    }
+}
+
+/// Rotate vector `v` around unit axis `k` by angle `theta` using Rodrigues' formula.
+@inline
+priv fn rotate_axis_angle_f32(v: core.Vec3f, k: core.Vec3f, theta: f32) -> core.Vec3f {
+    let c = std.f32.cos(theta)
+    let s = std.f32.sin(theta)
+    let kxv = core.v3f_cross(k, v)
+    let kdv = core.v3f_dot(k, v)
+    core.v3f_add(
+        core.v3f_add(core.v3f_scale(v, c), core.v3f_scale(kxv, s)),
+        core.v3f_scale(k, kdv * (1.0 - c)),
+    )
+}
+
+// ============================================================================
+// Optical Distortion Solvers (Brown-Conrady & Kannala-Brandt Fisheye)
+// ============================================================================
+
+/// Forward Brown-Conrady radial + tangential distortion `(xu, yu) -> (xd, yd)`.
+pub fn distort_brown_conrady(
+    xu: f32,
+    yu: f32,
+    k1: f32,
+    k2: f32,
+    p1: f32,
+    p2: f32,
+    k3: f32,
+) -> (f32, f32) {
+    let r2 = xu * xu + yu * yu
+    let radial = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3))
+    let xd = xu * radial + 2.0 * p1 * xu * yu + p2 * (r2 + 2.0 * xu * xu)
+    let yd = yu * radial + p1 * (r2 + 2.0 * yu * yu) + 2.0 * p2 * xu * yu
+    (xd, yd)
+}
+
+/// Exact Newton-Raphson Brown-Conrady undistortion `(xd, yd) -> (xu, yu)` (matches CUDA 1:1).
+pub fn undistort_brown_conrady(
+    xd: f32,
+    yd: f32,
+    k1: f32,
+    k2: f32,
+    p1: f32,
+    p2: f32,
+    k3: f32,
+) -> (f32, f32) {
+    let x = xd.to_f64()
+    let y = yd.to_f64()
+    let xd64 = xd.to_f64()
+    let yd64 = yd.to_f64()
+    let k1d = k1.to_f64()
+    let k2d = k2.to_f64()
+    let p1d = p1.to_f64()
+    let p2d = p2.to_f64()
+    let k3d = k3.to_f64()
+
+    let i: u32 = 0u32
+    while i < 8u32 {
+        let r2 = x * x + y * y
+        let f = 1.0 + r2 * (k1d + r2 * (k2d + r2 * k3d))
+        let u = x * f + 2.0 * p1d * x * y + p2d * (r2 + 2.0 * x * x) - xd64
+        let v = y * f + 2.0 * p2d * x * y + p1d * (r2 + 2.0 * y * y) - yd64
+        if std.f64.abs(u) + std.f64.abs(v) < 1e-8 {
+            break
+        }
+        let df = 2.0 * (k1d + r2 * (2.0 * k2d + 3.0 * r2 * k3d))
+        let a = f + x * x * df + 2.0 * p1d * y + 6.0 * p2d * x
+        let b = x * y * df + 2.0 * (p1d * x + p2d * y)
+        let c = f + y * y * df + 2.0 * p2d * x + 6.0 * p1d * y
+        let det = a * c - b * b
+        if !(a > 0.0 && det > 1e-10) {
+            break
+        }
+        x -= (c * u - b * v) / det
+        y -= (a * v - b * u) / det
+        i += 1u32
+    }
+    (x.to_f32(), y.to_f32())
+}
+
+/// Invert Kannala-Brandt fisheye polynomial `r_d(theta) = theta * (1 + k1*theta^2 + k2*theta^4 + k3*theta^6)`
+/// via 8 iterations of safeguarded f64 Newton-Raphson.
+pub fn solve_kannala_theta(r_target: f32, k1: f32, k2: f32, k3: f32) -> f32 {
+    let rt = std.f32.max(0.0, r_target).to_f64()
+    let max_th = core.PI * 0.99
+    if rt < 1e-9 {
+        return 0.0
+    }
+    let k1d = k1.to_f64()
+    let k2d = k2.to_f64()
+    let k3d = k3.to_f64()
+    let th = core.clamp_f64(rt, 0.0, max_th)
+
+    let i: u32 = 0u32
+    while i < 8u32 {
+        let t2 = th * th
+        let f = th * (1.0 + t2 * (k1d + t2 * (k2d + t2 * k3d))) - rt
+        if std.f64.abs(f) < 1e-9 {
+            break
+        }
+        let df = 1.0 + t2 * (3.0 * k1d + t2 * (5.0 * k2d + t2 * 7.0 * k3d))
+        if df <= 1e-5 {
+            break
+        }
+        th = core.clamp_f64(th - f / df, 0.0, max_th)
+        i += 1u32
+    }
+    th.to_f32()
+}
+
+// ============================================================================
+// Primary Camera Ray Generation (5 Lenses + DoF + Vignette + 3 Shutters)
+// ============================================================================
+
+/// Generate a camera-local primary ray `(ray, vignette_weight)` for pixel `(px, py)`
+/// with subpixel jitter `(jx, jy)` in `[0, 1]`.
+///
+/// Ray origin is anchored at camera-local `(0, 0, 0)` plus temporal motion, pushbroom
+/// along-track travel, ortho footprint offset, and thin-lens aperture disk offset.
+/// Add `core.rebase_enu_to_camera_f32(scene.camera_origin_enu, cam.pos_enu)` before
+/// tracing against a `WorldScene` whose origin differs from `cam.pos_enu`.
+pub fn generate_primary_ray(
+    cam: CameraSpec,
+    basis: CameraBasis,
+    px: u32,
+    py: u32,
+    jx: f32,
+    jy: f32,
+    mut rng: core.Rng,
+) -> (core.Rayf, f32) {
+    let w = std.f32.max(1.0, cam.width.to_f32())
+    let h = std.f32.max(1.0, cam.height.to_f32())
+
+    // 1. Temporal shutter readout offset `dt`
+    let dt: f32 = if cam.shutter_mode == SHUTTER_ROLLING_CMOS {
+        // Row-dependent CMOS readout skew: t_row = exposure_s * (py / height)
+        cam.exposure_s * (py.to_f32() / h)
+    } else if cam.shutter_mode == SHUTTER_PUSHBROOM_TDI {
+        // Orbital along-track line-scan readout
+        cam.exposure_s * ((py.to_f32() + jy) / h)
+    } else {
+        // Global shutter: stochastic time integration across [0, exposure_s]
+        if cam.exposure_s > 0.0 {
+            cam.exposure_s * rng.next_f32()
+        } else {
+            0.0
+        }
+    }
+    let t_ray = cam.time_s + dt
+
+    // 2. Camera linear & angular motion over shutter offset `dt`
+    let right = basis.right
+    let up = basis.up
+    let fwd = basis.fwd
+    let cam_origin = core.v3f_add(basis.local_origin, core.v3f_scale(cam.vel_enu, dt))
+
+    let ang_speed = core.v3f_len(cam.ang_vel_rad_s)
+    if ang_speed > 1e-8 && std.f32.abs(dt) > 1e-12 {
+        let axis = core.v3f_scale(cam.ang_vel_rad_s, 1.0 / ang_speed)
+        let theta = ang_speed * dt
+        right = core.v3f_norm(rotate_axis_angle_f32(right, axis, theta))
+        up = core.v3f_norm(rotate_axis_angle_f32(up, axis, theta))
+        fwd = core.v3f_norm(rotate_axis_angle_f32(fwd, axis, theta))
+    }
+
+    // 3. Deterministic sinusoidal + high-frequency micro-jitter (reaction wheels / gimbal PSD)
+    if cam.jitter_urad > 0.0 {
+        let jrad = cam.jitter_urad * 1e-6
+        let jx_ang = jrad * (
+            std.f32.sin(37.0 * t_ray + 1.3) * 0.55
+            + std.f32.cos(113.0 * t_ray) * 0.30
+            + std.f32.sin(311.0 * t_ray + 0.7) * 0.15
+        )
+        let jy_ang = jrad * (
+            std.f32.cos(43.0 * t_ray + 2.7) * 0.55
+            + std.f32.sin(127.0 * t_ray) * 0.30
+            + std.f32.cos(353.0 * t_ray + 1.9) * 0.15
+        )
+        fwd = core.v3f_norm(core.v3f_add(fwd, core.v3f_add(core.v3f_scale(right, jx_ang), core.v3f_scale(up, jy_ang))))
+        right = core.v3f_norm(core.v3f_cross(fwd, up))
+        up = core.v3f_norm(core.v3f_cross(right, fwd))
+    }
+
+    // 4. Normalized image plane coordinates u in [-0.5, 0.5], v in [-0.5, 0.5] (+v up)
+    let u = (px.to_f32() + jx) / w - 0.5
+    let v = 0.5 - (py.to_f32() + jy) / h
+    let aspect = basis.aspect
+
+    let ro = cam_origin
+    let rd = fwd
+    let vignette_w: f32 = 1.0
+
+    if cam.lens_model == LENS_ORTHO {
+        let gsd = if cam.ortho_gsd_m > 0.0 { cam.ortho_gsd_m } else { basis.gsd_m }
+        let ox = (px.to_f32() + jx - 0.5 * w) * gsd
+        let oy = (0.5 * h - (py.to_f32() + jy)) * gsd
+        ro = core.v3f_add(cam_origin, core.v3f_add(core.v3f_scale(right, ox), core.v3f_scale(up, oy)))
+        rd = fwd
+    } else if cam.lens_model == LENS_FISHEYE_EQUIDISTANT || cam.lens_model == LENS_FISHEYE_KANNALA {
+        let vfov_deg = core.clamp_f32(if cam.vfov_deg > 0.0 { cam.vfov_deg } else { 90.0 }, 1.0, 220.0)
+        let r_max = 0.5 * vfov_deg * core.DEG_TO_RAD_F32
+        let fx = 2.0 * u * aspect
+        let fy = 2.0 * v
+        let rad = std.f32.hypot(fx, fy)
+        let r_scaled = rad * r_max
+        let theta = if cam.lens_model == LENS_FISHEYE_KANNALA {
+            solve_kannala_theta(r_scaled, cam.k1, cam.k2, cam.k3)
+        } else {
+            std.f32.min(core.PI_F32 * 0.99, r_scaled)
+        }
+        let phi = std.f32.atan2(fy, fx)
+        let radial = core.v3f_add(core.v3f_scale(right, std.f32.cos(phi)), core.v3f_scale(up, std.f32.sin(phi)))
+        rd = core.v3f_norm(core.v3f_add(core.v3f_scale(fwd, std.f32.cos(theta)), core.v3f_scale(radial, std.f32.sin(theta))))
+        if cam.vignette != 0u32 {
+            let c_half = core.saturate_f32(std.f32.cos(theta * 0.5))
+            let c2 = c_half * c_half
+            vignette_w = c2 * c2
+        }
+    } else {
+        let sx = 2.0 * u * aspect * basis.tan_half_vfov
+        let sy = 2.0 * v * basis.tan_half_vfov
+        if cam.lens_model == LENS_BROWN_CONRADY {
+            let (ux, uy) = undistort_brown_conrady(sx, sy, cam.k1, cam.k2, cam.p1, cam.p2, cam.k3)
+            sx = ux
+            sy = uy
+        }
+        rd = core.v3f_norm(core.v3f_add(fwd, core.v3f_add(core.v3f_scale(right, sx), core.v3f_scale(up, sy))))
+        if cam.vignette != 0u32 {
+            // Cosine-fourth natural optical vignetting law
+            let cos_th = core.saturate_f32(core.v3f_dot(rd, fwd))
+            let c2 = cos_th * cos_th
+            vignette_w = c2 * c2
+        }
+    }
+
+    // 5. Thin-lens aperture disk Depth-of-Field (non-ortho lenses)
+    if cam.lens_model != LENS_ORTHO && cam.aperture_radius_m > 1e-6 && cam.focus_dist_m > 1e-4 {
+        let cos_ax = std.f32.max(1e-4, core.v3f_dot(rd, fwd))
+        let focus_t = cam.focus_dist_m / cos_ax
+        let focus_pt = core.v3f_add(ro, core.v3f_scale(rd, focus_t))
+        let disk = rng.unit_disk_f32()
+        let lens_off = core.v3f_add(
+            core.v3f_scale(right, disk.x * cam.aperture_radius_m),
+            core.v3f_scale(up, disk.y * cam.aperture_radius_m),
+        )
+        ro = core.v3f_add(ro, lens_off)
+        rd = core.v3f_norm(core.v3f_sub(focus_pt, ro))
+    }
+
+    let ray = core.rayf_new(ro, rd, 1e-4, 1e20, t_ray)
+    (ray, vignette_w)
+}
+
+/// Forward-project a 3D world ENU point into pixel coordinates `(in_front, px, py, depth_m)`
+/// for all 5 lens models (used by analytical optical flow and 6-DoF bounding box extraction).
+pub fn project_point_to_camera(
+    cam: CameraSpec,
+    basis: CameraBasis,
+    world_enu: core.Vec3d,
+) -> (bool, f32, f32, f32) {
+    let rel = core.rebase_enu_to_camera_f32(cam.pos_enu, world_enu)
+    let cx = core.v3f_dot(rel, basis.right)
+    let cy = core.v3f_dot(rel, basis.up)
+    let cz = core.v3f_dot(rel, basis.fwd)
+
+    let w = std.f32.max(1.0, cam.width.to_f32())
+    let h = std.f32.max(1.0, cam.height.to_f32())
+
+    if cam.lens_model == LENS_ORTHO {
+        if cz <= 1e-4 {
+            return (false, 0.0, 0.0, cz)
+        }
+        let gsd = if cam.ortho_gsd_m > 0.0 { cam.ortho_gsd_m } else { basis.gsd_m }
+        let px = cx / gsd + 0.5 * w
+        let py = 0.5 * h - cy / gsd
+        return (true, px, py, cz)
+    }
+
+    if cam.lens_model == LENS_FISHEYE_EQUIDISTANT || cam.lens_model == LENS_FISHEYE_KANNALA {
+        let dist = core.v3f_len(rel)
+        if dist <= 1e-6 {
+            return (false, 0.0, 0.0, 0.0)
+        }
+        let r_xy = std.f32.hypot(cx, cy)
+        let theta = std.f32.atan2(r_xy, cz)
+        if theta > core.PI_F32 * 0.98 {
+            return (false, 0.0, 0.0, dist)
+        }
+        let r_d = if cam.lens_model == LENS_FISHEYE_KANNALA {
+            let t2 = theta * theta
+            theta * (1.0 + t2 * (cam.k1 + t2 * (cam.k2 + t2 * cam.k3)))
+        } else {
+            theta
+        }
+        let vfov_deg = core.clamp_f32(if cam.vfov_deg > 0.0 { cam.vfov_deg } else { 90.0 }, 1.0, 220.0)
+        let r_max = 0.5 * vfov_deg * core.DEG_TO_RAD_F32
+        let rad = r_d / std.f32.max(1e-6, r_max)
+        let inv_r = if r_xy > 1e-8 { rad / r_xy } else { 0.0 }
+        let fx = cx * inv_r
+        let fy = cy * inv_r
+        let u = fx / (2.0 * basis.aspect)
+        let v = fy * 0.5
+        let px = (u + 0.5) * w
+        let py = (0.5 - v) * h
+        return (true, px, py, dist)
+    }
+
+    if cz <= 1e-4 {
+        return (false, 0.0, 0.0, cz)
+    }
+    let xu = cx / cz
+    let yu = cy / cz
+    let xd = xu
+    let yd = yu
+    if cam.lens_model == LENS_BROWN_CONRADY {
+        let (dx, dy) = distort_brown_conrady(xu, yu, cam.k1, cam.k2, cam.p1, cam.p2, cam.k3)
+        xd = dx
+        yd = dy
+    }
+    let denom_x = 2.0 * basis.aspect * basis.tan_half_vfov
+    let denom_y = 2.0 * basis.tan_half_vfov
+    let u = xd / std.f32.max(1e-6, denom_x)
+    let v = yd / std.f32.max(1e-6, denom_y)
+    let px = (u + 0.5) * w
+    let py = (0.5 - v) * h
+    (true, px, py, cz)
+}
+
+// ============================================================================
+// 1:1 CUDA ABI Conversion Helpers (`cuda/bigsky_cuda.h`)
+// ============================================================================
+
+/// Convert `CameraSpec` + `CameraBasis` into exact 136-byte `CudaCameraParams`
+/// assuming the `WorldScene` has been rebased to `cam.pos_enu` (`cam_pos = [0, 0, 0]`).
+pub fn camera_to_cuda_params(
+    cam: CameraSpec,
+    basis: CameraBasis,
+    spp: u32,
+    max_bounces: u32,
+) -> CudaCameraParams {
+    camera_to_cuda_params_in_frame(cam, basis, cam.pos_enu, spp, max_bounces)
+}
+
+/// Convert `CameraSpec` + `CameraBasis` into exact 136-byte `CudaCameraParams`
+/// relative to an arbitrary `scene_origin_enu` (e.g., `scene.camera_origin_enu`).
+pub fn camera_to_cuda_params_in_frame(
+    cam: CameraSpec,
+    basis: CameraBasis,
+    scene_origin_enu: core.Vec3d,
+    spp: u32,
+    max_bounces: u32,
+) -> CudaCameraParams {
+    let rel = core.rebase_enu_to_camera_f32(scene_origin_enu, cam.pos_enu)
+    let vfov_deg = core.clamp_f32(if cam.vfov_deg > 0.0 { cam.vfov_deg } else { 45.0 }, 0.1, 178.0)
+    let cuda_lens = if cam.lens_model == LENS_FISHEYE_KANNALA { 3u32 } else { cam.lens_model }
+    let cam_alt = if cam.altitude_asl_m > 0.0 {
+        cam.altitude_asl_m.to_f32()
+    } else {
+        std.f32.max(0.0, cam.pos_enu.z.to_f32())
+    }
+    CudaCameraParams {
+        width: cam.width,
+        height: cam.height,
+        spp: if spp > 0u32 { spp } else { 1u32 },
+        max_bounces: if max_bounces > 0u32 { max_bounces } else { 1u32 },
+        cam_pos: [rel.x, rel.y, rel.z],
+        cam_right: [basis.right.x, basis.right.y, basis.right.z],
+        cam_up: [basis.up.x, basis.up.y, basis.up.z],
+        cam_fwd: [basis.fwd.x, basis.fwd.y, basis.fwd.z],
+        vfov_rad: vfov_deg * core.DEG_TO_RAD_F32,
+        ortho_gsd_m: if cam.ortho_gsd_m > 0.0 { cam.ortho_gsd_m } else { basis.gsd_m },
+        cam_alt_m: cam_alt,
+        shutter_mode: cam.shutter_mode,
+        exposure_s: cam.exposure_s,
+        vel: [cam.vel_enu.x, cam.vel_enu.y, cam.vel_enu.z],
+        jitter_urad: cam.jitter_urad,
+        lens_model: cuda_lens,
+        k1: cam.k1,
+        k2: cam.k2,
+        p1: cam.p1,
+        p2: cam.p2,
+        k3: cam.k3,
+        time_s: cam.time_s,
+        seed: cam.seed,
+    }
+}
+
+/// Convert `atmo.AtmosphereModel` into exact 104-byte `CudaAtmoParams` matching `BigskyAtmoParams`.
+pub fn atmo_to_cuda_params(atmo_model: atmo.AtmosphereModel, enable_clouds: bool) -> CudaAtmoParams {
+    let sp = atmo_model.table.spec
+    let sun_dir = atmo_model.table.sun_dir
+    let sun_spec = atmo_model.table.direct_sun_radiance(0.0)
+    let sky_spec = atmo_model.table.sky_radiance(0.0, core.vec3f(0.0, 0.0, 1.0))
+
+    // Normalize physical W/(m^2 sr um) into reflectance-equivalent radiance matching CUDA path tracer
+    let sun_norm = core.spec16_zero()
+    let sky_norm = core.spec16_zero()
+    for i in 0..14 {
+        let e_ref = std.f32.max(1e-3, core.SOLAR_IRRADIANCE_TOA[i] / core.PI_F32)
+        sun_norm.b[i] = sun_spec.b[i] / e_ref
+        sky_norm.b[i] = sky_spec.b[i] / e_ref
+    }
+    let sun_rgb = sun_norm.to_linear_srgb()
+    let sky_rgb = sky_norm.to_linear_srgb()
+    let flags: u32 = if !enable_clouds || !atmo_model.clouds.has_cumulus {
+        CUDA_ATMO_FLAG_NO_CLOUDS
+    } else {
+        0u32
+    }
+    let haze_od = sp.pbl_aod_550 + sp.tropo_aod_550 + sp.strato_aod_550 + sp.lofted_aod_550
+
+    CudaAtmoParams {
+        sun_dir: [sun_dir.x, sun_dir.y, sun_dir.z],
+        haze_od: haze_od,
+        sun_rgb: [sun_rgb.x, sun_rgb.y, sun_rgb.z],
+        sun_nir: sun_norm.nir_850(),
+        sun_swir1: sun_norm.swir1_1610(),
+        sun_swir2: sun_norm.swir2_2200(),
+        sky_rgb: [sky_rgb.x, sky_rgb.y, sky_rgb.z],
+        sky_nir: sky_norm.nir_850(),
+        cloud_cov: sp.cumulus_coverage,
+        cloud_alt_m: sp.cumulus_altitude_m,
+        cloud_thick_m: sp.cumulus_thickness_m,
+        cloud_scale_m: sp.cumulus_scale_m,
+        cloud_od: sp.cumulus_od,
+        cloud_wind_x: sp.cloud_wind_x_mps,
+        cloud_wind_y: sp.cloud_wind_y_mps,
+        earth_radius_m: atmo_model.table.earth_radius_m.to_f32(),
+        datum_elev_m: sp.site_elevation_m,
+        flags: flags,
+        cloud_seed: sp.cloud_seed,
+    }
+}

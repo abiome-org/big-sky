@@ -1,0 +1,781 @@
+namespace verify_suite
+
+// ============================================================================
+// Formal Verification, Property Tests (`@derive(std.Draw)`), Physical
+// Conservation Laws, and Zero-Allocation `@budget(max_heap_allocs: 0)` Proofs
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// `@derive(std.Draw)` Structured Input Generators for `verify.property`
+// ----------------------------------------------------------------------------
+
+@derive(Copy, Show, std.Draw)
+priv struct GeoDrawInput {
+    pub lat_raw: u32
+    pub lon_raw: u32
+    pub alt_regime: u8
+    pub alt_raw: u32
+}
+
+@derive(Copy, Show, std.Draw)
+priv struct LeoOffsetDrawInput {
+    pub lat_raw: u32
+    pub lon_raw: u32
+    pub ground_e_raw: u32
+    pub ground_n_raw: u32
+    pub ground_u_raw: u16
+    pub spacing_axis: u8
+}
+
+@derive(Copy, Show, std.Draw)
+priv struct PlanckDrawInput {
+    pub temp_raw: u32
+    pub band_sel: u8
+}
+
+@derive(Copy, Show, std.Draw)
+priv struct SeedDrawInput {
+    pub base_val: u64
+    pub idx_a: u64
+    pub idx_b: u64
+    pub tag_sel: u8
+}
+
+priv fn decode_geodetic_sample(inp: GeoDrawInput) -> core.Geodetic {
+    // Stay 0.001 deg away from exact pole singularity so longitude is well-defined;
+    // exact +/-90 deg poles are verified explicitly alongside this property test.
+    let lat_deg = (inp.lat_raw % 17999801u32).to_f64() * 1.0e-5 - 89.999
+    let lon_deg = (inp.lon_raw % 35999999u32).to_f64() * 1.0e-5 - 179.99999
+    let frac = (inp.alt_raw % 1000001u32).to_f64() * 1.0e-6
+    let regime = inp.alt_regime % 4u8
+    let alt_m: f64 = if regime == 0u8 {
+        // Sub-sea trench (-5 km) through stratosphere (+25 km)
+        -5000.0 + frac * 30000.0
+    } else if regime == 1u8 {
+        // Mesosphere through LEO (25 km .. 2,000 km)
+        25000.0 + frac * 1975000.0
+    } else if regime == 2u8 {
+        // MEO (2,000 km .. 20,000 km)
+        2000000.0 + frac * 18000000.0
+    } else {
+        // High MEO through GEO (20,000 km .. 36,000 km)
+        20000000.0 + frac * 16000000.0
+    }
+    core.Geodetic { lat_deg: lat_deg, lon_deg: lon_deg, alt_m: alt_m }
+}
+
+priv fn tag_name_for(sel: u8) -> str {
+    let k = sel % 6u8
+    if k == 0u8 {
+        "world"
+    } else if k == 1u8 {
+        "atmo"
+    } else if k == 2u8 {
+        "orbital"
+    } else if k == 3u8 {
+        "flight"
+    } else if k == 4u8 {
+        "racing"
+    } else {
+        "optics"
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Private `@budget(max_heap_allocs: 0)` Zero-Allocation Proof Wrappers
+// (Always private helpers so public hot loops keep full LLVM inlining.)
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_bvh_trace(scene: world.WorldScene, origin: core.Vec3f, dirs: [core.Vec3f]) -> u32 {
+    let hits: u32 = 0u32
+    let i: u64 = 0u64
+    while i < dirs.len() {
+        let ray = core.rayf_new(origin, dirs[i], 0.01f32, 2000.0f32, 0.0f32)
+        let h = scene.trace_ray(ray)
+        if h.hit != 0u32 {
+            hits += 1u32
+        }
+        i += 1u64
+    }
+    hits
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_atmo_aerial(
+    tbl: atmo.AtmosphereTable,
+    cam_alt_m: f32,
+    hit_alt_m: f32,
+    view_dir: core.Vec3f,
+    dist_m: f32,
+) -> f32 {
+    let (tr, insc) = tbl.aerial_perspective(cam_alt_m, hit_alt_m, view_dir, dist_m)
+    tr.b[4] + insc.b[1]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_orbital_rk4(
+    mut st: physics.OrbitalState,
+    cfg: physics.OrbitalConfig,
+    steps: u64,
+) -> f64 {
+    let i: u64 = 0u64
+    while i < steps {
+        physics.orbital_step_rk4(mut st, core.vec3d_zero(), .NadirTrack, cfg, 2.0)
+        i += 1u64
+    }
+    physics.specific_orbital_energy(st)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_flight_step(
+    mut st: physics.FlightState,
+    ctrl: physics.FlightControl,
+    cfg: physics.AeroConfig,
+    air: core.AirSample,
+    ground: core.SurfaceQuery,
+    steps: u64,
+) -> f64 {
+    let i: u64 = 0u64
+    while i < steps {
+        physics.flight_step(mut st, ctrl, cfg, air, ground, 0.01)
+        i += 1u64
+    }
+    st.pos_enu.z
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_racing_step(
+    mut st: physics.RacingState,
+    ctrl: physics.RacingControl,
+    cfg: physics.CarConfig,
+    track: core.CorridorSample,
+    steps: u64,
+) -> f64 {
+    let i: u64 = 0u64
+    while i < steps {
+        physics.racing_step(mut st, ctrl, cfg, track, 0.01)
+        i += 1u64
+    }
+    st.lap_s_m
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_micro_simd(
+    mut sys: physics.MicroEntitySystem,
+    params: physics.MicroStepParams,
+) -> f32 {
+    physics.step_micro_entities_simd(mut sys, params, 0.016f32)
+    sys.blocks[0].sway_x[0]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_rl_pool_step(
+    mut pool: kernel.RlPool,
+    actions: [f32],
+    mut rewards: [f32],
+    mut dones: [u8],
+) {
+    pool.step(actions, mut rewards, mut dones)
+}
+
+// ----------------------------------------------------------------------------
+// 1. Formal Statechart (`@derive(verify.Statechart)` + `verify.explore`)
+// ----------------------------------------------------------------------------
+
+test "statechart_sim_phase_explore_safety_reachability_no_deadlock" {
+    // 1. Verify compile-time @derive(verify.Statechart) reflection for all 6 phases
+    let nodes = verify.Statechart.chart_nodes<SimPhase>()
+    assert nodes.len() == 6u64
+    assert nodes[0].id == "Uninitialized" && nodes[0].mark is verify.ChartMark.Initial
+    assert nodes[1].id == "Ready"
+    assert nodes[2].id == "Stepping"
+    assert nodes[3].id == "Observing"
+    assert nodes[4].id == "Forked"
+    assert nodes[5].id == "Closed" && nodes[5].mark is verify.ChartMark.Terminal
+
+    let init_m = SimMachine {
+        phase: SimPhase.Uninitialized,
+        step_count: 0u64,
+        obs_epoch: 0u64,
+        fork_count: 0u64,
+        has_scene: false,
+    }
+    assert verify.Statechart.chart_id(init_m) == "Uninitialized"
+    assert verify.Statechart.chart_detail(init_m).contains("has_scene=false")
+
+    let enum_mermaid = verify.render_enum_statechart<SimPhase>("bigsky_sim_phase")
+    assert enum_mermaid.starts_with("stateDiagram-v2\n")
+    assert enum_mermaid.contains("[*] --> Uninitialized\n")
+    assert enum_mermaid.contains("Closed --> [*]\n")
+
+    // 2. Exhaustive BFS exploration: prove safety invariants + zero deadlock
+    let sound_model = SimSpec { mode: SimSpecMode.Sound, max_steps: 2u64, max_forks: 2u64 }
+    let sp = verify.spec<SimSpec, SimMachine, SimAction>(sound_model)
+    let space = sp.explore(.{ name: "bigsky_sim_lifecycle", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() >= 12u64
+    assert space.generated_edges() >= 20u64
+
+    // 3. Prove full reachability of all 6 SimPhase states (zero unreachable nodes!)
+    let explored = sp.try_explore(.{ name: "bigsky_sim_lifecycle", deadlock: true })
+    assert explored.verdict is verify.Proof.Proved { .. }
+    let chart = verify.Spec.render_statechart(sound_model, "bigsky_sim_lifecycle", explored)
+    assert chart.contains("%% verdict: PROVED bigsky_sim_lifecycle")
+    assert !chart.contains("%% unreachable:")
+    assert chart.contains("Uninitialized")
+    assert chart.contains("Ready")
+    assert chart.contains("Stepping")
+    assert chart.contains("Observing")
+    assert chart.contains("Forked")
+    assert chart.contains("Closed")
+
+    // 4. Prove liveness under weak fairness: any allocated session eventually reaches Ready
+    sp.liveness(space, .{ name: "bigsky_sim_liveness" })
+
+    // 5. Fail-first mutation gate: verify our invariants catch a use-after-close bug!
+    let mutant = SimSpec { mode: SimSpecMode.UseAfterCloseBug, max_steps: 2u64, max_forks: 2u64 }
+    let mutant_sp = verify.spec<SimSpec, SimMachine, SimAction>(mutant)
+    let mutant_verdict = mutant_sp.try_explore(.{ name: "bigsky_sim_mutant", deadlock: true }).verdict
+    verify.breaks(
+        "use_after_close_observe",
+        mutant_verdict,
+        op: .Some("observe"),
+        kind: .Some(verify.FailureKind.Custom("active_without_scene")),
+    ).assert_caught()
+}
+
+// ----------------------------------------------------------------------------
+// 2. Geodesy & Floating-Origin Property Tests (`verify.property` + `@derive(std.Draw)`)
+// ----------------------------------------------------------------------------
+
+test "property_geodesy_ecef_roundtrip_subsea_to_geo" {
+    verify.property(
+        verify.TrialOptions { seed: 20260101u64, trials: 250u64, name: "geodesy_ecef_roundtrip" },
+    ) { mut t =>
+        let inp = t.draw<GeoDrawInput>()
+        let g = decode_geodetic_sample(inp)
+        let ecef = core.geodetic_to_ecef(g)
+        let rt = core.ecef_to_geodetic(ecef)
+        let d_lat = std.f64.abs(rt.lat_deg - g.lat_deg)
+        let d_lon = std.f64.abs(rt.lon_deg - g.lon_deg)
+        let d_alt = std.f64.abs(rt.alt_m - g.alt_m)
+        // Also verify ENU <-> ECEF roundtrip at this random geodetic frame
+        let frame = core.tangent_frame_at(g)
+        let enu_back = core.ecef_to_enu(frame, core.enu_to_ecef(frame, core.vec3d(123.45, -678.9, 42.25)))
+        let enu_err = core.v3d_len(core.v3d_sub(enu_back, core.vec3d(123.45, -678.9, 42.25)))
+        d_lat < 1.0e-9 && d_lon < 1.0e-9 && d_alt < 1.0e-4 && enu_err < 1.0e-6
+    }
+
+    // Explicit pole & extreme altitude boundary checks (-5 km trench, 500 km LEO, 36,000 km GEO)
+    let extremes: [core.Geodetic; 6] = [
+        core.Geodetic { lat_deg: 90.0, lon_deg: 0.0, alt_m: -5000.0 },
+        core.Geodetic { lat_deg: -90.0, lon_deg: 0.0, alt_m: 36000000.0 },
+        core.Geodetic { lat_deg: 0.0, lon_deg: 180.0, alt_m: 500000.0 },
+        core.Geodetic { lat_deg: 0.0, lon_deg: -180.0, alt_m: 35786000.0 },
+        core.Geodetic { lat_deg: 39.0968, lon_deg: -120.0324, alt_m: 1897.0 },
+        core.Geodetic { lat_deg: -45.5, lon_deg: 170.25, alt_m: -4999.5 },
+    ]
+    for i in 0..6u64 {
+        let g = extremes[i]
+        let rt = core.ecef_to_geodetic(core.geodetic_to_ecef(g))
+        assert std.f64.abs(rt.lat_deg - g.lat_deg) < 1.0e-9
+        assert std.f64.abs(rt.alt_m - g.alt_m) < 1.0e-4
+        if std.f64.abs(g.lat_deg) < 89.999 && std.f64.abs(g.lon_deg) < 179.999 {
+            assert std.f64.abs(rt.lon_deg - g.lon_deg) < 1.0e-9
+        }
+    }
+}
+
+test "property_floating_origin_leo_500km_5mm_precision" {
+    verify.property(
+        verify.TrialOptions { seed: 20260202u64, trials: 200u64, name: "floating_origin_leo_5mm" },
+    ) { mut t =>
+        let inp = t.draw<LeoOffsetDrawInput>()
+        let lat_deg = (inp.lat_raw % 1700001u32).to_f64() * 1.0e-4 - 85.0
+        let lon_deg = (inp.lon_raw % 3599999u32).to_f64() * 1.0e-4 - 179.9999
+        let ground_geo = core.Geodetic { lat_deg: lat_deg, lon_deg: lon_deg, alt_m: 1200.0 }
+        let frame = core.tangent_frame_at(ground_geo)
+
+        // Random ground target offset within +/-200 m of nadir beneath a 500 km LEO sensor
+        let off_e = (inp.ground_e_raw % 400001u32).to_f64() * 1.0e-3 - 200.0
+        let off_n = (inp.ground_n_raw % 400001u32).to_f64() * 1.0e-3 - 200.0
+        let off_u = (inp.ground_u_raw % 5001u16).to_f64() * 1.0e-2
+        let p_a_enu = core.vec3d(off_e, off_n, off_u)
+        let sep_m: f64 = 0.005
+        let p_b_enu = if (inp.spacing_axis % 2u8) == 0u8 {
+            core.vec3d(off_e + sep_m, off_n, off_u)
+        } else {
+            core.vec3d(off_e, off_n + sep_m, off_u)
+        }
+
+        // Camera in 500 km LEO directly above the tangent frame origin
+        let cam_enu = core.vec3d(0.0, 0.0, 500000.0)
+        let cam_ecef = core.enu_to_ecef(frame, cam_enu)
+        let fo = core.floating_origin_at(cam_ecef, frame)
+
+        let p_a_ecef = core.enu_to_ecef(frame, p_a_enu)
+        let p_b_ecef = core.enu_to_ecef(frame, p_b_enu)
+
+        // Check ECEF -> camera-local f32 floating-origin rebase preserves 5 mm spacing within < 0.1 mm
+        let ra_ecef = core.rebase_ecef_to_camera_f32(fo, p_a_ecef)
+        let rb_ecef = core.rebase_ecef_to_camera_f32(fo, p_b_ecef)
+        let d_ecef = core.v3f_sub(rb_ecef, ra_ecef)
+        let horiz_dist_ecef = std.f64.sqrt(
+            d_ecef.x.to_f64() * d_ecef.x.to_f64() + d_ecef.y.to_f64() * d_ecef.y.to_f64(),
+        )
+
+        // Check ENU -> camera-local f32 floating-origin rebase preserves 5 mm spacing within < 0.1 mm
+        let ra_enu = core.rebase_enu_to_camera_f32(cam_enu, p_a_enu)
+        let rb_enu = core.rebase_enu_to_camera_f32(cam_enu, p_b_enu)
+        let d_enu = core.v3f_sub(rb_enu, ra_enu)
+        let horiz_dist_enu = std.f64.sqrt(
+            d_enu.x.to_f64() * d_enu.x.to_f64() + d_enu.y.to_f64() * d_enu.y.to_f64(),
+        )
+
+        std.f64.abs(horiz_dist_ecef - sep_m) < 1.0e-4 && std.f64.abs(horiz_dist_enu - sep_m) < 1.0e-4
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 3. Physical Conservation Laws
+// ----------------------------------------------------------------------------
+
+test "invariant_orbital_two_body_conservation_and_j2_nodal_precession" {
+    // 1. Two-body LEO orbital specific energy & angular momentum conserved to < 1e-7 over 1 full orbit
+    let el = physics.KeplerElements {
+        a_m: core.WGS84_A + 520000.0,
+        e: 0.025,
+        inc_rad: 51.6 * core.DEG_TO_RAD,
+        raan_rad: 42.0 * core.DEG_TO_RAD,
+        argp_rad: 28.0 * core.DEG_TO_RAD,
+        nu_rad: 0.0,
+    }
+    let st = physics.orbital_state_from_kepler(el, 0.0, 480.0, 60.0)
+    let cfg_2b = physics.OrbitalConfig.two_body()
+    let e0 = physics.specific_orbital_energy(st)
+    let h0 = physics.specific_angular_momentum(st)
+    let h0_mag = core.v3d_len(h0)
+    let period = physics.orbital_period_s(el.a_m)
+
+    let steps: u64 = 600u64
+    let dt = period / steps.to_f64()
+    for _i in 0..steps {
+        physics.orbital_step_rk4(mut st, core.vec3d_zero(), .NadirTrack, cfg_2b, dt)
+    }
+
+    let e1 = physics.specific_orbital_energy(st)
+    let h1 = physics.specific_angular_momentum(st)
+    let h1_mag = core.v3d_len(h1)
+    assert verify_rel_err_f64(e1, e0, 1.0) < 1.0e-7
+    assert verify_rel_err_f64(h1_mag, h0_mag, 1.0) < 1.0e-7
+    assert core.v3d_len(core.v3d_sub(h1, h0)) / h0_mag < 1.0e-7
+
+    // 2. J2 secular nodal precession vs independent analytical formula -3/2 * J2 * n * (R/p)^2 * cos(i)
+    let sso = physics.sun_synchronous_elements(500000.0, 10.5)
+    let st_j2 = physics.orbital_state_from_kepler(sso, 0.0, 450.0, 40.0)
+    let cfg_j2 = physics.OrbitalConfig.j2_only()
+    let el0 = physics.eci_to_kepler(st_j2.pos_eci, st_j2.vel_eci)
+    let p_sso = physics.orbital_period_s(sso.a_m)
+    let total_t = 2.0 * p_sso
+    let j2_steps: u64 = 1200u64
+    let j2_dt = total_t / j2_steps.to_f64()
+    for _k in 0..j2_steps {
+        physics.orbital_step_rk4(mut st_j2, core.vec3d_zero(), .NadirTrack, cfg_j2, j2_dt)
+    }
+    let el1 = physics.eci_to_kepler(st_j2.pos_eci, st_j2.vel_eci)
+    let d_raan = physics.wrap_angle_rad(el1.raan_rad - el0.raan_rad)
+
+    // Independent analytical derivation: -3/2 * J2 * n * (R_e / p)^2 * cos(i)
+    let n_mean = core.safe_sqrt_f64(core.EARTH_MU / (sso.a_m * sso.a_m * sso.a_m))
+    let p_semi = sso.a_m * (1.0 - sso.e * sso.e)
+    let r_over_p = core.WGS84_A / p_semi
+    let analytic_rate = -1.5 * core.EARTH_J2 * n_mean * r_over_p * r_over_p * std.f64.cos(sso.inc_rad)
+    let expected_d_raan = analytic_rate * total_t
+
+    assert verify_rel_err_f64(
+        physics.j2_nodal_precession_rate(sso.a_m, sso.e, sso.inc_rad),
+        analytic_rate,
+        1.0e-12,
+    ) < 1.0e-9
+    assert d_raan > 0.0
+    assert verify_rel_err_f64(d_raan, expected_d_raan, 1.0e-9) < 0.03
+}
+
+test "invariant_hydro_shallow_water_dam_break_conservation_and_positivity" {
+    // Steep dam-break wave over curved valley topography: exact volume conservation (< 1e-5) + h >= 0
+    let hg = physics.HydroGrid2D.new(36u64, 36u64, 2.0f32, 0.0f32, 0.0f32)
+    for iy in 0..hg.ny {
+        for ix in 0..hg.nx {
+            let dx = ix.to_f32() - 18.0f32
+            let dy = iy.to_f32() - 18.0f32
+            let id = hg.idx(ix, iy)
+            hg.bed_z[id] = 0.02f32 * (dx * dx + dy * dy) + 0.15f32 * std.f32.sin(ix.to_f32() * 0.4f32)
+            // Steep dam column on western half of the basin
+            if ix >= 4u64 && ix <= 14u64 && iy >= 8u64 && iy <= 28u64 {
+                hg.depth[id] = 3.5f32
+                hg.mom_x[id] = 2.0f32
+            }
+        }
+    }
+    let vol0 = hg.total_water_volume()
+    assert vol0 > 2500.0
+
+    for _step in 0..60u64 {
+        hg.step(0.04f32)
+        // Strict positivity & finiteness invariant at every single cell on every step
+        for c in 0..hg.depth.len() {
+            assert std.f32.is_finite(hg.depth[c])
+            assert hg.depth[c] >= 0.0f32
+            assert std.f32.is_finite(hg.mom_x[c])
+            assert std.f32.is_finite(hg.mom_y[c])
+        }
+    }
+    let vol_end = hg.total_water_volume()
+    assert verify_rel_err_f64(vol_end, vol0, 1.0) < 1.0e-5
+    // Confirm dam wave actually propagated eastward across the dry bed
+    assert hg.depth[hg.idx(20u64, 18u64)] > 0.05f32
+}
+
+test "invariant_planck_blackbody_radiometric_roundtrip_property" {
+    verify.property(
+        verify.TrialOptions { seed: 20260303u64, trials: 200u64, name: "planck_roundtrip_200_1800k" },
+    ) { mut t =>
+        let inp = t.draw<PlanckDrawInput>()
+        let temp_k = 200.0 + (inp.temp_raw % 1600001u32).to_f64() * 1.0e-3
+        // 1. Exact f64 Planck round-trip across MWIR (4.0 um) and LWIR (10.5 um)
+        let lam_nm: f64 = if (inp.band_sel % 2u8) == 0u8 { 10500.0 } else { 4000.0 }
+        let rad_f64 = core.planck_radiance_nm(lam_nm, temp_k)
+        let rt_f64 = core.inverse_planck_temp_k(lam_nm, rad_f64)
+        if std.f64.abs(rt_f64 - temp_k) >= 1.0e-6 {
+            return false
+        }
+        // 2. Spectrum16 `blackbody_spectrum` (f32 LWIR band 15) round-trip within < 1e-4 K
+        let sp = core.blackbody_spectrum(temp_k.to_f32(), 1.0f32)
+        let lwir_rad = sp.lwir_10500().to_f64()
+        let rt_spec = core.inverse_planck_temp_k(10500.0, lwir_rad)
+        let temp_f32_d = temp_k.to_f32().to_f64()
+        if std.f64.abs(rt_spec - temp_f32_d) >= 1.0e-4 {
+            return false
+        }
+        // 3. Monotonicity: hotter blackbody radiates strictly more LWIR and MWIR power
+        let sp_hot = core.blackbody_spectrum((temp_k + 5.0).to_f32(), 1.0f32)
+        sp_hot.lwir_10500() > sp.lwir_10500() && sp_hot.mwir_4000() > sp.mwir_4000()
+    }
+}
+
+test "invariant_atmosphere_v2_beer_lambert_and_leo_limb" {
+    let sun_dir = core.v3f_norm(core.vec3f(0.8f32, 0.0f32, 0.6f32))
+    let tbl_clear = atmo.AtmosphereTable.build(atmo.preset_spec(.AlpineClear), sun_dir)
+    let tbl_rural = atmo.AtmosphereTable.build(atmo.preset_spec(.SierraRural), sun_dir)
+    let tbl_smoke = atmo.AtmosphereTable.build(atmo.preset_spec(.WildfireSmoke), sun_dir)
+    let tbl_orbit = atmo.AtmosphereTable.build(atmo.preset_spec(.OrbitalLimb), sun_dir)
+
+    // 1. Beer-Lambert transmittance strictly bounded in [0, 1] across all 16 bands, altitudes, & angles
+    let alts: [f32; 5] = [0.0f32, 1500.0f32, 10000.0f32, 40000.0f32, 500000.0f32]
+    let mus: [f32; 6] = [-0.45f32, -0.365f32, 0.05f32, 0.25f32, 0.60f32, 1.0f32]
+    for ai in 0..5u64 {
+        for mi in 0..6u64 {
+            let tr = tbl_rural.sun_transmittance(alts[ai], mus[mi])
+            for b in 0..16u64 {
+                assert std.f32.is_finite(tr.b[b])
+                assert tr.b[b] >= 0.0f32 && tr.b[b] <= 1.00001f32
+            }
+        }
+    }
+
+    // 2. Monotonicity with optical depth:
+    //    (a) Higher aerosol/smoke optical depth => lower transmittance in VIS/NIR
+    let t_clear = tbl_clear.sun_transmittance(0.0f32, 0.8f32)
+    let t_rural = tbl_rural.sun_transmittance(0.0f32, 0.8f32)
+    let t_smoke = tbl_smoke.sun_transmittance(0.0f32, 0.8f32)
+    for b in 0..12u64 {
+        assert t_clear.b[b] >= t_rural.b[b]
+        assert t_rural.b[b] > t_smoke.b[b]
+    }
+    //    (b) Longer slant path (lower sun elevation mu) => lower transmittance
+    let t_mu_hi = tbl_rural.sun_transmittance(0.0f32, 0.95f32)
+    let t_mu_mid = tbl_rural.sun_transmittance(0.0f32, 0.45f32)
+    let t_mu_lo = tbl_rural.sun_transmittance(0.0f32, 0.12f32)
+    for b in 0..12u64 {
+        assert t_mu_hi.b[b] > t_mu_mid.b[b]
+        assert t_mu_mid.b[b] > t_mu_lo.b[b]
+    }
+    //    (c) Aerial perspective segment transmittance decreases monotonically with distance
+    let view_horiz = core.v3f_norm(core.vec3f(0.995f32, 0.0f32, 0.1f32))
+    let (ap_t1, ap_in1) = tbl_rural.aerial_perspective(500.0f32, 600.0f32, view_horiz, 1000.0f32)
+    let (ap_t2, ap_in2) = tbl_rural.aerial_perspective(500.0f32, 1000.0f32, view_horiz, 5000.0f32)
+    let (ap_t3, ap_in3) = tbl_rural.aerial_perspective(500.0f32, 2500.0f32, view_horiz, 20000.0f32)
+    for b in 0..9u64 {
+        assert ap_t1.b[b] <= 1.00001f32 && ap_t1.b[b] >= ap_t2.b[b] && ap_t2.b[b] >= ap_t3.b[b] && ap_t3.b[b] >= 0.0f32
+        assert ap_in3.b[b] >= ap_in2.b[b] && ap_in2.b[b] >= ap_in1.b[b]
+    }
+
+    // 3. 500 km LEO curved atmospheric limb radiance > deep space (exact 0.0) across ALL visible bands (0..9)
+    let limb_dir = core.v3f_norm(core.vec3f(0.93014f32, 0.0f32, -0.36721f32))
+    let space_dir = core.v3f_norm(core.vec3f(0.95343f32, 0.0f32, -0.30160f32))
+    let limb_rad = tbl_orbit.sky_radiance(500000.0f32, limb_dir)
+    let space_rad = tbl_orbit.sky_radiance(500000.0f32, space_dir)
+    for b in 0..16u64 {
+        assert space_rad.b[b] == 0.0f32
+        assert std.f32.is_finite(limb_rad.b[b]) && limb_rad.b[b] >= 0.0f32
+    }
+    for b in 0..9u64 {
+        assert limb_rad.b[b] > space_rad.b[b]
+    }
+    assert limb_rad.b[1] > limb_rad.b[6] * 1.3f32
+}
+
+test "invariant_seed_replay_token_bijection_and_rl_fork_equivalence" {
+    // 1. Property test: Seed.child determinism + bt1_ replay token exact bijection
+    verify.property(
+        verify.TrialOptions { seed: 20260404u64, trials: 200u64, name: "seed_replay_bijection" },
+    ) { mut t =>
+        let inp = t.draw<SeedDrawInput>()
+        let root = core.Seed.from_u64(inp.base_val)
+        let tag = tag_name_for(inp.tag_sel)
+        let c1 = root.child(tag, inp.idx_a)
+        let c2 = root.child(tag, inp.idx_a)
+        if c1 != c2 {
+            return false
+        }
+        if inp.idx_a != inp.idx_b && root.child(tag, inp.idx_b) == c1 {
+            return false
+        }
+        let tok = c1.replay_token()
+        if !tok.starts_with("bt1_") || tok.len() != 20u64 {
+            return false
+        }
+        let parsed = try {
+            core.Seed.from_replay_token(tok)?
+        } catch {
+            Malformed { .. } => return false
+        }
+        parsed == c1
+    }
+
+    // Reject malformed replay tokens
+    let bad = try core.Seed.from_replay_token("bad_token")
+    assert bad.is_err()
+
+    // 2. O(1) RlPool.fork_env bit-exact trajectory equivalence across Orbital, Flight, and Racing!
+    let domains: [u32; 3] = [
+        kernel.RL_DOMAIN_ORBITAL,
+        kernel.RL_DOMAIN_FLIGHT,
+        kernel.RL_DOMAIN_RACING,
+    ]
+    for di in 0..3u64 {
+        let dom = domains[di]
+        let n: u64 = 32u64
+        let pool = kernel.RlPool.new(dom, n, 7000u64 + di)
+        let acts: Vec<f32> = Vec.filled(n * kernel.RL_ACT_DIM, 0.0f32)
+        let rews: Vec<f32> = Vec.filled(n, 0.0f32)
+        let dones: Vec<u8> = Vec.filled(n, 0u8)
+
+        // Advance env 0 away from initial state
+        acts[0] = 0.25f32
+        acts[1] = 0.40f32
+        acts[2] = -0.10f32
+        acts[3] = 0.30f32
+        for _w in 0..5u64 {
+            pool.step(acts.view_of(), mut rews, mut dones)
+        }
+
+        // O(1) fork env 0 -> env 1 and env 2 with identical seed & identical actions
+        assert pool.fork_env(0u64, 1u64, 55555u64)
+        assert pool.fork_env(0u64, 2u64, 55555u64)
+        for ch in 0..4u64 {
+            let av = 0.15f32 * (ch.to_f32() + 1.0f32) - 0.20f32
+            acts[1u64 * 4u64 + ch] = av
+            acts[2u64 * 4u64 + ch] = av
+        }
+        for _s in 0..10u64 {
+            pool.step(acts.view_of(), mut rews, mut dones)
+            assert rews[1].to_bits() == rews[2].to_bits()
+            assert dones[1] == dones[2]
+        }
+        let s1 = pool.get_state(1u64)
+        let s2 = pool.get_state(2u64)
+        let o1 = pool.get_obs(1u64)
+        let o2 = pool.get_obs(2u64)
+        assert s1.x.to_bits() == s2.x.to_bits()
+        assert s1.y.to_bits() == s2.y.to_bits()
+        assert s1.z.to_bits() == s2.z.to_bits()
+        assert s1.vx.to_bits() == s2.vx.to_bits()
+        assert s1.vy.to_bits() == s2.vy.to_bits()
+        assert s1.vz.to_bits() == s2.vz.to_bits()
+        assert o1.pos_err.to_bits() == o2.pos_err.to_bits()
+        assert o1.vel_err.to_bits() == o2.vel_err.to_bits()
+        assert o1.att_err.to_bits() == o2.att_err.to_bits()
+        assert o1.rate_err.to_bits() == o2.rate_err.to_bits()
+        assert o1.resource_frac.to_bits() == o2.resource_frac.to_bits()
+        assert o1.hazard_metric.to_bits() == o2.hazard_metric.to_bits()
+        assert o1.progress.to_bits() == o2.progress.to_bits()
+        assert o1.step_frac.to_bits() == o2.step_frac.to_bits()
+
+        // Counterfactual divergence on env 2 must separate cleanly from env 1
+        acts[2u64 * 4u64] = -0.90f32
+        acts[2u64 * 4u64 + 1u64] = -0.85f32
+        for _d in 0..4u64 {
+            pool.step(acts.view_of(), mut rews, mut dones)
+        }
+        let s1d = pool.get_state(1u64)
+        let s2d = pool.get_state(2u64)
+        let sep = std.f32.abs(s1d.x - s2d.x)
+            + std.f32.abs(s1d.y - s2d.y)
+            + std.f32.abs(s1d.vx - s2d.vx)
+            + std.f32.abs(s1d.vy - s2d.vy)
+        assert sep > 1.0e-4f32
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 4. Zero-Allocation `@budget(max_heap_allocs: 0)` Proofs Across All Hot Loops
+// ----------------------------------------------------------------------------
+
+test "invariant_zero_alloc_hot_loops_budget" {
+    // 1. BVH `WorldScene.trace_ray`
+    let seed = core.Seed.from_u64(909u64)
+    let origin = core.tangent_frame_at(core.Geodetic { lat_deg: 39.1, lon_deg: -120.1, alt_m: 1850.0 })
+    let scene = world.WorldScene.new(origin)
+    let tree_blas = scene.add_blas(world.build_conifer_blas(world.ConiferParams.default_sierra(), seed))
+    let bldg_blas = scene.add_blas(world.build_building_blas(world.BuildingParams.default_cabin(), seed))
+    let _ = scene.add_instance(tree_blas, core.vec3d(0.0, 0.0, 0.0), core.quatd_identity(), core.vec3f(1.0f32, 1.0f32, 1.0f32), world.OVERRIDE_NONE, world.OVERRIDE_NONE)
+    let _ = scene.add_instance(bldg_blas, core.vec3d(10.0, 2.0, 0.0), core.quatd_identity(), core.vec3f(1.0f32, 1.0f32, 1.0f32), world.OVERRIDE_NONE, world.OVERRIDE_NONE)
+    scene.build_tlas()
+
+    let dirs: Vec<core.Vec3f> = Vec.with_capacity(32u64)
+    for i in 0..32u64 {
+        let ang = core.TAU_F32 * i.to_f32() / 32.0f32
+        dirs.push(core.v3f_norm(core.vec3f(std.f32.cos(ang) * 0.35f32, std.f32.sin(ang) * 0.35f32, -1.0f32)))
+    }
+    let bvh_hits = zero_alloc_bvh_trace(scene, core.vec3f(4.0f32, 0.0f32, 40.0f32), dirs.view_of())
+    assert bvh_hits > 0u32
+
+    // 2. `atmo.AtmosphereTable.aerial_perspective`
+    let tbl = atmo.AtmosphereTable.build(
+        atmo.preset_spec(.SierraRural),
+        core.v3f_norm(core.vec3f(0.5f32, 0.2f32, 0.84f32)),
+    )
+    let ap_sum = zero_alloc_atmo_aerial(
+        tbl,
+        1200.0f32,
+        200.0f32,
+        core.v3f_norm(core.vec3f(0.9f32, 0.0f32, -0.4f32)),
+        4500.0f32,
+    )
+    assert std.f32.is_finite(ap_sum) && ap_sum > 0.0f32
+
+    // 3. `physics.orbital_step_rk4`
+    let orb_st = physics.orbital_state_from_kepler(
+        physics.sun_synchronous_elements(500000.0, 10.5),
+        0.0,
+        420.0,
+        40.0,
+    )
+    let orb_e = zero_alloc_orbital_rk4(mut orb_st, physics.OrbitalConfig.full_leo(), 25u64)
+    assert orb_e < 0.0
+
+    // 4. `physics.flight_step`
+    let aero = physics.AeroConfig.general_aviation()
+    let flt_st = physics.flight_trim_level(1500.0, 58.0, 0.2, aero)
+    let flt_ctrl = physics.flight_trim_control(flt_st, aero)
+    let air = core.AirSample {
+        wind_x: 2.0f32,
+        wind_y: -1.0f32,
+        wind_z: 0.0f32,
+        density_kg_m3: physics.isa_air_density_kg_m3(1500.0).to_f32(),
+        pressure_pa: 84556.0f32,
+        temperature_k: 278.4f32,
+        cloud_lwc_g_m3: 0.0f32,
+        visibility_m: 20000.0f32,
+    }
+    let ground = core.SurfaceQuery {
+        height_m: 0.0f32,
+        normal_x: 0.0f32,
+        normal_y: 0.0f32,
+        normal_z: 1.0f32,
+        roughness: 0.05f32,
+        grip: 0.95f32,
+        wetness: 0.0f32,
+        fuel_load_kg_m2: 0.0f32,
+        material_id: core.MAT_ASPHALT,
+        semantic_id: core.SEM_ROAD_SURFACE,
+    }
+    let flt_z = zero_alloc_flight_step(mut flt_st, flt_ctrl, aero, air, ground, 25u64)
+    assert std.f64.abs(flt_z - 1500.0) < 5.0
+
+    // 5. `physics.racing_step`
+    let car_cfg = physics.CarConfig.gt3_racecar()
+    let race_st = physics.racing_state_init(core.vec3d_zero(), 0.0, 35.0, car_cfg)
+    let race_ctrl = physics.RacingControl { steer: 0.15f32, throttle: 0.5f32, brake: 0.0f32 }
+    let track = core.CorridorSample {
+        s_m: 0.0,
+        lateral_offset_m: 0.0f32,
+        center_x: 0.0,
+        center_y: 0.0,
+        center_z: 0.0,
+        tangent: core.vec3f(1.0f32, 0.0f32, 0.0f32),
+        normal: core.vec3f(0.0f32, 0.0f32, 1.0f32),
+        banking_rad: 0.05f32,
+        half_width_m: 7.5f32,
+        grip: 1.05f32,
+        wetness: 0.0f32,
+        roughness: 0.04f32,
+        on_kerb: 0u32,
+        off_track: 0u32,
+    }
+    let lap_s = zero_alloc_racing_step(mut race_st, race_ctrl, car_cfg, track, 25u64)
+    assert lap_s > 0.0
+
+    // 6. `physics.step_micro_entities_simd`
+    let micro = physics.MicroEntitySystem.with_capacity(256u64)
+    for i in 0..256u64 {
+        let kd = if (i % 4u64) == 0u64 {
+            core.MICRO_ENTITY_TREE
+        } else if (i % 4u64) == 1u64 {
+            core.MICRO_ENTITY_VEHICLE
+        } else if (i % 4u64) == 2u64 {
+            core.MICRO_ENTITY_EMBER
+        } else {
+            core.MICRO_ENTITY_VESSEL
+        }
+        micro.push(core.MicroEntity {
+            x: (i % 16u64).to_f32() * 5.0f32,
+            y: (i / 16u64).to_f32() * 5.0f32,
+            z: if kd == core.MICRO_ENTITY_EMBER { 12.0f32 } else { 0.0f32 },
+            vx: if kd == core.MICRO_ENTITY_VEHICLE { 15.0f32 } else { 0.0f32 },
+            vy: 0.0f32,
+            vz: 0.0f32,
+            yaw: 0.0f32,
+            sway_x: 0.0f32,
+            sway_y: 0.0f32,
+            scale: 1.0f32,
+            temp_k: if kd == core.MICRO_ENTITY_EMBER { 1000.0f32 } else { 293.15f32 },
+            scorch: 0.0f32,
+            kind: kd,
+            proto_id: 0u32,
+            instance_id: i.to_u32(),
+            phase: i.to_f32() * 0.1f32,
+        })
+    }
+    let sw0 = zero_alloc_micro_simd(mut micro, physics.MicroStepParams.default_breeze())
+    assert std.f32.is_finite(sw0)
+
+    // 7. `kernel.RlPool.step` across all 3 domains
+    let doms: [u32; 3] = [
+        kernel.RL_DOMAIN_ORBITAL,
+        kernel.RL_DOMAIN_FLIGHT,
+        kernel.RL_DOMAIN_RACING,
+    ]
+    let rl_acts: Vec<f32> = Vec.filled(64u64 * kernel.RL_ACT_DIM, 0.1f32)
+    let rl_rews: Vec<f32> = Vec.filled(64u64, 0.0f32)
+    let rl_dones: Vec<u8> = Vec.filled(64u64, 0u8)
+    for di in 0..3u64 {
+        let pool = kernel.RlPool.new(doms[di], 64u64, 300u64 + di)
+        // Warm up, then prove strictly zero heap allocations on hot step
+        pool.step(rl_acts.view_of(), mut rl_rews, mut rl_dones)
+        zero_alloc_rl_pool_step(mut pool, rl_acts.view_of(), mut rl_rews, mut rl_dones)
+        assert std.f32.is_finite(rl_rews[0])
+    }
+}

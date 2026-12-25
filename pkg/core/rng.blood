@@ -1,0 +1,340 @@
+namespace core
+
+// ============================================================================
+// Deterministic Hierarchical Seeding (`Seed::child`), PRNG, Replay Tokens, & Noise
+// ============================================================================
+
+@repr(C)
+@derive(Copy, Eq, Show, Default, abi.C)
+pub struct Seed {
+    pub val: u64
+}
+
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct Rng {
+    pub state: u64
+}
+
+@overflow(wrap)
+@inline
+pub fn splitmix64(x_in: u64) -> u64 {
+    let z = x_in + 0x9e3779b97f4a7c15u64
+    z = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31u64)
+}
+
+@overflow(wrap)
+pub fn fnv1a_bytes(seed_in: u64, data: [u8]) -> u64 {
+    let h = seed_in ^ 0xcbf29ce484222325u64
+    let i: u64 = 0
+    while i < data.len() {
+        h = (h ^ data[i].to_u64()) * 0x100000001b3u64
+        i += 1
+    }
+    splitmix64(h)
+}
+
+pub fn Seed.from_u64(v: u64) -> Seed {
+    Seed { val: splitmix64(v) }
+}
+
+@overflow(wrap)
+pub fn Seed.child_u64(s: Seed, index: u64) -> Seed {
+    Seed { val: splitmix64(s.val ^ splitmix64(index + 0x517cc1b727220a95u64)) }
+}
+
+@overflow(wrap)
+pub fn Seed.child(s: Seed, tag: str, index: u64) -> Seed {
+    let b: [u8] = tag
+    let h = fnv1a_bytes(s.val, b)
+    Seed { val: splitmix64(h ^ splitmix64(index + 0x9e3779b97f4a7c15u64)) }
+}
+
+priv fn hex_nibble(n: u64) -> u8 {
+    let d = n & 0xfu64
+    if d < 10 { (48u64 + d).to_u8() } else { (87u64 + d).to_u8() }
+}
+
+priv fn parse_hex_nibble(b: u8, at: u64) -> u64 fails { Malformed } {
+    if b >= 48u8 && b <= 57u8 {
+        return (b - 48u8).to_u64()
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return (b - 87u8).to_u64()
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return (b - 55u8).to_u64()
+    }
+    fail Malformed { at: at }
+}
+
+/// Encode deterministic replay token (`bt1_<16-hex>`).
+pub fn Seed.replay_token(s: Seed) -> str {
+    let out = std.bytes.Bytes.with_capacity(20)
+    out.push_str("bt1_")
+    let shift: u64 = 60
+    let i: u64 = 0
+    while i < 16 {
+        out.push_byte(hex_nibble(s.val >> shift))
+        if shift >= 4 {
+            shift -= 4
+        }
+        i += 1
+    }
+    out.to_str() catch { Malformed { .. } => "bt1_0000000000000000" }
+}
+
+/// Parse deterministic replay token (`bt1_<16-hex>`).
+pub fn Seed.from_replay_token(tok: str) -> Seed fails { Malformed } {
+    if !tok.starts_with("bt1_") || tok.len() != 20 {
+        fail Malformed { at: 0u64 }
+    }
+    let bytes: [u8] = tok
+    let v: u64 = 0
+    let i: u64 = 4
+    while i < 20 {
+        let nib = parse_hex_nibble(bytes[i], i)?
+        v = (v << 4u64) | nib
+        i += 1
+    }
+    Seed { val: v }
+}
+
+pub fn Rng.from_seed(s: Seed) -> Rng {
+    Rng { state: if s.val == 0 { 0x9e3779b97f4a7c15u64 } else { s.val } }
+}
+
+pub fn Rng.from_u64(v: u64) -> Rng {
+    Rng.from_seed(Seed.from_u64(v))
+}
+
+@overflow(wrap)
+@inline
+pub fn Rng.next_u64(mut r: Rng) -> u64 {
+    r.state = r.state + 0x9e3779b97f4a7c15u64
+    splitmix64(r.state)
+}
+
+@inline
+pub fn Rng.next_f32(mut r: Rng) -> f32 {
+    let bits = r.next_u64() >> 40u64
+    bits.to_f32() * (1.0 / 16777216.0)
+}
+
+@inline
+pub fn Rng.next_f64(mut r: Rng) -> f64 {
+    let bits = r.next_u64() >> 11u64
+    bits.to_f64() * (1.0 / 9007199254740992.0)
+}
+
+@inline
+pub fn Rng.range_f32(mut r: Rng, lo: f32, hi: f32) -> f32 {
+    lo + (hi - lo) * r.next_f32()
+}
+
+@inline
+pub fn Rng.range_f64(mut r: Rng, lo: f64, hi: f64) -> f64 {
+    lo + (hi - lo) * r.next_f64()
+}
+
+/// Standard normal N(0,1) via Box-Muller (explicitly sequenced for GCC/Clang/Blood parity).
+pub fn Rng.normal_f32(mut r: Rng) -> f32 {
+    let u1 = std.f32.max(1e-7, r.next_f32())
+    let u2 = r.next_f32()
+    let rad = safe_sqrt_f32(-2.0 * std.f32.ln(u1))
+    let theta = TAU_F32 * u2
+    rad * std.f32.cos(theta)
+}
+
+/// Uniform sample on unit disk `(x, y)`.
+pub fn Rng.unit_disk_f32(mut r: Rng) -> Vec2f {
+    let u1 = r.next_f32()
+    let u2 = r.next_f32()
+    let rad = safe_sqrt_f32(u1)
+    let phi = TAU_F32 * u2
+    Vec2f { x: rad * std.f32.cos(phi), y: rad * std.f32.sin(phi) }
+}
+
+/// Cosine-weighted hemisphere direction around +Z.
+pub fn Rng.cosine_hemisphere_f32(mut r: Rng) -> Vec3f {
+    let d = r.unit_disk_f32()
+    let z = safe_sqrt_f32(1.0 - d.x * d.x - d.y * d.y)
+    Vec3f { x: d.x, y: d.y, z: z }
+}
+
+/// Uniform direction on unit sphere.
+pub fn Rng.uniform_sphere_f32(mut r: Rng) -> Vec3f {
+    let u1 = r.next_f32()
+    let u2 = r.next_f32()
+    let z = 1.0 - 2.0 * u1
+    let rad = safe_sqrt_f32(1.0 - z * z)
+    let phi = TAU_F32 * u2
+    Vec3f { x: rad * std.f32.cos(phi), y: rad * std.f32.sin(phi), z: z }
+}
+
+// ============================================================================
+// Deterministic 2D / 3D Hash, Value Noise, FBM, Ridged FBM, & Worley Noise
+// ============================================================================
+
+@overflow(wrap)
+@inline
+pub fn hash_3i(ix: i32, iy: i32, iz: i32, seed: u64) -> u64 {
+    let x = ix.to_i64().to_u64()
+    let y = iy.to_i64().to_u64()
+    let z = iz.to_i64().to_u64()
+    let h = seed ^ (x * 0x9e3779b185ebca87u64) ^ (y * 0xc2b2ae3d27d4eb4fu64) ^ (z * 0x165667b19e3779f9u64)
+    splitmix64(h)
+}
+
+@inline
+pub fn hash_3i_f32(ix: i32, iy: i32, iz: i32, seed: u64) -> f32 {
+    (hash_3i(ix, iy, iz, seed) >> 40u64).to_f32() * (1.0 / 16777216.0)
+}
+
+@inline
+priv fn fade_f32(t: f32) -> f32 {
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+/// Deterministic 2D smooth value noise in `[0, 1]`.
+pub fn noise2_f32(x: f32, y: f32, seed: u64) -> f32 {
+    let fx = std.f32.floor(x)
+    let fy = std.f32.floor(y)
+    let ix = fx.to_i32()
+    let iy = fy.to_i32()
+    let u = fade_f32(x - fx)
+    let v = fade_f32(y - fy)
+    let c00 = hash_3i_f32(ix, iy, 0i32, seed)
+    let c10 = hash_3i_f32(ix + 1i32, iy, 0i32, seed)
+    let c01 = hash_3i_f32(ix, iy + 1i32, 0i32, seed)
+    let c11 = hash_3i_f32(ix + 1i32, iy + 1i32, 0i32, seed)
+    let a = lerp_f32(c00, c10, u)
+    let b = lerp_f32(c01, c11, u)
+    lerp_f32(a, b, v)
+}
+
+/// Deterministic 3D smooth value noise in `[0, 1]`.
+pub fn noise3_f32(x: f32, y: f32, z: f32, seed: u64) -> f32 {
+    let fx = std.f32.floor(x)
+    let fy = std.f32.floor(y)
+    let fz = std.f32.floor(z)
+    let ix = fx.to_i32()
+    let iy = fy.to_i32()
+    let iz = fz.to_i32()
+    let u = fade_f32(x - fx)
+    let v = fade_f32(y - fy)
+    let w = fade_f32(z - fz)
+    let c000 = hash_3i_f32(ix, iy, iz, seed)
+    let c100 = hash_3i_f32(ix + 1i32, iy, iz, seed)
+    let c010 = hash_3i_f32(ix, iy + 1i32, iz, seed)
+    let c110 = hash_3i_f32(ix + 1i32, iy + 1i32, iz, seed)
+    let c001 = hash_3i_f32(ix, iy, iz + 1i32, seed)
+    let c101 = hash_3i_f32(ix + 1i32, iy, iz + 1i32, seed)
+    let c011 = hash_3i_f32(ix, iy + 1i32, iz + 1i32, seed)
+    let c111 = hash_3i_f32(ix + 1i32, iy + 1i32, iz + 1i32, seed)
+    let x00 = lerp_f32(c000, c100, u)
+    let x10 = lerp_f32(c010, c110, u)
+    let x01 = lerp_f32(c001, c101, u)
+    let x11 = lerp_f32(c011, c111, u)
+    let y0 = lerp_f32(x00, x10, v)
+    let y1 = lerp_f32(x01, x11, v)
+    lerp_f32(y0, y1, w)
+}
+
+/// Multi-octave 2D FBM in `[0, 1]`.
+pub fn fbm2_f32(x: f32, y: f32, octaves: u32, seed: u64) -> f32 {
+    let sum: f32 = 0.0
+    let amp: f32 = 0.5
+    let norm: f32 = 0.0
+    let freq: f32 = 1.0
+    let s = seed
+    let i: u32 = 0
+    while i < octaves {
+        sum += amp * noise2_f32(x * freq, y * freq, s)
+        norm += amp
+        freq *= 2.03
+        amp *= 0.5
+        s = splitmix64(s)
+        i += 1u32
+    }
+    if norm > 0.0 { sum / norm } else { 0.0 }
+}
+
+/// Multi-octave 3D FBM in `[0, 1]`.
+pub fn fbm3_f32(x: f32, y: f32, z: f32, octaves: u32, seed: u64) -> f32 {
+    let sum: f32 = 0.0
+    let amp: f32 = 0.5
+    let norm: f32 = 0.0
+    let freq: f32 = 1.0
+    let s = seed
+    let i: u32 = 0
+    while i < octaves {
+        sum += amp * noise3_f32(x * freq, y * freq, z * freq, s)
+        norm += amp
+        freq *= 2.02
+        amp *= 0.5
+        s = splitmix64(s)
+        i += 1u32
+    }
+    if norm > 0.0 { sum / norm } else { 0.0 }
+}
+
+/// Ridged multifractal 2D noise in `[0, 1]` ideal for alpine terrain and river valleys.
+pub fn ridged_fbm2_f32(x: f32, y: f32, octaves: u32, seed: u64) -> f32 {
+    let sum: f32 = 0.0
+    let amp: f32 = 0.5
+    let norm: f32 = 0.0
+    let freq: f32 = 1.0
+    let s = seed
+    let i: u32 = 0
+    while i < octaves {
+        let n = 1.0 - std.f32.abs(2.0 * noise2_f32(x * freq, y * freq, s) - 1.0)
+        sum += amp * n * n
+        norm += amp
+        freq *= 2.07
+        amp *= 0.5
+        s = splitmix64(s)
+        i += 1u32
+    }
+    if norm > 0.0 { sum / norm } else { 0.0 }
+}
+
+/// Periodic 3D Worley cellular distance (`1 - d_min`) in `[0, 1]` for volumetric cumulus clouds.
+pub fn worley3_periodic_f32(x: f32, y: f32, z: f32, period: i32, seed: u64) -> f32 {
+    let px = x - std.f32.floor(x / period.to_f32()) * period.to_f32()
+    let py = y - std.f32.floor(y / period.to_f32()) * period.to_f32()
+    let pz = z - std.f32.floor(z / period.to_f32()) * period.to_f32()
+    let ix = std.f32.floor(px).to_i32()
+    let iy = std.f32.floor(py).to_i32()
+    let iz = std.f32.floor(pz).to_i32()
+    let fx = px - ix.to_f32()
+    let fy = py - iy.to_f32()
+    let fz = pz - iz.to_f32()
+    let min_d2: f32 = 4.0
+    let dz: i32 = -1i32
+    while dz <= 1i32 {
+        let cz = ((iz + dz) % period + period) % period
+        let dy: i32 = -1i32
+        while dy <= 1i32 {
+            let cy = ((iy + dy) % period + period) % period
+            let dx: i32 = -1i32
+            while dx <= 1i32 {
+                let cx = ((ix + dx) % period + period) % period
+                let h = hash_3i(cx, cy, cz, seed)
+                let ox = dx.to_f32() + ((h & 0xffffu64).to_f32() / 65536.0) - fx
+                let oy = dy.to_f32() + (((h >> 16u64) & 0xffffu64).to_f32() / 65536.0) - fy
+                let oz = dz.to_f32() + (((h >> 32u64) & 0xffffu64).to_f32() / 65536.0) - fz
+                let d2 = ox * ox + oy * oy + oz * oz
+                if d2 < min_d2 {
+                    min_d2 = d2
+                }
+                dx += 1i32
+            }
+            dy += 1i32
+        }
+        dz += 1i32
+    }
+    saturate_f32(1.0 - safe_sqrt_f32(min_d2))
+}

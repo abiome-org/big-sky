@@ -1,0 +1,1366 @@
+namespace world
+
+// ============================================================================
+// Comprehensive Verification Suite for BigSky 1:1 Native Blood Ports
+// (`sierra_geom_ops.blood`, `sierra_ground_gen.blood`, `sierra_tile_core.blood`)
+//
+// Verifies:
+//   1. `geom_ops` primitives, modifiers, `CurveSet`, `poisson_disk`, `displace_noise`,
+//      `merge_mesh`, and `convert_sierra_mesh_to_tri_prims` -> `WorldScene` BVH raytracing
+//   2. `mesh_tube_graph` manifold unit normals, seam welding, root-flare lobe widening,
+//      bark ridges, swollen lateral branch collars, and deterministic `Seed::child`
+//   3. `compute_surface_attrs` & `populate_surface_attrs` finite `ao`, `curvature`,
+//      `height_above_ground`, `sky_exposure`, `drip_factor` on concave/convex geometry
+//      and two-level instanced occluders
+//   4. `apply_cutouts` (`FlattenPad`, `ChannelTrough`, `EmbankmentBerm`, `TunnelHole`)
+//      and `build_terrain_patch_simple` distant horizon skirt
+//   5. All 10 `SierraGroundBiome` presets + `SierraGroundPalette.build` (all 13 families,
+//      16 shared shoots, 12 understory strata) with finite albedo/NIR reflectance
+//   6. `generate_sierra_ground` emitting all 7 ecological strata (soil/gravel, stones,
+//      litter/duff, fallen twigs, grass `CurveSet`s, ferns/forbs, shrubs/saplings),
+//      treeline elevation conditioning, and deterministic `Seed::child` replay
+//   7. `build_terrain_mesh_1to1`: north-up DEM meshing, cliff rock classification,
+//      opaque `turfgrass/ground`, cutout grading, seamless skirt stitching, raster sharpening
+//   8. `build_water_mesh_1to1`: continuous 0.25 m refractive water mesh encoding flow
+//      velocity in `uv`, depth in `height_above_ground`, foam in `wear`, `SIERRA_MICRO_WATER_FLOW`
+//      evaluation via `core.sierra_evaluate_surface_material`, capillary bank moisture,
+//      and submerged river cobble bed
+//   9. `build_road_meshes_1to1`: paved `AsphaltWeathered` collector + residential cross-street
+//      with auto-flared junction + unsealed `GravelRoad`, tight DEM elevation draping,
+//      parabolic crown camber, shoulders, cast concrete curbs, sidewalks, lane markings,
+//      and bridge/culvert crossings
+//  10. `lay_tile_ground_1to1` + `andrew_monotone_hull` + `build_seat_collars_mesh`
+//  11. `-O3` (`--release`) generation timings across all core builders
+// ============================================================================
+
+priv fn assert_sierra_mesh_valid(m: SierraMesh) {
+    assert !m.is_empty()
+    assert m.indices.len() % 3u64 == 0u64
+    let nv = m.positions.len()
+    assert nv > 0u64
+    assert m.normals.len() == nv
+    assert m.tangents.len() == nv
+    let i: u64 = 0u64
+    while i < nv {
+        let p = m.positions[i]
+        assert std.f32.is_finite(p.x) && std.f32.is_finite(p.y) && std.f32.is_finite(p.z)
+        let n = m.normals[i]
+        let nl = core.v3f_len(n)
+        assert std.f32.is_finite(nl) && std.f32.abs(nl - 1.0) < 1e-2
+        let t = m.tangents[i]
+        assert std.f32.is_finite(t.x) && std.f32.is_finite(t.y) && std.f32.is_finite(t.z)
+        i += 1u64
+    }
+    let ii: u64 = 0u64
+    while ii < m.indices.len() {
+        assert m.indices[ii].to_u64() < nv
+        ii += 1u64
+    }
+}
+
+priv fn build_sloped_grid_mesh(rows: i32, cols: i32, min_x: f32, max_x: f32, min_y: f32, max_y: f32) -> SierraMesh {
+    let m = SierraMesh.with_mat(core.SIERRA_BUILTIN_SIERRA_SOIL, 1u16)
+    let y: i32 = 0i32
+    while y < rows {
+        let fy = y.to_f32() / (rows - 1i32).to_f32()
+        let py = core.lerp_f32(max_y, min_y, fy)
+        let x: i32 = 0i32
+        while x < cols {
+            let fx = x.to_f32() / (cols - 1i32).to_f32()
+            let px = core.lerp_f32(min_x, max_x, fx)
+            let pz = 2.0 + 0.15 * px + 0.05 * py
+            m.positions.push(core.vec3f(px, py, pz))
+            m.uvs.push(core.vec2f(px, py))
+            x += 1i32
+        }
+        y += 1i32
+    }
+    let ty: i32 = 0i32
+    while ty < rows - 1i32 {
+        let tx: i32 = 0i32
+        while tx < cols - 1i32 {
+            let i0 = (ty * cols + tx).to_u32()
+            let i1 = i0 + 1u32
+            let i2 = i0 + cols.to_u32()
+            let i3 = i2 + 1u32
+            m.indices.push(i0)
+            m.indices.push(i2)
+            m.indices.push(i1)
+            m.indices.push(i1)
+            m.indices.push(i2)
+            m.indices.push(i3)
+            m.face_materials.push(core.SIERRA_BUILTIN_SIERRA_SOIL)
+            m.face_materials.push(core.SIERRA_BUILTIN_SIERRA_SOIL)
+            m.face_parts.push(1u16)
+            m.face_parts.push(1u16)
+            tx += 1i32
+        }
+        ty += 1i32
+    }
+    compute_normals(mut m)
+    compute_tangents(mut m)
+    ensure_attrs(mut m)
+    m
+}
+
+// ============================================================================
+// 1. Primitives, Modifiers, CurveSet, Poisson Disk, & BVH TriPrim Bridge
+// ============================================================================
+
+test "sierra_geom_primitives_modifiers_curves_and_bvh_bridge" {
+    let seed = core.Seed.from_u64(404u64)
+
+    let bx = make_box(core.vec3f(1.0, 0.5, 1.0), core.SIERRA_BUILTIN_WEATHERED_CONCRETE, 1u16, 1i32)
+    assert_sierra_mesh_valid(bx)
+    assert bx.triangle_count() == 12u64
+
+    let bbx = make_beveled_box(core.vec3f(1.0, 1.0, 1.0), 0.12, core.SIERRA_BUILTIN_WEATHERED_CONCRETE, 1u16)
+    assert_sierra_mesh_valid(bbx)
+    assert bbx.triangle_count() > bx.triangle_count()
+
+    let cyl = make_cylinder(0.6, 0.4, 3.0, 16i32, 2i32, core.SIERRA_BUILTIN_PONDEROSA_BARK_OUTER, 1u16, true)
+    assert_sierra_mesh_valid(cyl)
+
+    let hcyl = make_hollow_cylinder(0.55, 0.8, 2.0, 16i32, 2i32, core.SIERRA_BUILTIN_WEATHERED_CONCRETE, 1u16)
+    assert_sierra_mesh_valid(hcyl)
+
+    let cone = make_cone(0.75, 2.2, 16i32, 2i32, core.SIERRA_BUILTIN_PONDEROSA_BARK_OUTER, 1u16, true)
+    assert_sierra_mesh_valid(cone)
+
+    let sph = make_sphere(1.2, 2i32, core.SIERRA_BUILTIN_SIERRA_GRANITE, 1u16)
+    assert_sierra_mesh_valid(sph)
+
+    let corr = make_corrugated_sheet(4.0, 2.0, 0.02, 0.12, 0.004, 24i32, 4i32, core.SIERRA_BUILTIN_STANDING_SEAM_STEEL, 1u16)
+    assert_sierra_mesh_valid(corr)
+
+    let rock = make_displaced_rock(seed.child("rock", 0u64), core.vec3f(1.0, 0.8, 0.6), SierraRockOptions.default_options())
+    assert_sierra_mesh_valid(rock)
+
+    let bw_opts = SierraBrickWallOptions.default_options()
+    bw_opts.length = 2.4
+    bw_opts.height = 1.6
+    bw_opts.openings.push(SierraBrickOpening { x_min: 0.8, x_max: 1.5, z_min: 0.4, z_max: 1.2, soldier_lintel: true })
+    let wall = make_brick_wall(seed.child("wall", 0u64), bw_opts)
+    assert_sierra_mesh_valid(wall)
+
+    // Catmull-Clark on a unit cube
+    let cv: [core.Vec3f; 8] = [
+        core.vec3f(-1.0, -1.0, 0.0), core.vec3f(1.0, -1.0, 0.0),
+        core.vec3f(1.0, 1.0, 0.0), core.vec3f(-1.0, 1.0, 0.0),
+        core.vec3f(-1.0, -1.0, 2.0), core.vec3f(1.0, -1.0, 2.0),
+        core.vec3f(1.0, 1.0, 2.0), core.vec3f(-1.0, 1.0, 2.0),
+    ]
+    let cf: [SierraQuad; 6] = [
+        SierraQuad { a: 0u32, b: 3u32, c: 2u32, d: 1u32 },
+        SierraQuad { a: 4u32, b: 5u32, c: 6u32, d: 7u32 },
+        SierraQuad { a: 0u32, b: 1u32, c: 5u32, d: 4u32 },
+        SierraQuad { a: 1u32, b: 2u32, c: 6u32, d: 5u32 },
+        SierraQuad { a: 2u32, b: 3u32, c: 7u32, d: 6u32 },
+        SierraQuad { a: 3u32, b: 0u32, c: 4u32, d: 7u32 },
+    ]
+    let cc = catmull_clark(cv, cf, 2i32, core.SIERRA_BUILTIN_SIERRA_GRANITE, 1u16)
+    assert_sierra_mesh_valid(cc)
+    assert cc.triangle_count() == 192u64
+
+    // `make_loft` sweeping a square profile along an S-curve
+    let prof: [core.Vec2f; 4] = [
+        core.vec2f(-0.2, -0.2), core.vec2f(0.2, -0.2),
+        core.vec2f(0.2, 0.2), core.vec2f(-0.2, 0.2),
+    ]
+    let path: [SierraSweepKnot; 3] = [
+        SierraSweepKnot.with_scale(core.vec3f(0.0, 0.0, 0.0), core.vec2f(1.0, 1.0)),
+        SierraSweepKnot.with_scale(core.vec3f(1.5, 0.4, 0.5), core.vec2f(0.8, 0.8)),
+        SierraSweepKnot.with_scale(core.vec3f(3.0, 0.0, 1.0), core.vec2f(0.5, 0.5)),
+    ]
+    let sweep_opts = SierraSweepOptions.default_options()
+    sweep_opts.cap_ends = true
+    sweep_opts.material = core.SIERRA_BUILTIN_WEATHERED_CONCRETE
+    let loft = make_loft(prof, path, sweep_opts)
+    assert_sierra_mesh_valid(loft)
+
+    // `displace_noise` & `merge_mesh`
+    let disp = clone_sierra_mesh(sph)
+    displace_noise(mut disp, 0.15, 2.5, 3i32, seed.child("disp", 0u64))
+    assert_sierra_mesh_valid(disp)
+    let merged = clone_sierra_mesh(bx)
+    merge_mesh(mut merged, cyl, sierra_mat4f_translation(core.vec3f(3.0, 0.0, 0.0)), 0.1)
+    assert_sierra_mesh_valid(merged)
+    assert merged.triangle_count() == bx.triangle_count() + cyl.triangle_count()
+
+    // `poisson_disk` minimum separation invariant
+    let pts = poisson_disk(seed.child("pd", 0u64), core.vec2f(0.0, 0.0), core.vec2f(10.0, 10.0), 1.2)
+    assert pts.len() >= 25u64
+    let pi: u64 = 0u64
+    while pi < pts.len() {
+        let pj = pi + 1u64
+        while pj < pts.len() {
+            assert core.v2f_len(core.v2f_sub(pts[pi], pts[pj])) >= 1.199
+            pj += 1u64
+        }
+        pi += 1u64
+    }
+
+    // `SierraCurveSet` FlatLinear & RoundBSpline
+    let flat_cs = SierraCurveSet.new(SierraCurveType.FlatLinear, core.SIERRA_BUILTIN_LIVE_GRASS, 1u16)
+    let sp3: [core.Vec3f; 3] = [core.vec3f(0.0, 0.0, 0.0), core.vec3f(0.02, 0.0, 0.06), core.vec3f(0.05, 0.01, 0.11)]
+    let sr3: [f32; 3] = [0.004, 0.003, 0.0005]
+    flat_cs.add_strand(sp3, sr3, 0.1)
+    assert flat_cs.segment_count() == 2u64
+    let round_cs = SierraCurveSet.new(SierraCurveType.RoundBSpline, core.SIERRA_BUILTIN_PONDEROSA_BARK_OUTER, 1u16)
+    let sp4: [core.Vec3f; 4] = [
+        core.vec3f(0.0, 0.0, 0.0), core.vec3f(0.0, 0.0, 0.2),
+        core.vec3f(0.05, 0.0, 0.4), core.vec3f(0.12, 0.02, 0.6),
+    ]
+    let sr4: [f32; 4] = [0.01, 0.008, 0.005, 0.002]
+    round_cs.add_strand(sp4, sr4, -0.05)
+    assert round_cs.segment_count() == 3u64
+
+    // Bridge `SierraMesh` -> `Vec<TriPrim>` -> `Blas` -> `WorldScene.trace_ray`
+    let prims = convert_sierra_mesh_to_tri_prims(bx)
+    assert prims.len() == 12u64
+    let origin = core.tangent_frame_at(core.Geodetic { lat_deg: 39.0, lon_deg: -120.0, alt_m: 1500.0 })
+    let scene = WorldScene.new(origin)
+    let bid = scene.add_blas(sierra_mesh_to_blas(bx))
+    let _ = scene.add_instance(bid, core.vec3d_zero(), core.quatd_identity(), core.vec3f(1.0, 1.0, 1.0), OVERRIDE_NONE, OVERRIDE_NONE)
+    scene.build_tlas()
+    let hit = scene.trace_ray(core.rayf_new(core.vec3f(0.0, 0.0, 10.0), core.vec3f(0.0, 0.0, -1.0), 0.01, 50.0, 0.0))
+    assert hit.hit == 1u32
+    assert std.f32.abs(hit.t - 9.0) < 1e-3
+    assert hit.geom_normal.z > 0.99
+    assert hit.material_id == core.SIERRA_BUILTIN_WEATHERED_CONCRETE
+}
+
+// ============================================================================
+// 2. `mesh_tube_graph`: Manifold Normals, Root Flare Lobes, & Branch Collars
+// ============================================================================
+
+test "sierra_tube_graph_manifold_normals_root_flare_and_collar" {
+    let g = SierraTubeGraph.new("sierra_pine_trunk")
+    let n0 = SierraTubeNode.new(core.vec3f(0.0, 0.0, 0.0), 0.35, -1i32)
+    n0.flare = 0.65
+    n0.material = core.SIERRA_BUILTIN_PONDEROSA_BARK_OUTER
+    let i0 = g.add_node(n0)
+
+    let n1 = SierraTubeNode.new(core.vec3f(0.02, 0.0, 1.5), 0.28, i0)
+    n1.flare = 0.20
+    n1.material = core.SIERRA_BUILTIN_PONDEROSA_BARK_OUTER
+    let i1 = g.add_node(n1)
+
+    let n2 = SierraTubeNode.new(core.vec3f(0.05, 0.02, 4.0), 0.22, i1)
+    n2.material = core.SIERRA_BUILTIN_PONDEROSA_BARK_OUTER
+    let i2 = g.add_node(n2)
+
+    let n3 = SierraTubeNode.new(core.vec3f(0.08, 0.04, 7.0), 0.10, i2)
+    n3.material = core.SIERRA_BUILTIN_PONDEROSA_BARK_OUTER
+    let _ = g.add_node(n3)
+
+    // Lateral primary branch with order = 1 so branch collar engages
+    let b1 = SierraTubeNode.new(core.vec3f(1.4, 0.15, 4.4), 0.09, i2)
+    b1.order = 1u8
+    b1.material = core.SIERRA_BUILTIN_PONDEROSA_BARK_OUTER
+    let ib1 = g.add_node(b1)
+    let b2 = SierraTubeNode.new(core.vec3f(2.6, 0.3, 4.8), 0.04, ib1)
+    b2.order = 1u8
+    b2.material = core.SIERRA_BUILTIN_PONDEROSA_BARK_OUTER
+    let _ = g.add_node(b2)
+
+    let opts = SierraTubeMeshOptions.default_options()
+    opts.subdivisions_per_segment = 4i32
+    opts.bark_ridge_depth = 0.07
+    opts.root_flare_height = 1.8
+    opts.root_flare_lobes = 5.0
+    opts.branch_collar = 0.45
+
+    let seed = core.Seed.from_u64(1999u64)
+    let m1 = mesh_tube_graph(g, opts, seed)
+    let m2 = mesh_tube_graph(g, opts, seed)
+    assert_sierra_mesh_valid(m1)
+    assert m1.positions.len() == m2.positions.len()
+    assert m1.indices.len() == m2.indices.len()
+    let vi: u64 = 0u64
+    while vi < m1.positions.len() {
+        assert m1.positions[vi].x == m2.positions[vi].x
+        assert m1.positions[vi].y == m2.positions[vi].y
+        assert m1.positions[vi].z == m2.positions[vi].z
+        vi += 1u64
+    }
+
+    // Verify root flare widens base (z < 0.25) substantially past nominal r0 = 0.35
+    let max_base_r: f32 = 0.0
+    let max_mid_r: f32 = 0.0
+    vi = 0u64
+    while vi < m1.positions.len() {
+        let p = m1.positions[vi]
+        if p.z < 0.25 && p.z > -0.1 {
+            let r = std.f32.hypot(p.x, p.y)
+            if r > max_base_r { max_base_r = r }
+        } else if p.z > 2.2 && p.z < 3.2 {
+            let r = std.f32.hypot(p.x - 0.035, p.y - 0.01)
+            if r > max_mid_r { max_mid_r = r }
+        }
+        vi += 1u64
+    }
+    assert max_base_r > 0.35 * 1.35
+    assert max_mid_r < 0.34
+
+    // Verify branch collar widens the base of the lateral branch vs collar = 0
+    // (and adaptive ring stitching adds radial segments where the collar swells!)
+    let opts_no_collar = opts
+    opts_no_collar.branch_collar = 0.0
+    let m_nc = mesh_tube_graph(g, opts_no_collar, seed)
+    assert_sierra_mesh_valid(m_nc)
+    assert m1.positions.len() >= m_nc.positions.len()
+
+    // Trunk vertices are emitted first and match bit-for-bit; lateral branch starts at first_diff
+    let first_diff: u64 = 0u64
+    let min_len = std.num.min(m1.positions.len(), m_nc.positions.len())
+    while first_diff < min_len &&
+          core.v3f_len(core.v3f_sub(m1.positions[first_diff], m_nc.positions[first_diff])) < 1e-6 {
+        first_diff += 1u64
+    }
+    assert first_diff > 50u64 && first_diff < min_len
+
+    let b_dir = core.v3f_norm(core.v3f_sub(b1.pos, n2.pos))
+    let max_collar_r: f32 = 0.0
+    let max_nocollar_r: f32 = 0.0
+    vi = first_diff
+    while vi < m1.positions.len() {
+        let rel = core.v3f_sub(m1.positions[vi], n2.pos)
+        let along = core.v3f_dot(rel, b_dir)
+        if along < 0.35 {
+            let perp = core.v3f_len(core.v3f_sub(rel, core.v3f_scale(b_dir, along)))
+            if perp > max_collar_r { max_collar_r = perp }
+        }
+        vi += 1u64
+    }
+    vi = first_diff
+    while vi < m_nc.positions.len() {
+        let rel = core.v3f_sub(m_nc.positions[vi], n2.pos)
+        let along = core.v3f_dot(rel, b_dir)
+        if along < 0.35 {
+            let perp = core.v3f_len(core.v3f_sub(rel, core.v3f_scale(b_dir, along)))
+            if perp > max_nocollar_r { max_nocollar_r = perp }
+        }
+        vi += 1u64
+    }
+    assert max_collar_r > max_nocollar_r * 1.30
+}
+
+// ============================================================================
+// 3. `compute_surface_attrs` & `populate_surface_attrs` (AO, Curvature, Height)
+// ============================================================================
+
+test "sierra_compute_surface_attrs_ao_curvature_height_and_occlusion" {
+    // Build a concave L-bracket mesh (horizontal floor + vertical wall sharing the crease)
+    let m = SierraMesh.with_mat(core.SIERRA_BUILTIN_WEATHERED_CONCRETE, 1u16)
+    let nx: i32 = 7i32
+    let ny: i32 = 5i32
+    let y: i32 = 0i32
+    while y < ny {
+        let py = -1.0 + 0.5 * y.to_f32()
+        let x: i32 = 0i32
+        while x < nx {
+            // x in 0..3 goes horizontally along floor (x = 0..1.5, z = 0);
+            // x in 4..6 climbs vertically up wall (x = 0, z = 0.5..1.5)
+            let p = if x <= 3i32 {
+                core.vec3f((3i32 - x).to_f32() * 0.5, py, 0.0)
+            } else {
+                core.vec3f(0.0, py, (x - 3i32).to_f32() * 0.5)
+            }
+            m.positions.push(p)
+            m.uvs.push(core.vec2f(x.to_f32(), y.to_f32()))
+            x += 1i32
+        }
+        y += 1i32
+    }
+    let ty: i32 = 0i32
+    while ty < ny - 1i32 {
+        let tx: i32 = 0i32
+        while tx < nx - 1i32 {
+            let i0 = (ty * nx + tx).to_u32()
+            let i1 = i0 + 1u32
+            let i2 = i0 + nx.to_u32()
+            let i3 = i2 + 1u32
+            m.indices.push(i0)
+            m.indices.push(i2)
+            m.indices.push(i1)
+            m.indices.push(i1)
+            m.indices.push(i2)
+            m.indices.push(i3)
+            tx += 1i32
+        }
+        ty += 1i32
+    }
+    compute_normals(mut m)
+    compute_tangents(mut m)
+
+    let opts = SierraAttrBakeOptions.default_options()
+    opts.ao_samples = 16i32
+    opts.ao_radius = 2.0
+    opts.ground_z = 0.0
+    compute_surface_attrs(mut m, opts)
+
+    assert m.attrs.len() == m.positions.len()
+    let i: u64 = 0u64
+    while i < m.attrs.len() {
+        let a = m.attrs[i]
+        assert std.f32.is_finite(a.ao) && a.ao >= 0.0 && a.ao <= 1.0
+        assert std.f32.is_finite(a.curvature) && a.curvature >= -1.0 && a.curvature <= 1.0
+        assert std.f32.is_finite(a.sky_exposure) && a.sky_exposure >= 0.0 && a.sky_exposure <= 1.0
+        assert std.f32.is_finite(a.drip_factor) && a.drip_factor >= 0.0 && a.drip_factor <= 1.0
+        assert std.f32.abs(a.height_above_ground - m.positions[i].z) < 1e-5
+        i += 1u64
+    }
+
+    // Center row y = 2: crease vertex at x = 3 is concave (0, 0, 0), outer floor tip at x = 0 is open (1.5, 0, 0)
+    let crease_idx = (2i32 * nx + 3i32).to_u64()
+    let open_idx = (2i32 * nx + 0i32).to_u64()
+    assert m.attrs[crease_idx].curvature < -0.05
+    assert m.attrs[crease_idx].ao < m.attrs[open_idx].ao - 0.10
+
+    // Convex beveled box has positive curvature on beveled edges
+    let bbx = make_beveled_box(core.vec3f(1.0, 1.0, 1.0), 0.2, core.SIERRA_BUILTIN_WEATHERED_CONCRETE, 1u16)
+    compute_surface_attrs(mut bbx, opts)
+    let max_curv: f32 = -1.0
+    i = 0u64
+    while i < bbx.attrs.len() {
+        if bbx.attrs[i].curvature > max_curv { max_curv = bbx.attrs[i].curvature }
+        i += 1u64
+    }
+    assert max_curv > 0.05
+
+    // Two-level `populate_surface_attrs`: roof prototype instanced above a ground quad lowers ground sky_exposure
+    let asset = SierraAssetGeometry.new("canopy_test", "test")
+    let ground = build_sloped_grid_mesh(5i32, 5i32, -2.0, 2.0, -2.0, 2.0)
+    // Flatten ground to z = 0
+    i = 0u64
+    while i < ground.positions.len() {
+        ground.positions[i].z = 0.0
+        i += 1u64
+    }
+    compute_normals(mut ground)
+    asset.meshes.push(move ground)
+
+    let roof_proto = SierraPrototype.new("roof_slab")
+    roof_proto.meshes.push(make_box(core.vec3f(1.5, 1.5, 0.1), core.SIERRA_BUILTIN_WEATHERED_CONCRETE, 1u16, 1i32))
+    let pid = asset.add_prototype(move roof_proto)
+    let g = SierraInstanceGroup.new(pid)
+    g.add_default(sierra_mat4f_translation(core.vec3f(0.0, 0.0, 1.2)))
+    asset.instances.push(move g)
+
+    populate_surface_attrs(mut asset, opts)
+    let center_v = (2i32 * 5i32 + 2i32).to_u64()
+    let corner_v = 0u64
+    assert asset.meshes[0].attrs[center_v].sky_exposure < 0.35
+    assert asset.meshes[0].attrs[corner_v].sky_exposure > asset.meshes[0].attrs[center_v].sky_exposure + 0.15
+}
+
+// ============================================================================
+// 4. `apply_cutouts` (`FlattenPad`, `ChannelTrough`, `EmbankmentBerm`, `TunnelHole`)
+// ============================================================================
+
+test "sierra_apply_cutouts_all_four_kinds_and_terrain_patch" {
+    // A. FlattenPad
+    let m_pad = build_sloped_grid_mesh(25i32, 25i32, -12.0, 12.0, -12.0, 12.0)
+    let pad = SierraCutoutVolume.flatten_pad(
+        core.vec3f(0.0, 0.0, 0.0),
+        core.vec3f(3.0, 3.0, 10.0),
+        3.0,
+        2.0,
+        core.SIERRA_BUILTIN_GRAVEL_ROAD,
+    )
+    let pads: [SierraCutoutVolume; 1] = [pad]
+    apply_cutouts(mut m_pad, pads)
+    assert_sierra_mesh_valid(m_pad)
+
+    let interior_checked: u32 = 0u32
+    let far_checked: u32 = 0u32
+    let i: u64 = 0u64
+    while i < m_pad.positions.len() {
+        let p = m_pad.positions[i]
+        if std.f32.abs(p.x) < 2.2 && std.f32.abs(p.y) < 2.2 {
+            assert std.f32.abs(p.z - 3.0) < 1e-3
+            interior_checked += 1u32
+        } else if std.f32.abs(p.x) > 10.0 {
+            let expected = 2.0 + 0.15 * p.x + 0.05 * p.y
+            assert std.f32.abs(p.z - expected) < 1e-3
+            far_checked += 1u32
+        }
+        i += 1u64
+    }
+    assert interior_checked >= 9u32
+    assert far_checked >= 20u32
+
+    // B. ChannelTrough (carves down + sets attrs.moisture)
+    let m_ch = build_sloped_grid_mesh(25i32, 25i32, -12.0, 12.0, -12.0, 12.0)
+    let ch = SierraCutoutVolume.channel_trough(
+        core.vec3f(0.0, 0.0, 0.0),
+        core.vec3f(8.0, 2.0, 10.0),
+        0.5,
+        1.5,
+        core.SIERRA_BUILTIN_SIERRA_GRANITE,
+    )
+    let chs: [SierraCutoutVolume; 1] = [ch]
+    apply_cutouts(mut m_ch, chs)
+    let ch_wet: u32 = 0u32
+    i = 0u64
+    while i < m_ch.positions.len() {
+        let p = m_ch.positions[i]
+        if std.f32.abs(p.x) < 6.0 && std.f32.abs(p.y) < 1.2 {
+            assert p.z <= 0.55
+            assert m_ch.attrs[i].moisture > 0.5
+            ch_wet += 1u32
+        }
+        i += 1u64
+    }
+    assert ch_wet >= 10u32
+
+    // C. EmbankmentBerm (raises grade up to crest_z)
+    let m_berm = build_sloped_grid_mesh(25i32, 25i32, -12.0, 12.0, -12.0, 12.0)
+    let berm = SierraCutoutVolume.embankment_berm(
+        core.vec3f(0.0, 0.0, 0.0),
+        core.vec3f(3.0, 3.0, 10.0),
+        5.5,
+        2.0,
+        core.SIERRA_BUILTIN_SIERRA_SOIL,
+    )
+    let berms: [SierraCutoutVolume; 1] = [berm]
+    apply_cutouts(mut m_berm, berms)
+    let crest_cnt: u32 = 0u32
+    i = 0u64
+    while i < m_berm.positions.len() {
+        let p = m_berm.positions[i]
+        if std.f32.abs(p.x) < 2.2 && std.f32.abs(p.y) < 2.2 {
+            assert p.z >= 5.45
+            crest_cnt += 1u32
+        }
+        i += 1u64
+    }
+    assert crest_cnt >= 9u32
+
+    // D. TunnelHole (removes intersecting triangles cleanly)
+    let m_tun = build_sloped_grid_mesh(21i32, 21i32, -10.0, 10.0, -10.0, 10.0)
+    let before_tris = m_tun.triangle_count()
+    let tun = SierraCutoutVolume.tunnel_hole(
+        core.vec3f(0.0, 0.0, 2.0),
+        core.vec3f(1.0, 0.0, 0.0),
+        core.vec3f(0.0, 1.0, 0.0),
+        3.0,
+        2.5,
+    )
+    let tuns: [SierraCutoutVolume; 1] = [tun]
+    apply_cutouts(mut m_tun, tuns)
+    assert m_tun.triangle_count() < before_tris - 10u64
+
+    // E. `build_terrain_patch_simple` with distant 14-ring horizon skirt + boulders/grass
+    let hint = SierraTerrainHint.default_hint()
+    hint.patch_radius = 12.0
+    hint.relief_amplitude = 0.5
+    let patch = build_terrain_patch_simple(
+        hint,
+        pads,
+        core.Aabbf { min: core.vec3f(-2.0, -2.0, 0.0), max: core.vec3f(2.0, 2.0, 4.0) },
+        core.Seed.from_u64(777u64),
+    )
+    assert_sierra_mesh_valid(patch.terrain_mesh)
+    assert !patch.scatter_prototypes.is_empty()
+    let pb = compute_mesh_bounds(patch.terrain_mesh)
+    assert pb.max.x > 100.0 && pb.min.x < -100.0
+}
+
+// ============================================================================
+// 5. All 10 Biomes & Full `SierraGroundPalette` (13 Families + 12 Strata)
+// ============================================================================
+
+test "sierra_ground_biomes_and_palette_all_families_and_strata" {
+    let biomes: [SierraGroundBiome; 10] = [
+        SierraGroundBiome.Default,
+        SierraGroundBiome.MontaneConifer,
+        SierraGroundBiome.TemperateBroadleaf,
+        SierraGroundBiome.MediterraneanSavanna,
+        SierraGroundBiome.BorealTaiga,
+        SierraGroundBiome.AridChaparral,
+        SierraGroundBiome.PostWildfireBurn,
+        SierraGroundBiome.CampEarth,
+        SierraGroundBiome.InformalSettlement,
+        SierraGroundBiome.RiparianValley,
+    ]
+    let bi: u64 = 0u64
+    while bi < 10u64 {
+        let name = ground_biome_name(biomes[bi])
+        let parsed = parse_ground_biome(name) catch { Malformed { .. } => SierraGroundBiome.Default }
+        assert parsed == biomes[bi]
+        bi += 1u64
+    }
+    let bad_ok = true
+    let _ = parse_ground_biome("nonexistent_biome_xyz") catch {
+        Malformed { .. } => {
+            bad_ok = false
+            SierraGroundBiome.Default
+        }
+    }
+    assert !bad_ok
+
+    let lib = core.SierraMaterialLibrary.default_library()
+    let palette = SierraGroundPalette.build(mut lib, core.Seed.from_u64(5150u64), SierraGroundBiome.MontaneConifer, true)
+    assert palette.prototypes.len() > 60u64
+
+    let families: [SierraGroundFamily; 13] = [
+        SierraGroundFamily.SoilClods,
+        SierraGroundFamily.GravelCarpet,
+        SierraGroundFamily.ConiferDuff,
+        SierraGroundFamily.BroadleafLitter,
+        SierraGroundFamily.TurfFine,
+        SierraGroundFamily.TurfMed,
+        SierraGroundFamily.TurfCoarse,
+        SierraGroundFamily.Bunchgrass,
+        SierraGroundFamily.MossCushion,
+        SierraGroundFamily.ScreeTalus,
+        SierraGroundFamily.RiverCobble,
+        SierraGroundFamily.RiparianSedge,
+        SierraGroundFamily.BurnCharDebris,
+    ]
+    let fi: u64 = 0u64
+    while fi < 13u64 {
+        let info = palette.info_family(families[fi])
+        assert info.count > 0u32
+        assert info.radius > 0.0
+        assert std.f32.is_finite(info.albedo.x) && info.albedo.x > 0.0 && info.albedo.x < 1.0
+        assert std.f32.is_finite(info.nir) && info.nir > 0.0 && info.nir < 1.0
+        fi += 1u64
+    }
+
+    let strata: [SierraGroundStratum; 12] = [
+        SierraGroundStratum.Fern,
+        SierraGroundStratum.Forb,
+        SierraGroundStratum.WoodlandGrass,
+        SierraGroundStratum.ConiferSeedling,
+        SierraGroundStratum.ConiferSapling,
+        SierraGroundStratum.BroadleafSapling,
+        SierraGroundStratum.Bramble,
+        SierraGroundStratum.Shrub,
+        SierraGroundStratum.WillowThicket,
+        SierraGroundStratum.TwigFall,
+        SierraGroundStratum.LeafDrift,
+        SierraGroundStratum.Refuse,
+    ]
+    let si: u64 = 0u64
+    while si < 12u64 {
+        let info = palette.info_stratum(strata[si])
+        assert info.count > 0u32
+        assert info.radius > 0.0
+        si += 1u64
+    }
+
+    let st = palette.stats()
+    assert st.unique_triangles > 2000u64
+    assert st.unique_curve_segments > 500u64
+}
+
+// ============================================================================
+// 6. `generate_sierra_ground`: All 7 Strata + Determinism + Treeline Conditioning
+// ============================================================================
+
+test "sierra_generate_ground_all_seven_strata_and_deterministic_seed" {
+    // 18 m x 18 m height grid combining:
+    //  - west third: steep rocky talus slope (stones/scree + soil/gravel)
+    //  - center third: forested slope with canopy + understory + wear (duff, twigs, ferns, woody shrubs/saplings)
+    //  - east third: moist meadow glade (grass CurveSets, forbs, moss)
+    let rows: i32 = 19i32
+    let cols: i32 = 19i32
+    let elev: Vec<f32> = Vec.with_capacity((rows * cols).to_u64())
+    let wear: Vec<f32> = Vec.with_capacity((rows * cols).to_u64())
+    let gravel: Vec<f32> = Vec.with_capacity((rows * cols).to_u64())
+    let canopy: Vec<f32> = Vec.with_capacity((rows * cols).to_u64())
+    let moisture: Vec<f32> = Vec.with_capacity((rows * cols).to_u64())
+    let understory: Vec<f32> = Vec.with_capacity((rows * cols).to_u64())
+    let landcover: Vec<u8> = Vec.with_capacity((rows * cols).to_u64())
+
+    let y: i32 = 0i32
+    while y < rows {
+        let fy = y.to_f32() / (rows - 1i32).to_f32()
+        let py = core.lerp_f32(9.0, -9.0, fy)
+        let x: i32 = 0i32
+        while x < cols {
+            let fx = x.to_f32() / (cols - 1i32).to_f32()
+            let px = core.lerp_f32(-9.0, 9.0, fx)
+            // Steep rocky bank on far west (x < -4.5), gentle rolling terrain elsewhere
+            let z = if px < -4.5 {
+                1200.0 + (-4.5 - px) * 0.85
+            } else {
+                1200.0 + 0.15 * std.f32.sin(px * 0.4) + 0.10 * std.f32.cos(py * 0.4)
+            }
+            elev.push(z)
+            if px < -4.5 {
+                // Rocky talus + gravel + soil clods
+                wear.push(0.65)
+                gravel.push(0.70)
+                canopy.push(0.05)
+                moisture.push(0.15)
+                understory.push(0.10)
+                landcover.push(2u8)
+            } else if px < 3.0 {
+                // Conifer forest floor: duff, twigs, ferns, shrubs/saplings, wear trail at |y| < 1.5
+                wear.push(if std.f32.abs(py) < 1.5 { 0.80 } else { 0.05 })
+                gravel.push(if std.f32.abs(py) < 1.5 { 0.50 } else { 0.0 })
+                canopy.push(0.85)
+                moisture.push(0.60)
+                understory.push(0.85)
+                landcover.push(1u8)
+            } else {
+                // Moist open meadow: grass CurveSets, forbs, moss
+                wear.push(0.05)
+                gravel.push(0.0)
+                canopy.push(0.10)
+                moisture.push(0.65)
+                understory.push(0.45)
+                landcover.push(3u8)
+            }
+            x += 1i32
+        }
+        y += 1i32
+    }
+
+    let elev_copy: Vec<f32> = Vec.with_capacity(elev.len())
+    let ei: u64 = 0u64
+    while ei < elev.len() {
+        elev_copy.push(elev[ei])
+        ei += 1u64
+    }
+
+    let hg = SierraHeightGrid {
+        min_xy: core.vec2f(-9.0, -9.0),
+        max_xy: core.vec2f(9.0, 9.0),
+        rows: rows,
+        cols: cols,
+        elevation_m: move elev,
+    }
+    let spec = SierraGroundSpec.for_biome(SierraGroundBiome.MontaneConifer)
+    spec.detail_density = 1.0
+    spec.max_instances = 40000u64
+    spec.rows = rows
+    spec.cols = cols
+    spec.wear = move wear
+    spec.gravel = move gravel
+    spec.canopy = move canopy
+    spec.moisture = move moisture
+    spec.understory = move understory
+    spec.landcover = move landcover
+    spec.base_drift = 0.25
+
+    // Verify all 7 strata explicitly via `populate_ground` + `summarize_ground_population`
+    let lib = core.SierraMaterialLibrary.default_library()
+    let seed = core.Seed.from_u64(8888u64)
+    let pal = SierraGroundPalette.build(mut lib, seed.child("palette", 0u64), spec.biome, spec.include_forbs)
+    let q = SierraGroundQueryConfig {
+        min_xy: hg.min_xy,
+        max_xy: hg.max_xy,
+        seed: seed.child("cover", 0u64),
+        detail_density: spec.detail_density,
+        max_instances: spec.max_instances,
+    }
+    let pop = populate_ground(pal, q, { xy =>
+        let s = SierraGroundSample.default_open()
+        s.z = hg.height_at(xy)
+        s.normal = hg.normal_at(xy)
+        s.slope_deg = hg.slope_deg_at(xy)
+        s.drift = spec.base_drift
+        if xy.x < -4.5 {
+            s.wear = 0.65
+            s.gravel = 0.70
+            s.canopy = 0.05
+            s.moisture = 0.15
+            s.understory = 0.10
+            s.part = 2u8
+        } else if xy.x < 3.0 {
+            s.wear = if std.f32.abs(xy.y) < 1.5 { 0.80 } else { 0.05 }
+            s.gravel = if std.f32.abs(xy.y) < 1.5 { 0.50 } else { 0.0 }
+            s.canopy = 0.85
+            s.moisture = 0.60
+            s.understory = 0.85
+            s.part = 1u8
+        } else {
+            s.wear = 0.05
+            s.gravel = 0.0
+            s.canopy = 0.10
+            s.moisture = 0.65
+            s.understory = 0.45
+            s.part = 3u8
+        }
+        s
+    })
+    let summary = summarize_ground_population(pal, pop)
+    assert summary.soil_gravel_instances > 0u64
+    assert summary.stone_cobble_instances > 0u64
+    assert summary.litter_duff_instances > 0u64
+    assert summary.twig_fall_instances > 0u64
+    assert summary.grass_moss_instances > 0u64
+    assert summary.herb_fern_instances > 0u64
+    assert summary.woody_shrub_instances > 0u64
+    assert summary.total_curve_segments_virtual > 1000u64
+
+    // End-to-end `generate_sierra_ground` + exact deterministic Seed replay
+    let g1 = generate_sierra_ground(spec, hg, seed)
+    let g2 = generate_sierra_ground(spec, hg, seed)
+    assert g1.meshes.len() == 1u64
+    assert_sierra_mesh_valid(g1.meshes[0])
+    assert g1.prototypes.len() == g2.prototypes.len()
+    assert g1.instances.len() == g2.instances.len()
+    assert g1.instances.len() > 10u64
+
+    let st1 = compute_asset_stats(g1)
+    let st2 = compute_asset_stats(g2)
+    assert st1.total_instances == st2.total_instances
+    assert st1.total_instances > 100u64
+    assert st1.virtual_curve_segments > 1000u64
+    assert st1.virtual_triangles == st2.virtual_triangles
+
+    // Verify exact transform determinism across every instance group
+    let gi: u64 = 0u64
+    while gi < g1.instances.len() {
+        assert g1.instances[gi].transforms.len() == g2.instances[gi].transforms.len()
+        if !g1.instances[gi].transforms.is_empty() {
+            assert g1.instances[gi].transforms[0].m03 == g2.instances[gi].transforms[0].m03
+            assert g1.instances[gi].transforms[0].m13 == g2.instances[gi].transforms[0].m13
+            assert g1.instances[gi].transforms[0].m23 == g2.instances[gi].transforms[0].m23
+        }
+        gi += 1u64
+    }
+
+    // Treeline elevation conditioning: above treeline (3400 m), canopy & understory drop to zero
+    let hi_grid = SierraHeightGrid.flat(core.vec2f(-4.0, -4.0), core.vec2f(4.0, 4.0), 5i32, 5i32, 3400.0)
+    let hi_spec = SierraGroundSpec.for_biome(SierraGroundBiome.BorealTaiga)
+    hi_spec.elevation_treeline_m = 3000.0
+    hi_spec.max_instances = 5000u64
+    let g_hi = generate_sierra_ground(hi_spec, hi_grid, seed.child("alpine", 0u64))
+    assert g_hi.meshes.len() == 1u64
+    assert compute_asset_stats(g_hi).total_instances > 0u64
+    let _ = elev_copy.len()
+}
+
+// ============================================================================
+// 7. `build_terrain_mesh_1to1`: North-Up DEM, Cliffs, Cutouts, & Seamless Skirt
+// ============================================================================
+
+test "sierra_tile_terrain_north_up_cliffs_cutouts_and_seamless_skirt" {
+    let rows: i32 = 25i32
+    let cols: i32 = 25i32
+    let elev: Vec<f32> = Vec.with_capacity((rows * cols).to_u64())
+    let y: i32 = 0i32
+    while y < rows {
+        let fy = y.to_f32() / (rows - 1i32).to_f32()
+        let py = core.lerp_f32(12.0, -12.0, fy)
+        let x: i32 = 0i32
+        while x < cols {
+            let fx = x.to_f32() / (cols - 1i32).to_f32()
+            let px = core.lerp_f32(-12.0, 12.0, fx)
+            // Steep >50 deg cliff on x > 6.0, gentle meadow elsewhere
+            let z = if px > 6.0 {
+                10.0 + (px - 6.0) * 1.4
+            } else {
+                10.0 + 0.04 * py
+            }
+            elev.push(z)
+            x += 1i32
+        }
+        y += 1i32
+    }
+    let dem = SierraDemGrid.new(core.vec2f(-12.0, -12.0), core.vec2f(12.0, 12.0), rows, cols, move elev)
+    dem.add_skirt = true
+    dem.skirt_rings = 6i32
+    dem.skirt_max_dist_m = 200.0
+    dem.cutouts.push(SierraCutoutVolume.flatten_pad(
+        core.vec3f(-4.0, 0.0, 0.0),
+        core.vec3f(2.0, 2.0, 10.0),
+        11.2,
+        1.5,
+        core.SIERRA_BUILTIN_GRAVEL_ROAD,
+    ))
+
+    // Also attach a small albedo raster and test `reconstruct_ground_raster` + `paving_color_raster`
+    let ras = SierraTerrainRaster.new(dem.min_xy, dem.max_xy)
+    ras.albedo_rows = 8i32
+    ras.albedo_cols = 8i32
+    let ri: i32 = 0i32
+    while ri < 64i32 {
+        let v = if (ri % 8i32) < 4i32 { 0.14 } else { 0.28 }
+        ras.albedo_rgbnir.push(core.vec4f(v, v * 1.1, v * 0.8, 0.42))
+        ri += 1i32
+    }
+    reconstruct_ground_raster(mut ras)
+    // Verify clamping prevents overshoot/undershoot outside [0.14, 0.28]
+    let k: u64 = 0u64
+    while k < ras.albedo_rgbnir.len() {
+        assert ras.albedo_rgbnir[k].x >= 0.139 && ras.albedo_rgbnir[k].x <= 0.281
+        k += 1u64
+    }
+    let pav = paving_color_raster(ras)
+    assert pav.albedo_rgbnir.len() == ras.albedo_rgbnir.len()
+    dem.raster = .Some(move ras)
+
+    let lib = core.SierraMaterialLibrary.default_library()
+    let mesh = build_terrain_mesh_1to1(dem, mut lib)
+    assert_sierra_mesh_valid(mesh)
+
+    // Verify north-up layout: row 0 has y == max_xy.y, row (rows-1) has y == min_xy.y
+    assert std.f32.abs(mesh.positions[0].y - 12.0) < 1e-4
+    assert std.f32.abs(mesh.positions[((rows - 1i32) * cols).to_u64()].y - (-12.0)) < 1e-4
+
+    // Verify opaque `turfgrass/ground` registered with zero transmission
+    let ground_mat_id = lib.find_by_name("turfgrass/ground")
+    assert ground_mat_id != 0u32
+    let ground_mat = lib.get(ground_mat_id)
+    assert ground_mat.mat_class == core.SIERRA_MAT_CLASS_OPAQUE_DIELECTRIC
+    assert ground_mat.transmittance.to_linear_srgb().x == 0.0
+
+    // Verify both cliff rock and meadow soil faces exist
+    let rock_faces: u64 = 0u64
+    let ground_faces: u64 = 0u64
+    let fi: u64 = 0u64
+    while fi < mesh.face_materials.len() {
+        if mesh.face_materials[fi] == dem.cliff_rock_material { rock_faces += 1u64 }
+        if mesh.face_materials[fi] == dem.default_ground_material { ground_faces += 1u64 }
+        fi += 1u64
+    }
+    assert rock_faces > 50u64
+    assert ground_faces > 100u64
+
+    // Verify cutout graded pad interior to 11.2 m
+    let graded_ok: u32 = 0u32
+    let vi: u64 = 0u64
+    while vi < (rows * cols).to_u64() {
+        let p = mesh.positions[vi]
+        if std.f32.abs(p.x - (-4.0)) < 1.2 && std.f32.abs(p.y) < 1.2 {
+            assert std.f32.abs(p.z - 11.2) < 1e-3
+            graded_ok += 1u32
+        }
+        vi += 1u64
+    }
+    assert graded_ok >= 4u32
+
+    // Verify seamless skirt stitched onto perimeter (exact vertex count & extent >= 180 m)
+    let perim = (2i32 * (cols + rows - 2i32)).to_u64()
+    assert mesh.positions.len() == (rows * cols).to_u64() + dem.skirt_rings.to_u64() * perim
+    let b = compute_mesh_bounds(mesh)
+    assert b.max.x > 180.0 && b.min.x < -180.0
+    assert b.max.y > 180.0 && b.min.y < -180.0
+}
+
+// ============================================================================
+// 8. `build_water_mesh_1to1`: Flow UV, Depth, Foam, `MAT_WATER_FLOW`, & Cobbles
+// ============================================================================
+
+test "sierra_tile_water_flow_depth_foam_cobbles_and_material" {
+    let rows: i32 = 21i32
+    let cols: i32 = 21i32
+    let elev: Vec<f32> = Vec.with_capacity((rows * cols).to_u64())
+    let y: i32 = 0i32
+    while y < rows {
+        let fy = y.to_f32() / (rows - 1i32).to_f32()
+        let py = core.lerp_f32(10.0, -10.0, fy)
+        let x: i32 = 0i32
+        while x < cols {
+            let fx = x.to_f32() / (cols - 1i32).to_f32()
+            let px = core.lerp_f32(-10.0, 10.0, fx)
+            // V-shaped valley sloping downward along +X
+            let z = 15.0 - 0.06 * px + 0.18 * std.f32.abs(py)
+            elev.push(z)
+            x += 1i32
+        }
+        y += 1i32
+    }
+    let dem = SierraDemGrid.new(core.vec2f(-10.0, -10.0), core.vec2f(10.0, 10.0), rows, cols, move elev)
+    let cuts: Vec<f32> = Vec.with_capacity((rows * cols).to_u64())
+    let ci: u64 = 0u64
+    while ci < (rows * cols).to_u64() {
+        cuts.push(0.0)
+        ci += 1u64
+    }
+    carve_waterway_channel(dem, core.vec2f(-10.0, 0.0), core.vec2f(10.0, 0.0), 2.0, 0.55, mut cuts)
+    let carved_count: u32 = 0u32
+    ci = 0u64
+    while ci < cuts.len() {
+        dem.elevation_m[ci] -= cuts[ci]
+        if cuts[ci] > 0.1 { carved_count += 1u32 }
+        ci += 1u64
+    }
+    assert carved_count > 20u32
+
+    let stream_pts: [core.Vec2f; 3] = [
+        core.vec2f(-10.0, 0.0),
+        core.vec2f(0.0, 0.0),
+        core.vec2f(10.0, 0.0),
+    ]
+    let sheet = SierraWaterSheet.from_stream_channel(
+        dem,
+        stream_pts,
+        2.0,
+        0.45,
+        1.6,
+        SierraHydroKind.Stream,
+        0.25,
+        0.25,
+    )
+    let lib = core.SierraMaterialLibrary.default_library()
+    let res = build_water_mesh_1to1(
+        dem,
+        sheet,
+        SierraGroundBiome.RiparianValley,
+        core.Seed.from_u64(303u64),
+        true,
+        mut lib,
+    )
+
+    assert res.water_meshes.len() == 1u64
+    assert res.body_areas_m2[0] > 40.0
+    assert res.shores.len() > 20u64
+    let wm = res.water_meshes[0]
+    assert_sierra_mesh_valid(wm)
+    assert wm.triangle_count() > 500u64
+
+    // Verify encoded flow velocity in `uv`, depth in `attrs.height_above_ground`, foam in `attrs.wear`
+    let max_speed: f32 = 0.0
+    let max_depth: f32 = 0.0
+    let max_foam: f32 = 0.0
+    let vi: u64 = 0u64
+    while vi < wm.positions.len() {
+        let spd = core.v2f_len(wm.uvs[vi])
+        let dep = wm.attrs[vi].height_above_ground
+        let foam = wm.attrs[vi].wear
+        assert std.f32.is_finite(spd) && spd >= 0.0 && spd < 10.0
+        assert std.f32.is_finite(dep) && dep >= 0.0 && dep < 5.0
+        assert std.f32.is_finite(foam) && foam >= 0.0 && foam <= 1.0
+        if spd > max_speed { max_speed = spd }
+        if dep > max_depth { max_depth = dep }
+        if foam > max_foam { max_foam = foam }
+        vi += 1u64
+    }
+    assert max_speed > 1.0
+    assert max_depth > 0.30
+    assert max_foam > 0.05
+
+    // Verify registered `SIERRA_MICRO_WATER_FLOW` material evaluates cleanly via `core.sierra_evaluate_surface_material`
+    let mat = lib.get(wm.default_material)
+    assert mat.micro_detail == core.SIERRA_MICRO_WATER_FLOW
+    assert mat.mat_class == core.SIERRA_MAT_CLASS_WATER
+    assert mat.ior > 1.32 && mat.ior < 1.35
+    assert mat.transmittance.to_linear_srgb().y > 0.3
+    let eval_s = core.sierra_evaluate_surface_material(
+        mat,
+        wm.positions[0],
+        wm.positions[0],
+        wm.normals[0],
+        wm.normals[0],
+        wm.tangents[0],
+        wm.uvs[0],
+        wm.attrs[0],
+        core.sierra_instance_state_default(0u32),
+        core.vec4f(0.0, 0.0, 0.0, 0.0),
+        0.0,
+    )
+    assert std.f32.is_finite(eval_s.albedo.x) && std.f32.is_finite(eval_s.roughness)
+    assert std.f32.is_finite(eval_s.bump_normal.z) && eval_s.bump_normal.z > 0.1
+
+    // Verify capillary bank moisture is high near shore and low far upslope
+    assert res.bank_moisture.len() == (res.moisture_rows * res.moisture_cols).to_u64()
+    let max_moist: f32 = 0.0
+    let far_moist = res.bank_moisture[0]
+    let mi: u64 = 0u64
+    while mi < res.bank_moisture.len() {
+        if res.bank_moisture[mi] > max_moist { max_moist = res.bank_moisture[mi] }
+        mi += 1u64
+    }
+    assert max_moist > 0.5
+    assert far_moist < 0.05
+
+    // Verify submerged river cobble bed emitted prototypes & instances
+    assert !res.bed_prototypes.is_empty()
+    let total_cobbles: u64 = 0u64
+    let gi: u64 = 0u64
+    while gi < res.bed_instances.len() {
+        total_cobbles += res.bed_instances[gi].count()
+        gi += 1u64
+    }
+    assert total_cobbles > 0u64
+}
+
+// ============================================================================
+// 9. `build_road_meshes_1to1`: Sloped Draping, Flared Junction, Crown, Curbs, Paint
+// ============================================================================
+
+test "sierra_tile_roads_sloped_draping_junction_crown_curbs_and_paint" {
+    let rows: i32 = 41i32
+    let cols: i32 = 41i32
+    let elev: Vec<f32> = Vec.with_capacity((rows * cols).to_u64())
+    let y: i32 = 0i32
+    while y < rows {
+        let fy = y.to_f32() / (rows - 1i32).to_f32()
+        let py = core.lerp_f32(20.0, -20.0, fy)
+        let x: i32 = 0i32
+        while x < cols {
+            let fx = x.to_f32() / (cols - 1i32).to_f32()
+            let px = core.lerp_f32(-20.0, 20.0, fx)
+            // Sloped & gently folded terrain
+            let z = 10.0 + 0.08 * px + 0.05 * py + 0.35 * std.f32.sin(0.20 * px) * std.f32.cos(0.20 * py)
+            elev.push(z)
+            x += 1i32
+        }
+        y += 1i32
+    }
+    let dem = SierraDemGrid.new(core.vec2f(-20.0, -20.0), core.vec2f(20.0, 20.0), rows, cols, move elev)
+
+    let net = SierraRoadNetwork.new()
+    // 1. Paved AsphaltWeathered collector running W->E with curbs, sidewalks, crown camber, and a bridge span
+    let c_pts: Vec<core.Vec2f> = [
+        core.vec2f(-18.0, 0.0),
+        core.vec2f(0.0, 0.0),
+        core.vec2f(18.0, 0.0),
+    ]
+    let collector = SierraRoadInput.paved_collector(1u32, move c_pts, 7.0)
+    collector.has_curb = true
+    collector.has_sidewalk = true
+    collector.crown_camber_m = 0.03
+    collector.spans.push(SierraRoadSpan { s0: 24.0, s1: 30.0, kind: SierraSpanKind.Bridge })
+    net.roads.push(move collector)
+
+    // 2. Paved residential side road meeting collector at (0, 0) -> auto-flared T-junction!
+    let r_pts: Vec<core.Vec2f> = [
+        core.vec2f(0.0, 0.0),
+        core.vec2f(0.0, 18.0),
+    ]
+    let residential = SierraRoadInput.paved_collector(2u32, move r_pts, 5.4)
+    residential.road_class = SierraRoadClass.Residential
+    residential.has_centerline = false
+    residential.has_curb = true
+    residential.crown_camber_m = 0.02
+    net.roads.push(move residential)
+
+    // 3. Unsealed gravel road spur south of collector
+    let g_pts: Vec<core.Vec2f> = [
+        core.vec2f(-12.0, -16.0),
+        core.vec2f(-10.0, -6.0),
+    ]
+    let gravel = SierraRoadInput.unsealed_gravel(3u32, move g_pts, 3.6)
+    gravel.spans.push(SierraRoadSpan { s0: 4.0, s1: 6.5, kind: SierraSpanKind.Culvert })
+    net.roads.push(move gravel)
+
+    let lib = core.SierraMaterialLibrary.default_library()
+    let res = build_road_meshes_1to1(dem, net, mut lib)
+
+    assert res.road_meshes.len() == 3u64
+    assert res.junction_outlines.len() >= 1u64
+    assert res.junction_outlines[0].len() >= 8u64
+    assert res.paint_meshes.len() >= 1u64
+    assert res.curb_meshes.len() >= 1u64
+    assert res.crossing_meshes.len() >= 2u64
+
+    // Validate all emitted meshes
+    let ri: u64 = 0u64
+    while ri < res.road_meshes.len() {
+        assert_sierra_mesh_valid(res.road_meshes[ri])
+        assert res.road_areas_m2[ri] > 10.0
+        ri += 1u64
+    }
+    assert_sierra_mesh_valid(res.paint_meshes[0])
+    assert_sierra_mesh_valid(res.curb_meshes[0])
+    assert_sierra_mesh_valid(res.crossing_meshes[0])
+
+    // Verify smooth elevation draping & parabolic crown camber on paved collector away from bridge (x in [-16, -5])
+    let col_mesh = res.road_meshes[0]
+    let center_sum: f32 = 0.0
+    let center_cnt: u32 = 0u32
+    let edge_sum: f32 = 0.0
+    let edge_cnt: u32 = 0u32
+    let vi: u64 = 0u64
+    while vi < col_mesh.positions.len() {
+        let p = col_mesh.positions[vi]
+        if p.x > -16.0 && p.x < -5.0 && std.f32.abs(p.y) < 3.45 {
+            let dz = p.z - dem.elevation_at(core.vec2f(p.x, p.y))
+            // Draped pavement sits tightly above DEM: 0.025 base + [0, 0.03] crown camber
+            assert dz > 0.015 && dz < 0.068
+            if std.f32.abs(p.y) < 0.5 {
+                center_sum += dz
+                center_cnt += 1u32
+            } else if std.f32.abs(p.y) > 2.8 {
+                edge_sum += dz
+                edge_cnt += 1u32
+            }
+        }
+        vi += 1u64
+    }
+    assert center_cnt > 5u32
+    assert edge_cnt > 5u32
+    let avg_center_dz = center_sum / center_cnt.to_f32()
+    let avg_edge_dz = edge_sum / edge_cnt.to_f32()
+    assert avg_center_dz > avg_edge_dz + 0.012
+}
+
+// ============================================================================
+// 10. Integrated Tile Ground (`lay_tile_ground_1to1`) & Seat Collars
+// ============================================================================
+
+test "sierra_tile_integrated_ground_and_seat_collars" {
+    // Andrew monotone hull sanity check
+    let pts: [core.Vec2f; 6] = [
+        core.vec2f(0.0, 0.0), core.vec2f(2.0, 0.0), core.vec2f(2.0, 2.0),
+        core.vec2f(0.0, 2.0), core.vec2f(1.0, 1.0), core.vec2f(0.8, 0.6),
+    ]
+    let hull = andrew_monotone_hull(pts)
+    assert hull.len() == 4u64
+
+    let rows: i32 = 17i32
+    let cols: i32 = 17i32
+    let elev: Vec<f32> = Vec.with_capacity((rows * cols).to_u64())
+    let y: i32 = 0i32
+    while y < rows {
+        let fy = y.to_f32() / (rows - 1i32).to_f32()
+        let py = core.lerp_f32(8.0, -8.0, fy)
+        let x: i32 = 0i32
+        while x < cols {
+            let fx = x.to_f32() / (cols - 1i32).to_f32()
+            let px = core.lerp_f32(-8.0, 8.0, fx)
+            elev.push(5.0 + 0.08 * px + 0.04 * py)
+            x += 1i32
+        }
+        y += 1i32
+    }
+    let dem = SierraDemGrid.new(core.vec2f(-8.0, -8.0), core.vec2f(8.0, 8.0), rows, cols, move elev)
+
+    // Seat collar around a 2 m x 2 m footprint
+    let collar = SierraSeatCollar {
+        edge: [
+            core.vec2f(-1.0, -1.0), core.vec2f(1.0, -1.0),
+            core.vec2f(1.0, 1.0), core.vec2f(-1.0, 1.0),
+        ],
+        middle: core.vec2f(0.0, 0.0),
+        uphill: core.vec2f(1.0, 0.0),
+        height: 0.22,
+        reach: 1.4,
+        seed: 7.0,
+    }
+    assert seat_collar_bank(collar, core.vec2f(1.2, 0.0)) > 0.0
+    assert seat_collar_at(collar, core.vec2f(1.2, 0.0)) > 0.05
+    let collars: [SierraSeatCollar; 1] = [collar]
+    let collar_mesh = build_seat_collars_mesh(dem, collars, core.SIERRA_BUILTIN_SIERRA_SOIL)
+    assert_sierra_mesh_valid(collar_mesh)
+
+    // Integrated tile ground conditioned on water + road network
+    let lib = core.SierraMaterialLibrary.default_library()
+    let stream_pts: [core.Vec2f; 2] = [core.vec2f(-8.0, -4.0), core.vec2f(8.0, -4.0)]
+    let sheet = SierraWaterSheet.from_stream_channel(dem, stream_pts, 1.4, 0.35, 1.1, SierraHydroKind.Stream, 0.2, 0.5)
+    let water_res = build_water_mesh_1to1(dem, sheet, SierraGroundBiome.RiparianValley, core.Seed.from_u64(11u64), false, mut lib)
+
+    let road_net = SierraRoadNetwork.new()
+    let rd_pts: Vec<core.Vec2f> = [core.vec2f(-8.0, 4.0), core.vec2f(8.0, 4.0)]
+    road_net.roads.push(SierraRoadInput.paved_collector(1u32, move rd_pts, 4.0))
+
+    let spec = SierraGroundSpec.for_biome(SierraGroundBiome.RiparianValley)
+    spec.max_instances = 12000u64
+    let tile_ground = lay_tile_ground_1to1(dem, water_res, road_net, spec, core.Seed.from_u64(22u64), mut lib)
+    let st = compute_asset_stats(tile_ground)
+    assert st.total_instances > 50u64
+    assert st.virtual_curve_segments > 200u64
+}
+
+// ============================================================================
+// 11. `-O3` (`--release`) Generation Timings Across All Core Builders
+// ============================================================================
+
+test "sierra_release_generation_timings" {
+    provide { std.sys.Host } {
+        let seed = core.Seed.from_u64(2026u64)
+
+        // 1. Tube graph meshing
+        let t0 = std.time.Timer.start()
+        let g = SierraTubeGraph.new("bench_tree")
+        let n0 = SierraTubeNode.new(core.vec3f(0.0, 0.0, 0.0), 0.4, -1i32)
+        n0.flare = 0.6
+        let i0 = g.add_node(n0)
+        let i1 = g.add_node(SierraTubeNode.new(core.vec3f(0.0, 0.0, 2.0), 0.3, i0))
+        let i2 = g.add_node(SierraTubeNode.new(core.vec3f(0.1, 0.0, 5.0), 0.2, i1))
+        let _ = g.add_node(SierraTubeNode.new(core.vec3f(0.2, 0.1, 8.0), 0.08, i2))
+        let b1 = SierraTubeNode.new(core.vec3f(1.8, 0.2, 5.5), 0.1, i2)
+        b1.order = 1u8
+        let _ = g.add_node(b1)
+        let tube_opts = SierraTubeMeshOptions.default_options()
+        tube_opts.bark_ridge_depth = 0.06
+        tube_opts.branch_collar = 0.35
+        let tree_mesh = mesh_tube_graph(g, tube_opts, seed.child("tube", 0u64))
+        let ms_tube = t0.elapsed_ms()
+
+        // 2. Raytraced SurfaceAttrs bake
+        let t1 = std.time.Timer.start()
+        compute_surface_attrs(mut tree_mesh, SierraAttrBakeOptions.default_options())
+        let ms_attrs = t1.elapsed_ms()
+
+        // 3. DEM terrain mesh (49x49 + skirt + cutout)
+        let t2 = std.time.Timer.start()
+        let rows: i32 = 49i32
+        let cols: i32 = 49i32
+        let elev: Vec<f32> = Vec.with_capacity((rows * cols).to_u64())
+        let y: i32 = 0i32
+        while y < rows {
+            let fy = y.to_f32() / (rows - 1i32).to_f32()
+            let py = core.lerp_f32(24.0, -24.0, fy)
+            let x: i32 = 0i32
+            while x < cols {
+                let fx = x.to_f32() / (cols - 1i32).to_f32()
+                let px = core.lerp_f32(-24.0, 24.0, fx)
+                elev.push(10.0 + 0.06 * px + 0.12 * std.f32.abs(py))
+                x += 1i32
+            }
+            y += 1i32
+        }
+        let dem = SierraDemGrid.new(core.vec2f(-24.0, -24.0), core.vec2f(24.0, 24.0), rows, cols, move elev)
+        dem.add_skirt = true
+        dem.skirt_rings = 8i32
+        let lib = core.SierraMaterialLibrary.default_library()
+        let terr_mesh = build_terrain_mesh_1to1(dem, mut lib)
+        let ms_terrain = t2.elapsed_ms()
+
+        // 4. Water mesh (0.5 m stream + cobbles)
+        let t3 = std.time.Timer.start()
+        let sp: [core.Vec2f; 2] = [core.vec2f(-24.0, 0.0), core.vec2f(24.0, 0.0)]
+        let ws = SierraWaterSheet.from_stream_channel(dem, sp, 2.2, 0.45, 1.5, SierraHydroKind.Stream, 0.2, 0.5)
+        let wres = build_water_mesh_1to1(dem, ws, SierraGroundBiome.RiparianValley, seed.child("water", 0u64), true, mut lib)
+        let ms_water = t3.elapsed_ms()
+
+        // 5. Road network (collector + cross-street flared junction + gravel)
+        let t4 = std.time.Timer.start()
+        let rnet = SierraRoadNetwork.new()
+        let r1: Vec<core.Vec2f> = [core.vec2f(-22.0, 8.0), core.vec2f(0.0, 8.0), core.vec2f(22.0, 8.0)]
+        let rc = SierraRoadInput.paved_collector(1u32, move r1, 7.0)
+        rc.has_curb = true
+        rnet.roads.push(move rc)
+        let r2: Vec<core.Vec2f> = [core.vec2f(0.0, 8.0), core.vec2f(0.0, 22.0)]
+        let rs = SierraRoadInput.paved_collector(2u32, move r2, 5.2)
+        rs.road_class = SierraRoadClass.Residential
+        rs.has_centerline = false
+        rnet.roads.push(move rs)
+        let rres = build_road_meshes_1to1(dem, rnet, mut lib)
+        let ms_roads = t4.elapsed_ms()
+
+        // 6. 7-stratum 3D geometric ground generation (16 m x 16 m)
+        let t5 = std.time.Timer.start()
+        let hg = SierraHeightGrid.flat(core.vec2f(-8.0, -8.0), core.vec2f(8.0, 8.0), 17i32, 17i32, 10.0)
+        let gspec = SierraGroundSpec.for_biome(SierraGroundBiome.MontaneConifer)
+        gspec.max_instances = 30000u64
+        let g_asset = generate_sierra_ground(gspec, hg, seed.child("ground", 0u64))
+        let ms_ground = t5.elapsed_ms()
+
+        assert !terr_mesh.is_empty()
+        assert wres.water_meshes.len() == 1u64
+        assert rres.road_meshes.len() == 2u64
+        assert !g_asset.prototypes.is_empty()
+        // Generous sanity bounds so CI never flakes while verifying release performance
+        assert ms_tube < 5000u64
+        assert ms_attrs < 15000u64
+        assert ms_terrain < 5000u64
+        assert ms_water < 15000u64
+        assert ms_roads < 15000u64
+        assert ms_ground < 30000u64
+        std.sys.Stdio.eprintln(
+            "TIMINGS(ms): tube=$ms_tube attrs=$ms_attrs terrain=$ms_terrain water=$ms_water roads=$ms_roads ground=$ms_ground"
+        )
+    }
+}

@@ -1,0 +1,1253 @@
+namespace optics
+
+// ============================================================================
+// Exact 1:1 Port of BigSky C++20 AgX Tone Mapping, Auto-Exposure Metering,
+// Satellite/Aerial Sensor Pipeline, & Calibrated PNG Writers
+//
+// Reference:
+//   - `src/render/sensor.cpp` (lines 1-204)
+//   - `src/render/renderer.cpp` (lines 614-815, 991-1147)
+//   - `src/cli/lens.hpp` (`metered_exposure`, lines 76-107)
+//   - `src/core/world.cpp` (`sensor_spec`, `sensor_altitude_m`, profiles, lines 68-132)
+// ============================================================================
+
+// ============================================================================
+// AgX Filmic Tone Mapping, sRGB Encoding, & Photographic Exposure Metering
+// ============================================================================
+
+/// AgX default contrast polynomial on normalized log2 exposure (`src/render/renderer.cpp:614-618`).
+@inline
+pub fn sierra_agx_curve(x: f32) -> f32 {
+    let t = core.saturate_f32((std.f32.log2(std.f32.max(1e-8f32, x)) + 12.47393f32) / 16.5f32)
+    core.saturate_f32(
+        (((((15.5f32 * t - 40.14f32) * t + 31.96f32) * t - 6.868f32) * t + 0.4298f32) * t + 0.1191f32) * t
+            - 0.00232f32,
+    )
+}
+
+/// Exact AgX inset -> contrast curve -> outset -> pow 2.2 (`src/render/renderer.cpp:620-631`).
+@inline
+pub fn sierra_agx(c: core.Vec3f) -> core.Vec3f {
+    let inset = core.Vec3f {
+        x: core.v3f_dot(c, core.Vec3f { x: 0.842479f32, y: 0.0784336f32, z: 0.0792237f32 }),
+        y: core.v3f_dot(c, core.Vec3f { x: 0.0423282f32, y: 0.878469f32, z: 0.0791661f32 }),
+        z: core.v3f_dot(c, core.Vec3f { x: 0.0423757f32, y: 0.0784336f32, z: 0.879143f32 }),
+    }
+    let t = core.Vec3f {
+        x: sierra_agx_curve(inset.x),
+        y: sierra_agx_curve(inset.y),
+        z: sierra_agx_curve(inset.z),
+    }
+    let outset = core.Vec3f {
+        x: core.v3f_dot(t, core.Vec3f { x: 1.196879f32, y: -0.098021f32, z: -0.099030f32 }),
+        y: core.v3f_dot(t, core.Vec3f { x: -0.0528969f32, y: 1.151903f32, z: -0.098961f32 }),
+        z: core.v3f_dot(t, core.Vec3f { x: -0.0529716f32, y: -0.0980435f32, z: 1.151073f32 }),
+    }
+    sierra_pow_v(outset, 2.2f32)
+}
+
+@inline
+priv fn srgb_channel(v: f32) -> f32 {
+    if v <= 0.0031308f32 {
+        12.92f32 * v
+    } else {
+        1.055f32 * std.f32.pow(v, 1.0f32 / 2.4f32) - 0.055f32
+    }
+}
+
+/// Exact linear -> sRGB transfer (`src/render/renderer.cpp:633-638`).
+@inline
+pub fn sierra_srgb(linear: core.Vec3f) -> core.Vec3f {
+    core.Vec3f {
+        x: srgb_channel(linear.x),
+        y: srgb_channel(linear.y),
+        z: srgb_channel(linear.z),
+    }
+}
+
+priv fn cmp_f32_asc(a: f32, b: f32) -> Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Exact 1:1 port of `sierra::metered_exposure` (`src/cli/lens.hpp:78-107`).
+/// `incident` is the luminance of a white card in the open under the same sun and sky,
+/// or `0.0` when unknown (`sierra_render` passes `0.0`; `sierra_tile` passes panel luminance).
+pub fn sierra_meter_exposure(hdr: [core.Vec3f], incident: f32) -> f32 {
+    let n = hdr.len()
+    if n == 0u64 {
+        return 0.0f32
+    }
+    let lum: Vec<f32> = Vec.with_capacity(n)
+    let sum: f64 = 0.0
+    let i: u64 = 0u64
+    while i < n {
+        let c = hdr[i]
+        let l = std.f32.max(1e-5f32, 0.2126f32 * c.x + 0.7152f32 * c.y + 0.0722f32 * c.z)
+        lum.push(l)
+        sum += std.f64.log2(l.to_f64())
+        i += 1u64
+    }
+    lum.sort_by(cmp_f32_asc)
+    let last_f = (n - 1u64).to_f64()
+
+    let q99_idx = std.f64.floor(0.99 * last_f).to_u64()
+    let reflected = (std.f64.log2(0.18) - sum / n.to_f64()).to_f32()
+    if !(incident > 0.0f32) {
+        let bring99 = std.f32.log2(1.0f32 / lum[q99_idx])
+        return std.f32.max(reflected, bring99)
+    }
+
+    let q995_idx = std.f64.floor(0.995 * last_f).to_u64()
+    let q50_idx = std.f64.floor(0.5 * last_f).to_u64()
+    let q04_idx = std.f64.floor(0.04 * last_f).to_u64()
+
+    let open = -std.f32.log2(incident)
+    let reading = core.lerp_f32(reflected, open, 0.4f32)
+    let whites = std.f32.min(std.f32.log2(2.2f32 / lum[q995_idx]), open + 1.1f32)
+    let bring50_lo = std.f32.log2(0.09f32 / lum[q50_idx])
+    let bring04 = std.f32.log2(0.0085f32 / lum[q04_idx])
+    let ev = std.f32.max(std.f32.max(reading, bring50_lo), std.f32.max(whites, bring04))
+    let bring50_hi = std.f32.log2(0.28f32 / lum[q50_idx])
+    std.f32.min(ev, std.f32.min(bring50_hi, reading + 1.5f32))
+}
+
+@inline
+priv fn quantize_u8_channel(v: f32) -> u8 {
+    let c = core.clamp_f32(v, 0.0f32, 1.0f32)
+    std.f32.floor(c * 255.0f32 + 0.5f32).to_u8()
+}
+
+/// Encode AgX + sRGB beauty PNG bytes matching `save_beauty_png` (`src/render/renderer.cpp:991-994`).
+pub fn sierra_encode_beauty_png(hdr: [core.Vec3f], w: u32, h: u32, exposure_ev: f32) -> Vec<u8> {
+    let n = w.to_u64() * h.to_u64()
+    let scale = std.f32.exp2(exposure_ev)
+    let data: Vec<u8> = Vec.with_capacity(n * 3u64)
+    let i: u64 = 0u64
+    while i < n {
+        let c = sierra_srgb(sierra_agx(core.v3f_scale(hdr[i], scale)))
+        data.push(quantize_u8_channel(c.x))
+        data.push(quantize_u8_channel(c.y))
+        data.push(quantize_u8_channel(c.z))
+        i += 1u64
+    }
+    encode_png_rgb8(w, h, data.view_of())
+}
+
+pub fn sierra_save_beauty_png(
+    path: str,
+    hdr: [core.Vec3f],
+    w: u32,
+    h: u32,
+    exposure_ev: f32,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = sierra_encode_beauty_png(hdr, w, h, exposure_ev)
+    std.sys.Fs.write(path, bytes)?
+}
+
+/// Encode NIR false-color composite (R=NIR, G=Red, B=Green) with AgX + sRGB.
+pub fn sierra_encode_nir_falsecolor_png(
+    hdr: [core.Vec3f],
+    nir: [f32],
+    w: u32,
+    h: u32,
+    exposure_ev: f32,
+) -> Vec<u8> {
+    let n = w.to_u64() * h.to_u64()
+    let scale = std.f32.exp2(exposure_ev)
+    let data: Vec<u8> = Vec.with_capacity(n * 3u64)
+    let i: u64 = 0u64
+    while i < n {
+        let c = sierra_srgb(sierra_agx(core.v3f_scale(core.Vec3f { x: nir[i], y: hdr[i].x, z: hdr[i].y }, scale)))
+        data.push(quantize_u8_channel(c.x))
+        data.push(quantize_u8_channel(c.y))
+        data.push(quantize_u8_channel(c.z))
+        i += 1u64
+    }
+    encode_png_rgb8(w, h, data.view_of())
+}
+
+pub fn sierra_save_nir_falsecolor_png(
+    path: str,
+    hdr: [core.Vec3f],
+    nir: [f32],
+    w: u32,
+    h: u32,
+    exposure_ev: f32,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = sierra_encode_nir_falsecolor_png(hdr, nir, w, h, exposure_ev)
+    std.sys.Fs.write(path, bytes)?
+}
+
+/// Encode first-hit linear albedo AOV as sRGB PNG (`renderer.cpp:1049-1052`).
+pub fn sierra_encode_albedo_png(albedo: [core.Vec3f], w: u32, h: u32) -> Vec<u8> {
+    let n = w.to_u64() * h.to_u64()
+    let data: Vec<u8> = Vec.with_capacity(n * 3u64)
+    let i: u64 = 0u64
+    while i < n {
+        let c = sierra_srgb(albedo[i])
+        data.push(quantize_u8_channel(c.x))
+        data.push(quantize_u8_channel(c.y))
+        data.push(quantize_u8_channel(c.z))
+        i += 1u64
+    }
+    encode_png_rgb8(w, h, data.view_of())
+}
+
+pub fn sierra_save_albedo_png(
+    path: str,
+    albedo: [core.Vec3f],
+    w: u32,
+    h: u32,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = sierra_encode_albedo_png(albedo, w, h)
+    std.sys.Fs.write(path, bytes)?
+}
+
+/// Encode world-space normal AOV as `(n * 0.5 + 0.5)` RGB PNG (`renderer.cpp:1054-1056`).
+pub fn sierra_encode_normal_png(normals: [core.Vec3f], w: u32, h: u32) -> Vec<u8> {
+    let n = w.to_u64() * h.to_u64()
+    let data: Vec<u8> = Vec.with_capacity(n * 3u64)
+    let i: u64 = 0u64
+    while i < n {
+        let v = core.v3f_add(core.v3f_scale(normals[i], 0.5f32), core.vec3f_splat(0.5f32))
+        data.push(quantize_u8_channel(v.x))
+        data.push(quantize_u8_channel(v.y))
+        data.push(quantize_u8_channel(v.z))
+        i += 1u64
+    }
+    encode_png_rgb8(w, h, data.view_of())
+}
+
+pub fn sierra_save_normal_png(
+    path: str,
+    normals: [core.Vec3f],
+    w: u32,
+    h: u32,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = sierra_encode_normal_png(normals, w, h)
+    std.sys.Fs.write(path, bytes)?
+}
+
+/// Encode part / instance ID hash RGB PNG (`renderer.cpp:1058-1063`).
+@overflow(wrap)
+pub fn sierra_encode_part_id_png(ids: [u32], w: u32, h: u32) -> Vec<u8> {
+    let n = w.to_u64() * h.to_u64()
+    let data: Vec<u8> = Vec.with_capacity(n * 3u64)
+    let i: u64 = 0u64
+    while i < n {
+        let color = ids[i] * 0x9e3779b1u32
+        data.push(((color >> 24u32) & 255u32).to_u8())
+        data.push(((color >> 16u32) & 255u32).to_u8())
+        data.push(((color >> 8u32) & 255u32).to_u8())
+        i += 1u64
+    }
+    encode_png_rgb8(w, h, data.view_of())
+}
+
+pub fn sierra_save_part_id_png(
+    path: str,
+    ids: [u32],
+    w: u32,
+    h: u32,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = sierra_encode_part_id_png(ids, w, h)
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn push_png_chunk_local(mut out: std.bytes.Bytes, t0: u8, t1: u8, t2: u8, t3: u8, data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    let crc_buf = std.bytes.Bytes.with_capacity(4u64 + data.len())
+    crc_buf.push_byte(t0)
+    crc_buf.push_byte(t1)
+    crc_buf.push_byte(t2)
+    crc_buf.push_byte(t3)
+    crc_buf.push_bytes(data)
+    let crc = std.hash.crc32(crc_buf.view_of())
+    out.push_bytes(crc_buf.view_of())
+    out.push_u32_be(crc)
+}
+
+/// Encode 16-bit big-endian grayscale PNG (matching `write_gray16` / `save_depth_png` in `renderer.cpp:1066-1114`).
+pub fn sierra_encode_depth_png(depth: [f32], w: u32, h: u32, far_m: f32) -> Vec<u8> {
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let far = if far_m > 0.0f32 && std.f32.is_finite(far_m) { far_m } else { 60.0f32 }
+    let raw = std.bytes.Bytes.with_capacity(h64 * (1u64 + w64 * 2u64))
+    let y: u64 = 0u64
+    while y < h64 {
+        raw.push_byte(0u8)
+        let x: u64 = 0u64
+        while x < w64 {
+            let d = depth[y * w64 + x]
+            let val: u16 = if !(d > 0.0f32) {
+                0u16
+            } else {
+                let s = core.saturate_f32(1.0f32 - d / far) * 65534.0f32
+                (1u32 + std.f32.round(s).to_u32()).to_u16()
+            }
+            raw.push_u16_be(val)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let zdata = std.compress.deflate.deflate_zlib(raw.view_of())
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    ihdr.push_u32_be(w)
+    ihdr.push_u32_be(h)
+    ihdr.push_byte(16u8) // bit depth = 16
+    ihdr.push_byte(0u8)  // color type = Grayscale
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+
+    let out = std.bytes.Bytes.with_capacity(64u64 + zdata.len())
+    out.push_byte(137u8)
+    out.push_byte(80u8)
+    out.push_byte(78u8)
+    out.push_byte(71u8)
+    out.push_byte(13u8)
+    out.push_byte(10u8)
+    out.push_byte(26u8)
+    out.push_byte(10u8)
+    push_png_chunk_local(mut out, 73u8, 72u8, 68u8, 82u8, ihdr.view_of())
+    push_png_chunk_local(mut out, 73u8, 68u8, 65u8, 84u8, zdata.view_of())
+    let empty_end: Vec<u8> = []
+    push_png_chunk_local(mut out, 73u8, 69u8, 78u8, 68u8, empty_end.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn sierra_save_depth_png(
+    path: str,
+    depth: [f32],
+    w: u32,
+    h: u32,
+    far_m: f32,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = sierra_encode_depth_png(depth, w, h, far_m)
+    std.sys.Fs.write(path, bytes)?
+}
+
+/// Encode perceptual 5-stop ironbow LWIR thermal PNG (`renderer.cpp:1120-1144`).
+pub fn sierra_encode_thermal_png(thermal_k: [f32], w: u32, h: u32, min_k: f32, max_k: f32) -> Vec<u8> {
+    let n = w.to_u64() * h.to_u64()
+    let span = std.f32.max(1e-4f32, max_k - min_k)
+    let stops: [core.Vec3f; 5] = [
+        core.Vec3f { x: 0.04f32, y: 0.03f32, z: 0.14f32 },
+        core.Vec3f { x: 0.42f32, y: 0.07f32, z: 0.44f32 },
+        core.Vec3f { x: 0.82f32, y: 0.22f32, z: 0.16f32 },
+        core.Vec3f { x: 0.98f32, y: 0.64f32, z: 0.08f32 },
+        core.Vec3f { x: 1.00f32, y: 0.98f32, z: 0.85f32 },
+    ]
+    let inv_log16 = 4.0f32 / std.f32.ln(16.0f32)
+    let data: Vec<u8> = Vec.with_capacity(n * 3u64)
+    let i: u64 = 0u64
+    while i < n {
+        let t = core.saturate_f32((thermal_k[i] - min_k) / span)
+        let u = std.f32.log1p(15.0f32 * t) * inv_log16
+        let idx = std.num.min(3u64, std.f32.floor(u).to_u64())
+        let c = core.v3f_lerp(stops[idx], stops[idx + 1u64], u - idx.to_f32())
+        data.push(quantize_u8_channel(c.x))
+        data.push(quantize_u8_channel(c.y))
+        data.push(quantize_u8_channel(c.z))
+        i += 1u64
+    }
+    encode_png_rgb8(w, h, data.view_of())
+}
+
+pub fn sierra_save_thermal_png(
+    path: str,
+    thermal_k: [f32],
+    w: u32,
+    h: u32,
+    min_k: f32,
+    max_k: f32,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = sierra_encode_thermal_png(thermal_k, w, h, min_k, max_k)
+    std.sys.Fs.write(path, bytes)?
+}
+
+// ============================================================================
+// Satellite / Aerial Sensor Spec & Simulation (`src/render/sensor.cpp` + `world.cpp`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum SierraSensorProfile {
+    Naip,
+    Satellite,
+    Drone,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SierraColorProfile {
+    Natural,
+    Maxar,
+    MaxarPan,
+}
+
+pub fn sierra_parse_sensor_profile(name: str) -> SierraSensorProfile fails { NotFound } {
+    if name == "naip" { return .Naip }
+    if name == "satellite" { return .Satellite }
+    if name == "drone" { return .Drone }
+    fail NotFound {}
+}
+
+pub fn sierra_parse_color_profile(name: str) -> SierraColorProfile fails { NotFound } {
+    if name == "natural" { return .Natural }
+    if name == "maxar" { return .Maxar }
+    if name == "maxar-pan" { return .MaxarPan }
+    fail NotFound {}
+}
+
+/// Exact `sierra::sensor_altitude_m` (`src/core/world.cpp:68-71`).
+pub fn sierra_sensor_altitude_m(profile: SierraSensorProfile, datum_elevation_m: f64) -> f64 {
+    match profile {
+        .Satellite => 617000.0,
+        .Naip => datum_elevation_m + 4500.0,
+        .Drone => datum_elevation_m + 120.0,
+    }
+}
+
+/// Exact 1:1 mirror of `sierra::SatelliteSensorSpec` (`include/sierra/renderer.hpp:143-163`).
+@derive(Copy, Show)
+pub struct SierraSatSensorSpec {
+    pub mtf_nyquist: f32
+    pub pansharpen_ratio: f32
+    pub snr_ref: f32
+    pub read_noise_electrons: f32
+    pub bit_depth: i32
+    pub seed: u64
+    pub dra: bool
+    pub atcor_strength: f32
+    pub black_percentile: f32
+    pub white_percentile: f32
+    pub profile: SierraSensorProfile
+    pub color_profile: SierraColorProfile
+    pub sharpen_strength: f32
+    pub display_black_dn: core.Vec4f
+    pub display_gamma: core.Vec4f
+    pub has_line_spread: bool
+    pub line_spread: [f32; 5]
+}
+
+pub fn SierraSatSensorSpec.default_spec() -> SierraSatSensorSpec {
+    SierraSatSensorSpec {
+        mtf_nyquist: 0.14f32,
+        pansharpen_ratio: 4.0f32,
+        snr_ref: 140.0f32,
+        read_noise_electrons: 8.0f32,
+        bit_depth: 11i32,
+        seed: 1337u64,
+        dra: true,
+        atcor_strength: 1.0f32,
+        black_percentile: 0.5f32,
+        white_percentile: 99.5f32,
+        profile: .Satellite,
+        color_profile: .Natural,
+        sharpen_strength: 0.0f32,
+        display_black_dn: core.Vec4f { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 },
+        display_gamma: core.Vec4f { x: 1.75f32, y: 1.75f32, z: 1.75f32, w: 1.75f32 },
+        has_line_spread: false,
+        line_spread: [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32],
+    }
+}
+
+/// Exact `sierra::sensor_spec(profile)` (`src/core/world.cpp:73-84`).
+pub fn SierraSatSensorSpec.for_profile(profile: SierraSensorProfile) -> SierraSatSensorSpec {
+    let s = SierraSatSensorSpec.default_spec()
+    s.profile = profile
+    match profile {
+        .Satellite => s,
+        .Naip => {
+            s.pansharpen_ratio = 1.0f32
+            s.mtf_nyquist = 0.36f32
+            s.sharpen_strength = 0.55f32
+            s.snr_ref = 200.0f32
+            s.bit_depth = 12i32
+            s.atcor_strength = 0.78f32
+            s
+        }
+        .Drone => {
+            s.pansharpen_ratio = 1.0f32
+            s.mtf_nyquist = 0.38f32
+            s.sharpen_strength = 0.0f32
+            s.snr_ref = 200.0f32
+            s.bit_depth = 12i32
+            s.atcor_strength = 0.90f32
+            s
+        }
+    }
+}
+
+pub struct SierraSatImage {
+    pub width: u32
+    pub height: u32
+    pub rgb: Vec<core.Vec3f>
+    pub nir_850: Vec<f32>
+    pub sensor: SierraSatSensorSpec
+    pub path_reflectance: core.Vec4f
+    pub panel_reflectance: core.Vec4f
+    pub gsd_m: f32
+}
+
+/// Three box passes per axis approximate a Gaussian with variance r(r+1) (`src/render/sensor.cpp:13-48`).
+priv fn sat_adjacency(
+    mut image: Vec<atmo.SierraLight>,
+    w: i64,
+    h: i64,
+    fraction: atmo.SierraLight,
+    sigma: f32,
+) {
+    if atmo.sierra_light_peak(fraction) <= 0.0f32 || sigma < 0.5f32 {
+        return
+    }
+    let n = image.len()
+    let blurred: Vec<atmo.SierraLight> = Vec.with_capacity(n)
+    let temp: Vec<atmo.SierraLight> = Vec.with_capacity(n)
+    let k: u64 = 0u64
+    while k < n {
+        blurred.push(image[k])
+        temp.push(atmo.sierra_light_zero())
+        k += 1u64
+    }
+    let axis: i64 = 0i64
+    while axis < 2i64 {
+        let extent = if axis != 0i64 { h } else { w }
+        let stride = if axis != 0i64 { w } else { 1i64 }
+        let n_lines = if axis != 0i64 { w } else { h }
+        let r_f = std.f32.min((extent - 1i64).to_f32(), std.f32.round(std.f32.hypot(sigma, 0.5f32) - 0.5f32))
+        let radius = r_f.to_i64()
+        if radius > 0i64 {
+            let norm = 1.0f32 / (2i64 * radius + 1i64).to_f32()
+            let pass: i64 = 0i64
+            while pass < 3i64 {
+                let line: i64 = 0i64
+                while line < n_lines {
+                    let base = if axis != 0i64 { line } else { line * w }
+                    let rx: f64 = 0.0
+                    let ry: f64 = 0.0
+                    let rz: f64 = 0.0
+                    let nir: f64 = 0.0
+                    let idx_i = -radius
+                    while idx_i <= radius {
+                        let ii = if idx_i < 0i64 {
+                            -1i64 - idx_i
+                        } else if idx_i >= extent {
+                            2i64 * extent - 1i64 - idx_i
+                        } else {
+                            idx_i
+                        }
+                        let c = blurred[(base + ii * stride).to_u64()]
+                        rx += c.rgb.x.to_f64()
+                        ry += c.rgb.y.to_f64()
+                        rz += c.rgb.z.to_f64()
+                        nir += c.nir.to_f64()
+                        idx_i += 1i64
+                    }
+                    let pos: i64 = 0i64
+                    while pos < extent {
+                        temp[(base + pos * stride).to_u64()] = atmo.SierraLight {
+                            rgb: core.Vec3f {
+                                x: rx.to_f32() * norm,
+                                y: ry.to_f32() * norm,
+                                z: rz.to_f32() * norm,
+                            },
+                            nir: (nir * norm.to_f64()).to_f32(),
+                        }
+                        if pos + 1i64 == extent {
+                            break
+                        }
+                        let add_p = pos + radius + 1i64
+                        let add_i = if add_p < 0i64 {
+                            -1i64 - add_p
+                        } else if add_p >= extent {
+                            2i64 * extent - 1i64 - add_p
+                        } else {
+                            add_p
+                        }
+                        let rem_p = pos - radius
+                        let rem_i = if rem_p < 0i64 {
+                            -1i64 - rem_p
+                        } else if rem_p >= extent {
+                            2i64 * extent - 1i64 - rem_p
+                        } else {
+                            rem_p
+                        }
+                        let add_c = blurred[(base + add_i * stride).to_u64()]
+                        let rem_c = blurred[(base + rem_i * stride).to_u64()]
+                        rx += add_c.rgb.x.to_f64() - rem_c.rgb.x.to_f64()
+                        ry += add_c.rgb.y.to_f64() - rem_c.rgb.y.to_f64()
+                        rz += add_c.rgb.z.to_f64() - rem_c.rgb.z.to_f64()
+                        nir += add_c.nir.to_f64() - rem_c.nir.to_f64()
+                        pos += 1i64
+                    }
+                    line += 1i64
+                }
+                let si: u64 = 0u64
+                while si < n {
+                    let t_val = temp[si]
+                    temp[si] = blurred[si]
+                    blurred[si] = t_val
+                    si += 1u64
+                }
+                pass += 1i64
+            }
+        }
+        axis += 1i64
+    }
+    let fi: u64 = 0u64
+    while fi < n {
+        let diff = atmo.sierra_light_sub(blurred[fi], image[fi])
+        image[fi] = atmo.sierra_light_add(image[fi], atmo.sierra_light_mul(diff, fraction))
+        fi += 1u64
+    }
+}
+
+/// Exact parity-normalized low-pass Gaussian filter (`src/render/sensor.cpp:53-68`).
+pub fn sierra_sat_low_pass(mtf: f32, pitch: f32) -> Vec<f32> {
+    if mtf == 1.0f32 {
+        return []
+    }
+    let sigma = std.f32.sqrt(-2.0f32 * std.f32.ln(mtf)) / core.SIERRA_PI * pitch
+    let response = std.f32.pow(mtf, pitch * pitch)
+    let radius = std.f32.ceil(4.0f32 * sigma).to_u64()
+    let weights: Vec<f32> = Vec.with_capacity(radius + 1u64)
+    let sum0: f32 = 0.0f32
+    let sum1: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i <= radius {
+        let parity = i % 2u64
+        let i_f = i.to_f32()
+        let w = std.f32.exp(-0.5f32 * (i_f * i_f - parity.to_f32()) / (sigma * sigma))
+        weights.push(w)
+        let mult: f32 = if i != 0u64 { 2.0f32 } else { 1.0f32 }
+        if parity == 0u64 {
+            sum0 += w * mult
+        } else {
+            sum1 += w * mult
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j <= radius {
+        if j % 2u64 == 0u64 {
+            weights[j] *= 0.5f32 * (1.0f32 + response) / sum0
+        } else {
+            weights[j] *= 0.5f32 * (1.0f32 - response) / sum1
+        }
+        j += 1u64
+    }
+    weights
+}
+
+@inline
+priv fn reflect_index(p_in: i64, extent: i64) -> i64 {
+    if p_in >= 0i64 && p_in < extent {
+        return p_in
+    }
+    let p = (if p_in < 0i64 { -1i64 - p_in } else { p_in }) % (2i64 * extent)
+    if p < extent { p } else { 2i64 * extent - 1i64 - p }
+}
+
+/// Exact reflected separable convolution with optional pan-guided chroma fusion (`src/render/sensor.cpp:72-104`).
+priv fn sat_convolve(
+    mut image: Vec<atmo.SierraLight>,
+    w: i64,
+    h: i64,
+    weights: [f32],
+    guide: [f32],
+) {
+    if weights.is_empty() {
+        return
+    }
+    let radius = weights.len().to_i64() - 1i64
+    let n = image.len()
+    let temp: Vec<atmo.SierraLight> = Vec.filled(n, atmo.sierra_light_zero())
+    let has_guide = !guide.is_empty()
+    let axis: i64 = 0i64
+    while axis < 2i64 {
+        let stride = if axis != 0i64 { w } else { 1i64 }
+        let extent = if axis != 0i64 { h } else { w }
+        if extent != 1i64 {
+            let y: i64 = 0i64
+            while y < h {
+                let x: i64 = 0i64
+                while x < w {
+                    let i = y * w + x
+                    let iu = i.to_u64()
+                    let p = if axis != 0i64 { y } else { x }
+                    let center = image[iu]
+                    let result = atmo.sierra_light_scale(center, weights[0])
+                    let j: i64 = 1i64
+                    while j <= radius {
+                        let k_lo = (i + (reflect_index(p - j, extent) - p) * stride).to_u64()
+                        let k_hi = (i + (reflect_index(p + j, extent) - p) * stride).to_u64()
+                        let s_lo = if !has_guide {
+                            image[k_lo]
+                        } else {
+                            let c_lo = std.f32.abs(guide[k_lo] - guide[iu]) / std.f32.max(0.01f32, guide[k_lo] + guide[iu])
+                            let keep_lo = core.smoothstep_f32(0.005f32, 0.035f32, c_lo)
+                            atmo.sierra_light_add(
+                                atmo.sierra_light_scale(image[k_lo], 1.0f32 - keep_lo),
+                                atmo.sierra_light_scale(center, keep_lo),
+                            )
+                        }
+                        let s_hi = if !has_guide {
+                            image[k_hi]
+                        } else {
+                            let c_hi = std.f32.abs(guide[k_hi] - guide[iu]) / std.f32.max(0.01f32, guide[k_hi] + guide[iu])
+                            let keep_hi = core.smoothstep_f32(0.005f32, 0.035f32, c_hi)
+                            atmo.sierra_light_add(
+                                atmo.sierra_light_scale(image[k_hi], 1.0f32 - keep_hi),
+                                atmo.sierra_light_scale(center, keep_hi),
+                            )
+                        }
+                        result = atmo.sierra_light_add(
+                            result,
+                            atmo.sierra_light_scale(atmo.sierra_light_add(s_lo, s_hi), weights[j.to_u64()]),
+                        )
+                        j += 1i64
+                    }
+                    temp[iu] = result
+                    x += 1i64
+                }
+                y += 1i64
+            }
+            let si: u64 = 0u64
+            while si < n {
+                let tv = temp[si]
+                temp[si] = image[si]
+                image[si] = tv
+                si += 1u64
+            }
+        }
+        axis += 1i64
+    }
+}
+
+@inline
+priv fn sat_optics(mtf_nyquist: f32, pixel_integrated: bool, pitch: f32) -> f32 {
+    let x = 0.5f32 * core.SIERRA_PI / pitch
+    let aperture = if pixel_integrated { std.f32.sin(x) / x } else { 1.0f32 }
+    std.f32.min(1.0f32, mtf_nyquist / aperture)
+}
+
+@inline
+priv fn sat_detector_sample(value_in: f32, gain: f32, read: f32, levels: f32, mut rng: core.Rng) -> f32 {
+    let v = std.f32.max(value_in, 0.0f32)
+    if gain > 0.0f32 {
+        v += sierra_rng_normal(mut rng) * std.f32.sqrt(v * gain + read * read) / gain
+    }
+    if levels > 0.0f32 {
+        std.f32.round(core.saturate_f32(v) * levels) / levels
+    } else {
+        std.f32.max(v, 0.0f32)
+    }
+}
+
+/// Exact 1:1 port of `sierra::apply_satellite_sensor` (`src/render/sensor.cpp:108-202`).
+pub fn sierra_apply_satellite_sensor(
+    image: SierraRenderResult,
+    sensor: SierraSatSensorSpec,
+) -> SierraSatImage {
+    let w = image.width
+    let h = image.height
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let n = w64 * h64
+
+    let path_refl = core.Vec4f {
+        x: image.path_rgb.x * image.rgb_to_reflectance.x,
+        y: image.path_rgb.y * image.rgb_to_reflectance.y,
+        z: image.path_rgb.z * image.rgb_to_reflectance.z,
+        w: image.path_nir * image.nir_to_reflectance,
+    }
+    let panel_refl = core.Vec4f {
+        x: image.panel_radiance.x * image.rgb_to_reflectance.x,
+        y: image.panel_radiance.y * image.rgb_to_reflectance.y,
+        z: image.panel_radiance.z * image.rgb_to_reflectance.z,
+        w: image.panel_radiance.w * image.nir_to_reflectance,
+    }
+
+    let ms: Vec<atmo.SierraLight> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let nir_v = if i < image.nir_850.len() { image.nir_850[i] } else { 0.0f32 }
+        ms.push(atmo.sierra_light(image.denoised_hdr[i], nir_v))
+        i += 1u64
+    }
+
+    sat_adjacency(
+        mut ms,
+        w64.to_i64(),
+        h64.to_i64(),
+        atmo.sierra_light(image.adjacency_rgb, image.adjacency_nir),
+        image.adjacency_sigma_pixels,
+    )
+
+    let signed_kernel = sensor.has_line_spread && (
+        sensor.line_spread[0] < 0.0f32
+            || sensor.line_spread[1] < 0.0f32
+            || sensor.line_spread[2] < 0.0f32
+            || sensor.line_spread[3] < 0.0f32
+            || sensor.line_spread[4] < 0.0f32
+    )
+    let native: Vec<atmo.SierraLight> = Vec.new()
+    if sensor.sharpen_strength > 0.0f32 || signed_kernel {
+        let k: u64 = 0u64
+        while k < n {
+            native.push(ms[k])
+            k += 1u64
+        }
+    }
+
+    let empty_guide: Vec<f32> = []
+    if sensor.has_line_spread {
+        let taps: [f32; 5] = sensor.line_spread
+        sat_convolve(mut ms, w64.to_i64(), h64.to_i64(), taps, empty_guide.view_of())
+    } else {
+        let pitch = sensor.pansharpen_ratio
+        let opt1 = sat_optics(sensor.mtf_nyquist, image.pixel_integrated, 1.0f32)
+        let lp1 = sierra_sat_low_pass(opt1, 1.0f32)
+        sat_convolve(mut ms, w64.to_i64(), h64.to_i64(), lp1.view_of(), empty_guide.view_of())
+        if pitch > 1.0f32 {
+            let opt_p = sat_optics(sensor.mtf_nyquist, image.pixel_integrated, pitch)
+            let residual = opt_p / std.f32.pow(opt1, 1.0f32 / (pitch * pitch))
+            let guide: Vec<f32> = Vec.with_capacity(n)
+            let path_l = atmo.sierra_light(image.path_rgb, image.path_nir)
+            let gi: u64 = 0u64
+            while gi < n {
+                guide.push(atmo.sierra_light_pan(atmo.sierra_light_sub(ms[gi], path_l)))
+                gi += 1u64
+            }
+            let lp_res = sierra_sat_low_pass(std.f32.min(1.0f32, residual), pitch)
+            sat_convolve(mut ms, w64.to_i64(), h64.to_i64(), lp_res.view_of(), guide.view_of())
+        }
+    }
+
+    let snr = sensor.snr_ref
+    let read = sensor.read_noise_electrons
+    let gain = 0.5f32 * snr * (snr + std.f32.hypot(snr, 2.0f32 * read)) / 0.30f32
+    let levels: f32 = if sensor.bit_depth > 0i32 && sensor.bit_depth <= 24i32 {
+        ((1u64 << sensor.bit_depth.to_u64()) - 1u64).to_f32()
+    } else {
+        0.0f32
+    }
+    let det_seed = atmo.sierra_seed_child_tag(atmo.sierra_seed_from_u64(sensor.seed), "detector", 0u64)
+    let path_l = atmo.sierra_light(image.path_rgb, image.path_nir)
+
+    let out_rgb: Vec<core.Vec3f> = Vec.with_capacity(n)
+    let out_nir: Vec<f32> = Vec.with_capacity(n)
+    let has_native = !native.is_empty()
+
+    let p: u64 = 0u64
+    while p < n {
+        let bands = ms[p]
+        if has_native {
+            let x = p % w64
+            let k0 = if x > 0u64 { p - 1u64 } else { p }
+            let k1 = if x + 1u64 < w64 { p + 1u64 } else { p }
+            let k2 = if p >= w64 { p - w64 } else { p }
+            let k3 = if p + w64 < n { p + w64 } else { p }
+            let lo = native[p]
+            let hi = lo
+            let nb = atmo.sierra_light_zero()
+            let ks: [u64; 4] = [k0, k1, k2, k3]
+            for ki in 0..4 {
+                let idx = ks[ki]
+                lo = atmo.sierra_light(core.v3f_min(lo.rgb, native[idx].rgb), std.f32.min(lo.nir, native[idx].nir))
+                hi = atmo.sierra_light(core.v3f_max(hi.rgb, native[idx].rgb), std.f32.max(hi.nir, native[idx].nir))
+                nb = atmo.sierra_light_add(nb, ms[idx])
+            }
+            let surface = atmo.sierra_light_sub(bands, path_l)
+            let signal = core.sierra_luminance(surface.rgb)
+            let detail = core.sierra_luminance(core.v3f_sub(bands.rgb, core.v3f_scale(nb.rgb, 0.25f32)))
+            let g_sharp = sensor.sharpen_strength * detail / std.f32.max(signal, 0.01f32)
+            bands = atmo.sierra_light_add(bands, atmo.sierra_light_scale(surface, core.clamp_f32(g_sharp, -0.5f32, 0.5f32)))
+            bands.rgb = core.v3f_min(hi.rgb, core.v3f_max(lo.rgb, bands.rgb))
+            bands.nir = core.clamp_f32(bands.nir, lo.nir, hi.nir)
+        }
+        let rng = atmo.sierra_rng_from_seed(sierra_seed_child_u64(det_seed, p))
+        let r = sat_detector_sample(bands.rgb.x * image.rgb_to_reflectance.x, gain, read, levels, mut rng)
+        let g = sat_detector_sample(bands.rgb.y * image.rgb_to_reflectance.y, gain, read, levels, mut rng)
+        let b = sat_detector_sample(bands.rgb.z * image.rgb_to_reflectance.z, gain, read, levels, mut rng)
+        let nir = sat_detector_sample(bands.nir * image.nir_to_reflectance, gain, read, levels, mut rng)
+        out_rgb.push(core.Vec3f { x: r, y: g, z: b })
+        out_nir.push(nir)
+        p += 1u64
+    }
+
+    SierraSatImage {
+        width: w,
+        height: h,
+        rgb: move out_rgb,
+        nir_850: move out_nir,
+        sensor: sensor,
+        path_reflectance: path_refl,
+        panel_reflectance: panel_refl,
+        gsd_m: image.gsd_m,
+    }
+}
+
+// ============================================================================
+// Calibrated Satellite Composite Displays: Maxar / MaxarPan / Natural / NAIP / CIR / NDVI
+// Exact 1:1 port of `src/render/renderer.cpp:654-815, 1003-1047`
+// ============================================================================
+
+/// Contrast-limited adaptive histogram equalization (`src/render/renderer.cpp:657-688`).
+priv fn sat_equalize(band: [f32], w: u64, h: u64, across: u64, down: u64, limit: f32) -> Vec<f32> {
+    let levels: u64 = 256u64
+    let n_blocks = across * down
+    let curves: Vec<f32> = Vec.filled(n_blocks * (levels + 1u64), 0.0f32)
+    let j: u64 = 0u64
+    while j < down {
+        let i: u64 = 0u64
+        while i < across {
+            let share: [f32; 256] = [0.0f32; 256]
+            let x0 = w * i / across
+            let x1 = w * (i + 1u64) / across
+            let y0 = h * j / down
+            let y1 = h * (j + 1u64) / down
+            let px_w = 1.0f32 / ((x1 - x0).to_f32() * (y1 - y0).to_f32())
+            let y = y0
+            while y < y1 {
+                let x = x0
+                while x < x1 {
+                    let lv = std.num.min(255u64, std.f32.floor(core.saturate_f32(band[y * w + x]) * 256.0f32).to_u64())
+                    share[lv] += px_w
+                    x += 1u64
+                }
+                y += 1u64
+            }
+            let cap = limit / 256.0f32
+            let excess: f32 = 0.0f32
+            let b: u64 = 0u64
+            while b < levels {
+                excess += std.f32.max(share[b] - cap, 0.0f32)
+                share[b] = std.f32.min(share[b], cap)
+                b += 1u64
+            }
+            let cbase = (j * across + i) * (levels + 1u64)
+            curves[cbase] = 0.0f32
+            let k: u64 = 0u64
+            while k < levels {
+                curves[cbase + k + 1u64] = curves[cbase + k] + share[k] + excess / 256.0f32
+                k += 1u64
+            }
+            i += 1u64
+        }
+        j += 1u64
+    }
+
+    let out: Vec<f32> = Vec.with_capacity(band.len())
+    let y: u64 = 0u64
+    while y < h {
+        let x: u64 = 0u64
+        while x < w {
+            let p = y * w + x
+            let bv = core.saturate_f32(band[p])
+            let u = core.clamp_f32((x.to_f32() + 0.5f32) * across.to_f32() / w.to_f32() - 0.5f32, 0.0f32, (across - 1u64).to_f32())
+            let v = core.clamp_f32((y.to_f32() + 0.5f32) * down.to_f32() / h.to_f32() - 0.5f32, 0.0f32, (down - 1u64).to_f32())
+            let ii = std.f32.floor(u).to_u64()
+            let jj = std.f32.floor(v).to_u64()
+            let right = std.num.min(ii + 1u64, across - 1u64)
+            let below = std.num.min(jj + 1u64, down - 1u64)
+            let k = std.num.min(255u64, std.f32.floor(bv * 256.0f32).to_u64())
+            let fk = bv * 256.0f32 - k.to_f32()
+
+            let b00 = (jj * across + ii) * (levels + 1u64)
+            let b10 = (jj * across + right) * (levels + 1u64)
+            let b01 = (below * across + ii) * (levels + 1u64)
+            let b11 = (below * across + right) * (levels + 1u64)
+            let a00 = core.lerp_f32(curves[b00 + k], curves[b00 + k + 1u64], fk)
+            let a10 = core.lerp_f32(curves[b10 + k], curves[b10 + k + 1u64], fk)
+            let a01 = core.lerp_f32(curves[b01 + k], curves[b01 + k + 1u64], fk)
+            let a11 = core.lerp_f32(curves[b11 + k], curves[b11 + k + 1u64], fk)
+            out.push(core.lerp_f32(core.lerp_f32(a00, a10, u - ii.to_f32()), core.lerp_f32(a01, a11, u - ii.to_f32()), v - jj.to_f32()))
+            x += 1u64
+        }
+        y += 1u64
+    }
+    out
+}
+
+@inline
+priv fn select_composite_channels(v: core.Vec4f, mode: u32) -> core.Vec3f {
+    // mode 0 = RGB, 1 = CIR (NIR, R, G), 2 = MaxarPan
+    if mode == 1u32 {
+        return core.Vec3f { x: v.w, y: v.x, z: v.y }
+    }
+    if mode == 2u32 {
+        let p = atmo.sierra_light_pan(atmo.sierra_light(core.Vec3f { x: v.x, y: v.y, z: v.z }, v.w))
+        return core.vec3f_splat(p)
+    }
+    core.Vec3f { x: v.x, y: v.y, z: v.z }
+}
+
+@inline
+priv fn v3f_comp(v: core.Vec3f, b: u64) -> f32 {
+    if b == 0u64 { v.x } else if b == 1u64 { v.y } else { v.z }
+}
+
+@inline
+priv fn sat_dra_tone(x: f32, power: f32) -> f32 {
+    let shadow_gamma: f32 = 0.5f32
+    let knee: f32 = 0.2f32
+    let low = std.f32.min(power, shadow_gamma)
+    std.f32.pow(std.f32.max(x, 0.0f32), low)
+        * std.f32.pow((x * x + knee * knee) / (1.0f32 + knee * knee), 0.5f32 * (power - low))
+}
+
+priv fn encode_satellite_composite_png(image: SierraSatImage, mode: u32) -> Vec<u8> {
+    let w = image.width
+    let h = image.height
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let n = w64 * h64
+    let s = image.sensor
+
+    let pixels: Vec<core.Vec3f> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let r = image.rgb[i]
+        let v4 = core.Vec4f { x: r.x, y: r.y, z: r.z, w: image.nir_850[i] }
+        pixels.push(select_composite_channels(v4, mode))
+        i += 1u64
+    }
+
+    let path_ch = select_composite_channels(image.path_reflectance, mode)
+    let panel_ch = select_composite_channels(image.panel_reflectance, mode)
+
+    let out_u8: Vec<u8> = Vec.with_capacity(n * 3u64)
+
+    if s.dra && s.color_profile != .Natural {
+        let block_m: f32 = 350.0f32
+        let bx = std.num.max(1u64, std.f32.round(w64.to_f32() * image.gsd_m / block_m).to_u64())
+        let by = std.num.max(1u64, std.f32.round(h64.to_f32() * image.gsd_m / block_m).to_u64())
+        let haze = core.v3f_scale(path_ch, s.atcor_strength)
+        let min_p = std.f32.min(panel_ch.x, std.f32.min(panel_ch.y, panel_ch.z))
+        let panel = if min_p > 0.0f32 { sierra_pow_v(panel_ch, s.atcor_strength) } else { core.vec3f_splat(1.0f32) }
+
+        let pic_r: Vec<f32> = Vec.filled(n, 0.0f32)
+        let pic_g: Vec<f32> = Vec.filled(n, 0.0f32)
+        let pic_b: Vec<f32> = Vec.filled(n, 0.0f32)
+        let b: u64 = 0u64
+        while b < 3u64 {
+            let hz = v3f_comp(haze, b)
+            let pn = v3f_comp(panel, b)
+            let enc: Vec<f32> = Vec.with_capacity(n)
+            let k: u64 = 0u64
+            while k < n {
+                let raw = (v3f_comp(pixels[k], b) - hz) / pn
+                enc.push(std.f32.pow(core.saturate_f32((raw + 0.02f32) / 1.11f32), 0.43f32))
+                k += 1u64
+            }
+            let eq = sat_equalize(enc.view_of(), w64, h64, bx, by, 3.4f32)
+            let m: u64 = 0u64
+            while m < n {
+                let v = 0.87f32 * enc[m] + 0.536f32 * eq[m] - 0.178f32
+                let mapped = if v > 0.89f32 { 0.99f32 - 0.1f32 * std.f32.exp((0.89f32 - v) / 0.1f32) } else { v }
+                if b == 0u64 {
+                    pic_r[m] = mapped
+                } else if b == 1u64 {
+                    pic_g[m] = mapped
+                } else {
+                    pic_b[m] = mapped
+                }
+                m += 1u64
+            }
+            b += 1u64
+        }
+        let m: u64 = 0u64
+        while m < n {
+            out_u8.push(quantize_u8_channel(pic_r[m]))
+            out_u8.push(quantize_u8_channel(pic_g[m]))
+            out_u8.push(quantize_u8_channel(pic_b[m]))
+            m += 1u64
+        }
+        return encode_png_rgb8(w, h, out_u8.view_of())
+    }
+
+    if s.dra && s.profile != .Satellite {
+        let offset = core.v3f_scale(path_ch, s.atcor_strength)
+        let ref_v: f32 = if s.profile == .Naip { 0.60f32 } else { 0.80f32 }
+        let white = core.v3f_max(core.v3f_scale(panel_ch, ref_v), core.vec3f_splat(0.15f32))
+        let black = core.v3f_scale(select_composite_channels(s.display_black_dn, mode), 1.0f32 / 255.0f32)
+        let gamma = select_composite_channels(s.display_gamma, mode)
+        let std_spec = SierraSatSensorSpec.default_spec()
+        let calibrated = (s.display_gamma.x != std_spec.display_gamma.x
+            || s.display_gamma.y != std_spec.display_gamma.y
+            || s.display_gamma.z != std_spec.display_gamma.z
+            || s.display_gamma.w != std_spec.display_gamma.w
+            || s.display_black_dn.x != std_spec.display_black_dn.x
+            || s.display_black_dn.y != std_spec.display_black_dn.y
+            || s.display_black_dn.z != std_spec.display_black_dn.z
+            || s.display_black_dn.w != std_spec.display_black_dn.w)
+        let toe: f32 = 0.3f32
+        let k: u64 = 0u64
+        while k < n {
+            let num = core.v3f_sub(pixels[k], offset)
+            let c = core.v3f_clamp(
+                core.Vec3f { x: num.x / white.x, y: num.y / white.y, z: num.z / white.z },
+                0.0f32,
+                1.0f32,
+            )
+            let disp = if s.profile == .Naip {
+                let c_adj = if !calibrated {
+                    let scale = (1.0f32 + toe) / (core.v3f_max_component(c) + toe)
+                    core.v3f_min(core.v3f_scale(c, scale), core.vec3f_splat(1.0f32))
+                } else {
+                    c
+                }
+                let encoded = core.Vec3f {
+                    x: std.f32.pow(std.f32.max(c_adj.x, 0.0f32), 1.0f32 / gamma.x),
+                    y: std.f32.pow(std.f32.max(c_adj.y, 0.0f32), 1.0f32 / gamma.y),
+                    z: std.f32.pow(std.f32.max(c_adj.z, 0.0f32), 1.0f32 / gamma.z),
+                }
+                core.v3f_add(black, core.v3f_mul(core.v3f_sub(core.vec3f_splat(1.0f32), black), encoded))
+            } else {
+                let scurve = core.v3f_mul(core.v3f_mul(c, c), core.v3f_sub(core.vec3f_splat(3.0f32), core.v3f_scale(c, 2.0f32)))
+                sierra_srgb(core.v3f_lerp(c, scurve, 0.15f32))
+            }
+            out_u8.push(quantize_u8_channel(disp.x))
+            out_u8.push(quantize_u8_channel(disp.y))
+            out_u8.push(quantize_u8_channel(disp.z))
+            k += 1u64
+        }
+        return encode_png_rgb8(w, h, out_u8.view_of())
+    }
+
+    if !s.dra {
+        let k: u64 = 0u64
+        while k < n {
+            let disp = sierra_srgb(core.v3f_clamp(pixels[k], 0.0f32, 1.0f32))
+            out_u8.push(quantize_u8_channel(disp.x))
+            out_u8.push(quantize_u8_channel(disp.y))
+            out_u8.push(quantize_u8_channel(disp.z))
+            k += 1u64
+        }
+        return encode_png_rgb8(w, h, out_u8.view_of())
+    }
+
+    // Satellite Natural DRA (`src/render/renderer.cpp:756-811`)
+    let black = core.v3f_scale(path_ch, s.atcor_strength)
+    let min_p = std.f32.min(panel_ch.x, std.f32.min(panel_ch.y, panel_ch.z))
+    let balance = if min_p > 0.0f32 {
+        let mx = core.v3f_max_component(panel_ch)
+        sierra_pow_v(core.Vec3f { x: mx / panel_ch.x, y: mx / panel_ch.y, z: mx / panel_ch.z }, s.atcor_strength)
+    } else {
+        core.vec3f_splat(1.0f32)
+    }
+
+    let values: Vec<f32> = Vec.with_capacity(n)
+    let k: u64 = 0u64
+    while k < n {
+        let corr = core.v3f_mul(core.v3f_sub(pixels[k], black), balance)
+        values.push(core.v3f_max_component(corr))
+        k += 1u64
+    }
+    values.sort_by(cmp_f32_asc)
+    let white_k = std.f64.floor(s.white_percentile.to_f64() * 0.01 * (n - 1u64).to_f64()).to_u64()
+    let white = values[white_k]
+    if white < 1e-5f32 {
+        black = core.vec3f_zero()
+        white = 1.0f32
+    } else {
+        white = std.f32.max(white, 0.30f32 * (1.0f32 - s.atcor_strength))
+    }
+
+    let median: f32 = 0.0f32
+    let med_k = std.f64.floor(0.5 * (n - 1u64).to_f64()).to_u64()
+    let b: u64 = 0u64
+    while b < 3u64 {
+        let m: u64 = 0u64
+        while m < n {
+            values[m] = v3f_comp(pixels[m], b)
+            m += 1u64
+        }
+        values.sort_by(cmp_f32_asc)
+        median += core.saturate_f32((values[med_k] - v3f_comp(black, b)) * v3f_comp(balance, b) / white) * (1.0f32 / 3.0f32)
+        b += 1u64
+    }
+
+    let least: f32 = 0.4f32
+    let most: f32 = 1.0f32
+    if median > 0.0f32 && median < 1.0f32 {
+        let it: u64 = 0u64
+        while it < 24u64 {
+            let mid = 0.5f32 * (least + most)
+            if sat_dra_tone(median, mid) > 0.34f32 {
+                least = mid
+            } else {
+                most = mid
+            }
+            it += 1u64
+        }
+    }
+    let power = if median > 0.0f32 && median < 1.0f32 { 0.5f32 * (least + most) } else { 1.0f32 }
+
+    let m: u64 = 0u64
+    while m < n {
+        let corr = core.v3f_mul(core.v3f_sub(pixels[m], black), balance)
+        let c = core.v3f_clamp(core.v3f_scale(corr, 1.0f32 / white), 0.0f32, 1.0f32)
+        out_u8.push(quantize_u8_channel(sat_dra_tone(c.x, power)))
+        out_u8.push(quantize_u8_channel(sat_dra_tone(c.y, power)))
+        out_u8.push(quantize_u8_channel(sat_dra_tone(c.z, power)))
+        m += 1u64
+    }
+    encode_png_rgb8(w, h, out_u8.view_of())
+}
+
+pub fn sierra_encode_satellite_rgb_png(image: SierraSatImage) -> Vec<u8> {
+    let mode: u32 = if image.sensor.color_profile == .MaxarPan { 2u32 } else { 0u32 }
+    encode_satellite_composite_png(image, mode)
+}
+
+pub fn sierra_save_satellite_rgb_png(path: str, image: SierraSatImage) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = sierra_encode_satellite_rgb_png(image)
+    std.sys.Fs.write(path, bytes)?
+}
+
+pub fn sierra_encode_satellite_cir_png(image: SierraSatImage) -> Vec<u8> {
+    encode_satellite_composite_png(image, 1u32)
+}
+
+pub fn sierra_save_satellite_cir_png(path: str, image: SierraSatImage) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = sierra_encode_satellite_cir_png(image)
+    std.sys.Fs.write(path, bytes)?
+}
+
+/// Grayscale NDVI PNG (`-1..+1` mapped to `0..255`, exact match to `renderer.cpp:1029-1047`).
+pub fn sierra_encode_satellite_ndvi_png(image: SierraSatImage) -> Vec<u8> {
+    let w = image.width
+    let h = image.height
+    let n = w.to_u64() * h.to_u64()
+    let noise: f32 = 0.005f32
+    let path_l = image.path_reflectance
+    let panel = image.panel_reflectance
+    let lit = panel.x > 0.0f32 && panel.w > 0.0f32
+    let red_gain: f32 = if lit { 1.0f32 / panel.x } else { 1.0f32 }
+    let nir_gain: f32 = if lit { 1.0f32 / panel.w } else { 1.0f32 }
+    let data: Vec<u8> = Vec.with_capacity(n * 3u64)
+    let i: u64 = 0u64
+    while i < n {
+        let red = std.f32.max(0.0f32, image.rgb[i].x - path_l.x) * red_gain
+        let nir = std.f32.max(0.0f32, image.nir_850[i] - path_l.w) * nir_gain
+        let g = quantize_u8_channel(0.5f32 + 0.5f32 * (nir - red) / (nir + red + noise))
+        data.push(g)
+        data.push(g)
+        data.push(g)
+        i += 1u64
+    }
+    encode_png_rgb8(w, h, data.view_of())
+}
+
+pub fn sierra_save_satellite_ndvi_png(path: str, image: SierraSatImage) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = sierra_encode_satellite_ndvi_png(image)
+    std.sys.Fs.write(path, bytes)?
+}

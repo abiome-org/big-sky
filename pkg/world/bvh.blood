@@ -1,0 +1,1382 @@
+namespace world
+
+// ============================================================================
+// Layer B — High-Performance Two-Level Instanced BVH (BLAS + TLAS)
+//
+// Exact C-ABI / CUDA-compatible structs (`BvhNode` 40 B, `TriPrim` 104 B,
+// `InstanceDesc` 176 B), 8-bin Surface Area Heuristic (SAH) builders,
+// O(N) bottom-up TLAS refit, f64-to-f32 floating-origin camera rebasing,
+// and zero-allocation iterative ray & shadow traversal.
+// ============================================================================
+
+pub const INST_FLAG_HIDDEN: u32 = 1u32
+pub const INST_FLAG_CAST_SHADOW: u32 = 2u32
+pub const OVERRIDE_NONE: u32 = 0u32
+pub const OVERRIDE_SENTINEL: u32 = 0xffffffffu32
+
+priv const SAH_BINS: u64 = 8
+priv const MAX_BVH_DEPTH: u32 = 48u32
+priv const BLAS_LEAF_MAX: u32 = 2u32
+priv const TLAS_LEAF_MAX: u32 = 2u32
+
+/// 40-byte BVH node matching `BigskyBvhNode` in `cuda/bigsky_cuda.h`.
+/// Leaf when `prim_count > 0` (`left_first` = first primitive/instance index).
+/// Internal when `prim_count == 0` (`left_first` = left child, `right_child` = right child).
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct BvhNode {
+    pub min: core.Vec3f
+    pub max: core.Vec3f
+    pub left_first: u32
+    pub right_child: u32
+    pub prim_count: u32
+    pub pad: u32
+}
+
+/// 104-byte triangle primitive matching `BigskyTriPrim` in `cuda/bigsky_cuda.h`.
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct TriPrim {
+    pub v0: core.Vec3f
+    pub v1: core.Vec3f
+    pub v2: core.Vec3f
+    pub n0: core.Vec3f
+    pub n1: core.Vec3f
+    pub n2: core.Vec3f
+    pub uv0: core.Vec2f
+    pub uv1: core.Vec2f
+    pub uv2: core.Vec2f
+    pub mat_id: u32
+    pub sem_id: u32
+}
+
+/// 176-byte instanced transform & per-instance physical state matching `BigskyInstanceDesc`.
+@repr(C)
+@derive(Copy, Show, Default, abi.C)
+pub struct InstanceDesc {
+    pub blas_id: u32
+    pub instance_id: u32
+    pub mat_override: u32
+    pub sem_override: u32
+    pub local_to_world: core.Mat4f
+    pub world_to_local: core.Mat4f
+    pub tint_r: f32
+    pub tint_g: f32
+    pub tint_b: f32
+    pub scorch: f32
+    pub temp_k: f32
+    pub moisture: f32
+    pub flags: u32
+    pub pad: u32
+}
+
+/// Bottom-Level Acceleration Structure (reusable prototype triangle mesh + 8-bin SAH BVH).
+pub struct Blas {
+    pub tris: Vec<TriPrim>
+    pub nodes: Vec<BvhNode>
+    pub bounds: core.Aabbf
+}
+
+/// Contiguous BLAS offset tables for flat GPU / optics scene upload.
+pub struct BlasOffsets {
+    pub node_offsets: Vec<u32>
+    pub tri_offsets: Vec<u32>
+}
+
+/// Complete multi-scale instanced 3D world scene with planetary f64 poses and two-level BVH.
+pub struct WorldScene {
+    pub origin: core.TangentFrame
+    pub materials: core.MaterialLibrary
+    pub ontology: core.OntologyRegistry
+    pub blases: Vec<Blas>
+    pub instances: Vec<InstanceDesc>
+    pub inst_world_pos: Vec<core.Vec3d>
+    pub inst_rot: Vec<core.Quatd>
+    pub inst_scale: Vec<core.Vec3f>
+    pub tlas_nodes: Vec<BvhNode>
+    pub tlas_inst_indices: Vec<u32>
+    pub camera_origin_enu: core.Vec3d
+}
+
+@derive(Copy)
+priv struct BuildTask {
+    pub node_idx: u32
+    pub first: u32
+    pub count: u32
+    pub depth: u32
+}
+
+@derive(Copy)
+priv struct SahSplit {
+    pub valid: bool
+    pub axis: u32
+    pub split_pos: f32
+    pub cost: f32
+}
+
+// ============================================================================
+// Internal Vector & Matrix Utilities
+// ============================================================================
+
+@inline
+priv fn vec3f_axis(v: core.Vec3f, axis: u32) -> f32 {
+    if axis == 0u32 {
+        v.x
+    } else if axis == 1u32 {
+        v.y
+    } else {
+        v.z
+    }
+}
+
+@inline
+priv fn tri_bounds(t: TriPrim) -> core.Aabbf {
+    let mn = core.v3f_min(t.v0, core.v3f_min(t.v1, t.v2))
+    let mx = core.v3f_max(t.v0, core.v3f_max(t.v1, t.v2))
+    core.Aabbf { min: mn, max: mx }
+}
+
+@inline
+priv fn tri_centroid(t: TriPrim) -> core.Vec3f {
+    core.vec3f(
+        (t.v0.x + t.v1.x + t.v2.x) * (1.0 / 3.0),
+        (t.v0.y + t.v1.y + t.v2.y) * (1.0 / 3.0),
+        (t.v0.z + t.v1.z + t.v2.z) * (1.0 / 3.0),
+    )
+}
+
+@inline
+priv fn has_override(ov: u32) -> bool {
+    ov != OVERRIDE_NONE && ov != OVERRIDE_SENTINEL
+}
+
+@inline
+priv fn transform_normal_inv_transpose(world_to_local: core.Mat4f, n: core.Vec3f) -> core.Vec3f {
+    let nx = world_to_local.m00 * n.x + world_to_local.m10 * n.y + world_to_local.m20 * n.z
+    let ny = world_to_local.m01 * n.x + world_to_local.m11 * n.y + world_to_local.m21 * n.z
+    let nz = world_to_local.m02 * n.x + world_to_local.m12 * n.y + world_to_local.m22 * n.z
+    core.v3f_norm(core.vec3f(nx, ny, nz))
+}
+
+/// Convert a proper 3x3 rotation matrix to a unit `Quatd` (Shepperd's stable method).
+pub fn mat3d_to_quatd(r: core.Mat3d) -> core.Quatd {
+    let tr = r.m00 + r.m11 + r.m22
+    if tr > 0.0 {
+        let s = 2.0 * core.safe_sqrt_f64(tr + 1.0)
+        let inv = if s > 1e-15 { 1.0 / s } else { 0.0 }
+        return core.quatd_norm(core.Quatd {
+            w: 0.25 * s,
+            x: (r.m21 - r.m12) * inv,
+            y: (r.m02 - r.m20) * inv,
+            z: (r.m10 - r.m01) * inv,
+        })
+    }
+    if r.m00 > r.m11 && r.m00 > r.m22 {
+        let s = 2.0 * core.safe_sqrt_f64(1.0 + r.m00 - r.m11 - r.m22)
+        let inv = if s > 1e-15 { 1.0 / s } else { 0.0 }
+        return core.quatd_norm(core.Quatd {
+            w: (r.m21 - r.m12) * inv,
+            x: 0.25 * s,
+            y: (r.m01 + r.m10) * inv,
+            z: (r.m02 + r.m20) * inv,
+        })
+    }
+    if r.m11 > r.m22 {
+        let s = 2.0 * core.safe_sqrt_f64(1.0 + r.m11 - r.m00 - r.m22)
+        let inv = if s > 1e-15 { 1.0 / s } else { 0.0 }
+        return core.quatd_norm(core.Quatd {
+            w: (r.m02 - r.m20) * inv,
+            x: (r.m01 + r.m10) * inv,
+            y: 0.25 * s,
+            z: (r.m12 + r.m21) * inv,
+        })
+    }
+    let s = 2.0 * core.safe_sqrt_f64(1.0 + r.m22 - r.m00 - r.m11)
+    let inv = if s > 1e-15 { 1.0 / s } else { 0.0 }
+    core.quatd_norm(core.Quatd {
+        w: (r.m10 - r.m01) * inv,
+        x: (r.m02 + r.m20) * inv,
+        y: (r.m12 + r.m21) * inv,
+        z: 0.25 * s,
+    })
+}
+
+/// Decompose an affine `Mat4d` into `(position_enu, rotation_quatd, scale_f32)`.
+pub fn mat4d_decompose_trs(m: core.Mat4d) -> (core.Vec3d, core.Quatd, core.Vec3f) {
+    let pos = core.vec3d(m.m03, m.m13, m.m23)
+    let c0 = core.vec3d(m.m00, m.m10, m.m20)
+    let c1 = core.vec3d(m.m01, m.m11, m.m21)
+    let c2 = core.vec3d(m.m02, m.m12, m.m22)
+    let sx = core.v3d_len(c0)
+    let sy = core.v3d_len(c1)
+    let sz = core.v3d_len(c2)
+    let r0 = if sx > 1e-12 { core.v3d_scale(c0, 1.0 / sx) } else { core.vec3d(1.0, 0.0, 0.0) }
+    let r1 = if sy > 1e-12 { core.v3d_scale(c1, 1.0 / sy) } else { core.vec3d(0.0, 1.0, 0.0) }
+    let r2 = if sz > 1e-12 { core.v3d_scale(c2, 1.0 / sz) } else { core.vec3d(0.0, 0.0, 1.0) }
+    let det = core.v3d_dot(r0, core.v3d_cross(r1, r2))
+    let sz_signed = if det < 0.0 { -sz } else { sz }
+    let r2_fix = if det < 0.0 { core.v3d_neg(r2) } else { r2 }
+    let rot_m = core.Mat3d {
+        m00: r0.x, m01: r1.x, m02: r2_fix.x,
+        m10: r0.y, m11: r1.y, m12: r2_fix.y,
+        m20: r0.z, m21: r1.z, m22: r2_fix.z,
+    }
+    let rot = mat3d_to_quatd(rot_m)
+    let scale = core.vec3f(sx.to_f32(), sy.to_f32(), sz_signed.to_f32())
+    (pos, rot, scale)
+}
+
+// ============================================================================
+// 8-Bin Surface Area Heuristic (SAH) Split Evaluation
+// ============================================================================
+
+priv fn evaluate_sah_8bin(
+    prim_aabbs: [core.Aabbf],
+    prim_centroids: [core.Vec3f],
+    first: u32,
+    count: u32,
+) -> SahSplit {
+    let cb = core.aabbf_empty()
+    let i: u32 = 0u32
+    while i < count {
+        cb = core.aabbf_expand_point(cb, prim_centroids[(first + i).to_u64()])
+        i += 1u32
+    }
+
+    let best = SahSplit { valid: false, axis: 0u32, split_pos: 0.0, cost: 1e30 }
+    let empty_b = core.aabbf_empty()
+
+    let axis: u32 = 0u32
+    while axis < 3u32 {
+        let bmin = vec3f_axis(cb.min, axis)
+        let bmax = vec3f_axis(cb.max, axis)
+        let extent = bmax - bmin
+        if extent > 1e-6 {
+            let bin_bounds: [core.Aabbf; 8] = [
+                empty_b, empty_b, empty_b, empty_b,
+                empty_b, empty_b, empty_b, empty_b,
+            ]
+            let bin_counts: [u32; 8] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+            let inv_ext = (SAH_BINS.to_f32()) / extent
+
+            let k: u32 = 0u32
+            while k < count {
+                let idx = (first + k).to_u64()
+                let c = vec3f_axis(prim_centroids[idx], axis)
+                let raw = ((c - bmin) * inv_ext).to_i32()
+                let b_idx: u64 = if raw < 0i32 {
+                    0u64
+                } else if raw >= 8i32 {
+                    7u64
+                } else {
+                    raw.to_u64()
+                }
+                bin_bounds[b_idx] = core.aabbf_expand_box(bin_bounds[b_idx], prim_aabbs[idx])
+                bin_counts[b_idx] = bin_counts[b_idx] + 1u32
+                k += 1u32
+            }
+
+            let left_area: [f32; 7] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            let left_count: [u32; 7] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+            let right_area: [f32; 7] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            let right_count: [u32; 7] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+
+            let lb = empty_b
+            let lc: u32 = 0u32
+            let s: u64 = 0u64
+            while s < 7u64 {
+                lc += bin_counts[s]
+                lb = core.aabbf_expand_box(lb, bin_bounds[s])
+                left_count[s] = lc
+                left_area[s] = core.aabbf_surface_area(lb)
+                s += 1u64
+            }
+
+            let rb = empty_b
+            let rc: u32 = 0u32
+            let j: u64 = 0u64
+            while j < 7u64 {
+                let bi = 7u64 - j
+                let si = 6u64 - j
+                rc += bin_counts[bi]
+                rb = core.aabbf_expand_box(rb, bin_bounds[bi])
+                right_count[si] = rc
+                right_area[si] = core.aabbf_surface_area(rb)
+                j += 1u64
+            }
+
+            let step = extent / 8.0
+            let sp: u64 = 0u64
+            while sp < 7u64 {
+                if left_count[sp] > 0u32 && right_count[sp] > 0u32 {
+                    let cost = left_count[sp].to_f32() * left_area[sp] + right_count[sp].to_f32() * right_area[sp]
+                    if cost < best.cost {
+                        best = SahSplit {
+                            valid: true,
+                            axis: axis,
+                            split_pos: bmin + step * (sp + 1u64).to_f32(),
+                            cost: cost,
+                        }
+                    }
+                }
+                sp += 1u64
+            }
+        }
+        axis += 1u32
+    }
+    best
+}
+
+// ============================================================================
+// BLAS 8-Bin SAH Builder
+// ============================================================================
+
+/// Build a Bottom-Level Acceleration Structure (BLAS) using 8-bin SAH splits.
+/// Triangles are partitioned in-place so leaf ranges index directly into `blas.tris`.
+pub fn Blas.build(move tris: Vec<TriPrim>) -> Blas {
+    let n = tris.len()
+    if n == 0u64 {
+        return Blas { tris: move tris, nodes: [], bounds: core.aabbf_empty() }
+    }
+
+    let prim_aabbs: Vec<core.Aabbf> = Vec.with_capacity(n)
+    let prim_centroids: Vec<core.Vec3f> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let t = tris[i]
+        prim_aabbs.push(tri_bounds(t))
+        prim_centroids.push(tri_centroid(t))
+        i += 1u64
+    }
+
+    let nodes: Vec<BvhNode> = Vec.with_capacity(n * 2u64)
+    nodes.push(BvhNode {
+        min: core.vec3f_zero(),
+        max: core.vec3f_zero(),
+        left_first: 0u32,
+        right_child: 0u32,
+        prim_count: n.to_u32(),
+        pad: 0u32,
+    })
+
+    let stack: Vec<BuildTask> = Vec.with_capacity(64u64)
+    stack.push(BuildTask { node_idx: 0u32, first: 0u32, count: n.to_u32(), depth: 0u32 })
+
+    while stack.len() > 0u64 {
+        let task = stack.pop() catch { NotFound { .. } => break }
+        let b = core.aabbf_empty()
+        let k: u32 = 0u32
+        while k < task.count {
+            b = core.aabbf_expand_box(b, prim_aabbs[(task.first + k).to_u64()])
+            k += 1u32
+        }
+        nodes[task.node_idx.to_u64()].min = b.min
+        nodes[task.node_idx.to_u64()].max = b.max
+
+        if task.count <= BLAS_LEAF_MAX || task.depth >= MAX_BVH_DEPTH {
+            nodes[task.node_idx.to_u64()].left_first = task.first
+            nodes[task.node_idx.to_u64()].right_child = 0u32
+            nodes[task.node_idx.to_u64()].prim_count = task.count
+            continue
+        }
+
+        let parent_area = core.aabbf_surface_area(b)
+        let leaf_cost = parent_area * task.count.to_f32()
+        let split = evaluate_sah_8bin(prim_aabbs.view_of(), prim_centroids.view_of(), task.first, task.count)
+
+        let do_split = false
+        let mid: u32 = task.first + task.count / 2u32
+
+        if split.valid && (task.count > 4u32 || (0.5 * parent_area + split.cost) < leaf_cost) {
+            // In-place Lomuto/Hoare partition keeping tris, prim_aabbs, prim_centroids aligned
+            let left = task.first
+            let right = task.first + task.count - 1u32
+            let partition_done = false
+            while !partition_done {
+                while left <= right && vec3f_axis(prim_centroids[left.to_u64()], split.axis) < split.split_pos {
+                    if left == task.first + task.count - 1u32 {
+                        left += 1u32
+                        break
+                    }
+                    left += 1u32
+                }
+                while right >= left && vec3f_axis(prim_centroids[right.to_u64()], split.axis) >= split.split_pos {
+                    if right == task.first {
+                        break
+                    }
+                    right -= 1u32
+                }
+                if left < right {
+                    let li = left.to_u64()
+                    let ri = right.to_u64()
+                    let tmp_t = tris[li]
+                    tris[li] = tris[ri]
+                    tris[ri] = tmp_t
+                    let tmp_b = prim_aabbs[li]
+                    prim_aabbs[li] = prim_aabbs[ri]
+                    prim_aabbs[ri] = tmp_b
+                    let tmp_c = prim_centroids[li]
+                    prim_centroids[li] = prim_centroids[ri]
+                    prim_centroids[ri] = tmp_c
+                    left += 1u32
+                    if right > 0u32 {
+                        right -= 1u32
+                    }
+                } else {
+                    partition_done = true
+                }
+            }
+            if left > task.first && left < task.first + task.count {
+                mid = left
+                do_split = true
+            }
+        }
+
+        if !do_split && task.count > 4u32 {
+            // Midpoint fallback guarantees bounded leaf size on co-located primitives
+            mid = task.first + task.count / 2u32
+            do_split = true
+        }
+
+        if !do_split {
+            nodes[task.node_idx.to_u64()].left_first = task.first
+            nodes[task.node_idx.to_u64()].right_child = 0u32
+            nodes[task.node_idx.to_u64()].prim_count = task.count
+            continue
+        }
+
+        let left_count = mid - task.first
+        let right_count = task.count - left_count
+        let left_idx = nodes.len().to_u32()
+        let right_idx = left_idx + 1u32
+
+        nodes.push(BvhNode {
+            min: core.vec3f_zero(),
+            max: core.vec3f_zero(),
+            left_first: task.first,
+            right_child: 0u32,
+            prim_count: left_count,
+            pad: 0u32,
+        })
+        nodes.push(BvhNode {
+            min: core.vec3f_zero(),
+            max: core.vec3f_zero(),
+            left_first: mid,
+            right_child: 0u32,
+            prim_count: right_count,
+            pad: 0u32,
+        })
+
+        nodes[task.node_idx.to_u64()].left_first = left_idx
+        nodes[task.node_idx.to_u64()].right_child = right_idx
+        nodes[task.node_idx.to_u64()].prim_count = 0u32
+
+        stack.push(BuildTask { node_idx: right_idx, first: mid, count: right_count, depth: task.depth + 1u32 })
+        stack.push(BuildTask { node_idx: left_idx, first: task.first, count: left_count, depth: task.depth + 1u32 })
+    }
+
+    let root_bounds = core.Aabbf { min: nodes[0].min, max: nodes[0].max }
+    Blas { tris: move tris, nodes: move nodes, bounds: root_bounds }
+}
+
+// ============================================================================
+// WorldScene Construction, Instance Management, Camera Rebasing & TLAS
+// ============================================================================
+
+/// Create an empty `WorldScene` anchored at the given geodetic `TangentFrame`.
+pub fn WorldScene.new(origin: core.TangentFrame) -> WorldScene {
+    WorldScene {
+        origin: origin,
+        materials: core.MaterialLibrary.default_library(),
+        ontology: core.OntologyRegistry.default_registry(),
+        blases: [],
+        instances: [],
+        inst_world_pos: [],
+        inst_rot: [],
+        inst_scale: [],
+        tlas_nodes: [],
+        tlas_inst_indices: [],
+        camera_origin_enu: core.vec3d_zero(),
+    }
+}
+
+/// Register a reusable BLAS prototype mesh and return its `blas_id`.
+pub fn WorldScene.add_blas(mut s: WorldScene, move blas: Blas) -> u32 {
+    let id = s.blases.len().to_u32()
+    s.blases.push(move blas)
+    id
+}
+
+priv fn compute_rebased_matrices(
+    pos_enu: core.Vec3d,
+    rot: core.Quatd,
+    scale: core.Vec3f,
+    cam_origin: core.Vec3d,
+) -> (core.Mat4f, core.Mat4f) {
+    let rel_pos = core.v3d_sub(pos_enu, cam_origin)
+    let m_d = core.mat4d_trs(rel_pos, rot, core.v3f_to_d(scale))
+    let l2w = core.mat4d_rebase_to_f32(m_d, core.vec3d_zero())
+    let w2l = core.mat4f_inverse_affine(l2w)
+    (l2w, w2l)
+}
+
+/// Add a world-space instance of `blas_id` at double-precision ENU `(pos_enu, rot, scale)`.
+/// Returns the instance slot index (`0..instances.len()-1`).
+pub fn WorldScene.add_instance(
+    mut s: WorldScene,
+    blas_id: u32,
+    pos_enu: core.Vec3d,
+    rot: core.Quatd,
+    scale: core.Vec3f,
+    mat_override: u32,
+    sem_override: u32,
+) -> u32 {
+    let slot = s.instances.len().to_u32()
+    let (l2w, w2l) = compute_rebased_matrices(pos_enu, rot, scale, s.camera_origin_enu)
+    s.instances.push(InstanceDesc {
+        blas_id: blas_id,
+        instance_id: slot,
+        mat_override: mat_override,
+        sem_override: sem_override,
+        local_to_world: l2w,
+        world_to_local: w2l,
+        tint_r: 1.0,
+        tint_g: 1.0,
+        tint_b: 1.0,
+        scorch: 0.0,
+        temp_k: 0.0,
+        moisture: 0.15,
+        flags: INST_FLAG_CAST_SHADOW,
+        pad: 0u32,
+    })
+    s.inst_world_pos.push(pos_enu)
+    s.inst_rot.push(rot)
+    s.inst_scale.push(scale)
+    slot
+}
+
+/// Update an instance's double-precision pose `(pos_enu, rot, scale)` and camera-rebased matrices.
+pub fn WorldScene.set_instance_transform(
+    mut s: WorldScene,
+    slot: u32,
+    pos_enu: core.Vec3d,
+    rot: core.Quatd,
+    scale: core.Vec3f,
+) {
+    let idx = slot.to_u64()
+    if idx >= s.instances.len() {
+        return
+    }
+    s.inst_world_pos[idx] = pos_enu
+    s.inst_rot[idx] = rot
+    s.inst_scale[idx] = scale
+    let (l2w, w2l) = compute_rebased_matrices(pos_enu, rot, scale, s.camera_origin_enu)
+    s.instances[idx].local_to_world = l2w
+    s.instances[idx].world_to_local = w2l
+}
+
+/// Update an instance directly from a double-precision world-space `Mat4d` (e.g., from FK).
+pub fn WorldScene.set_instance_mat4d(mut s: WorldScene, slot: u32, world_mat: core.Mat4d) {
+    let idx = slot.to_u64()
+    if idx >= s.instances.len() {
+        return
+    }
+    let (pos, rot, scale) = mat4d_decompose_trs(world_mat)
+    s.inst_world_pos[idx] = pos
+    s.inst_rot[idx] = rot
+    s.inst_scale[idx] = scale
+    let l2w = core.mat4d_rebase_to_f32(world_mat, s.camera_origin_enu)
+    let w2l = core.mat4f_inverse_affine(l2w)
+    s.instances[idx].local_to_world = l2w
+    s.instances[idx].world_to_local = w2l
+}
+
+/// Update per-instance physical & visual state (tint, scorch, temperature, moisture, flags).
+pub fn WorldScene.set_instance_state(
+    mut s: WorldScene,
+    slot: u32,
+    tint: core.Vec3f,
+    scorch: f32,
+    temp_k: f32,
+    moisture: f32,
+    flags: u32,
+) {
+    let idx = slot.to_u64()
+    if idx >= s.instances.len() {
+        return
+    }
+    s.instances[idx].tint_r = tint.x
+    s.instances[idx].tint_g = tint.y
+    s.instances[idx].tint_b = tint.z
+    s.instances[idx].scorch = scorch
+    s.instances[idx].temp_k = temp_k
+    s.instances[idx].moisture = moisture
+    s.instances[idx].flags = flags
+}
+
+/// Update per-instance material and semantic overrides.
+pub fn WorldScene.set_instance_overrides(
+    mut s: WorldScene,
+    slot: u32,
+    mat_override: u32,
+    sem_override: u32,
+) {
+    let idx = slot.to_u64()
+    if idx >= s.instances.len() {
+        return
+    }
+    s.instances[idx].mat_override = mat_override
+    s.instances[idx].sem_override = sem_override
+}
+
+/// Rebase all instance `f32` transforms relative to `cam_enu` (f64) for sub-mm precision
+/// from 500 km LEO down to 1 mm ground detail, then refit the TLAS if already built.
+pub fn WorldScene.rebase_for_camera(mut s: WorldScene, cam_enu: core.Vec3d) {
+    s.camera_origin_enu = cam_enu
+    let n = s.instances.len()
+    let i: u64 = 0u64
+    while i < n {
+        let (l2w, w2l) = compute_rebased_matrices(
+            s.inst_world_pos[i],
+            s.inst_rot[i],
+            s.inst_scale[i],
+            cam_enu,
+        )
+        s.instances[i].local_to_world = l2w
+        s.instances[i].world_to_local = w2l
+        i += 1u64
+    }
+    if s.tlas_nodes.len() > 0u64 {
+        s.refit_tlas()
+    }
+}
+
+priv fn instance_world_aabb(s: WorldScene, inst_idx: u32) -> core.Aabbf {
+    let inst = s.instances[inst_idx.to_u64()]
+    let bid = inst.blas_id.to_u64()
+    if bid >= s.blases.len() || s.blases[bid].tris.len() == 0u64 || (inst.flags & INST_FLAG_HIDDEN) != 0u32 {
+        return core.aabbf_empty()
+    }
+    core.aabbf_transform(s.blases[bid].bounds, inst.local_to_world)
+}
+
+/// Build the Top-Level Acceleration Structure (TLAS) over all visible instances using 8-bin SAH.
+pub fn WorldScene.build_tlas(mut s: WorldScene) {
+    s.tlas_nodes.clear()
+    s.tlas_inst_indices.clear()
+
+    let n_inst = s.instances.len()
+    if n_inst == 0u64 {
+        return
+    }
+
+    let prim_aabbs: Vec<core.Aabbf> = Vec.with_capacity(n_inst)
+    let prim_centroids: Vec<core.Vec3f> = Vec.with_capacity(n_inst)
+    let i: u64 = 0u64
+    while i < n_inst {
+        let inst = s.instances[i]
+        let bid = inst.blas_id.to_u64()
+        if bid < s.blases.len() && s.blases[bid].tris.len() > 0u64 && (inst.flags & INST_FLAG_HIDDEN) == 0u32 {
+            let b = core.aabbf_transform(s.blases[bid].bounds, inst.local_to_world)
+            s.tlas_inst_indices.push(i.to_u32())
+            prim_aabbs.push(b)
+            prim_centroids.push(core.aabbf_center(b))
+        }
+        i += 1u64
+    }
+
+    let count_all = s.tlas_inst_indices.len()
+    if count_all == 0u64 {
+        return
+    }
+
+    s.tlas_nodes.reserve(count_all * 2u64)
+    s.tlas_nodes.push(BvhNode {
+        min: core.vec3f_zero(),
+        max: core.vec3f_zero(),
+        left_first: 0u32,
+        right_child: 0u32,
+        prim_count: count_all.to_u32(),
+        pad: 0u32,
+    })
+
+    let stack: Vec<BuildTask> = Vec.with_capacity(64u64)
+    stack.push(BuildTask { node_idx: 0u32, first: 0u32, count: count_all.to_u32(), depth: 0u32 })
+
+    while stack.len() > 0u64 {
+        let task = stack.pop() catch { NotFound { .. } => break }
+        let b = core.aabbf_empty()
+        let k: u32 = 0u32
+        while k < task.count {
+            b = core.aabbf_expand_box(b, prim_aabbs[(task.first + k).to_u64()])
+            k += 1u32
+        }
+        s.tlas_nodes[task.node_idx.to_u64()].min = b.min
+        s.tlas_nodes[task.node_idx.to_u64()].max = b.max
+
+        if task.count <= TLAS_LEAF_MAX || task.depth >= MAX_BVH_DEPTH {
+            s.tlas_nodes[task.node_idx.to_u64()].left_first = task.first
+            s.tlas_nodes[task.node_idx.to_u64()].right_child = 0u32
+            s.tlas_nodes[task.node_idx.to_u64()].prim_count = task.count
+            continue
+        }
+
+        let parent_area = core.aabbf_surface_area(b)
+        let leaf_cost = parent_area * task.count.to_f32()
+        let split = evaluate_sah_8bin(prim_aabbs.view_of(), prim_centroids.view_of(), task.first, task.count)
+
+        let do_split = false
+        let mid: u32 = task.first + task.count / 2u32
+
+        if split.valid && (task.count > 4u32 || (0.5 * parent_area + split.cost) < leaf_cost) {
+            let left = task.first
+            let right = task.first + task.count - 1u32
+            let partition_done = false
+            while !partition_done {
+                while left <= right && vec3f_axis(prim_centroids[left.to_u64()], split.axis) < split.split_pos {
+                    if left == task.first + task.count - 1u32 {
+                        left += 1u32
+                        break
+                    }
+                    left += 1u32
+                }
+                while right >= left && vec3f_axis(prim_centroids[right.to_u64()], split.axis) >= split.split_pos {
+                    if right == task.first {
+                        break
+                    }
+                    right -= 1u32
+                }
+                if left < right {
+                    let li = left.to_u64()
+                    let ri = right.to_u64()
+                    let tmp_idx = s.tlas_inst_indices[li]
+                    s.tlas_inst_indices[li] = s.tlas_inst_indices[ri]
+                    s.tlas_inst_indices[ri] = tmp_idx
+                    let tmp_b = prim_aabbs[li]
+                    prim_aabbs[li] = prim_aabbs[ri]
+                    prim_aabbs[ri] = tmp_b
+                    let tmp_c = prim_centroids[li]
+                    prim_centroids[li] = prim_centroids[ri]
+                    prim_centroids[ri] = tmp_c
+                    left += 1u32
+                    if right > 0u32 {
+                        right -= 1u32
+                    }
+                } else {
+                    partition_done = true
+                }
+            }
+            if left > task.first && left < task.first + task.count {
+                mid = left
+                do_split = true
+            }
+        }
+
+        if !do_split && task.count > 4u32 {
+            mid = task.first + task.count / 2u32
+            do_split = true
+        }
+
+        if !do_split {
+            s.tlas_nodes[task.node_idx.to_u64()].left_first = task.first
+            s.tlas_nodes[task.node_idx.to_u64()].right_child = 0u32
+            s.tlas_nodes[task.node_idx.to_u64()].prim_count = task.count
+            continue
+        }
+
+        let left_count = mid - task.first
+        let right_count = task.count - left_count
+        let left_idx = s.tlas_nodes.len().to_u32()
+        let right_idx = left_idx + 1u32
+
+        s.tlas_nodes.push(BvhNode {
+            min: core.vec3f_zero(),
+            max: core.vec3f_zero(),
+            left_first: task.first,
+            right_child: 0u32,
+            prim_count: left_count,
+            pad: 0u32,
+        })
+        s.tlas_nodes.push(BvhNode {
+            min: core.vec3f_zero(),
+            max: core.vec3f_zero(),
+            left_first: mid,
+            right_child: 0u32,
+            prim_count: right_count,
+            pad: 0u32,
+        })
+
+        s.tlas_nodes[task.node_idx.to_u64()].left_first = left_idx
+        s.tlas_nodes[task.node_idx.to_u64()].right_child = right_idx
+        s.tlas_nodes[task.node_idx.to_u64()].prim_count = 0u32
+
+        stack.push(BuildTask { node_idx: right_idx, first: mid, count: right_count, depth: task.depth + 1u32 })
+        stack.push(BuildTask { node_idx: left_idx, first: task.first, count: left_count, depth: task.depth + 1u32 })
+    }
+}
+
+/// Fast zero-allocation bottom-up TLAS refit after moving/articulating instances or rebasing.
+/// Relies on the parent-before-child ordering guaranteed by `build_tlas`.
+pub fn WorldScene.refit_tlas(mut s: WorldScene) {
+    let n = s.tlas_nodes.len()
+    if n == 0u64 {
+        return
+    }
+    let step: u64 = 0u64
+    while step < n {
+        let idx = n - 1u64 - step
+        let node = s.tlas_nodes[idx]
+        if node.prim_count > 0u32 {
+            let b = core.aabbf_empty()
+            let k: u32 = 0u32
+            while k < node.prim_count {
+                let inst_idx = s.tlas_inst_indices[(node.left_first + k).to_u64()]
+                b = core.aabbf_expand_box(b, instance_world_aabb(s, inst_idx))
+                k += 1u32
+            }
+            s.tlas_nodes[idx].min = b.min
+            s.tlas_nodes[idx].max = b.max
+        } else {
+            let l = s.tlas_nodes[node.left_first.to_u64()]
+            let r = s.tlas_nodes[node.right_child.to_u64()]
+            s.tlas_nodes[idx].min = core.v3f_min(l.min, r.min)
+            s.tlas_nodes[idx].max = core.v3f_max(l.max, r.max)
+        }
+        step += 1u64
+    }
+}
+
+// ============================================================================
+// Zero-Allocation Two-Level Ray Traversal & Shadow Occlusion
+// ============================================================================
+
+@inline
+priv fn intersect_tri_mt(
+    ray: core.Rayf,
+    tri: TriPrim,
+    best_t: f32,
+) -> (bool, f32, f32, f32) {
+    let e1 = core.v3f_sub(tri.v1, tri.v0)
+    let e2 = core.v3f_sub(tri.v2, tri.v0)
+    let pvec = core.v3f_cross(ray.dir, e2)
+    let det = core.v3f_dot(e1, pvec)
+    if std.f32.abs(det) < 1e-12 {
+        return (false, best_t, 0.0, 0.0)
+    }
+    let inv_det = 1.0 / det
+    let tvec = core.v3f_sub(ray.origin, tri.v0)
+    let u = core.v3f_dot(tvec, pvec) * inv_det
+    if u < 0.0 || u > 1.0 {
+        return (false, best_t, 0.0, 0.0)
+    }
+    let qvec = core.v3f_cross(tvec, e1)
+    let v = core.v3f_dot(ray.dir, qvec) * inv_det
+    if v < 0.0 || (u + v) > 1.0 {
+        return (false, best_t, 0.0, 0.0)
+    }
+    let t = core.v3f_dot(e2, qvec) * inv_det
+    if t < ray.tmin || t >= best_t {
+        return (false, best_t, 0.0, 0.0)
+    }
+    (true, t, u, v)
+}
+
+@inline
+priv fn make_stack_u32_64() -> [u32; 64] {
+    [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+    ]
+}
+
+@inline
+priv fn make_stack_f32_64() -> [f32; 64] {
+    [
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    ]
+}
+
+priv fn finalize_ray_hit(
+    s: WorldScene,
+    ray: core.Rayf,
+    best_t: f32,
+    best_u: f32,
+    best_v: f32,
+    best_inst_idx: u32,
+    best_prim_idx: u32,
+) -> core.RayHit {
+    let inst = s.instances[best_inst_idx.to_u64()]
+    let tri = s.blases[inst.blas_id.to_u64()].tris[best_prim_idx.to_u64()]
+    let w = 1.0 - best_u - best_v
+
+    let e1 = core.v3f_sub(tri.v1, tri.v0)
+    let e2 = core.v3f_sub(tri.v2, tri.v0)
+    let gn_local = core.v3f_norm(core.v3f_cross(e1, e2))
+    let sn_local = core.v3f_norm(core.vec3f(
+        tri.n0.x * w + tri.n1.x * best_u + tri.n2.x * best_v,
+        tri.n0.y * w + tri.n1.y * best_u + tri.n2.y * best_v,
+        tri.n0.z * w + tri.n1.z * best_u + tri.n2.z * best_v,
+    ))
+
+    let gn_world = transform_normal_inv_transpose(inst.world_to_local, gn_local)
+    let sn_world = transform_normal_inv_transpose(inst.world_to_local, sn_local)
+
+    let uv = core.vec2f(
+        tri.uv0.x * w + tri.uv1.x * best_u + tri.uv2.x * best_v,
+        tri.uv0.y * w + tri.uv1.y * best_u + tri.uv2.y * best_v,
+    )
+
+    let mat_id = if has_override(inst.mat_override) { inst.mat_override } else { tri.mat_id }
+    let sem_id = if has_override(inst.sem_override) { inst.sem_override } else { tri.sem_id }
+    let temp_k = if inst.temp_k > 0.0 {
+        inst.temp_k
+    } else {
+        s.materials.get(mat_id).base_temp_k
+    }
+
+    core.RayHit {
+        t: best_t,
+        u: best_u,
+        v: best_v,
+        hit: 1u32,
+        pos: core.v3f_add(ray.origin, core.v3f_scale(ray.dir, best_t)),
+        geom_normal: gn_world,
+        shade_normal: sn_world,
+        material_id: mat_id,
+        semantic_id: sem_id,
+        instance_id: inst.instance_id,
+        prim_id: best_prim_idx,
+        uv: uv,
+        temperature_k: temp_k,
+        moisture: inst.moisture,
+        scorch: inst.scorch,
+    }
+}
+
+/// Trace a closest-hit ray through the two-level TLAS -> BLAS hierarchy.
+/// Uses iterative fixed-size `[u32; 64]` stacks with zero heap allocations.
+pub fn WorldScene.trace_ray(s: WorldScene, ray: core.Rayf) -> core.RayHit {
+    if s.tlas_nodes.len() == 0u64 {
+        return core.ray_hit_miss()
+    }
+
+    let best_t = ray.tmax
+    let best_u: f32 = 0.0
+    let best_v: f32 = 0.0
+    let best_inst_idx: u32 = 0u32
+    let best_prim_idx: u32 = 0u32
+    let found = false
+
+    let root = s.tlas_nodes[0]
+    let root_box = core.Aabbf { min: root.min, max: root.max }
+    let root_t = core.rayf_hit_aabb(ray, root_box, best_t)
+    if root_t < 0.0 {
+        return core.ray_hit_miss()
+    }
+
+    let tlas_stack = make_stack_u32_64()
+    let tlas_stack_t = make_stack_f32_64()
+    let blas_stack = make_stack_u32_64()
+    let blas_stack_t = make_stack_f32_64()
+
+    let tsp: u64 = 1u64
+    tlas_stack[0] = 0u32
+    tlas_stack_t[0] = root_t
+
+    while tsp > 0u64 {
+        tsp -= 1u64
+        if tlas_stack_t[tsp] > best_t {
+            continue
+        }
+        let tnode = s.tlas_nodes[tlas_stack[tsp].to_u64()]
+        if tnode.prim_count > 0u32 {
+            let k: u32 = 0u32
+            while k < tnode.prim_count {
+                let inst_idx = s.tlas_inst_indices[(tnode.left_first + k).to_u64()]
+                let inst = s.instances[inst_idx.to_u64()]
+                let bid = inst.blas_id.to_u64()
+                if (inst.flags & INST_FLAG_HIDDEN) == 0u32 && bid < s.blases.len() && s.blases[bid].nodes.len() > 0u64 {
+                    let local_orig = core.mat4f_transform_point(inst.world_to_local, ray.origin)
+                    let local_dir = core.mat4f_transform_dir(inst.world_to_local, ray.dir)
+                    let local_ray = core.rayf_new(local_orig, local_dir, ray.tmin, best_t, ray.time_s)
+
+                    let broot = s.blases[bid].nodes[0]
+                    let broot_t = core.rayf_hit_aabb(local_ray, core.Aabbf { min: broot.min, max: broot.max }, best_t)
+                    if broot_t >= 0.0 {
+                        let bsp: u64 = 1u64
+                        blas_stack[0] = 0u32
+                        blas_stack_t[0] = broot_t
+
+                        while bsp > 0u64 {
+                            bsp -= 1u64
+                            if blas_stack_t[bsp] > best_t {
+                                continue
+                            }
+                            let bnode = s.blases[bid].nodes[blas_stack[bsp].to_u64()]
+                            if bnode.prim_count > 0u32 {
+                                let ti: u32 = 0u32
+                                while ti < bnode.prim_count {
+                                    let pidx = bnode.left_first + ti
+                                    let tri = s.blases[bid].tris[pidx.to_u64()]
+                                    let (hit, ht, hu, hv) = intersect_tri_mt(local_ray, tri, best_t)
+                                    if hit {
+                                        best_t = ht
+                                        best_u = hu
+                                        best_v = hv
+                                        best_inst_idx = inst_idx
+                                        best_prim_idx = pidx
+                                        found = true
+                                    }
+                                    ti += 1u32
+                                }
+                            } else {
+                                let lc = bnode.left_first
+                                let rc = bnode.right_child
+                                let ln = s.blases[bid].nodes[lc.to_u64()]
+                                let rn = s.blases[bid].nodes[rc.to_u64()]
+                                let tl = core.rayf_hit_aabb(local_ray, core.Aabbf { min: ln.min, max: ln.max }, best_t)
+                                let tr = core.rayf_hit_aabb(local_ray, core.Aabbf { min: rn.min, max: rn.max }, best_t)
+                                if tl >= 0.0 && tr >= 0.0 {
+                                    if tl < tr {
+                                        if bsp + 2u64 <= 64u64 {
+                                            blas_stack[bsp] = rc
+                                            blas_stack_t[bsp] = tr
+                                            bsp += 1u64
+                                            blas_stack[bsp] = lc
+                                            blas_stack_t[bsp] = tl
+                                            bsp += 1u64
+                                        }
+                                    } else {
+                                        if bsp + 2u64 <= 64u64 {
+                                            blas_stack[bsp] = lc
+                                            blas_stack_t[bsp] = tl
+                                            bsp += 1u64
+                                            blas_stack[bsp] = rc
+                                            blas_stack_t[bsp] = tr
+                                            bsp += 1u64
+                                        }
+                                    }
+                                } else if tl >= 0.0 {
+                                    if bsp < 64u64 {
+                                        blas_stack[bsp] = lc
+                                        blas_stack_t[bsp] = tl
+                                        bsp += 1u64
+                                    }
+                                } else if tr >= 0.0 {
+                                    if bsp < 64u64 {
+                                        blas_stack[bsp] = rc
+                                        blas_stack_t[bsp] = tr
+                                        bsp += 1u64
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                k += 1u32
+            }
+        } else {
+            let lc = tnode.left_first
+            let rc = tnode.right_child
+            let ln = s.tlas_nodes[lc.to_u64()]
+            let rn = s.tlas_nodes[rc.to_u64()]
+            let tl = core.rayf_hit_aabb(ray, core.Aabbf { min: ln.min, max: ln.max }, best_t)
+            let tr = core.rayf_hit_aabb(ray, core.Aabbf { min: rn.min, max: rn.max }, best_t)
+            if tl >= 0.0 && tr >= 0.0 {
+                if tl < tr {
+                    if tsp + 2u64 <= 64u64 {
+                        tlas_stack[tsp] = rc
+                        tlas_stack_t[tsp] = tr
+                        tsp += 1u64
+                        tlas_stack[tsp] = lc
+                        tlas_stack_t[tsp] = tl
+                        tsp += 1u64
+                    }
+                } else {
+                    if tsp + 2u64 <= 64u64 {
+                        tlas_stack[tsp] = lc
+                        tlas_stack_t[tsp] = tl
+                        tsp += 1u64
+                        tlas_stack[tsp] = rc
+                        tlas_stack_t[tsp] = tr
+                        tsp += 1u64
+                    }
+                }
+            } else if tl >= 0.0 {
+                if tsp < 64u64 {
+                    tlas_stack[tsp] = lc
+                    tlas_stack_t[tsp] = tl
+                    tsp += 1u64
+                }
+            } else if tr >= 0.0 {
+                if tsp < 64u64 {
+                    tlas_stack[tsp] = rc
+                    tlas_stack_t[tsp] = tr
+                    tsp += 1u64
+                }
+            }
+        }
+    }
+
+    if !found {
+        return core.ray_hit_miss()
+    }
+    finalize_ray_hit(s, ray, best_t, best_u, best_v, best_inst_idx, best_prim_idx)
+}
+
+/// Fast zero-allocation any-hit shadow occlusion ray query.
+pub fn WorldScene.trace_occluded(s: WorldScene, ray: core.Rayf) -> bool {
+    if s.tlas_nodes.len() == 0u64 {
+        return false
+    }
+
+    let root = s.tlas_nodes[0]
+    if core.rayf_hit_aabb(ray, core.Aabbf { min: root.min, max: root.max }, ray.tmax) < 0.0 {
+        return false
+    }
+
+    let tlas_stack = make_stack_u32_64()
+    let blas_stack = make_stack_u32_64()
+    let tsp: u64 = 1u64
+    tlas_stack[0] = 0u32
+
+    while tsp > 0u64 {
+        tsp -= 1u64
+        let tnode = s.tlas_nodes[tlas_stack[tsp].to_u64()]
+        if tnode.prim_count > 0u32 {
+            let k: u32 = 0u32
+            while k < tnode.prim_count {
+                let inst_idx = s.tlas_inst_indices[(tnode.left_first + k).to_u64()]
+                let inst = s.instances[inst_idx.to_u64()]
+                let bid = inst.blas_id.to_u64()
+                if (inst.flags & INST_FLAG_HIDDEN) == 0u32 && bid < s.blases.len() && s.blases[bid].nodes.len() > 0u64 {
+                    let local_orig = core.mat4f_transform_point(inst.world_to_local, ray.origin)
+                    let local_dir = core.mat4f_transform_dir(inst.world_to_local, ray.dir)
+                    let local_ray = core.rayf_new(local_orig, local_dir, ray.tmin, ray.tmax, ray.time_s)
+
+                    let broot = s.blases[bid].nodes[0]
+                    if core.rayf_hit_aabb(local_ray, core.Aabbf { min: broot.min, max: broot.max }, ray.tmax) >= 0.0 {
+                        let bsp: u64 = 1u64
+                        blas_stack[0] = 0u32
+                        while bsp > 0u64 {
+                            bsp -= 1u64
+                            let bnode = s.blases[bid].nodes[blas_stack[bsp].to_u64()]
+                            if bnode.prim_count > 0u32 {
+                                let ti: u32 = 0u32
+                                while ti < bnode.prim_count {
+                                    let tri = s.blases[bid].tris[(bnode.left_first + ti).to_u64()]
+                                    let (hit, _, _, _) = intersect_tri_mt(local_ray, tri, ray.tmax)
+                                    if hit {
+                                        return true
+                                    }
+                                    ti += 1u32
+                                }
+                            } else {
+                                let lc = bnode.left_first
+                                let rc = bnode.right_child
+                                let ln = s.blases[bid].nodes[lc.to_u64()]
+                                let rn = s.blases[bid].nodes[rc.to_u64()]
+                                if core.rayf_hit_aabb(local_ray, core.Aabbf { min: rn.min, max: rn.max }, ray.tmax) >= 0.0 {
+                                    if bsp < 64u64 {
+                                        blas_stack[bsp] = rc
+                                        bsp += 1u64
+                                    }
+                                }
+                                if core.rayf_hit_aabb(local_ray, core.Aabbf { min: ln.min, max: ln.max }, ray.tmax) >= 0.0 {
+                                    if bsp < 64u64 {
+                                        blas_stack[bsp] = lc
+                                        bsp += 1u64
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                k += 1u32
+            }
+        } else {
+            let lc = tnode.left_first
+            let rc = tnode.right_child
+            let ln = s.tlas_nodes[lc.to_u64()]
+            let rn = s.tlas_nodes[rc.to_u64()]
+            if core.rayf_hit_aabb(ray, core.Aabbf { min: rn.min, max: rn.max }, ray.tmax) >= 0.0 {
+                if tsp < 64u64 {
+                    tlas_stack[tsp] = rc
+                    tsp += 1u64
+                }
+            }
+            if core.rayf_hit_aabb(ray, core.Aabbf { min: ln.min, max: ln.max }, ray.tmax) >= 0.0 {
+                if tsp < 64u64 {
+                    tlas_stack[tsp] = lc
+                    tsp += 1u64
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Exact linear brute-force reference tracer for differential BVH verification.
+pub fn WorldScene.trace_ray_bruteforce(s: WorldScene, ray: core.Rayf) -> core.RayHit {
+    let best_t = ray.tmax
+    let best_u: f32 = 0.0
+    let best_v: f32 = 0.0
+    let best_inst_idx: u32 = 0u32
+    let best_prim_idx: u32 = 0u32
+    let found = false
+
+    let i: u64 = 0u64
+    while i < s.instances.len() {
+        let inst = s.instances[i]
+        let bid = inst.blas_id.to_u64()
+        if (inst.flags & INST_FLAG_HIDDEN) == 0u32 && bid < s.blases.len() {
+            let local_orig = core.mat4f_transform_point(inst.world_to_local, ray.origin)
+            let local_dir = core.mat4f_transform_dir(inst.world_to_local, ray.dir)
+            let local_ray = core.rayf_new(local_orig, local_dir, ray.tmin, best_t, ray.time_s)
+            let n_tris = s.blases[bid].tris.len()
+            let t_idx: u64 = 0u64
+            while t_idx < n_tris {
+                let tri = s.blases[bid].tris[t_idx]
+                let (hit, ht, hu, hv) = intersect_tri_mt(local_ray, tri, best_t)
+                if hit {
+                    best_t = ht
+                    best_u = hu
+                    best_v = hv
+                    best_inst_idx = i.to_u32()
+                    best_prim_idx = t_idx.to_u32()
+                    found = true
+                }
+                t_idx += 1u64
+            }
+        }
+        i += 1u64
+    }
+
+    if !found {
+        return core.ray_hit_miss()
+    }
+    finalize_ray_hit(s, ray, best_t, best_u, best_v, best_inst_idx, best_prim_idx)
+}
+
+// ============================================================================
+// Flat Buffer Export & View Helpers (Zero-Friction Optics & CUDA Upload)
+// ============================================================================
+
+/// Export all BLAS prototype triangles concatenated into one contiguous buffer.
+pub fn WorldScene.flatten_blas_tris(s: WorldScene) -> Vec<TriPrim> {
+    let total: u64 = 0u64
+    let b: u64 = 0u64
+    while b < s.blases.len() {
+        total += s.blases[b].tris.len()
+        b += 1u64
+    }
+    let out: Vec<TriPrim> = Vec.with_capacity(total)
+    let bi: u64 = 0u64
+    while bi < s.blases.len() {
+        let ti: u64 = 0u64
+        let nt = s.blases[bi].tris.len()
+        while ti < nt {
+            out.push(s.blases[bi].tris[ti])
+            ti += 1u64
+        }
+        bi += 1u64
+    }
+    out
+}
+
+/// Export all BLAS BVH nodes concatenated into one contiguous buffer (local indices per BLAS,
+/// paired with `blas_offsets()` for `bigsky_cuda_scene_upload`).
+pub fn WorldScene.flatten_blas_nodes(s: WorldScene) -> Vec<BvhNode> {
+    let total: u64 = 0u64
+    let b: u64 = 0u64
+    while b < s.blases.len() {
+        total += s.blases[b].nodes.len()
+        b += 1u64
+    }
+    let out: Vec<BvhNode> = Vec.with_capacity(total)
+    let bi: u64 = 0u64
+    while bi < s.blases.len() {
+        let ni: u64 = 0u64
+        let nn = s.blases[bi].nodes.len()
+        while ni < nn {
+            out.push(s.blases[bi].nodes[ni])
+            ni += 1u64
+        }
+        bi += 1u64
+    }
+    out
+}
+
+/// Compute starting `(node_offsets, tri_offsets)` for each BLAS inside the flattened buffers.
+pub fn WorldScene.blas_offsets(s: WorldScene) -> BlasOffsets {
+    let nb = s.blases.len()
+    let node_offsets: Vec<u32> = Vec.with_capacity(nb)
+    let tri_offsets: Vec<u32> = Vec.with_capacity(nb)
+    let n_acc: u32 = 0u32
+    let t_acc: u32 = 0u32
+    let bi: u64 = 0u64
+    while bi < nb {
+        node_offsets.push(n_acc)
+        tri_offsets.push(t_acc)
+        n_acc += s.blases[bi].nodes.len().to_u32()
+        t_acc += s.blases[bi].tris.len().to_u32()
+        bi += 1u64
+    }
+    BlasOffsets { node_offsets: move node_offsets, tri_offsets: move tri_offsets }
+}
+
+/// Total triangle count across all registered BLAS prototypes.
+pub fn WorldScene.total_prototype_tris(s: WorldScene) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.blases.len() {
+        total += s.blases[i].tris.len()
+        i += 1u64
+    }
+    total
+}
+
+/// Total instanced triangle count across all visible scene instances.
+pub fn WorldScene.total_instanced_tris(s: WorldScene) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.instances.len() {
+        let inst = s.instances[i]
+        let bid = inst.blas_id.to_u64()
+        if (inst.flags & INST_FLAG_HIDDEN) == 0u32 && bid < s.blases.len() {
+            total += s.blases[bid].tris.len()
+        }
+        i += 1u64
+    }
+    total
+}
+
+/// Borrowed slice views for downstream optics / CUDA upload without copying.
+pub fn WorldScene.instances_view(s: WorldScene) -> [InstanceDesc] {
+    s.instances.view_of()
+}
+
+pub fn WorldScene.tlas_nodes_view(s: WorldScene) -> [BvhNode] {
+    s.tlas_nodes.view_of()
+}
+
+pub fn WorldScene.tlas_inst_indices_view(s: WorldScene) -> [u32] {
+    s.tlas_inst_indices.view_of()
+}
+
+pub fn WorldScene.materials_view(s: WorldScene) -> [core.PhysicalMaterial] {
+    s.materials.mats.view_of()
+}

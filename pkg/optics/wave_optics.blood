@@ -1,0 +1,1590 @@
+namespace optics
+
+// ============================================================================
+// Wave-Optics Camera & Orbital Pushbroom Detector v3
+//
+// Runs on linear HDR scene radiance after denoising, in place of the bare
+// exposure + tone map step. `cuda/bigsky_cuda_optics_v3.cu` implements the same
+// arithmetic; the probe tables in `wave_optics_tests.blood` and
+// `cuda/test_wave_optics.c` hold both to the same numbers.
+//
+// Stages, in the order light meets them:
+//  1. Aerosol adjacency scatter over the ground footprint
+//  2. Veiling glare + red-shifted halation (one shared octave pyramid)
+//  3. N-blade aperture diffraction starburst on specular excess
+//  4. Lens geometry, lateral colour, rolling shutter, and pushbroom TDI jitter
+//  5. Per-band MTF (diffraction x lens) and cos^4 + mechanical vignetting
+//  6. Detector: Bayer CFA, co-registered bands, or pan + 1/4-resolution MS,
+//     with Poisson, dark, read, and PRNU noise and ADC quantization
+//  7. AgX, Maxar, MaxarPan, Natural, CIR, or NDVI display encoding
+//
+// Every blur is a flux exchange between cells weighted by the scene pixels they
+// cover, so frame energy is preserved for any image size. The exception is the
+// starburst, where light diffracted past the frame edge is lost, as on a sensor.
+// ============================================================================
+
+/// Bayer RGGB mosaic with Malvar-He-Cutler demosaic (DSLR, cinema, drone).
+pub const WAVE_SENSOR_BAYER: u32 = 0u32
+/// Every band sampled at every pixel (multi-cone aerial mapping cameras).
+pub const WAVE_SENSOR_COREGISTERED: u32 = 1u32
+/// Full-resolution pan plus 1/4-resolution multispectral, fused on the ground.
+pub const WAVE_SENSOR_PAN_MS: u32 = 2u32
+
+// Continues COLOR_NATURAL..COLOR_AGX from `sensor.blood`.
+pub const COLOR_CIR: u32 = 4u32
+pub const COLOR_NDVI: u32 = 5u32
+
+priv const WAVE_MAX_LEVELS: u64 = 9u64
+priv const WAVE_TDI_SAMPLES: u64 = 8u64
+priv const WAVE_MS_RATIO: u64 = 4u64
+priv const WAVE_THERMAL_MODES: u64 = 16u64
+priv const WAVE_WHEEL_MODES: u64 = 12u64
+priv const WAVE_MAX_RADIANCE: f32 = 1048576.0
+// Below about 200 Airy widths from the source the 1/r^2 spike envelope still
+// clears the veiling floor in a photograph.
+priv const WAVE_SPIKE_AIRY_WIDTHS: f32 = 200.0
+// Black pedestal in DN: read noise swings below zero before it is clipped.
+priv const WAVE_BLACK_DN: f32 = 64.0
+// An MS photosite gathers 16x the area through about a quarter of the pan band.
+priv const WAVE_MS_WELL_GAIN: f32 = 4.0
+
+@derive(Copy, Eq, Show)
+pub enum WaveOpticsPreset {
+    StreetDSLR,
+    ObliqueAerial,
+    OrbitalWorldView3,
+    DroneRollingShutter,
+}
+
+/// 240-byte C-ABI mirror of `BigskyWaveOpticsParams` in `cuda/sierra_wave_optics.h`.
+/// Band order is R, G, B, NIR. Lengths in um are on the focal plane, so a preset
+/// keeps its look at any render resolution.
+@repr(C)
+@derive(Copy, Show, abi.C)
+pub struct WaveOpticsParams {
+    pub width: u32
+    pub height: u32
+    pub sensor_mode: u32
+    pub color_profile: u32
+    /// `0` skips quantization and full-scale clipping.
+    pub bit_depth: u32
+    /// Fewer than 3 means a circular aperture, which has no spikes.
+    pub blade_count: u32
+    /// Along-track lines integrated per output line; `1` for framing cameras.
+    pub tdi_lines: u32
+    pub frame_index: u32
+    pub exposure_ev: f32
+    pub vfov_deg: f32
+    pub pixel_pitch_um: f32
+    pub f_number: f32
+    pub blade_rotation_deg: f32
+    /// Fraction of all light in the wide 2D Lorentzian veil.
+    pub veil_strength: f32
+    pub veil_halfwidth_um: f32
+    pub halation_radius_um: f32
+    pub halation_rgb: [f32; 3]
+    /// Fraction of the radiance above `starburst_threshold` sent into the spikes.
+    pub starburst_strength: f32
+    /// Exposed luminance (`1.0` is diffuse white) where spikes start to appear.
+    pub starburst_threshold: f32
+    /// Forward Brown-Conrady radial terms in tan(theta) units, as in `CameraSpec`.
+    /// Leave at zero when the renderer already traced a distorted lens.
+    pub k1: f32
+    pub k2: f32
+    pub k3: f32
+    pub focus_breathing: f32
+    /// Outward displacement of the red and blue images at the frame corner.
+    pub ca_red_px: f32
+    pub ca_blue_px: f32
+    /// `1.0` is the full cos^4(theta) law.
+    pub natural_vignette: f32
+    pub mech_vignette: f32
+    pub lens_mtf: [f32; 4]
+    pub line_rate_hz: f32
+    pub wheel_hz: f32
+    pub jitter_cross_px: f32
+    pub jitter_along_px: f32
+    /// Share of jitter variance in the 1/f^2 thermal band; the rest is wheels.
+    pub thermal_fraction: f32
+    /// Horizontal skew accumulated between the first and last row read out.
+    pub rolling_shear_px: f32
+    pub gsd_m: f32
+    /// Aerosol optical depth at 550 nm along the full path.
+    pub tau_aerosol: f32
+    pub adjacency_radius_m: f32
+    /// Range at which a path has crossed `tau_aerosol`; `0` ignores depth.
+    pub aerosol_ref_dist_m: f32
+    pub ms_mtf: [f32; 4]
+    /// Scene-linear path radiance, for haze-aware fusion and `atcor_strength`.
+    pub path_rgb: [f32; 3]
+    pub path_nir: f32
+    pub atcor_strength: f32
+    /// Exposed radiance at ADC full scale.
+    pub full_scale: f32
+    /// Electrons at full scale; `0` disables detector noise.
+    pub full_well_e: f32
+    pub read_noise_e: f32
+    pub dark_current_e: f32
+    pub prnu_sigma: f32
+    /// Golden tint of the AgX shoulder; it fades out again at pure white.
+    pub highlight_warmth: f32
+    pub seed: u64
+}
+
+pub struct WaveOpticsOutput {
+    pub width: u32
+    pub height: u32
+    /// Detected radiance in the units of the input (exposure divided back out).
+    pub rgb_linear: Vec<f32>
+    pub nir_linear: Vec<f32>
+    /// sRGB-encoded display image in `[0, 1]`.
+    pub rgb_display: Vec<f32>
+}
+
+// ============================================================================
+// Calibrated Presets
+// ============================================================================
+
+/// Every effect off: exposure and the AgX display transform only.
+pub fn WaveOpticsParams.neutral(width: u32, height: u32) -> WaveOpticsParams {
+    WaveOpticsParams {
+        width: width,
+        height: height,
+        sensor_mode: WAVE_SENSOR_COREGISTERED,
+        color_profile: COLOR_AGX,
+        bit_depth: 0u32,
+        blade_count: 0u32,
+        tdi_lines: 1u32,
+        frame_index: 0u32,
+        exposure_ev: 0.0,
+        vfov_deg: 40.0,
+        pixel_pitch_um: 8.0,
+        f_number: 0.0,
+        blade_rotation_deg: 0.0,
+        veil_strength: 0.0,
+        veil_halfwidth_um: 0.0,
+        halation_radius_um: 0.0,
+        halation_rgb: [0.0, 0.0, 0.0],
+        starburst_strength: 0.0,
+        starburst_threshold: 6.0,
+        k1: 0.0,
+        k2: 0.0,
+        k3: 0.0,
+        focus_breathing: 0.0,
+        ca_red_px: 0.0,
+        ca_blue_px: 0.0,
+        natural_vignette: 0.0,
+        mech_vignette: 0.0,
+        lens_mtf: [1.0, 1.0, 1.0, 1.0],
+        line_rate_hz: 0.0,
+        wheel_hz: 0.0,
+        jitter_cross_px: 0.0,
+        jitter_along_px: 0.0,
+        thermal_fraction: 0.0,
+        rolling_shear_px: 0.0,
+        gsd_m: 1.0,
+        tau_aerosol: 0.0,
+        adjacency_radius_m: 0.0,
+        aerosol_ref_dist_m: 0.0,
+        ms_mtf: [1.0, 1.0, 1.0, 1.0],
+        path_rgb: [0.0, 0.0, 0.0],
+        path_nir: 0.0,
+        atcor_strength: 0.0,
+        full_scale: 16.0,
+        full_well_e: 0.0,
+        read_noise_e: 0.0,
+        dark_current_e: 0.0,
+        prnu_sigma: 0.0,
+        highlight_warmth: 0.0,
+        seed: 0x5e4a0003u64,
+    }
+}
+
+/// Calibrated camera at a render resolution. Set `exposure_ev`, and replace
+/// `vfov_deg` or `gsd_m` when the traced camera differs from the preset's.
+pub fn WaveOpticsParams.preset(preset: WaveOpticsPreset, width: u32, height: u32) -> WaveOpticsParams {
+    let p = WaveOpticsParams.neutral(width, height)
+    let h = std.f32.max(1.0, height.to_f32())
+    match preset {
+        .StreetDSLR => {
+            // 35 mm f/4 on 36 x 24 mm full frame.
+            p.sensor_mode = WAVE_SENSOR_BAYER
+            p.bit_depth = 14u32
+            p.blade_count = 7u32
+            p.vfov_deg = 37.85
+            p.pixel_pitch_um = 24000.0 / h
+            p.f_number = 4.0
+            p.blade_rotation_deg = 12.0
+            p.veil_strength = 0.018
+            p.veil_halfwidth_um = 220.0
+            p.halation_radius_um = 85.0
+            p.halation_rgb = [0.028, 0.010, 0.003]
+            p.starburst_strength = 0.022
+            p.k1 = -0.035
+            p.k2 = 0.008
+            p.focus_breathing = 0.004
+            p.ca_red_px = 0.7
+            p.ca_blue_px = -0.55
+            p.natural_vignette = 0.55
+            p.mech_vignette = 0.10
+            // Includes the anti-alias filter over the mosaic.
+            p.lens_mtf = [0.46, 0.52, 0.42, 0.36]
+            p.full_scale = 14.0
+            p.full_well_e = 85000.0
+            p.read_noise_e = 3.2
+            p.dark_current_e = 0.6
+            p.prnu_sigma = 0.004
+            p.highlight_warmth = 0.6
+        }
+        .ObliqueAerial => {
+            // 80 mm f/5.6 on a 53 x 40 mm mapping back, 1.5 km slant range.
+            p.bit_depth = 14u32
+            p.blade_count = 9u32
+            p.vfov_deg = 28.07
+            p.pixel_pitch_um = 40000.0 / h
+            p.f_number = 5.6
+            p.blade_rotation_deg = 7.0
+            p.veil_strength = 0.014
+            p.veil_halfwidth_um = 420.0
+            p.halation_radius_um = 90.0
+            p.halation_rgb = [0.005, 0.003, 0.002]
+            p.starburst_strength = 0.008
+            p.k1 = -0.002
+            p.ca_red_px = 0.15
+            p.ca_blue_px = -0.12
+            p.natural_vignette = 0.35
+            p.lens_mtf = [0.82, 0.86, 0.80, 0.72]
+            p.gsd_m = 0.10
+            p.tau_aerosol = 0.10
+            p.adjacency_radius_m = 25.0
+            p.aerosol_ref_dist_m = 1500.0
+            p.full_scale = 14.0
+            p.full_well_e = 100000.0
+            p.read_noise_e = 4.0
+            p.dark_current_e = 0.5
+            p.prnu_sigma = 0.003
+            p.highlight_warmth = 0.35
+        }
+        .OrbitalWorldView3 => {
+            // 1.1 m aperture, 0.31 m pan GSD from 617 km, about 7 km/s ground track.
+            p.sensor_mode = WAVE_SENSOR_PAN_MS
+            p.color_profile = COLOR_MAXAR
+            p.bit_depth = 11u32
+            p.tdi_lines = 32u32
+            p.gsd_m = 0.31
+            p.vfov_deg = 0.31 * h / 617000.0 * 57.29578
+            p.pixel_pitch_um = 8.0
+            p.f_number = 14.5
+            p.veil_strength = 0.008
+            p.veil_halfwidth_um = 60.0
+            p.lens_mtf = [0.36, 0.36, 0.36, 0.34]
+            p.line_rate_hz = 22600.0
+            p.wheel_hz = 48.0
+            p.jitter_cross_px = 0.22
+            p.jitter_along_px = 0.15
+            p.thermal_fraction = 0.35
+            p.tau_aerosol = 0.14
+            p.adjacency_radius_m = 55.0
+            p.ms_mtf = [0.28, 0.30, 0.32, 0.24]
+            p.atcor_strength = 0.45
+            p.full_scale = 2.0
+            p.full_well_e = 120000.0
+            p.read_noise_e = 12.0
+            p.dark_current_e = 2.0
+            p.prnu_sigma = 0.002
+        }
+        .DroneRollingShutter => {
+            // 8.8 mm f/2.8 on a 13.2 x 8.8 mm CMOS with a 16 ms readout.
+            p.sensor_mode = WAVE_SENSOR_BAYER
+            p.bit_depth = 12u32
+            p.blade_count = 6u32
+            p.vfov_deg = 53.13
+            p.pixel_pitch_um = 8800.0 / h
+            p.f_number = 2.8
+            p.blade_rotation_deg = 18.0
+            p.veil_strength = 0.028
+            p.veil_halfwidth_um = 130.0
+            p.halation_radius_um = 28.0
+            p.halation_rgb = [0.020, 0.009, 0.004]
+            p.starburst_strength = 0.018
+            p.k1 = -0.10
+            p.k2 = 0.02
+            p.focus_breathing = 0.002
+            p.ca_red_px = 1.4
+            p.ca_blue_px = -1.2
+            p.natural_vignette = 0.70
+            p.mech_vignette = 0.16
+            p.lens_mtf = [0.42, 0.48, 0.38, 0.32]
+            p.line_rate_hz = h / 0.016
+            p.wheel_hz = 95.0
+            p.jitter_cross_px = 0.35
+            p.jitter_along_px = 0.25
+            p.thermal_fraction = 0.30
+            p.rolling_shear_px = 0.007 * h
+            p.full_scale = 10.0
+            p.full_well_e = 30000.0
+            p.read_noise_e = 5.5
+            p.dark_current_e = 2.0
+            p.prnu_sigma = 0.008
+            p.highlight_warmth = 0.4
+        }
+    }
+    p
+}
+
+// ============================================================================
+// Point-Spread Functions
+// ============================================================================
+
+@inline
+priv fn rgbn_mul(a: Rgbn4, b: Rgbn4) -> Rgbn4 {
+    Rgbn4 { r: a.r * b.r, g: a.g * b.g, b: a.b * b.b, n: a.n * b.n }
+}
+
+@inline
+priv fn rgbn_splat(v: f32) -> Rgbn4 {
+    Rgbn4 { r: v, g: v, b: v, n: v }
+}
+
+@inline
+priv fn rgbn_max0(a: Rgbn4) -> Rgbn4 {
+    Rgbn4 {
+        r: std.f32.max(0.0, a.r),
+        g: std.f32.max(0.0, a.g),
+        b: std.f32.max(0.0, a.b),
+        n: std.f32.max(0.0, a.n),
+    }
+}
+
+/// Panchromatic response, with the weights of `render::pan` in the C++ renderer.
+@inline
+priv fn wave_pan(s: Rgbn4) -> f32 {
+    0.25 * s.r + 0.35 * s.g + 0.25 * s.b + 0.15 * s.n
+}
+
+/// Overlap of two unit discs `2s` apart: the MTF of a circular aperture at
+/// `s = f / f_cutoff`, and the pupil left open by a displaced lens barrel.
+pub fn wave_disc_overlap(s: f32) -> f32 {
+    if s <= 0.0 {
+        return 1.0
+    }
+    if s >= 1.0 {
+        return 0.0
+    }
+    (std.f32.acos(s) - s * core.safe_sqrt_f32(1.0 - s * s)) * (2.0 / core.PI_F32)
+}
+
+/// Octaves available above the pixel grid for a frame.
+priv fn wave_levels(w: u64, h: u64) -> u64 {
+    let m = if w < h { w } else { h }
+    let l: u64 = 0u64
+    while l < WAVE_MAX_LEVELS && (m >> l) >= 2u64 {
+        l += 1u64
+    }
+    l
+}
+
+/// Split a radial PSF over pyramid octaves, normalized to sum to 1. Octave `l` is
+/// close to a Gaussian of variance `4^l - 1` px^2, and both PSFs are exact
+/// mixtures of Gaussians over the variance `s`:
+///  - 2D Lorentzian of half-width `g`:  `s^(-3/2) exp(-g^2 / 2s)`
+///  - 2D exponential of scale `g`:      `s^(1/2) exp(-s / 2g^2)`
+/// Each octave takes the mixture density per unit `log s`.
+pub fn wave_psf_octaves(exponential: bool, scale_px: f32, levels: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(levels + 1u64)
+    let g2 = std.f32.max(1e-4, scale_px * scale_px)
+    let sum: f32 = 0.0
+    let l: u64 = 0u64
+    while l <= levels {
+        let s = std.f32.max(0.75, ((1u64 << (2u64 * l)) - 1u64).to_f32())
+        let v = if exponential {
+            let u = s / g2
+            u * core.safe_sqrt_f32(u) * std.f32.exp(-0.5 * u)
+        } else {
+            core.safe_sqrt_f32(g2 / s) * std.f32.exp(-0.5 * g2 / s)
+        }
+        out.push(v)
+        sum += v
+        l += 1u64
+    }
+    if !(sum > 1e-20) {
+        // Narrower than any octave: a delta.
+        out[0] = 1.0
+        sum = 1.0
+    }
+    let i: u64 = 0u64
+    while i <= levels {
+        out[i] = out[i] / sum
+        i += 1u64
+    }
+    out
+}
+
+@inline
+priv fn wave_coarse(n: u64, level: u64) -> u64 {
+    (n + (1u64 << level) - 1u64) >> level
+}
+
+/// Pixels of an `n`-pixel axis covered by cell `i` at `level`.
+@inline
+priv fn wave_mass(n: u64, level: u64, i: u64) -> f32 {
+    let lo = i << level
+    let hi = (i + 1u64) << level
+    ((if hi < n { hi } else { n }) - lo).to_f32()
+}
+
+@derive(Copy)
+priv struct PyrTaps {
+    pub first: i64
+    pub w: [f32; 6]
+}
+
+/// Box reduction from `level` to `level + 1` followed by a [1 2 1]/4 exchange.
+priv fn wave_down_taps(n: u64, level: u64, i: u64) -> PyrTaps {
+    let nf = wave_coarse(n, level)
+    let nc = wave_coarse(n, level + 1u64)
+    let mi = wave_mass(n, level + 1u64, i)
+    let out: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let left: f32 = if i > 0u64 {
+        0.25 * std.f32.min(mi, wave_mass(n, level + 1u64, i - 1u64)) / mi
+    } else {
+        0.0
+    }
+    let right: f32 = if i + 1u64 < nc {
+        0.25 * std.f32.min(mi, wave_mass(n, level + 1u64, i + 1u64)) / mi
+    } else {
+        0.0
+    }
+    let share: [f32; 3] = [left, 1.0 - left - right, right]
+    let k: u64 = 0u64
+    while k < 3u64 {
+        if share[k] > 0.0 {
+            let cell = i + k - 1u64
+            let mc = wave_mass(n, level + 1u64, cell)
+            let a = 2u64 * cell
+            out[2u64 * k] = share[k] * wave_mass(n, level, a) / mc
+            if a + 1u64 < nf {
+                out[2u64 * k + 1u64] = share[k] * wave_mass(n, level, a + 1u64) / mc
+            }
+        }
+        k += 1u64
+    }
+    PyrTaps { first: 2i64 * i.to_i64() - 2i64, w: out }
+}
+
+/// Parent cell, its nearer neighbour, and the neighbour's bilinear weight.
+@inline
+priv fn wave_up_taps(n: u64, level: u64, j: u64) -> (u64, u64, f32) {
+    let i = j >> 1u64
+    let odd = (j & 1u64) == 1u64
+    if (odd && i + 1u64 >= wave_coarse(n, level + 1u64)) || (!odd && i == 0u64) {
+        return (i, i, 0.0)
+    }
+    let mj = wave_mass(n, level, j)
+    let across = wave_mass(n, level, if odd { j + 1u64 } else { j - 1u64 })
+    (i, if odd { i + 1u64 } else { i - 1u64 }, 0.25 * std.f32.min(mj, across) / mj)
+}
+
+priv fn wave_downsample(w: u64, h: u64, level: u64, src: [Rgbn4]) -> Vec<Rgbn4> {
+    let fw = wave_coarse(w, level)
+    let cw = wave_coarse(w, level + 1u64)
+    let ch = wave_coarse(h, level + 1u64)
+    let out: Vec<Rgbn4> = Vec.with_capacity(cw * ch)
+    let y: u64 = 0u64
+    while y < ch {
+        let ty = wave_down_taps(h, level, y)
+        let x: u64 = 0u64
+        while x < cw {
+            let tx = wave_down_taps(w, level, x)
+            let acc = rgbn_splat(0.0)
+            let j: u64 = 0u64
+            while j < 6u64 {
+                if ty.w[j] > 0.0 {
+                    let row = (ty.first + j.to_i64()).to_u64() * fw
+                    let i: u64 = 0u64
+                    while i < 6u64 {
+                        if tx.w[i] > 0.0 {
+                            let s = src[row + (tx.first + i.to_i64()).to_u64()]
+                            acc = rgbn_add(acc, rgbn_scale(s, tx.w[i] * ty.w[j]))
+                        }
+                        i += 1u64
+                    }
+                }
+                j += 1u64
+            }
+            out.push(acc)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    out
+}
+
+@inline
+priv fn wave_upsample_at(w: u64, h: u64, level: u64, coarse: [Rgbn4], x: u64, y: u64) -> Rgbn4 {
+    let cw = wave_coarse(w, level + 1u64)
+    let (x0, x1, tx) = wave_up_taps(w, level, x)
+    let (y0, y1, ty) = wave_up_taps(h, level, y)
+    let a = rgbn_lerp(coarse[y0 * cw + x0], coarse[y0 * cw + x1], tx)
+    let b = rgbn_lerp(coarse[y1 * cw + x0], coarse[y1 * cw + x1], tx)
+    rgbn_lerp(a, b, ty)
+}
+
+/// Weighted sum of pyramid octaves. `weights` holds `wave_levels(w, h) + 1` rows.
+priv fn wave_pyramid(w: u64, h: u64, src: [Rgbn4], weights: [Rgbn4]) -> Vec<Rgbn4> {
+    let levels = weights.len() - 1u64
+    let n = w * h
+    let out: Vec<Rgbn4> = Vec.with_capacity(n)
+    if levels == 0u64 {
+        let i: u64 = 0u64
+        while i < n {
+            out.push(rgbn_mul(src[i], weights[0]))
+            i += 1u64
+        }
+        return out
+    }
+    let down: Vec<Vec<Rgbn4>> = Vec.with_capacity(levels)
+    down.push(wave_downsample(w, h, 0u64, src))
+    let l: u64 = 1u64
+    while l < levels {
+        let next = wave_downsample(w, h, l, down[l - 1u64].view_of())
+        down.push(move next)
+        l += 1u64
+    }
+
+    let acc: Vec<Rgbn4> = Vec.with_capacity(down[levels - 1u64].len())
+    for c in down[levels - 1u64] {
+        acc.push(rgbn_mul(c, weights[levels]))
+    }
+    let k = levels - 1u64
+    while k >= 1u64 {
+        let lw = wave_coarse(w, k)
+        let lh = wave_coarse(h, k)
+        let next: Vec<Rgbn4> = Vec.with_capacity(lw * lh)
+        let y: u64 = 0u64
+        while y < lh {
+            let x: u64 = 0u64
+            while x < lw {
+                let own = rgbn_mul(down[k - 1u64][y * lw + x], weights[k])
+                next.push(rgbn_add(own, wave_upsample_at(w, h, k, acc.view_of(), x, y)))
+                x += 1u64
+            }
+            y += 1u64
+        }
+        acc = move next
+        k -= 1u64
+    }
+    let y: u64 = 0u64
+    while y < h {
+        let x: u64 = 0u64
+        while x < w {
+            let own = rgbn_mul(src[y * w + x], weights[0])
+            out.push(rgbn_add(own, wave_upsample_at(w, h, 0u64, acc.view_of(), x, y)))
+            x += 1u64
+        }
+        y += 1u64
+    }
+    out
+}
+
+/// Per-band octave weights of `(1 - veil - halation) delta + veil V + halation H`.
+priv fn wave_glare_weights(p: WaveOpticsParams, levels: u64) -> Vec<Rgbn4> {
+    let pitch = std.f32.max(1e-3, p.pixel_pitch_um)
+    let veil = wave_psf_octaves(false, p.veil_halfwidth_um / pitch, levels)
+    let hal = wave_psf_octaves(true, p.halation_radius_um / pitch, levels)
+    let v = core.clamp_f32(p.veil_strength, 0.0, 0.5)
+    let hr = core.clamp_f32(p.halation_rgb[0], 0.0, 0.4)
+    let hg = core.clamp_f32(p.halation_rgb[1], 0.0, 0.4)
+    let hb = core.clamp_f32(p.halation_rgb[2], 0.0, 0.4)
+    let out: Vec<Rgbn4> = Vec.with_capacity(levels + 1u64)
+    let l: u64 = 0u64
+    while l <= levels {
+        let d: f32 = if l == 0u64 { 1.0 } else { 0.0 }
+        let base = v * veil[l]
+        let r = d * (1.0 - v - hr) + base + hr * hal[l]
+        out.push(Rgbn4 {
+            r: r,
+            g: d * (1.0 - v - hg) + base + hg * hal[l],
+            b: d * (1.0 - v - hb) + base + hb * hal[l],
+            n: r,
+        })
+        l += 1u64
+    }
+    out
+}
+
+/// Share of the light reaching the sensor that aerosols scattered in from the
+/// surroundings, by band (Angstrom exponent 1.3) and path length.
+priv fn wave_adjacency_fraction(p: WaveOpticsParams, path: f32) -> Rgbn4 {
+    let t = -0.5 * std.f32.max(0.0, p.tau_aerosol) * path
+    Rgbn4 {
+        r: 1.0 - std.f32.exp(t * 0.8741),
+        g: 1.0 - std.f32.exp(t),
+        b: 1.0 - std.f32.exp(t * 1.2439),
+        n: 1.0 - std.f32.exp(t * 0.5678),
+    }
+}
+
+/// Fraction of `aerosol_ref_dist_m` crossed. Sky pixels (`d <= 0`) already carry
+/// their own scattering.
+@inline
+priv fn wave_path_ratio(p: WaveOpticsParams, d: f32) -> f32 {
+    if !(p.aerosol_ref_dist_m > 0.0) {
+        1.0
+    } else if d > 0.0 {
+        std.f32.min(4.0, d / p.aerosol_ref_dist_m)
+    } else {
+        0.0
+    }
+}
+
+// ============================================================================
+// Aperture Diffraction Starburst
+// ============================================================================
+
+/// Share of radiance above the specular threshold; zero slope at the threshold.
+@inline
+priv fn wave_excess_fraction(luma: f32, threshold: f32) -> f32 {
+    let over = luma - threshold
+    if over <= 0.0 {
+        return 0.0
+    }
+    over * over / ((over + threshold) * luma)
+}
+
+@derive(Copy)
+priv struct StreakTap {
+    pub ox: i64
+    pub oy: i64
+    pub w00: f32
+    pub w10: f32
+    pub w01: f32
+    pub w11: f32
+    pub gain: Rgbn4
+}
+
+/// Spikes leave each blade edge at a right angle, on both sides, because the
+/// far-field intensity of any real aperture is symmetric. Opposite edges of an
+/// even polygon share their spikes; an odd one shows twice its blade count.
+@inline
+pub fn wave_spike_count(blades: u32) -> u32 {
+    if blades < 3u32 {
+        0u32
+    } else if (blades & 1u32) == 0u32 {
+        blades
+    } else {
+        2u32 * blades
+    }
+}
+
+/// Per-tap decay of a spike on the half-resolution grid. Diffraction angles scale
+/// with wavelength, so the red ends reach furthest.
+priv fn wave_spike_decay(p: WaveOpticsParams) -> Rgbn4 {
+    let pitch = std.f32.max(1e-3, p.pixel_pitch_um)
+    let len = 0.5 * WAVE_SPIKE_AIRY_WIDTHS * std.f32.max(0.5, p.f_number) / pitch
+    Rgbn4 {
+        r: std.f32.exp(-1.0 / std.f32.max(0.5, len * 0.610)),
+        g: std.f32.exp(-1.0 / std.f32.max(0.5, len * 0.550)),
+        b: std.f32.exp(-1.0 / std.f32.max(0.5, len * 0.465)),
+        n: std.f32.exp(-1.0 / std.f32.max(0.5, len * 0.850)),
+    }
+}
+
+/// Four taps of pass `pass`. Three passes of stride 1, 4, and 16 multiply out to
+/// an exact 64-tap geometric series along `(dx, dy)`; each pass sums to 1.
+priv fn wave_streak_taps(dx: f32, dy: f32, decay: Rgbn4, pass: u64) -> [StreakTap; 4] {
+    let stride = 1u64 << (2u64 * pass)
+    let a = decay
+    let k: u64 = 1u64
+    while k < stride {
+        a = rgbn_mul(a, a)
+        k *= 2u64
+    }
+    let a2 = rgbn_mul(a, a)
+    let one = rgbn_splat(1.0)
+    let total = rgbn_mul(rgbn_add(one, a), rgbn_add(one, a2))
+    let blank = StreakTap { ox: 0i64, oy: 0i64, w00: 0.0, w10: 0.0, w01: 0.0, w11: 0.0, gain: one }
+    let out: [StreakTap; 4] = [blank, blank, blank, blank]
+    let g = Rgbn4 { r: 1.0 / total.r, g: 1.0 / total.g, b: 1.0 / total.b, n: 1.0 / total.n }
+    let s: u64 = 0u64
+    while s < 4u64 {
+        let reach = (s * stride).to_f32()
+        let x = -reach * dx
+        let y = -reach * dy
+        let xf = std.f32.floor(x)
+        let yf = std.f32.floor(y)
+        let tx = x - xf
+        let ty = y - yf
+        out[s] = StreakTap {
+            ox: xf.to_i64(),
+            oy: yf.to_i64(),
+            w00: (1.0 - tx) * (1.0 - ty),
+            w10: tx * (1.0 - ty),
+            w01: (1.0 - tx) * ty,
+            w11: tx * ty,
+            gain: g,
+        }
+        g = rgbn_mul(g, a)
+        s += 1u64
+    }
+    out
+}
+
+@inline
+priv fn wave_fetch0(src: [Rgbn4], w: i64, h: i64, x: i64, y: i64) -> Rgbn4 {
+    if x < 0i64 || y < 0i64 || x >= w || y >= h {
+        rgbn_splat(0.0)
+    } else {
+        src[(y * w + x).to_u64()]
+    }
+}
+
+priv fn wave_streak_at(src: [Rgbn4], w: i64, h: i64, taps: [StreakTap; 4], x: i64, y: i64) -> Rgbn4 {
+    let acc = rgbn_splat(0.0)
+    let s: u64 = 0u64
+    while s < 4u64 {
+        let t = taps[s]
+        let px = x + t.ox
+        let py = y + t.oy
+        let top = rgbn_add(
+            rgbn_scale(wave_fetch0(src, w, h, px, py), t.w00),
+            rgbn_scale(wave_fetch0(src, w, h, px + 1i64, py), t.w10),
+        )
+        let bot = rgbn_add(
+            rgbn_scale(wave_fetch0(src, w, h, px, py + 1i64), t.w01),
+            rgbn_scale(wave_fetch0(src, w, h, px + 1i64, py + 1i64), t.w11),
+        )
+        acc = rgbn_add(acc, rgbn_mul(rgbn_add(top, bot), t.gain))
+        s += 1u64
+    }
+    acc
+}
+
+priv fn wave_starburst(p: WaveOpticsParams, w: u64, h: u64, mut buf: Vec<Rgbn4>) {
+    let spikes = wave_spike_count(p.blade_count)
+    if spikes == 0u32 || !(p.starburst_strength > 0.0) || w < 2u64 || h < 2u64 {
+        return
+    }
+    let threshold = std.f32.max(1e-3, p.starburst_threshold)
+    let strength = core.clamp_f32(p.starburst_strength, 0.0, 0.5)
+    let n = w * h
+    let excess: Vec<Rgbn4> = Vec.with_capacity(n)
+    let any = false
+    for s in buf {
+        let luma = 0.2126 * s.r + 0.7152 * s.g + 0.0722 * s.b
+        let f = wave_excess_fraction(luma, threshold)
+        any = any || f > 0.0
+        excess.push(rgbn_scale(s, f))
+    }
+    if !any {
+        return
+    }
+
+    let half = wave_downsample(w, h, 0u64, excess.view_of())
+    let cw = wave_coarse(w, 1u64).to_i64()
+    let ch = wave_coarse(h, 1u64).to_i64()
+    let cn = half.len()
+    let sum: Vec<Rgbn4> = Vec.filled(cn, rgbn_splat(0.0))
+    let ping: Vec<Rgbn4> = Vec.filled(cn, rgbn_splat(0.0))
+    let pong: Vec<Rgbn4> = Vec.filled(cn, rgbn_splat(0.0))
+    let decay = wave_spike_decay(p)
+    let share = 1.0 / spikes.to_f32()
+    let first = p.blade_rotation_deg * core.DEG_TO_RAD_F32 + core.PI_F32 / p.blade_count.to_f32()
+    let k: u32 = 0u32
+    while k < spikes {
+        let angle = first + core.TAU_F32 * k.to_f32() * share
+        let dx = std.f32.cos(angle)
+        let dy = std.f32.sin(angle)
+        let t0 = wave_streak_taps(dx, dy, decay, 0u64)
+        let t1 = wave_streak_taps(dx, dy, decay, 1u64)
+        let t2 = wave_streak_taps(dx, dy, decay, 2u64)
+        let i: u64 = 0u64
+        while i < cn {
+            ping[i] = wave_streak_at(half.view_of(), cw, ch, t0, i.to_i64() % cw, i.to_i64() / cw)
+            i += 1u64
+        }
+        i = 0u64
+        while i < cn {
+            pong[i] = wave_streak_at(ping.view_of(), cw, ch, t1, i.to_i64() % cw, i.to_i64() / cw)
+            i += 1u64
+        }
+        i = 0u64
+        while i < cn {
+            let s = wave_streak_at(pong.view_of(), cw, ch, t2, i.to_i64() % cw, i.to_i64() / cw)
+            sum[i] = rgbn_add(sum[i], rgbn_scale(s, share))
+            i += 1u64
+        }
+        k += 1u32
+    }
+
+    let y: u64 = 0u64
+    while y < h {
+        let x: u64 = 0u64
+        while x < w {
+            let i = y * w + x
+            let spread = wave_upsample_at(w, h, 0u64, sum.view_of(), x, y)
+            let kept = rgbn_add(buf[i], rgbn_scale(excess[i], -strength))
+            buf[i] = rgbn_add(kept, rgbn_scale(spread, strength))
+            x += 1u64
+        }
+        y += 1u64
+    }
+}
+
+// ============================================================================
+// Platform Jitter, Lens Geometry, and Resampling
+// ============================================================================
+
+/// Pointing error in pixels at each line time, with unit-variance spectra scaled
+/// to `rms_px`: 16 log-spaced thermal modes from 20 Hz to 4 kHz following a 1/f^2
+/// power density, plus four reaction wheels at slightly different speeds with
+/// their second and third harmonics.
+pub fn wave_jitter_table(p: WaveOpticsParams, rows: u64, rms_px: f32, axis: u32) -> Vec<f32> {
+    let acc: Vec<f64> = Vec.filled(rows, 0.0)
+    let line_hz = p.line_rate_hz.to_f64()
+    if rms_px != 0.0 && line_hz > 0.0 {
+        let thermal_share = core.saturate_f32(p.thermal_fraction).to_f64()
+        let modes = WAVE_THERMAL_MODES + WAVE_WHEEL_MODES
+        let freq: Vec<f64> = Vec.with_capacity(modes)
+        let amp: Vec<f64> = Vec.with_capacity(modes)
+        let thermal_sq: f64 = 0.0
+        let wheel_sq: f64 = 0.0
+        let k: u64 = 0u64
+        while k < modes {
+            if k < WAVE_THERMAL_MODES {
+                // Amplitude^2 per log-spaced mode is PSD * f, so f^-1.
+                let ratio = std.f64.pow(200.0, k.to_f64() / (WAVE_THERMAL_MODES - 1u64).to_f64())
+                let a = 1.0 / std.f64.sqrt(ratio)
+                freq.push(20.0 * ratio)
+                amp.push(a)
+                thermal_sq += 0.5 * a * a
+            } else {
+                let m = k - WAVE_THERMAL_MODES
+                let harmonic = (1u64 + m / 4u64).to_f64()
+                let detune = 1.0 + 0.07 * ((m % 4u64).to_f64() - 1.5)
+                freq.push(p.wheel_hz.to_f64() * detune * harmonic)
+                amp.push(1.0 / harmonic)
+                wheel_sq += 0.5 / (harmonic * harmonic)
+            }
+            k += 1u64
+        }
+        let scale_t = std.f64.sqrt(thermal_share / thermal_sq) * rms_px.to_f64()
+        let scale_w = std.f64.sqrt((1.0 - thermal_share) / wheel_sq) * rms_px.to_f64()
+        let k0 = (p.seed & 0xffffffffu64).to_u32()
+        let k1 = (p.seed >> 32u64).to_u32()
+        let j: u64 = 0u64
+        while j < modes {
+            let (u, _u1, _u2, _u3) = philox4x32_10(j.to_u32(), axis, 0x9177u32, p.frame_index, k0, k1)
+            let phase = u.to_f64() * (core.TAU / 4294967296.0)
+            let step = core.TAU * freq[j] / line_hz
+            let cs = std.f64.cos(step)
+            let sn = std.f64.sin(step)
+            let a = amp[j] * (if j < WAVE_THERMAL_MODES { scale_t } else { scale_w })
+            let c = a * std.f64.cos(phase)
+            let s = a * std.f64.sin(phase)
+            let y: u64 = 0u64
+            while y < rows {
+                acc[y] += s
+                let next = s * cs + c * sn
+                c = c * cs - s * sn
+                s = next
+                y += 1u64
+            }
+            j += 1u64
+        }
+    }
+    let out: Vec<f32> = Vec.with_capacity(rows)
+    for v in acc {
+        out.push(v.to_f32())
+    }
+    out
+}
+
+/// Undistorted over distorted radius, `r_u / r_d`, by Newton iteration.
+priv fn wave_undistort_ratio(p: WaveOpticsParams, rd: f32) -> f32 {
+    if rd < 1e-4 {
+        return 1.0
+    }
+    let r = rd
+    let i: u32 = 0u32
+    while i < 5u32 {
+        let r2 = r * r
+        let f = r * (1.0 + r2 * (p.k1 + r2 * (p.k2 + r2 * p.k3))) - rd
+        let df = 1.0 + r2 * (3.0 * p.k1 + r2 * (5.0 * p.k2 + 7.0 * p.k3 * r2))
+        r -= f / std.f32.max(0.1, df)
+        i += 1u32
+    }
+    r / rd
+}
+
+@inline
+priv fn catmull_rom(t: f32) -> [f32; 4] {
+    let t2 = t * t
+    let t3 = t2 * t
+    [
+        0.5 * (2.0 * t2 - t - t3),
+        0.5 * (2.0 - 5.0 * t2 + 3.0 * t3),
+        0.5 * (t + 4.0 * t2 - 3.0 * t3),
+        0.5 * (t3 - t2),
+    ]
+}
+
+@inline
+priv fn wave_cubic_ch(a: f32, b: f32, c: f32, d: f32, w: [f32; 4]) -> f32 {
+    core.clamp_f32(a * w[0] + b * w[1] + c * w[2] + d * w[3], std.f32.min(b, c), std.f32.max(b, c))
+}
+
+@inline
+priv fn wave_cubic(s: [Rgbn4; 4], w: [f32; 4]) -> Rgbn4 {
+    Rgbn4 {
+        r: wave_cubic_ch(s[0].r, s[1].r, s[2].r, s[3].r, w),
+        g: wave_cubic_ch(s[0].g, s[1].g, s[2].g, s[3].g, w),
+        b: wave_cubic_ch(s[0].b, s[1].b, s[2].b, s[3].b, w),
+        n: wave_cubic_ch(s[0].n, s[1].n, s[2].n, s[3].n, w),
+    }
+}
+
+/// Catmull-Rom sample at `(x + dx, y + dy)`. Each axis stays between its two nearest
+/// values so a sun glint cannot ring dark. A joint 2x2 limit would jump where a
+/// sample crosses a texel row or column.
+priv fn wave_resample(src: [Rgbn4], w: i64, h: i64, x: i64, y: i64, dx: f32, dy: f32) -> Rgbn4 {
+    let xf = std.f32.floor(dx)
+    let yf = std.f32.floor(dy)
+    let wx = catmull_rom(dx - xf)
+    let bx = x + xf.to_i64() - 1i64
+    let by = y + yf.to_i64() - 1i64
+    let zero = rgbn_splat(0.0)
+    let rows: [Rgbn4; 4] = [zero, zero, zero, zero]
+    let j: u64 = 0u64
+    while j < 4u64 {
+        let row = reflect_idx(by + j.to_i64(), h) * w.to_u64()
+        let s: [Rgbn4; 4] = [
+            src[row + reflect_idx(bx, w)],
+            src[row + reflect_idx(bx + 1i64, w)],
+            src[row + reflect_idx(bx + 2i64, w)],
+            src[row + reflect_idx(bx + 3i64, w)],
+        ]
+        rows[j] = wave_cubic(s, wx)
+        j += 1u64
+    }
+    wave_cubic(rows, catmull_rom(dy - yf))
+}
+
+@inline
+priv fn wave_focal_px(p: WaveOpticsParams) -> f32 {
+    let half = 0.5 * core.clamp_f32(p.vfov_deg, 1e-4, 170.0) * core.DEG_TO_RAD_F32
+    0.5 * p.height.to_f32() / std.f32.tan(half)
+}
+
+priv fn wave_geometry(p: WaveOpticsParams, w: u64, h: u64, src: [Rgbn4]) -> Vec<Rgbn4> {
+    let n = w * h
+    let out: Vec<Rgbn4> = Vec.with_capacity(n)
+    let tdi: u64 = if p.tdi_lines > 1u32 { p.tdi_lines.to_u64() } else { 0u64 }
+    let samples: u64 = if tdi > 0u64 { WAVE_TDI_SAMPLES } else { 1u64 }
+    let jx = wave_jitter_table(p, h + tdi, p.jitter_cross_px, 0u32)
+    let jy = wave_jitter_table(p, h + tdi, p.jitter_along_px, 1u32)
+
+    let cx = 0.5 * (w - 1u64).to_f32()
+    let cy = 0.5 * (h - 1u64).to_f32()
+    let corner_px = std.f32.max(1.0, core.safe_sqrt_f32(cx * cx + cy * cy))
+    let inv_f = 1.0 / wave_focal_px(p)
+    // Barrel distortion pulls in light from outside the traced frame at the
+    // corners. Magnify just enough that no pixel needs it.
+    let overscan = 1.0 / std.f32.max(1.0, wave_undistort_ratio(p, corner_px * inv_f))
+    let mag = overscan / (1.0 + p.focus_breathing)
+    let red = 1.0 - p.ca_red_px / corner_px
+    let blue = 1.0 - p.ca_blue_px / corner_px
+    let dispersed = p.ca_red_px != 0.0 || p.ca_blue_px != 0.0
+    let inv_s = 1.0 / samples.to_f32()
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+
+    let y: u64 = 0u64
+    while y < h {
+        let dy = y.to_f32() - cy
+        let shear = p.rolling_shear_px * ((y.to_f32() + 0.5) / h.to_f32() - 0.5)
+        let x: u64 = 0u64
+        while x < w {
+            let dx = x.to_f32() - cx
+            let rd = core.safe_sqrt_f32(dx * dx + dy * dy) * inv_f
+            let scale = wave_undistort_ratio(p, rd) * mag
+            let acc = rgbn_splat(0.0)
+            let s: u64 = 0u64
+            while s < samples {
+                let line = y + (2u64 * s + 1u64) * tdi / (2u64 * samples)
+                let ox = shear + jx[line]
+                let oy = jy[line]
+                let xi = x.to_i64()
+                let yi = y.to_i64()
+                let g = wave_resample(src, wi, hi, xi, yi, dx * (scale - 1.0) + ox, dy * (scale - 1.0) + oy)
+                if dispersed {
+                    let mr = scale * red - 1.0
+                    let mb = scale * blue - 1.0
+                    let r = wave_resample(src, wi, hi, xi, yi, dx * mr + ox, dy * mr + oy)
+                    let b = wave_resample(src, wi, hi, xi, yi, dx * mb + ox, dy * mb + oy)
+                    acc = rgbn_add(acc, Rgbn4 { r: r.r, g: g.g, b: b.b, n: r.n })
+                } else {
+                    acc = rgbn_add(acc, g)
+                }
+                s += 1u64
+            }
+            out.push(rgbn_scale(acc, inv_s))
+            x += 1u64
+        }
+        y += 1u64
+    }
+    out
+}
+
+/// Combined cos^4(theta) and barrel falloff. The barrel leaves the inner third of
+/// the field clear.
+priv fn wave_vignette(p: WaveOpticsParams, tan_theta: f32, field: f32) -> f32 {
+    let natural = std.f32.pow(1.0 + tan_theta * tan_theta, -2.0 * p.natural_vignette)
+    let edge = std.f32.max(0.0, field - 0.35) / 0.65
+    natural * wave_disc_overlap(std.f32.max(0.0, p.mech_vignette) * edge)
+}
+
+/// Per-band Nyquist-calibrated kernels merged into one set of taps.
+priv fn wave_band_kernel(mtf: [f32; 4], pitch: f32) -> Vec<Rgbn4> {
+    let k: [Vec<f32>; 4] = [
+        build_mtf_weights(mtf[0], pitch),
+        build_mtf_weights(mtf[1], pitch),
+        build_mtf_weights(mtf[2], pitch),
+        build_mtf_weights(mtf[3], pitch),
+    ]
+    let taps: u64 = 1u64
+    for b in 0..4 {
+        taps = std.num.max(taps, k[b].len())
+    }
+    let out: Vec<Rgbn4> = Vec.with_capacity(taps)
+    for j in 0..taps {
+        // An empty kernel means "no blur": a unit centre tap.
+        let v: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        for b in 0..4 {
+            if j < k[b].len() {
+                v[b] = k[b][j]
+            } else if j == 0 {
+                v[b] = 1.0
+            }
+        }
+        out.push(Rgbn4 { r: v[0], g: v[1], b: v[2], n: v[3] })
+    }
+    out
+}
+
+priv fn wave_convolve(w: u64, h: u64, vertical: bool, taps: [Rgbn4], src: [Rgbn4]) -> Vec<Rgbn4> {
+    let out: Vec<Rgbn4> = Vec.with_capacity(w * h)
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    let y: u64 = 0u64
+    while y < h {
+        let x: u64 = 0u64
+        while x < w {
+            let acc = rgbn_mul(src[y * w + x], taps[0])
+            let j: u64 = 1u64
+            while j < taps.len() {
+                let o = j.to_i64()
+                let a = if vertical {
+                    reflect_idx(y.to_i64() - o, hi) * w + x
+                } else {
+                    y * w + reflect_idx(x.to_i64() - o, wi)
+                }
+                let b = if vertical {
+                    reflect_idx(y.to_i64() + o, hi) * w + x
+                } else {
+                    y * w + reflect_idx(x.to_i64() + o, wi)
+                }
+                acc = rgbn_add(acc, rgbn_mul(rgbn_add(src[a], src[b]), taps[j]))
+                j += 1u64
+            }
+            out.push(acc)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    out
+}
+
+/// Lens MTF times the diffraction limit at the pixel Nyquist frequency.
+priv fn wave_system_mtf(p: WaveOpticsParams) -> [f32; 4] {
+    let um: [f32; 4] = [0.610, 0.550, 0.465, 0.850]
+    let out: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+    for b in 0..4 {
+        let s = um[b] * std.f32.max(0.0, p.f_number) / (2.0 * std.f32.max(1e-3, p.pixel_pitch_um))
+        out[b] = core.clamp_f32(p.lens_mtf[b] * wave_disc_overlap(s), 1e-4, 1.0)
+    }
+    out
+}
+
+// ============================================================================
+// Detector
+// ============================================================================
+
+@derive(Copy)
+priv struct WaveDetector {
+    pub full_scale: f32
+    pub levels: f32
+    pub read_e: f32
+    pub dark_e: f32
+    pub prnu: f32
+    pub frame: u32
+    pub k0: u32
+    pub k1: u32
+}
+
+priv fn wave_detector(p: WaveOpticsParams) -> WaveDetector {
+    let bits = if p.bit_depth > 16u32 { 16u32 } else { p.bit_depth }
+    WaveDetector {
+        full_scale: if p.full_scale > 0.0 { p.full_scale } else { 1.0 },
+        levels: if bits > 0u32 { ((1u32 << bits) - 1u32).to_f32() } else { 0.0 },
+        read_e: std.f32.max(0.0, p.read_noise_e),
+        dark_e: std.f32.max(0.0, p.dark_current_e),
+        prnu: std.f32.max(0.0, p.prnu_sigma),
+        frame: p.frame_index,
+        k0: (p.seed & 0xffffffffu64).to_u32(),
+        k1: (p.seed >> 32u64).to_u32(),
+    }
+}
+
+@inline
+priv fn wave_normals(d: WaveDetector, x: u64, y: u64, tag: u32, frame: u32) -> Rgbn4 {
+    let (a, b, c, e) = philox4x32_10(x.to_u32(), y.to_u32(), tag, frame, d.k0, d.k1)
+    let (r, g) = box_muller_pair(a, b)
+    let (bl, n) = box_muller_pair(c, e)
+    Rgbn4 { r: r, g: g, b: bl, n: n }
+}
+
+/// One photosite: exposed radiance in, digitized radiance out. The result can be
+/// slightly negative, down to the black pedestal.
+priv fn wave_detect(d: WaveDetector, value: f32, well_e: f32, z_shot: f32, z_read: f32, z_prnu: f32) -> f32 {
+    let x = value / d.full_scale
+    if well_e > 0.0 {
+        let e = std.f32.max(0.0, x * well_e * (1.0 + d.prnu * z_prnu))
+        let lam = e + d.dark_e
+        // Second-order Cornish-Fisher expansion of the Poisson quantile: keeps the
+        // positive skew of small counts. The dark mean is subtracted on chip.
+        let skew = (z_shot * z_shot - 1.0) * (1.0 / 6.0) * (lam / (lam + 1.0))
+        x = (e + core.safe_sqrt_f32(lam) * z_shot + skew + d.read_e * z_read) / well_e
+    }
+    if d.levels > 0.0 {
+        let dn = std.f32.floor(x * d.levels + 0.5)
+        x = core.clamp_f32(dn, -WAVE_BLACK_DN, d.levels) / d.levels
+    }
+    x * d.full_scale
+}
+
+/// Reflection about the edge photosite, which keeps the Bayer phase.
+@inline
+priv fn wave_mirror(p: i64, extent: i64) -> u64 {
+    if extent <= 1i64 {
+        return 0u64
+    }
+    let q = (if p < 0i64 { -p } else { p }) % (2i64 * (extent - 1i64))
+    (if q < extent { q } else { 2i64 * (extent - 1i64) - q }).to_u64()
+}
+
+/// `v` limited to the range of the same-colour photosites it interpolates.
+@inline
+priv fn wave_within2(v: f32, a: f32, b: f32) -> f32 {
+    core.clamp_f32(v, std.f32.min(a, b), std.f32.max(a, b))
+}
+
+@inline
+priv fn wave_within4(v: f32, a: f32, b: f32, c: f32, d: f32) -> f32 {
+    let lo = std.f32.min(std.f32.min(a, b), std.f32.min(c, d))
+    let hi = std.f32.max(std.f32.max(a, b), std.f32.max(c, d))
+    core.clamp_f32(v, lo, hi)
+}
+
+/// Malvar-He-Cutler 5x5 gradient-corrected demosaic of an RGGB mosaic. The linear
+/// filter overshoots into saturated red and blue dots beside HDR edges such as sky
+/// gaps, so each estimate stays within its nearest same-colour neighbours.
+priv fn wave_demosaic_at(raw: [f32], w: u64, h: u64, x: u64, y: u64) -> core.Vec3f {
+    let xi = x.to_i64()
+    let yi = y.to_i64()
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    let l1 = wave_mirror(xi - 1i64, wi)
+    let l2 = wave_mirror(xi - 2i64, wi)
+    let r1 = wave_mirror(xi + 1i64, wi)
+    let r2 = wave_mirror(xi + 2i64, wi)
+    let u1 = wave_mirror(yi - 1i64, hi) * w
+    let u2 = wave_mirror(yi - 2i64, hi) * w
+    let d1 = wave_mirror(yi + 1i64, hi) * w
+    let d2 = wave_mirror(yi + 2i64, hi) * w
+    let row = y * w
+    let c = raw[row + x]
+    let left = raw[row + l1]
+    let right = raw[row + r1]
+    let up = raw[u1 + x]
+    let down = raw[d1 + x]
+    let ul = raw[u1 + l1]
+    let ur = raw[u1 + r1]
+    let dl = raw[d1 + l1]
+    let dr = raw[d1 + r1]
+    let h1 = left + right
+    let h2 = raw[row + l2] + raw[row + r2]
+    let v1 = up + down
+    let v2 = raw[u2 + x] + raw[d2 + x]
+    let diag = ul + ur + dl + dr
+
+    let xe = (x & 1u64) == 0u64
+    let ye = (y & 1u64) == 0u64
+    let out = if xe == ye {
+        let green = wave_within4((4.0 * c + 2.0 * (h1 + v1) - (h2 + v2)) * 0.125, left, right, up, down)
+        let cross = wave_within4((6.0 * c + 2.0 * diag - 1.5 * (h2 + v2)) * 0.125, ul, ur, dl, dr)
+        if ye { core.vec3f(c, green, cross) } else { core.vec3f(cross, green, c) }
+    } else {
+        let along_row = wave_within2((5.0 * c + 4.0 * h1 - h2 - diag + 0.5 * v2) * 0.125, left, right)
+        let along_col = wave_within2((5.0 * c + 4.0 * v1 - v2 - diag + 0.5 * h2) * 0.125, up, down)
+        if ye { core.vec3f(along_row, c, along_col) } else { core.vec3f(along_col, c, along_row) }
+    }
+    core.vec3f(std.f32.max(0.0, out.x), std.f32.max(0.0, out.y), std.f32.max(0.0, out.z))
+}
+
+priv fn wave_detect_bayer(p: WaveOpticsParams, w: u64, h: u64, src: [Rgbn4]) -> Vec<Rgbn4> {
+    let d = wave_detector(p)
+    let raw: Vec<f32> = Vec.with_capacity(w * h)
+    let nir: Vec<f32> = Vec.with_capacity(w * h)
+    let y: u64 = 0u64
+    while y < h {
+        let x: u64 = 0u64
+        while x < w {
+            let s = src[y * w + x]
+            let xe = (x & 1u64) == 0u64
+            let ye = (y & 1u64) == 0u64
+            let v = if xe != ye { s.g } else if ye { s.r } else { s.b }
+            let z = wave_normals(d, x, y, 1u32, d.frame)
+            let f = wave_normals(d, x, y, 3u32, 0u32)
+            raw.push(wave_detect(d, v, p.full_well_e, z.r, z.g, f.r))
+            nir.push(wave_detect(d, s.n, p.full_well_e, z.b, z.n, f.b))
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let out: Vec<Rgbn4> = Vec.with_capacity(w * h)
+    let i: u64 = 0u64
+    while i < w * h {
+        let c = wave_demosaic_at(raw.view_of(), w, h, i % w, i / w)
+        out.push(Rgbn4 { r: c.x, g: c.y, b: c.z, n: std.f32.max(0.0, nir[i]) })
+        i += 1u64
+    }
+    out
+}
+
+@inline
+priv fn wave_detect_bands(d: WaveDetector, s: Rgbn4, well_e: f32, z: Rgbn4, r: Rgbn4, f: Rgbn4) -> Rgbn4 {
+    rgbn_max0(Rgbn4 {
+        r: wave_detect(d, s.r, well_e, z.r, r.r, f.r),
+        g: wave_detect(d, s.g, well_e, z.g, r.g, f.g),
+        b: wave_detect(d, s.b, well_e, z.b, r.b, f.b),
+        n: wave_detect(d, s.n, well_e, z.n, r.n, f.n),
+    })
+}
+
+priv fn wave_detect_coregistered(p: WaveOpticsParams, w: u64, h: u64, src: [Rgbn4]) -> Vec<Rgbn4> {
+    let d = wave_detector(p)
+    let out: Vec<Rgbn4> = Vec.with_capacity(w * h)
+    let i: u64 = 0u64
+    while i < w * h {
+        let x = i % w
+        let y = i / w
+        out.push(wave_detect_bands(
+            d,
+            src[i],
+            p.full_well_e,
+            wave_normals(d, x, y, 1u32, d.frame),
+            wave_normals(d, x, y, 2u32, d.frame),
+            wave_normals(d, x, y, 3u32, 0u32),
+        ))
+        i += 1u64
+    }
+    out
+}
+
+/// Residual blur taking a band from the pan-pitch response already applied to its
+/// own MTF at the MS Nyquist frequency, after the photosite's area average.
+priv fn wave_ms_residual_mtf(p: WaveOpticsParams) -> [f32; 4] {
+    let sys = wave_system_mtf(p)
+    let r2 = (WAVE_MS_RATIO * WAVE_MS_RATIO).to_f32()
+    let out: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+    for b in 0..4 {
+        // 0.6533 is a 4-sample average evaluated at half its sampling frequency.
+        out[b] = core.clamp_f32(p.ms_mtf[b] / (0.6533 * std.f32.pow(sys[b], 1.0 / r2)), 1e-4, 1.0)
+    }
+    out
+}
+
+/// Pan and multispectral detectors, then haze-aware high-pass modulation fusion:
+/// MS cells across a pan edge are rejected, and each pixel is rescaled so its pan
+/// response equals the measured pan value.
+priv fn wave_detect_pan_ms(p: WaveOpticsParams, w: u64, h: u64, src: [Rgbn4], exposure: f32) -> Vec<Rgbn4> {
+    let d = wave_detector(p)
+    let pan: Vec<f32> = Vec.with_capacity(w * h)
+    let i: u64 = 0u64
+    while i < w * h {
+        let z = wave_normals(d, i % w, i / w, 1u32, d.frame)
+        // The same detector column images every line, so PRNU streaks along track.
+        let f = wave_normals(d, i % w, 0u64, 3u32, 0u32)
+        pan.push(std.f32.max(0.0, wave_detect(d, wave_pan(src[i]), p.full_well_e, z.r, z.g, f.r)))
+        i += 1u64
+    }
+
+    let taps = wave_band_kernel(wave_ms_residual_mtf(p), WAVE_MS_RATIO.to_f32())
+    let across = wave_convolve(w, h, false, taps.view_of(), src)
+    let soft = wave_convolve(w, h, true, taps.view_of(), across.view_of())
+    let mw = wave_coarse(w, 2u64)
+    let mh = wave_coarse(h, 2u64)
+    let ms: Vec<Rgbn4> = Vec.with_capacity(mw * mh)
+    let my: u64 = 0u64
+    while my < mh {
+        let mx: u64 = 0u64
+        while mx < mw {
+            let acc = rgbn_splat(0.0)
+            let y1 = std.num.min(h, (my + 1u64) * WAVE_MS_RATIO)
+            let x1 = std.num.min(w, (mx + 1u64) * WAVE_MS_RATIO)
+            let y = my * WAVE_MS_RATIO
+            while y < y1 {
+                let x = mx * WAVE_MS_RATIO
+                while x < x1 {
+                    acc = rgbn_add(acc, soft[y * w + x])
+                    x += 1u64
+                }
+                y += 1u64
+            }
+            let area = wave_mass(w, 2u64, mx) * wave_mass(h, 2u64, my)
+            ms.push(wave_detect_bands(
+                d,
+                rgbn_scale(acc, 1.0 / area),
+                p.full_well_e * WAVE_MS_WELL_GAIN,
+                wave_normals(d, mx, my, 4u32, d.frame),
+                wave_normals(d, mx, my, 5u32, d.frame),
+                wave_normals(d, mx, 0u64, 6u32, 0u32),
+            ))
+            mx += 1u64
+        }
+        my += 1u64
+    }
+
+    let path = rgbn_scale(
+        Rgbn4 { r: p.path_rgb[0], g: p.path_rgb[1], b: p.path_rgb[2], n: p.path_nir },
+        exposure,
+    )
+    let path_pan = wave_pan(path)
+    let inv = 1.0 / WAVE_MS_RATIO.to_f32()
+    let out: Vec<Rgbn4> = Vec.with_capacity(w * h)
+    let y: u64 = 0u64
+    while y < h {
+        let v = (y.to_f32() + 0.5) * inv - 0.5
+        let vf = std.f32.floor(v)
+        let ty = v - vf
+        let x: u64 = 0u64
+        while x < w {
+            let u = (x.to_f32() + 0.5) * inv - 0.5
+            let uf = std.f32.floor(u)
+            let tx = u - uf
+            let pv = pan[y * w + x]
+            let acc = rgbn_splat(0.0)
+            let total: f32 = 0.0
+            let k: u64 = 0u64
+            while k < 4u64 {
+                let kx = k & 1u64
+                let ky = k >> 1u64
+                let sx = reflect_idx(uf.to_i64() + kx.to_i64(), mw.to_i64())
+                let sy = reflect_idx(vf.to_i64() + ky.to_i64(), mh.to_i64())
+                let s = ms[sy * mw + sx]
+                let ps = wave_pan(s)
+                let contrast = std.f32.abs(ps - pv) / std.f32.max(0.01, ps + pv)
+                let wt = (if kx == 1u64 { tx } else { 1.0 - tx })
+                    * (if ky == 1u64 { ty } else { 1.0 - ty })
+                    * (1.02 - core.smoothstep_f32(0.05, 0.45, contrast))
+                acc = rgbn_add(acc, rgbn_scale(s, wt))
+                total += wt
+                k += 1u64
+            }
+            let m = rgbn_scale(acc, 1.0 / total)
+            let ratio = core.clamp_f32((pv - path_pan) / std.f32.max(1e-3, wave_pan(m) - path_pan), 0.0, 4.0)
+            let surface = rgbn_add(m, rgbn_scale(path, -1.0))
+            out.push(rgbn_max0(rgbn_add(path, rgbn_scale(surface, ratio))))
+            x += 1u64
+        }
+        y += 1u64
+    }
+    out
+}
+
+// ============================================================================
+// Display Encoding
+// ============================================================================
+
+/// AgX (`sierra_agx`) with an optional golden shoulder. `warmth = 0` is AgX exactly.
+pub fn wave_agx(c: core.Vec3f, warmth: f32) -> core.Vec3f {
+    let r = sierra_agx_curve(0.842479 * c.x + 0.0784336 * c.y + 0.0792237 * c.z)
+    let g = sierra_agx_curve(0.0423282 * c.x + 0.878469 * c.y + 0.0791661 * c.z)
+    let b = sierra_agx_curve(0.0423757 * c.x + 0.0784336 * c.y + 0.879143 * c.z)
+    let s = core.smoothstep_f32(0.55, 1.0, (r + g + b) * (1.0 / 3.0))
+    let tint = 4.0 * s * (1.0 - s) * core.saturate_f32(warmth)
+    let out_r = core.saturate_f32(1.196879 * r - 0.098021 * g - 0.099030 * b)
+    let out_g = core.saturate_f32(-0.0528969 * r + 1.151903 * g - 0.098961 * b)
+    let out_b = core.saturate_f32(-0.0529716 * r - 0.0980435 * g + 1.151073 * b)
+    core.vec3f(
+        std.f32.pow(out_r, 2.2),
+        std.f32.pow(out_g * (1.0 - 0.012 * tint), 2.2),
+        std.f32.pow(out_b * (1.0 - 0.060 * tint), 2.2),
+    )
+}
+
+/// Display-linear colour of one exposed RGBN sample.
+priv fn wave_display(p: WaveOpticsParams, s: Rgbn4) -> core.Vec3f {
+    if p.color_profile == COLOR_MAXAR {
+        tonemap_maxar(core.vec3f(s.r, s.g, s.b))
+    } else if p.color_profile == COLOR_MAXAR_PAN {
+        core.vec3f_splat(maxar_curve_ch(1.10 * wave_pan(s)))
+    } else if p.color_profile == COLOR_AGX {
+        wave_agx(core.vec3f(s.r, s.g, s.b), p.highlight_warmth)
+    } else if p.color_profile == COLOR_CIR {
+        tonemap_natural(core.vec3f(s.n, s.r, s.g))
+    } else {
+        tonemap_natural(core.vec3f(s.r, s.g, s.b))
+    }
+}
+
+// ============================================================================
+// Entry Point
+// ============================================================================
+
+@inline
+priv fn wave_sanitize(v: f32) -> f32 {
+    if v > 0.0 { std.f32.min(v, WAVE_MAX_RADIANCE) } else { 0.0 }
+}
+
+/// Run the camera on interleaved linear RGB radiance. `nir` and `depth` (metres,
+/// `<= 0` for sky) may be empty: NIR then falls back to luminance, and every pixel
+/// takes the full `tau_aerosol`.
+pub fn apply_wave_optics_blood(
+    p: WaveOpticsParams,
+    rgb: [f32],
+    nir: [f32],
+    depth: [f32],
+) -> WaveOpticsOutput
+    requires p.width > 0u32 && p.height > 0u32
+    requires rgb.len() == p.width.to_u64() * p.height.to_u64() * 3u64
+    requires nir.is_empty() || nir.len() == p.width.to_u64() * p.height.to_u64()
+    requires depth.is_empty() || depth.len() == p.width.to_u64() * p.height.to_u64()
+{
+    let w = p.width.to_u64()
+    let h = p.height.to_u64()
+    let n = w * h
+    let exposure = std.f32.exp2(p.exposure_ev)
+    let levels = wave_levels(w, h)
+
+    let buf: Vec<Rgbn4> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let r = wave_sanitize(rgb[3u64 * i] * exposure)
+        let g = wave_sanitize(rgb[3u64 * i + 1u64] * exposure)
+        let b = wave_sanitize(rgb[3u64 * i + 2u64] * exposure)
+        let ir = if nir.is_empty() {
+            0.299 * r + 0.587 * g + 0.114 * b
+        } else {
+            wave_sanitize(nir[i] * exposure)
+        }
+        buf.push(Rgbn4 { r: r, g: g, b: b, n: ir })
+        i += 1u64
+    }
+
+    if p.tau_aerosol > 0.0 && p.adjacency_radius_m > 0.0 {
+        let octaves = wave_psf_octaves(true, p.adjacency_radius_m / std.f32.max(1e-3, p.gsd_m), levels)
+        let weights: Vec<Rgbn4> = Vec.with_capacity(levels + 1u64)
+        for o in octaves {
+            weights.push(rgbn_splat(o))
+        }
+        let around = wave_pyramid(w, h, buf.view_of(), weights.view_of())
+        let k: u64 = 0u64
+        while k < n {
+            let q = wave_adjacency_fraction(p, if depth.is_empty() { 1.0 } else { wave_path_ratio(p, depth[k]) })
+            buf[k] = rgbn_add(buf[k], rgbn_mul(rgbn_add(around[k], rgbn_scale(buf[k], -1.0)), q))
+            k += 1u64
+        }
+    }
+
+    let halation = p.halation_rgb[0] + p.halation_rgb[1] + p.halation_rgb[2]
+    if p.veil_strength > 0.0 || halation > 0.0 {
+        let weights = wave_glare_weights(p, levels)
+        buf = wave_pyramid(w, h, buf.view_of(), weights.view_of())
+    }
+    wave_starburst(p, w, h, mut buf)
+
+    let moved = p.k1 != 0.0 || p.k2 != 0.0 || p.k3 != 0.0 || p.focus_breathing != 0.0
+        || p.ca_red_px != 0.0 || p.ca_blue_px != 0.0 || p.rolling_shear_px != 0.0
+        || p.jitter_cross_px != 0.0 || p.jitter_along_px != 0.0
+    if moved {
+        buf = wave_geometry(p, w, h, buf.view_of())
+    }
+
+    let taps = wave_band_kernel(wave_system_mtf(p), 1.0)
+    if taps.len() > 1u64 {
+        let across = wave_convolve(w, h, false, taps.view_of(), buf.view_of())
+        buf = wave_convolve(w, h, true, taps.view_of(), across.view_of())
+    }
+
+    if p.natural_vignette > 0.0 || p.mech_vignette > 0.0 {
+        let cx = 0.5 * (w - 1u64).to_f32()
+        let cy = 0.5 * (h - 1u64).to_f32()
+        let corner = std.f32.max(1.0, core.safe_sqrt_f32(cx * cx + cy * cy))
+        let inv_f = 1.0 / wave_focal_px(p)
+        let k: u64 = 0u64
+        while k < n {
+            let dx = (k % w).to_f32() - cx
+            let dy = (k / w).to_f32() - cy
+            let r = core.safe_sqrt_f32(dx * dx + dy * dy)
+            buf[k] = rgbn_scale(buf[k], wave_vignette(p, r * inv_f, r / corner))
+            k += 1u64
+        }
+    }
+
+    let det = if p.sensor_mode == WAVE_SENSOR_BAYER {
+        wave_detect_bayer(p, w, h, buf.view_of())
+    } else if p.sensor_mode == WAVE_SENSOR_PAN_MS {
+        wave_detect_pan_ms(p, w, h, buf.view_of(), exposure)
+    } else {
+        wave_detect_coregistered(p, w, h, buf.view_of())
+    }
+
+    let out_rgb: Vec<f32> = Vec.with_capacity(n * 3u64)
+    let out_nir: Vec<f32> = Vec.with_capacity(n)
+    let display: Vec<f32> = Vec.with_capacity(n * 3u64)
+    let ndvi: Vec<f32> = Vec.new()
+    let inv_exposure = 1.0 / exposure
+    let haze = rgbn_scale(
+        Rgbn4 { r: p.path_rgb[0], g: p.path_rgb[1], b: p.path_rgb[2], n: p.path_nir },
+        -exposure * core.saturate_f32(p.atcor_strength),
+    )
+    for s in det {
+        out_rgb.push(s.r * inv_exposure)
+        out_rgb.push(s.g * inv_exposure)
+        out_rgb.push(s.b * inv_exposure)
+        out_nir.push(s.n * inv_exposure)
+        let c = rgbn_max0(rgbn_add(s, haze))
+        if p.color_profile == COLOR_NDVI {
+            ndvi.push((c.n - c.r) / std.f32.max(1e-6, c.n + c.r))
+        } else {
+            let t = wave_display(p, c)
+            display.push(linear_to_srgb_f32(t.x))
+            display.push(linear_to_srgb_f32(t.y))
+            display.push(linear_to_srgb_f32(t.z))
+        }
+    }
+    if p.color_profile == COLOR_NDVI {
+        // A map legend: already display values, like `encode_ndvi_png`.
+        display = colorize_ndvi(ndvi.view_of())
+    }
+
+    WaveOpticsOutput {
+        width: p.width,
+        height: p.height,
+        rgb_linear: move out_rgb,
+        nir_linear: move out_nir,
+        rgb_display: move display,
+    }
+}
