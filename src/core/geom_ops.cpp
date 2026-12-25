@@ -993,20 +993,38 @@ struct BakeScene {
     }
 };
 
-bool blocked(RTCScene scene, Vec3 origin, Vec3 dir, float range) {
-    RTCRay ray{};
-    ray.org_x = origin.x;
-    ray.org_y = origin.y;
-    ray.org_z = origin.z;
-    ray.dir_x = dir.x;
-    ray.dir_y = dir.y;
-    ray.dir_z = dir.z;
-    ray.tnear = 1e-5f;
-    ray.tfar = range;
-    ray.mask = ~0u;
-    rtcOccluded1(scene, &ray);
-    return ray.tfar < 0;
-}
+// Up to sixteen occlusion rays, traced together.
+class RayPacket {
+    alignas(64) RTCRay16 rays{};
+    alignas(64) int valid[16]{};
+    int count = 0;
+
+public:
+    void add(Vec3 origin, Vec3 dir, float range) {
+        int i = count++;
+        valid[i] = -1;
+        rays.org_x[i] = origin.x;
+        rays.org_y[i] = origin.y;
+        rays.org_z[i] = origin.z;
+        rays.dir_x[i] = dir.x;
+        rays.dir_y[i] = dir.y;
+        rays.dir_z[i] = dir.z;
+        rays.tnear[i] = 1e-5f;
+        rays.tfar[i] = range;
+        rays.mask[i] = ~0u;
+    }
+    // One bit for each ray that nothing blocks, in the order they were added. Empties the packet.
+    uint32_t trace(RTCScene scene) {
+        uint32_t open = 0;
+        if (count) rtcOccluded16(valid, scene, &rays);
+        for (int i = 0; i < count; ++i) {
+            open |= uint32_t(!(rays.tfar[i] < 0)) << i;
+            valid[i] = 0;
+        }
+        count = 0;
+        return open;
+    }
+};
 
 void bake_rays(std::vector<Mesh>& meshes, RTCScene scene, const AttrBakeOptions& opts) {
     struct Batch {
@@ -1022,6 +1040,7 @@ void bake_rays(std::vector<Mesh>& meshes, RTCScene scene, const AttrBakeOptions&
     int samples = std::max(1, opts.ao_samples);
     std::atomic<size_t> cursor{0};
     auto worker = [&] {
+        RayPacket rays;
         while (true) {
             size_t index = cursor.fetch_add(1, std::memory_order_relaxed);
             if (index >= batches.size()) return;
@@ -1031,20 +1050,35 @@ void bake_rays(std::vector<Mesh>& meshes, RTCScene scene, const AttrBakeOptions&
                 Vec3 n = mesh->normals[i], origin = mesh->positions[i] + n * .00018f;
                 Basis basis = Basis::from_normal(n);
                 float rotation = hash_float(i) * kTwoPi;
+                std::array<Vec3, 16> dirs;
                 int open = 0, sky = 0;
-                for (int k = 0; k < samples; ++k) {
-                    float angle = rotation + k * 2.39996323f, r2 = (k + .5f) / samples;
-                    Vec3 dir{std::sqrt(r2) * std::cos(angle), std::sqrt(r2) * std::sin(angle), std::sqrt(1 - r2)};
-                    if (opts.compute_ao && !blocked(scene, origin, basis.to_world(dir), opts.ao_radius)) ++open;
-                    if (opts.compute_sky_exposure && dot(n, dir) > 0 && !blocked(scene, origin, dir, 1e6f)) ++sky;
+                for (int first = 0; first < samples; first += 16) {
+                    int batch = std::min(16, samples - first);
+                    for (int j = 0; j < batch; ++j) {
+                        int k = first + j;
+                        float angle = rotation + k * 2.39996323f, r2 = (k + .5f) / samples;
+                        dirs[j] = {std::sqrt(r2) * std::cos(angle), std::sqrt(r2) * std::sin(angle), std::sqrt(1 - r2)};
+                    }
+                    if (opts.compute_ao) {
+                        for (int j = 0; j < batch; ++j) rays.add(origin, basis.to_world(dirs[j]), opts.ao_radius);
+                        open += std::popcount(rays.trace(scene));
+                    }
+                    if (opts.compute_sky_exposure) {
+                        for (int j = 0; j < batch; ++j)
+                            if (dot(n, dirs[j]) > 0) rays.add(origin, dirs[j], 1e6f);
+                        sky += std::popcount(rays.trace(scene));
+                    }
                 }
                 if (opts.compute_ao) a.ao = float(open) / samples;
                 if (opts.compute_sky_exposure) {
                     a.sky_exposure = float(sky) / samples;
                     // A vertical rain path feeds streaks down exposed walls.
                     // Ledges interrupt the run and trap wet debris.
-                    float rain = blocked(scene, origin, {0, 0, 1}, 1e6f) ? 0 : 1;
-                    float ledge = blocked(scene, origin, {0, 0, -1}, .35f) ? 1 : 0;
+                    rays.add(origin, {0, 0, 1}, 1e6f);
+                    rays.add(origin, {0, 0, -1}, .35f);
+                    uint32_t clear = rays.trace(scene);
+                    float rain = clear & 1 ? 1 : 0;
+                    float ledge = clear & 2 ? 0 : 1;
                     float wall = 1 - std::abs(n.z);
                     a.drip_factor = saturate(wall * (.45f * rain + .45f * a.sky_exposure + .1f * ledge) +
                                              .22f * (1 - a.ao) * ledge);
