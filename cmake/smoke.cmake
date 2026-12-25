@@ -17,6 +17,8 @@ smoke_source(volk zeux/volk/archive/refs/tags/vulkan-sdk-1.4.350.1
 smoke_source(glslang KhronosGroup/glslang/archive/refs/tags/16.7.0
     68b6beb0d4575fdac61b0530a46a427993543124f751fd08954048b4bf6ec04e)
 set(ENABLE_OPT OFF CACHE BOOL "" FORCE)
+set(ENABLE_HLSL OFF CACHE BOOL "" FORCE)
+set(ENABLE_PCH OFF CACHE BOOL "" FORCE)  # ccache cannot reuse objects compiled against a precompiled header.
 set(GLSLANG_TESTS OFF CACHE BOOL "" FORCE)
 set(GLSLANG_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
 add_subdirectory("${glslang_SOURCE_DIR}" "${glslang_BINARY_DIR}" EXCLUDE_FROM_ALL)
