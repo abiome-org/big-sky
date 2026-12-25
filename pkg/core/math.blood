@@ -837,29 +837,6 @@ pub fn rayf_new(origin: Vec3f, dir: Vec3f, tmin: f32, tmax: f32, time_s: f32) ->
     }
 }
 
-/// Fast branchless slab ray-AABB test returning entry distance if hit, else negative sentinel `-1.0`.
-@inline
-pub fn rayf_hit_aabb(ray: Rayf, b: Aabbf, best_t: f32) -> f32 {
-    let tx1 = (b.min.x - ray.origin.x) * ray.inv_dir.x
-    let tx2 = (b.max.x - ray.origin.x) * ray.inv_dir.x
-    let tmin_x = std.f32.min(tx1, tx2)
-    let tmax_x = std.f32.max(tx1, tx2)
-
-    let ty1 = (b.min.y - ray.origin.y) * ray.inv_dir.y
-    let ty2 = (b.max.y - ray.origin.y) * ray.inv_dir.y
-    let tmin_y = std.f32.min(ty1, ty2)
-    let tmax_y = std.f32.max(ty1, ty2)
-
-    let tz1 = (b.min.z - ray.origin.z) * ray.inv_dir.z
-    let tz2 = (b.max.z - ray.origin.z) * ray.inv_dir.z
-    let tmin_z = std.f32.min(tz1, tz2)
-    let tmax_z = std.f32.max(tz1, tz2)
-
-    let t_enter = std.f32.max(ray.tmin, std.f32.max(tmin_x, std.f32.max(tmin_y, tmin_z)))
-    let t_exit = std.f32.min(best_t, std.f32.min(tmax_x, std.f32.min(tmax_y, tmax_z)))
-    if t_exit >= t_enter { t_enter } else { -1.0 }
-}
-
 // ============================================================================
 // Vectorized std.simd Helpers (f32x8 / f64x4)
 // ============================================================================
