@@ -130,10 +130,14 @@ priv fn vec3f_axis(v: core.Vec3f, axis: u32) -> f32 {
 }
 
 @inline
+priv fn node_box(n: BvhNode) -> core.Aabbf {
+    core.Aabbf { min: n.min, max: n.max }
+}
+
+@inline
 priv fn tri_bounds(t: TriPrim) -> core.Aabbf {
-    let mn = core.v3f_min(t.v0, core.v3f_min(t.v1, t.v2))
-    let mx = core.v3f_max(t.v0, core.v3f_max(t.v1, t.v2))
-    core.Aabbf { min: mn, max: mx }
+    let b = core.aabbf_expand_point(core.aabbf_empty(), t.v0)
+    core.aabbf_expand_point(core.aabbf_expand_point(b, t.v1), t.v2)
 }
 
 @inline
@@ -837,10 +841,12 @@ pub fn WorldScene.refit_tlas(mut s: WorldScene) {
             s.tlas_nodes[idx].min = b.min
             s.tlas_nodes[idx].max = b.max
         } else {
-            let l = s.tlas_nodes[node.left_first.to_u64()]
-            let r = s.tlas_nodes[node.right_child.to_u64()]
-            s.tlas_nodes[idx].min = core.v3f_min(l.min, r.min)
-            s.tlas_nodes[idx].max = core.v3f_max(l.max, r.max)
+            let b = core.aabbf_expand_box(
+                node_box(s.tlas_nodes[node.left_first.to_u64()]),
+                node_box(s.tlas_nodes[node.right_child.to_u64()]),
+            )
+            s.tlas_nodes[idx].min = b.min
+            s.tlas_nodes[idx].max = b.max
         }
         step += 1u64
     }
@@ -966,175 +972,230 @@ priv fn finalize_ray_hit(
     }
 }
 
+/// A ray's origin, inverse direction, and `tmin` splatted for [[slab_pair]].
+@derive(Copy)
+priv struct SlabRay {
+    pub ox: simd<f32, 4>
+    pub oy: simd<f32, 4>
+    pub oz: simd<f32, 4>
+    pub ix: simd<f32, 4>
+    pub iy: simd<f32, 4>
+    pub iz: simd<f32, 4>
+    pub tmin: simd<f32, 4>
+}
+
+@inline
+priv fn slab_ray(r: core.Rayf) -> SlabRay {
+    SlabRay {
+        ox: std.simd.f32x4.splat(r.origin.x),
+        oy: std.simd.f32x4.splat(r.origin.y),
+        oz: std.simd.f32x4.splat(r.origin.z),
+        ix: std.simd.f32x4.splat(r.inv_dir.x),
+        iy: std.simd.f32x4.splat(r.inv_dir.y),
+        iz: std.simd.f32x4.splat(r.inv_dir.z),
+        tmin: std.simd.f32x4.splat(r.tmin),
+    }
+}
+
+/// Lane minimum in which a NaN loses to a number.
+@inline(always)
+priv fn num_min(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> {
+    std.simd.f32x4.select(b == b, std.simd.f32x4.min(a, b), a)
+}
+
+@inline(always)
+priv fn swap_halves(v: simd<f32, 4>) -> simd<f32, 4> {
+    let a = std.simd.f32x4.to_array(v)
+    std.simd.f32x4.from_array([a[2], a[3], a[0], a[1]])
+}
+
+/// Slab test of two sibling boxes at once, returning each one's entry distance or `-1.0` on a miss.
+/// Lanes hold `[l.min, r.min, l.max, r.max]`. An axis on which the ray origin is NaN, and a NaN
+/// `best_t`, constrain nothing.
+@inline(always)
+priv fn slab_pair(ray: SlabRay, l: BvhNode, r: BvhNode, best_t: f32) -> (f32, f32) {
+    let tx = (std.simd.f32x4.from_array([l.min.x, r.min.x, l.max.x, r.max.x]) - ray.ox) * ray.ix
+    let ty = (std.simd.f32x4.from_array([l.min.y, r.min.y, l.max.y, r.max.y]) - ray.oy) * ray.iy
+    let tz = (std.simd.f32x4.from_array([l.min.z, r.min.z, l.max.z, r.max.z]) - ray.oz) * ray.iz
+    let sx = swap_halves(tx)
+    let sy = swap_halves(ty)
+    let sz = swap_halves(tz)
+    let near_x = std.simd.f32x4.min(tx, sx)
+    let near_y = std.simd.f32x4.min(ty, sy)
+    let near_z = std.simd.f32x4.min(tz, sz)
+    let far_x = std.simd.f32x4.max(tx, sx)
+    let far_y = std.simd.f32x4.max(ty, sy)
+    let far_z = std.simd.f32x4.max(tz, sz)
+    let enter = std.simd.f32x4.max(near_x, std.simd.f32x4.max(near_y, std.simd.f32x4.max(near_z, ray.tmin)))
+    let exit = num_min(std.simd.f32x4.splat(best_t), num_min(far_x, num_min(far_y, far_z)))
+    let t = std.simd.f32x4.to_array(std.simd.f32x4.select(exit >= enter, enter, std.simd.f32x4.splat(-1.0)))
+    (t[0], t[1])
+}
+
+/// The nearest triangle found so far along a ray.
+@derive(Copy)
+priv struct BestHit {
+    pub t: f32
+    pub u: f32
+    pub v: f32
+    pub inst_idx: u32
+    pub prim_idx: u32
+    pub found: bool
+}
+
+/// Closest-hit traversal of one BLAS in instance-local space, narrowing `best`.
+priv fn trace_blas(blas: Blas, ray: core.Rayf, inst_idx: u32, mut best: BestHit) {
+    let nodes = blas.nodes.view_of()
+    let tris = blas.tris.view_of()
+    let slab = slab_ray(ray)
+    let (root_t, _) = slab_pair(slab, nodes[0], nodes[0], best.t)
+    if root_t < 0.0 {
+        return
+    }
+    let stack = make_stack_u32_64()
+    let stack_t = make_stack_f32_64()
+    stack_t[0] = root_t
+    let sp: u64 = 1u64
+    while sp > 0u64 {
+        sp -= 1u64
+        if stack_t[sp] > best.t {
+            continue
+        }
+        let node = nodes[stack[sp].to_u64()]
+        while node.prim_count == 0u32 {
+            let l = nodes[node.left_first.to_u64()]
+            let r = nodes[node.right_child.to_u64()]
+            let (tl, tr) = slab_pair(slab, l, r, best.t)
+            if tl >= 0.0 && tr >= 0.0 {
+                let left_near = tl < tr
+                stack[sp] = if left_near { node.right_child } else { node.left_first }
+                stack_t[sp] = if left_near { tr } else { tl }
+                sp += 1u64
+                node = if left_near { l } else { r }
+            } else if tl >= 0.0 {
+                node = l
+            } else if tr >= 0.0 {
+                node = r
+            } else {
+                break
+            }
+        }
+        for i in 0..node.prim_count {
+            let prim_idx = node.left_first + i
+            let (hit, t, u, v) = intersect_tri_mt(ray, tris[prim_idx.to_u64()], best.t)
+            if hit {
+                best = BestHit { t: t, u: u, v: v, inst_idx: inst_idx, prim_idx: prim_idx, found: true }
+            }
+        }
+    }
+}
+
+/// Any-hit traversal of one BLAS in instance-local space.
+priv fn blas_occludes(blas: Blas, ray: core.Rayf) -> bool {
+    let nodes = blas.nodes.view_of()
+    let tris = blas.tris.view_of()
+    let slab = slab_ray(ray)
+    let (root_t, _) = slab_pair(slab, nodes[0], nodes[0], ray.tmax)
+    if root_t < 0.0 {
+        return false
+    }
+    let stack = make_stack_u32_64()
+    let sp: u64 = 1u64
+    while sp > 0u64 {
+        sp -= 1u64
+        let node = nodes[stack[sp].to_u64()]
+        while node.prim_count == 0u32 {
+            let l = nodes[node.left_first.to_u64()]
+            let r = nodes[node.right_child.to_u64()]
+            let (tl, tr) = slab_pair(slab, l, r, ray.tmax)
+            if tl >= 0.0 && tr >= 0.0 {
+                stack[sp] = node.right_child
+                sp += 1u64
+            }
+            if tl >= 0.0 {
+                node = l
+            } else if tr >= 0.0 {
+                node = r
+            } else {
+                break
+            }
+        }
+        for i in 0..node.prim_count {
+            let (hit, _, _, _) = intersect_tri_mt(ray, tris[(node.left_first + i).to_u64()], ray.tmax)
+            if hit {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// `ray` in the local space of a visible instance with geometry, or `.None`.
+@inline
+priv fn instance_ray(s: WorldScene, inst: InstanceDesc, ray: core.Rayf, tmax: f32) -> Option<core.Rayf> {
+    let bid = inst.blas_id.to_u64()
+    if (inst.flags & INST_FLAG_HIDDEN) != 0u32 || bid >= s.blases.len() || s.blases[bid].nodes.len() == 0u64 {
+        return .None
+    }
+    let local_orig = core.mat4f_transform_point(inst.world_to_local, ray.origin)
+    let local_dir = core.mat4f_transform_dir(inst.world_to_local, ray.dir)
+    .Some(core.rayf_new(local_orig, local_dir, ray.tmin, tmax, ray.time_s))
+}
+
 /// Trace a closest-hit ray through the two-level TLAS -> BLAS hierarchy.
 /// Uses iterative fixed-size `[u32; 64]` stacks with zero heap allocations.
 pub fn WorldScene.trace_ray(s: WorldScene, ray: core.Rayf) -> core.RayHit {
     if s.tlas_nodes.len() == 0u64 {
         return core.ray_hit_miss()
     }
-
-    let best_t = ray.tmax
-    let best_u: f32 = 0.0
-    let best_v: f32 = 0.0
-    let best_inst_idx: u32 = 0u32
-    let best_prim_idx: u32 = 0u32
-    let found = false
-
-    let root = s.tlas_nodes[0]
-    let root_box = core.Aabbf { min: root.min, max: root.max }
-    let root_t = core.rayf_hit_aabb(ray, root_box, best_t)
+    let nodes = s.tlas_nodes.view_of()
+    let best = BestHit { t: ray.tmax, u: 0.0, v: 0.0, inst_idx: 0u32, prim_idx: 0u32, found: false }
+    let slab = slab_ray(ray)
+    let (root_t, _) = slab_pair(slab, nodes[0], nodes[0], best.t)
     if root_t < 0.0 {
         return core.ray_hit_miss()
     }
-
-    let tlas_stack = make_stack_u32_64()
-    let tlas_stack_t = make_stack_f32_64()
-    let blas_stack = make_stack_u32_64()
-    let blas_stack_t = make_stack_f32_64()
-
-    let tsp: u64 = 1u64
-    tlas_stack[0] = 0u32
-    tlas_stack_t[0] = root_t
-
-    while tsp > 0u64 {
-        tsp -= 1u64
-        if tlas_stack_t[tsp] > best_t {
+    let stack = make_stack_u32_64()
+    let stack_t = make_stack_f32_64()
+    stack_t[0] = root_t
+    let sp: u64 = 1u64
+    while sp > 0u64 {
+        sp -= 1u64
+        if stack_t[sp] > best.t {
             continue
         }
-        let tnode = s.tlas_nodes[tlas_stack[tsp].to_u64()]
-        if tnode.prim_count > 0u32 {
-            let k: u32 = 0u32
-            while k < tnode.prim_count {
-                let inst_idx = s.tlas_inst_indices[(tnode.left_first + k).to_u64()]
-                let inst = s.instances[inst_idx.to_u64()]
-                let bid = inst.blas_id.to_u64()
-                if (inst.flags & INST_FLAG_HIDDEN) == 0u32 && bid < s.blases.len() && s.blases[bid].nodes.len() > 0u64 {
-                    let local_orig = core.mat4f_transform_point(inst.world_to_local, ray.origin)
-                    let local_dir = core.mat4f_transform_dir(inst.world_to_local, ray.dir)
-                    let local_ray = core.rayf_new(local_orig, local_dir, ray.tmin, best_t, ray.time_s)
-
-                    let broot = s.blases[bid].nodes[0]
-                    let broot_t = core.rayf_hit_aabb(local_ray, core.Aabbf { min: broot.min, max: broot.max }, best_t)
-                    if broot_t >= 0.0 {
-                        let bsp: u64 = 1u64
-                        blas_stack[0] = 0u32
-                        blas_stack_t[0] = broot_t
-
-                        while bsp > 0u64 {
-                            bsp -= 1u64
-                            if blas_stack_t[bsp] > best_t {
-                                continue
-                            }
-                            let bnode = s.blases[bid].nodes[blas_stack[bsp].to_u64()]
-                            if bnode.prim_count > 0u32 {
-                                let ti: u32 = 0u32
-                                while ti < bnode.prim_count {
-                                    let pidx = bnode.left_first + ti
-                                    let tri = s.blases[bid].tris[pidx.to_u64()]
-                                    let (hit, ht, hu, hv) = intersect_tri_mt(local_ray, tri, best_t)
-                                    if hit {
-                                        best_t = ht
-                                        best_u = hu
-                                        best_v = hv
-                                        best_inst_idx = inst_idx
-                                        best_prim_idx = pidx
-                                        found = true
-                                    }
-                                    ti += 1u32
-                                }
-                            } else {
-                                let lc = bnode.left_first
-                                let rc = bnode.right_child
-                                let ln = s.blases[bid].nodes[lc.to_u64()]
-                                let rn = s.blases[bid].nodes[rc.to_u64()]
-                                let tl = core.rayf_hit_aabb(local_ray, core.Aabbf { min: ln.min, max: ln.max }, best_t)
-                                let tr = core.rayf_hit_aabb(local_ray, core.Aabbf { min: rn.min, max: rn.max }, best_t)
-                                if tl >= 0.0 && tr >= 0.0 {
-                                    if tl < tr {
-                                        if bsp + 2u64 <= 64u64 {
-                                            blas_stack[bsp] = rc
-                                            blas_stack_t[bsp] = tr
-                                            bsp += 1u64
-                                            blas_stack[bsp] = lc
-                                            blas_stack_t[bsp] = tl
-                                            bsp += 1u64
-                                        }
-                                    } else {
-                                        if bsp + 2u64 <= 64u64 {
-                                            blas_stack[bsp] = lc
-                                            blas_stack_t[bsp] = tl
-                                            bsp += 1u64
-                                            blas_stack[bsp] = rc
-                                            blas_stack_t[bsp] = tr
-                                            bsp += 1u64
-                                        }
-                                    }
-                                } else if tl >= 0.0 {
-                                    if bsp < 64u64 {
-                                        blas_stack[bsp] = lc
-                                        blas_stack_t[bsp] = tl
-                                        bsp += 1u64
-                                    }
-                                } else if tr >= 0.0 {
-                                    if bsp < 64u64 {
-                                        blas_stack[bsp] = rc
-                                        blas_stack_t[bsp] = tr
-                                        bsp += 1u64
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                k += 1u32
-            }
-        } else {
-            let lc = tnode.left_first
-            let rc = tnode.right_child
-            let ln = s.tlas_nodes[lc.to_u64()]
-            let rn = s.tlas_nodes[rc.to_u64()]
-            let tl = core.rayf_hit_aabb(ray, core.Aabbf { min: ln.min, max: ln.max }, best_t)
-            let tr = core.rayf_hit_aabb(ray, core.Aabbf { min: rn.min, max: rn.max }, best_t)
+        let node = nodes[stack[sp].to_u64()]
+        while node.prim_count == 0u32 {
+            let l = nodes[node.left_first.to_u64()]
+            let r = nodes[node.right_child.to_u64()]
+            let (tl, tr) = slab_pair(slab, l, r, best.t)
             if tl >= 0.0 && tr >= 0.0 {
-                if tl < tr {
-                    if tsp + 2u64 <= 64u64 {
-                        tlas_stack[tsp] = rc
-                        tlas_stack_t[tsp] = tr
-                        tsp += 1u64
-                        tlas_stack[tsp] = lc
-                        tlas_stack_t[tsp] = tl
-                        tsp += 1u64
-                    }
-                } else {
-                    if tsp + 2u64 <= 64u64 {
-                        tlas_stack[tsp] = lc
-                        tlas_stack_t[tsp] = tl
-                        tsp += 1u64
-                        tlas_stack[tsp] = rc
-                        tlas_stack_t[tsp] = tr
-                        tsp += 1u64
-                    }
-                }
+                let left_near = tl < tr
+                stack[sp] = if left_near { node.right_child } else { node.left_first }
+                stack_t[sp] = if left_near { tr } else { tl }
+                sp += 1u64
+                node = if left_near { l } else { r }
             } else if tl >= 0.0 {
-                if tsp < 64u64 {
-                    tlas_stack[tsp] = lc
-                    tlas_stack_t[tsp] = tl
-                    tsp += 1u64
-                }
+                node = l
             } else if tr >= 0.0 {
-                if tsp < 64u64 {
-                    tlas_stack[tsp] = rc
-                    tlas_stack_t[tsp] = tr
-                    tsp += 1u64
-                }
+                node = r
+            } else {
+                break
+            }
+        }
+        for i in 0..node.prim_count {
+            let inst_idx = s.tlas_inst_indices[(node.left_first + i).to_u64()]
+            let inst = s.instances[inst_idx.to_u64()]
+            if instance_ray(s, inst, ray, best.t) is .Some(local_ray) {
+                trace_blas(s.blases[inst.blas_id.to_u64()], local_ray, inst_idx, mut best)
             }
         }
     }
 
-    if !found {
+    if !best.found {
         return core.ray_hit_miss()
     }
-    finalize_ray_hit(s, ray, best_t, best_u, best_v, best_inst_idx, best_prim_idx)
+    finalize_ray_hit(s, ray, best.t, best.u, best.v, best.inst_idx, best.prim_idx)
 }
 
 /// Fast zero-allocation any-hit shadow occlusion ray query.
@@ -1142,86 +1203,38 @@ pub fn WorldScene.trace_occluded(s: WorldScene, ray: core.Rayf) -> bool {
     if s.tlas_nodes.len() == 0u64 {
         return false
     }
-
-    let root = s.tlas_nodes[0]
-    if core.rayf_hit_aabb(ray, core.Aabbf { min: root.min, max: root.max }, ray.tmax) < 0.0 {
+    let nodes = s.tlas_nodes.view_of()
+    let slab = slab_ray(ray)
+    let (root_t, _) = slab_pair(slab, nodes[0], nodes[0], ray.tmax)
+    if root_t < 0.0 {
         return false
     }
-
-    let tlas_stack = make_stack_u32_64()
-    let blas_stack = make_stack_u32_64()
-    let tsp: u64 = 1u64
-    tlas_stack[0] = 0u32
-
-    while tsp > 0u64 {
-        tsp -= 1u64
-        let tnode = s.tlas_nodes[tlas_stack[tsp].to_u64()]
-        if tnode.prim_count > 0u32 {
-            let k: u32 = 0u32
-            while k < tnode.prim_count {
-                let inst_idx = s.tlas_inst_indices[(tnode.left_first + k).to_u64()]
-                let inst = s.instances[inst_idx.to_u64()]
-                let bid = inst.blas_id.to_u64()
-                if (inst.flags & INST_FLAG_HIDDEN) == 0u32 && bid < s.blases.len() && s.blases[bid].nodes.len() > 0u64 {
-                    let local_orig = core.mat4f_transform_point(inst.world_to_local, ray.origin)
-                    let local_dir = core.mat4f_transform_dir(inst.world_to_local, ray.dir)
-                    let local_ray = core.rayf_new(local_orig, local_dir, ray.tmin, ray.tmax, ray.time_s)
-
-                    let broot = s.blases[bid].nodes[0]
-                    if core.rayf_hit_aabb(local_ray, core.Aabbf { min: broot.min, max: broot.max }, ray.tmax) >= 0.0 {
-                        let bsp: u64 = 1u64
-                        blas_stack[0] = 0u32
-                        while bsp > 0u64 {
-                            bsp -= 1u64
-                            let bnode = s.blases[bid].nodes[blas_stack[bsp].to_u64()]
-                            if bnode.prim_count > 0u32 {
-                                let ti: u32 = 0u32
-                                while ti < bnode.prim_count {
-                                    let tri = s.blases[bid].tris[(bnode.left_first + ti).to_u64()]
-                                    let (hit, _, _, _) = intersect_tri_mt(local_ray, tri, ray.tmax)
-                                    if hit {
-                                        return true
-                                    }
-                                    ti += 1u32
-                                }
-                            } else {
-                                let lc = bnode.left_first
-                                let rc = bnode.right_child
-                                let ln = s.blases[bid].nodes[lc.to_u64()]
-                                let rn = s.blases[bid].nodes[rc.to_u64()]
-                                if core.rayf_hit_aabb(local_ray, core.Aabbf { min: rn.min, max: rn.max }, ray.tmax) >= 0.0 {
-                                    if bsp < 64u64 {
-                                        blas_stack[bsp] = rc
-                                        bsp += 1u64
-                                    }
-                                }
-                                if core.rayf_hit_aabb(local_ray, core.Aabbf { min: ln.min, max: ln.max }, ray.tmax) >= 0.0 {
-                                    if bsp < 64u64 {
-                                        blas_stack[bsp] = lc
-                                        bsp += 1u64
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                k += 1u32
+    let stack = make_stack_u32_64()
+    let sp: u64 = 1u64
+    while sp > 0u64 {
+        sp -= 1u64
+        let node = nodes[stack[sp].to_u64()]
+        while node.prim_count == 0u32 {
+            let l = nodes[node.left_first.to_u64()]
+            let r = nodes[node.right_child.to_u64()]
+            let (tl, tr) = slab_pair(slab, l, r, ray.tmax)
+            if tl >= 0.0 && tr >= 0.0 {
+                stack[sp] = node.right_child
+                sp += 1u64
             }
-        } else {
-            let lc = tnode.left_first
-            let rc = tnode.right_child
-            let ln = s.tlas_nodes[lc.to_u64()]
-            let rn = s.tlas_nodes[rc.to_u64()]
-            if core.rayf_hit_aabb(ray, core.Aabbf { min: rn.min, max: rn.max }, ray.tmax) >= 0.0 {
-                if tsp < 64u64 {
-                    tlas_stack[tsp] = rc
-                    tsp += 1u64
-                }
+            if tl >= 0.0 {
+                node = l
+            } else if tr >= 0.0 {
+                node = r
+            } else {
+                break
             }
-            if core.rayf_hit_aabb(ray, core.Aabbf { min: ln.min, max: ln.max }, ray.tmax) >= 0.0 {
-                if tsp < 64u64 {
-                    tlas_stack[tsp] = lc
-                    tsp += 1u64
+        }
+        for i in 0..node.prim_count {
+            let inst = s.instances[s.tlas_inst_indices[(node.left_first + i).to_u64()].to_u64()]
+            if instance_ray(s, inst, ray, ray.tmax) is .Some(local_ray) {
+                if blas_occludes(s.blases[inst.blas_id.to_u64()], local_ray) {
+                    return true
                 }
             }
         }
