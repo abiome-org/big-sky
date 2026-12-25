@@ -8,6 +8,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -124,9 +125,24 @@ struct RenderResult {
     std::unordered_map<uint32_t, uint32_t> projected_pixels; // In-frame silhouette before occlusion
 };
 
+namespace render { struct Models; }
+
+// Keeps the BVHs of a scene's models from one render to the next. The camera, the sky, the volumes and the placements
+// may change in between. Clear it when geometry changes or moves in memory.
+class SceneCache {
+    std::unique_ptr<render::Models> models;
+    friend RenderResult render_scene(const RenderScene&, const CameraSpec&, const RenderOptions&, SceneCache*);
+
+public:
+    SceneCache();
+    ~SceneCache();
+    void clear();
+};
+
 RenderResult render_scene(const RenderScene& scene,
                           const CameraSpec& camera,
-                          const RenderOptions& opts);
+                          const RenderOptions& opts,
+                          SceneCache* cache = nullptr);
 
 enum class SensorProfile { Naip, Satellite, Drone };
 SensorProfile parse_sensor_profile(std::string_view name);

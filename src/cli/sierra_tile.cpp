@@ -146,7 +146,7 @@ CameraSpec camera_for(const CompiledTile& t, const Options& opts, std::string_vi
     return c;
 }
 
-void capture(const CompiledTile& t, const Options& opts, const std::string& view) {
+void capture(const CompiledTile& t, const Options& opts, const std::string& view, SceneCache& cache) {
     auto camera = camera_for(t, opts, view);
     bool orbital = view == "orbital";
     RenderOptions ro;
@@ -157,7 +157,7 @@ void capture(const CompiledTile& t, const Options& opts, const std::string& view
     ro.render_thermal = opts.thermal;
     ro.seed = t.seed;
     ro.measure_visibility = opts.dataset;
-    auto image = render_scene(t.scene, camera, ro);
+    auto image = render_scene(t.scene, camera, ro, &cache);
     auto rgb = opts.out / (view + "_rgb.png");
     const auto& sensor = t.sensor;
     if (orbital) {
@@ -376,7 +376,7 @@ CompiledTile load(const Source& source, const KnowledgeLibrary& knowledge) {
     return tile;
 }
 
-void render_views(CompiledTile& tile, Options opts, const KnowledgeLibrary& knowledge) {
+void render_views(CompiledTile& tile, Options opts, const KnowledgeLibrary& knowledge, SceneCache& cache) {
     if (opts.seed) {
         tile.seed = *opts.seed;
         tile.sensor.seed = *opts.seed;
@@ -393,8 +393,10 @@ void render_views(CompiledTile& tile, Options opts, const KnowledgeLibrary& know
     opts.plugins.apply(tile.scene.sky.atmosphere);
     if (opts.elevation) tile.scene.sky.sun_elevation_deg = *opts.elevation;
     if (opts.azimuth) tile.scene.sky.sun_azimuth_deg = *opts.azimuth;
-    if (opts.has_event())
+    if (opts.has_event()) {
         run_plugin_event(tile, knowledge, opts.event_kind, opts.event_config, opts.event_time);
+        cache.clear();
+    }
     if (!opts.event_export.empty()) export_event_fields(opts.event_export, tile);
     if (!opts.views.empty()) {
         fs::create_directories(opts.out);
@@ -412,7 +414,7 @@ void render_views(CompiledTile& tile, Options opts, const KnowledgeLibrary& know
             }
             bool calibrated = view != "orbital" && !opts.lens.empty();
             if (calibrated) tile.inputs.push_back(fs::absolute(opts.lens));
-            capture(tile, opts, view);
+            capture(tile, opts, view, cache);
             if (calibrated) tile.inputs.pop_back();
         }
     }
@@ -436,10 +438,11 @@ int main(int argc, char** argv) try {
         const auto& source = next->source;
         auto tile = load(source, knowledge);
         const std::tuple original{tile.seed, tile.sensor, tile.sensor_altitude_m, tile.atmosphere_preset, tile.scene.sky};
+        SceneCache cache;
         bool reusable = true;
         do {
             std::tie(tile.seed, tile.sensor, tile.sensor_altitude_m, tile.atmosphere_preset, tile.scene.sky) = original;
-            render_views(tile, *next, knowledge);
+            render_views(tile, *next, knowledge, cache);
             reusable = !next->has_event(); // An event changes the ground and what stands on it.
         } while (++next != renders.end() && reusable && next->source == source);
     }
