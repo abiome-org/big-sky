@@ -849,6 +849,7 @@ bool simulate(CompiledTile& tile, const Value& v, const fs::path& out, std::stri
 
 constexpr auto usage =
     R"(sierra_sim [--tile tile.json | --asset plugin.so] [--layer FILE.json ...] [--plugin FILE.so] --scenario file.json --out directory [--export-fields DIR]
+sierra_sim --tile tile.json [--layer FILE.json ...] --bounds
 sierra_sim --batch
 Use --scenario - to read JSON from stdin. With no tile or asset, a procedural terrain patch is generated.
 Coordinates are world metres, Z up. Each frame advances the preceding state in seconds.
@@ -873,6 +874,7 @@ Disable air, water and structures for fast surface sweeps.
 export_fields true writes <name>_fields, or use a directory basename. --export-fields writes the last step.
 Output includes scenario.json, sequence.json, telemetry and the requested sensor images.
 Flow accepts a boolean or a perspective basename and tracks the preceding capture of that view. Raw forward flow is interleaved float32 [dx_px,dy_px,dx_m,dy_m,dz_m,valid].
+--bounds prints the bounds of the tile's terrain and runs nothing.
 --batch reads runs from stdin until it ends: a line for each, with the options above as a JSON array of strings.
 A line on stdout with a NUL byte and the exit status, 0 or 1, follows the output of each run. Consecutive runs
 of the same tile and layers compile it once, unless the earlier one rendered a frame or failed.
@@ -881,12 +883,17 @@ of the same tile and layers compile it once, unless the earlier one rendered a f
 struct Options {
     fs::path tile, asset, scenario, out, final_fields;
     std::vector<fs::path> layers, plugins;
+    bool bounds = false;
 };
 
 Options parse_options(const std::vector<std::string>& args) {
     Options opts;
     for (size_t i = 0; i < args.size(); ++i) {
         auto& option = args[i];
+        if (option == "--bounds") {
+            opts.bounds = true;
+            continue;
+        }
         if (++i == args.size()) throw std::invalid_argument("Missing value for " + option);
         if (option == "--tile")
             opts.tile = args[i];
@@ -905,7 +912,8 @@ Options parse_options(const std::vector<std::string>& args) {
         else
             throw std::invalid_argument("Unknown option " + option);
     }
-    if (opts.out.empty() || opts.scenario.empty() || (!opts.asset.empty() && !opts.tile.empty()))
+    if ((opts.bounds ? opts.tile.empty() : opts.out.empty() || opts.scenario.empty()) ||
+        (!opts.asset.empty() && !opts.tile.empty()))
         throw std::invalid_argument("See sierra_sim --help");
     return opts;
 }
@@ -916,17 +924,39 @@ struct LoadedTile {
     CompiledTile tile;
 };
 
-void apply_layers(CompiledTile& tile, const std::vector<fs::path>& layers) {
-    if (layers.empty()) return;
+void apply_layers(CompiledTile& tile, const Options& opts) {
+    if (opts.layers.empty()) return;
 #ifdef SIERRA_HAS_SCULPT
-    for (const auto& path : layers) apply_sculpt_layer(tile, SculptLayer::load(path));
+    for (const auto& path : opts.layers) {
+        auto layer = SculptLayer::load(path);
+        if (opts.asset.empty() && (!layer.meshes.empty() || !layer.tubes.empty()))
+            throw std::invalid_argument("Mesh and skeleton strokes need --asset");
+        apply_sculpt_layer(tile, layer);
+    }
 #else
     throw std::runtime_error("--layer requires building with the sculpt track enabled");
 #endif
 }
 
+// Takes the tile from `last` if that holds the same one.
+LoadedTile load(const Options& opts, std::optional<LoadedTile>& last) {
+    auto loaded = std::exchange(last, std::nullopt);
+    if (loaded && loaded->path == opts.tile && loaded->layers == opts.layers) return std::move(*loaded);
+    loaded.reset(); // Never hold two tiles.
+    LoadedTile fresh{opts.tile, opts.layers, compile_tile(opts.tile)};
+    apply_layers(fresh.tile, opts);
+    return fresh;
+}
+
 // `last` holds the tile of the preceding run when this one may use it.
 void run(const Options& opts, std::optional<LoadedTile>& last) {
+    if (opts.bounds) {
+        last = load(opts, last);
+        auto [lo, hi] = geom_ops::compute_mesh_bounds(last->tile.scene.terrain);
+        std::cout << "Bounds [" << lo.x << ", " << lo.y << ", " << lo.z << "] to [" << hi.x << ", " << hi.y << ", "
+                  << hi.z << "]\n";
+        return;
+    }
     std::ifstream file;
     if (opts.scenario != "-") {
         file.open(opts.scenario);
@@ -938,13 +968,8 @@ void run(const Options& opts, std::optional<LoadedTile>& last) {
     validate_scenario(v);
     if (v.get("schema_version", 1) != 1) throw std::invalid_argument("Unsupported scenario schema");
     if (!opts.tile.empty()) {
-        auto loaded = std::exchange(last, std::nullopt);
-        if (!loaded || loaded->path != opts.tile || loaded->layers != opts.layers) {
-            loaded.reset(); // Never hold two tiles.
-            loaded = {opts.tile, opts.layers, compile_tile(opts.tile)};
-            apply_layers(loaded->tile, opts.layers);
-        }
-        auto& tile = loaded->tile;
+        auto loaded = load(opts, last);
+        auto& tile = loaded.tile;
         const auto sky = tile.scene.sky;
         const auto preset = tile.atmosphere_preset;
         if (!simulate(tile, v, opts.out, raw, opts.tile, opts.layers, opts.final_fields)) {
@@ -986,7 +1011,7 @@ void run(const Options& opts, std::optional<LoadedTile>& last) {
         record.instance_id = 1;
         record.kind = object->category;
     }
-    apply_layers(tile, opts.layers);
+    apply_layers(tile, opts);
     simulate(tile, v, opts.out, raw, opts.asset, opts.layers, opts.final_fields);
 }
 } // namespace

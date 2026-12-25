@@ -370,6 +370,14 @@ _BOUNDS = re.compile(rf"^Bounds \[{_NUMBER}, {_NUMBER}, {_NUMBER}\] to \[{_NUMBE
 _TRACE = re.compile(rf"^(\d+) rays, {_NUMBER} ms, EV {_NUMBER}$", re.M)
 
 
+def _printed_bounds(done: ToolRun) -> Bounds:
+    bounds = _BOUNDS.search(done.stdout)
+    if not bounds:
+        raise NativeError(f"Unexpected {done.tool} output:\n{done.stdout}")
+    b = [float(x) for x in bounds.groups()]
+    return Bounds(tuple(b[:3]), tuple(b[3:]))
+
+
 def sculpt(
     source: Source | str,
     *,
@@ -429,11 +437,7 @@ def sculpt(
         args += settings.sculpt_args() + sky_args(atmo_preset, cloud_args)
     done = run("sierra_sculpt", args, timeout=timeout)
     out = done.stdout
-    bounds = _BOUNDS.search(out)
-    if not bounds:
-        raise NativeError(f"Unexpected sierra_sculpt output:\n{out}")
-    b = [float(x) for x in bounds.groups()]
-    report = SculptReport(str(source), Bounds(tuple(b[:3]), tuple(b[3:])), done.seconds,
+    report = SculptReport(str(source), _printed_bounds(done), done.seconds,
                           export=export, render=render, nir=nir, captured_layer=save_layer)
     if m := _ASSET_STATS.search(out):
         report.asset_name = m[1]
@@ -554,20 +558,29 @@ def simulate(
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     scenario = dict(scenario)
-    framed = "eye" in scenario or "target" in scenario
-    if not framed and source is not None and renders(scenario):
-        aspect = scenario.get("width", 768) / scenario.get("height", 432)
-        camera = Camera.orbit(scene_bounds(source, layers=layers, seed=scenario.get("seed")), 150, 28,
-                              scenario.get("vfov", 54), aspect)
-        scenario.update(eye=list(camera.position), target=list(camera.look_at))
     scenario_path = out / "scenario.json"
-    save_json(scenario_path, scenario)
     args = [*source_args, "--scenario", scenario_path, "--out", out]
     if export_fields is not None:
         export_fields = Path(export_fields)
         export_fields.mkdir(parents=True, exist_ok=True)
         args += ["--export-fields", export_fields]
-    done = batch.run(args, timeout=timeout) if batch else run("sierra_sim", args, timeout=timeout)
+    framed = "eye" in scenario or "target" in scenario
+    frame = not framed and source is not None and renders(scenario)
+    # Framing a tile needs its compiled terrain, which a batch keeps for the run.
+    frame_tile = frame and source.kind == "tile"
+    seconds = 0.0
+    with SimBatch() if frame_tile and batch is None else contextlib.nullcontext(batch) as batch:
+        if frame:
+            if frame_tile:
+                measured = batch.run([*source_args, "--bounds"])
+                bounds, seconds = _printed_bounds(measured), measured.seconds
+            else:
+                bounds = scene_bounds(source, layers=layers, seed=scenario.get("seed"))
+            aspect = scenario.get("width", 768) / scenario.get("height", 432)
+            camera = Camera.orbit(bounds, 150, 28, scenario.get("vfov", 54), aspect)
+            scenario.update(eye=list(camera.position), target=list(camera.look_at))
+        save_json(scenario_path, scenario)
+        done = batch.run(args, timeout=timeout) if batch else run("sierra_sim", args, timeout=timeout)
     telemetry_path = out / f"{scenario.get('telemetry', 'telemetry')}.json"
     telemetry = json.loads(telemetry_path.read_text(encoding="utf8"))
     # sierra_sim names every output of a frame in its own sequence.json.
@@ -581,7 +594,7 @@ def simulate(
         ordered.update(sorted(found.items()))
         frames.append(SimFrame(name, row["time_s"], row, ordered,
                                *(out / folders[k] if k in folders else None for k in FRAME_FOLDERS)))
-    report = SimReport(out, out / "sequence.json", scenario_path, telemetry_path, frames, done.seconds)
+    report = SimReport(out, out / "sequence.json", scenario_path, telemetry_path, frames, seconds + done.seconds)
     if export_fields is not None:
         if not (export_fields / "event_summary.json").is_file():
             raise NativeError(f"sierra_sim wrote no event_summary.json in {export_fields}")
