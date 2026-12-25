@@ -673,13 +673,12 @@ pub fn Session.step_cpu(
     s.sim_time_s += dt
 }
 
-/// Update solar elevation & compass azimuth and rebuild the 16-band spherical atmosphere LUT.
+/// Update solar elevation & compass azimuth and re-bake cloud self-shadowing.
 pub fn Session.set_sun(mut s: Session, elev_deg: f32, azim_deg: f32) {
     s.sun_elev_deg = elev_deg
     s.sun_azim_deg = azim_deg
     s.sun_dir = sun_dir_from_elev_azim(elev_deg, azim_deg)
-    let spec = s.atmo.table.spec
-    s.atmo = atmo.AtmosphereModel.build(spec, s.sun_dir)
+    s.atmo.set_sun_dir(s.sun_dir)
 }
 
 /// Switch atmospheric radiative & cloudscape preset by name (`alpine`, `rural`, `smoke`, `cloudy`, `fog`, `marine`, `golden`, `orbital`, etc.).
@@ -707,7 +706,7 @@ pub fn Session.set_clouds(
     }
     spec.cloud_wind_x_mps = wind_x
     spec.cloud_wind_y_mps = wind_y
-    s.atmo = atmo.AtmosphereModel.build(spec, s.sun_dir)
+    s.atmo.set_clouds(spec, s.sun_dir)
 }
 
 /// Spawn any of BigSky's 475 compiled C++20 `.so` procedural assets directly into this session's
