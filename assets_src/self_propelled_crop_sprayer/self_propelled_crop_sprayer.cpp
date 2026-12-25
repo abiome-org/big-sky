@@ -371,7 +371,7 @@ struct Machine {
     // Bakes cavity data, then lays soil on the finish: mud thrown up from the
     // tires, dust settled on level sheet metal, and dirt trapped in recesses.
     void weather(float grime = 1) {
-        geom_ops::populate_surface_attrs(asset);
+        geom_ops::bake_surface_attrs(asset);
         Vec3 offset = Rng(seed.child("dust")).unit_sphere() * 23;
         auto paint = [&](Mesh &m, float base, bool part_of_wheel) {
             if (!m.vertex_albedo.empty())

@@ -677,7 +677,7 @@ struct Outcrop {
         AttrBakeOptions bake;
         bake.ao_samples = 12;
         bake.ao_radius = .89f;
-        geom_ops::populate_surface_attrs(out, bake);
+        geom_ops::bake_surface_attrs(out, bake);
         uint32_t orange = colony(true), sulphur = colony(false);
         auto& mineral = out.custom_materials.get(stone);
         Vec3 base = mineral.reflectance.to_linear_srgb();

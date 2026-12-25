@@ -1,6 +1,10 @@
 #include "sierra/physics.hpp"
 #include "sierra/geom_ops.hpp"
 
+#include <algorithm>
+#include <bit>
+#include <numbers>
+#include <numeric>
 #include <stdexcept>
 
 namespace sierra::physics {
@@ -67,223 +71,335 @@ double HydroErosionSolver::sediment_volume() const {
     return v * dx * dy;
 }
 
+namespace {
+constexpr int tile = 16; // Cells along each side of a tile, which advances as a whole or not at all
+
+// std::cbrt and std::pow in a form that vectorises. Working in double leaves the float result correctly
+// rounded but for rare near-ties. x > 0 in the root, x >= 0 and e > 0 in the power.
+inline float cube_root(float x) {
+    double r = std::bit_cast<float>(std::bit_cast<uint32_t>(x) / 3 + 709921077u);
+    for (int k = 0; k < 2; ++k) {
+        double t = r * r * r;
+        r *= (t + 2. * x) / (2 * t + x);
+    }
+    return float(r);
+}
+inline float power(float x, float e) {
+    // x = m 2^k with m within sqrt(2) of 1, whose logarithm is a short series in (m - 1) / (m + 1).
+    int64_t bits = std::bit_cast<int64_t>(x > 0 ? double(x) : 1.), k = (bits - 0x3fe6a09e667f3bcdll) >> 52;
+    double m = std::bit_cast<double>(bits - (k << 52)), s = (m - 1) / (m + 1), q = s * s, log = 0, exp = 1;
+    for (int n = 13; n > 0; n -= 2) log = log * q + 1. / n;
+    double y = std::clamp(e * (double(k) + 2 / std::numbers::ln2 * s * log), -1000., 1000.), whole = std::floor(y);
+    double f = (y - whole - .5) * std::numbers::ln2;
+    for (int n = 9; n > 0; --n) exp = 1 + exp * f * (1. / n);
+    exp *= std::numbers::sqrt2 * std::bit_cast<double>((int64_t(whole) + 1023) << 52);
+    return x > 0 ? float(exp) : 0.f;
+}
+
+inline float wave_speed(float depth, float vx, float vy) {
+    return depth > 0 ? std::sqrt(vx * vx + vy * vy) + std::sqrt(gravity * depth) : 0.f;
+}
+
+// A tile with a margin of one cell, copied into an array per quantity so that compilers vectorise its loops.
+struct Patch {
+    static constexpr int size = tile + 2;
+    enum Kind { Open, Wall, Outlet };
+    // What a row of cells `a` passes to its eastern or southern neighbours `b`. Foam is what either side gains.
+    struct Faces {
+        float water[size], mx[size], my[size], pressure[size], sediment[size], foam_a[size], foam_b[size];
+    };
+    float depth[size][size], mx[size][size], my[size][size], vx[size][size], vy[size][size];
+    float suspended[size][size], foam[size][size], ground[size][size];
+    Kind kind[size][size];
+    bool all_open = true;
+
+    // x0 and y0 locate the corner of the margin, which can lie outside the grid.
+    Patch(const HydroErosionSolver& s, int x0, int y0) {
+        const int cols = s.field.cols;
+        for (int y = 0; y < size; ++y) {
+            const int row = (y0 + y) * cols + x0;
+            const bool inside = y0 + y >= 0 && y0 + y < s.field.rows;
+            const int first = inside ? std::max(0, -x0) : size, last = inside ? std::min(size, cols - x0) : size;
+            for (int x = 0; x < size && last - first < size; ++x) {
+                if (x >= first && x < last) continue;
+                set(y, x, {});
+                ground[y][x] = 0;
+                kind[y][x] = s.open_boundaries ? Outlet : Wall;
+                all_open = false;
+            }
+            for (int x = first; x < last; ++x) {
+                set(y, x, s.cells[row + x]);
+                ground[y][x] = s.ground(row + x);
+            }
+            int walls = 0;
+            for (int x = first; x < last; ++x) {
+                kind[y][x] = s.solid[row + x] ? Wall : Open;
+                walls |= kind[y][x];
+            }
+            all_open &= !walls;
+            derive_velocity(y);
+        }
+    }
+    void set(int y, int x, const HydroCell& c) {
+        depth[y][x] = c.depth;
+        mx[y][x] = c.momentum.x;
+        my[y][x] = c.momentum.y;
+        suspended[y][x] = c.suspended;
+        foam[y][x] = c.foam;
+    }
+    void derive_velocity(int y) {
+        for (int x = 0; x < size; ++x) {
+            float d = depth[y][x];
+            vx[y][x] = d > 1e-5f ? mx[y][x] / d : 0.f;
+            vy[y][x] = d > 1e-5f ? my[y][x] / d : 0.f;
+        }
+    }
+
+    // Hydrostatic reconstruction with a local Lax-Friedrichs flux.
+    template <bool south>
+    void flux(int ya, float dt, float spacing, Faces& f) const {
+        const int yb = ya + south, east = !south;
+        for (int x = south; x <= tile; ++x) {
+            float da = depth[ya][x], db = depth[yb][x + east], dz = ground[yb][x + east] - ground[ya][x];
+            float ax = vx[ya][x], ay = vy[ya][x], bx = vx[yb][x + east], by = vy[yb][x + east];
+            float sa = suspended[ya][x], sb = suspended[yb][x + east], fa = foam[ya][x], fb = foam[yb][x + east];
+            float l = std::max(0.f, da - std::max(dz, 0.f)), h = std::max(0.f, db + std::min(dz, 0.f));
+            float ul = south ? -ay : ax, ur = south ? -by : bx;
+            float s = std::max(std::abs(ul) + std::sqrt(gravity * l), std::abs(ur) + std::sqrt(gravity * h));
+            float k = .5f * dt / spacing, left = k * l * (ul + s), right = k * h * (ur - s);
+            float q = left + right;
+            f.water[x] = q;
+            f.mx[x] = ax * left + bx * right;
+            f.my[x] = ay * left + by * right;
+            f.pressure[x] = .5f * k * gravity * (h * h - l * l);
+            f.sediment[x] = q * (q >= 0 ? sa : sb) / std::max(1e-9f, q >= 0 ? da : db);
+            float aerated = q * (q >= 0 ? fa : fb);
+            float jump = dt * std::max(0.f, ul - ur - .12f) * std::min(1.f, 4 * std::min(h, l)) / spacing;
+            f.foam_a[x] = -aerated + jump * da;
+            f.foam_b[x] = aerated + jump * db;
+        }
+        if (all_open) return;
+        for (int x = south; x <= tile; ++x) {
+            const Kind a = kind[ya][x], b = kind[yb][x + east];
+            if (a == Open && b == Open) continue;
+            f.water[x] = f.mx[x] = f.my[x] = f.pressure[x] = f.sediment[x] = f.foam_a[x] = f.foam_b[x] = 0;
+            if (a != Open && b != Open) continue;
+            // A wall returns the pressure of the open cell beside it, and an outlet drains the cell.
+            const int y = a == Open ? ya : yb, i = a == Open ? x : x + east;
+            const float sign = a == Open ? 1 : -1, out = sign * (south ? -vy[y][i] : vx[y][i]);
+            const float h = depth[y][i], wave = std::sqrt(gravity * h);
+            float& foam_gain = a == Open ? f.foam_a[x] : f.foam_b[x];
+            if (a == Wall || b == Wall) {
+                f.pressure[x] = sign * (dt * h * out * (out + (std::abs(out) + wave)) / spacing);
+                foam_gain = dt * std::max(0.f, out) * h / spacing;
+            } else {
+                float q = std::min(h, dt * h * std::max(std::max(0.f, out), .5f * wave) / spacing);
+                f.water[x] = sign * q;
+                f.mx[x] = sign * (vx[y][i] * q);
+                f.my[x] = sign * (vy[y][i] * q);
+                f.sediment[x] = sign * (q * suspended[y][i] / std::max(1e-9f, h));
+                foam_gain = -q * foam[y][i];
+            }
+        }
+    }
+};
+} // namespace
+
 void HydroErosionSolver::step(float duration, const EulerianFluid3D* air) {
-    auto& r = rheology;
+    const auto r = rheology;
     if (!(duration > 0 && std::isfinite(duration) && r.porosity >= 0 && r.porosity < 1 && r.exponent > 0))
         throw std::invalid_argument("Invalid water step or rheology");
-    int n = int(cells.size()), cols = field.cols;
+    const int n = int(cells.size()), cols = field.cols, rows = field.rows;
+    const int across = (cols + tile - 1) / tile, down = (rows + tile - 1) / tile;
     const bool have_air_flow = air && air->grid.nx > 2 && air->grid.ny > 2;
-    bool has_snow_src = snow_mm_hr > 0;
+    const bool falling = rain_mm_hr > 0 || snow_mm_hr > 0;
+    struct Tile {
+        float speed = 0; // Of the fastest wave
+        bool wet = false, fed = false, snowy = false;
+        bool active = false, settled = false; // Settled tiles are the same in `next` as in `cells`
+    };
+    std::vector<Tile> tiles(size_t(across) * down);
+    std::vector<int> work(tiles.size());
+    std::iota(work.begin(), work.end(), 0);
+    // Tiles write only their own cells, so the result does not depend on the thread count.
+    auto run = [&](auto&& visit) {
+        auto range = [&](int begin, int end) {
+            for (int k = begin; k < end; ++k) visit(work[k]);
+        };
+        if (air)
+            air->parallel_for(int(work.size()), 16, range);
+        else
+            range(0, int(work.size()));
+    };
+    auto each_cell = [&](int t, auto&& visit) {
+        const int x0 = t % across * tile, y0 = t / across * tile;
+        for (int y = y0; y < std::min(rows, y0 + tile); ++y)
+            for (int x = x0; x < std::min(cols, x0 + tile); ++x) visit(y * cols + x);
+    };
+    auto reaches = [&](const HydroInflow& in, int i) {
+        Vec2 dp = point(i) - in.center;
+        return in.depth_m > 0 && in.radius_m > 0 && dot(dp, dp) <= in.radius_m * in.radius_m;
+    };
+    run([&](int t) {
+        auto& state = tiles[t];
+        each_cell(t, [&](int i) {
+            const auto& c = cells[i];
+            state.speed = std::max(state.speed, wave_speed(c.depth, c.velocity().x, c.velocity().y));
+            state.wet |= c.depth != 0 || c.momentum.x != 0 || c.momentum.y != 0 || c.suspended != 0 || c.foam != 0;
+            state.snowy |= c.snow > 0;
+            for (const auto& in : inflows) state.fed |= reaches(in, i);
+        });
+    });
+    const bool drifting =
+        have_air_flow && (snow_mm_hr > 0 || std::ranges::any_of(tiles, [](const Tile& t) { return t.snowy; }));
+    const bool snowing = snow_mm_hr > 0 || drifting;
+    // What the air does to a cell. It stands still for the whole step, so this only changes with the ground.
+    struct Exposure {
+        float ground = NAN, lift = 1;
+        Vec2 wind{};
+    };
+    std::vector<Exposure> exposure(have_air_flow && (falling || drifting) ? n : 0);
+    auto lift_over = [&](int i) {
+        if (exposure.empty()) return 1.f;
+        auto& e = exposure[i];
+        if (const float z = ground(i); !solid[i] && e.ground != z) {
+            const Vec2 at = point(i);
+            e.ground = z;
+            if (falling) {
+                // Orographic precipitation enhancement on windward slopes, rain shadow in lee
+                Vec3 u = air->velocity({at.x, at.y, z + 12.f});
+                float uh = std::max(2.f, length(Vec2{u.x, u.y}));
+                e.lift = clampf(1.f + .6f * (u.z / uh), .45f, 1.85f);
+            }
+            if (drifting) {
+                Vec3 u = air->velocity({at.x, at.y, z + 1.5f});
+                e.wind = {u.x, u.y};
+            }
+        }
+        return e.lift;
+    };
+
     for (double remaining = duration; remaining > 1e-8;) {
         float speed = .01f;
-        bool any_snow = has_snow_src;
-        for (auto& c : cells) {
-            if (c.depth > 0) speed = std::max(speed, length(c.velocity()) + std::sqrt(gravity * c.depth));
-            any_snow |= c.snow > 0;
-        }
+        for (const auto& t : tiles) speed = std::max(speed, t.speed);
         for (const auto& in : inflows)
             if (in.depth_m > 0)
                 speed = std::max(speed, length(in.velocity) + std::sqrt(gravity * in.depth_m));
         float dt = std::min(float(remaining), .39f * std::min(dx, dy) / speed);
-        if (any_snow && have_air_flow) dt = std::min(dt, 1.0f);
+        if (drifting) dt = std::min(dt, 1.0f);
         remaining -= dt;
-        // Hydrostatic reconstruction with a local Lax-Friedrichs flux.
-        // Gather each cell's four faces symmetrically so parallel updates are
-        // race-free, strictly conservative, and thread-count deterministic.
-        struct FaceFlux {
-            float q = 0, sed = 0, foam_i = 0, foam_j = 0;
-            Vec2 mom_i{}, mom_j{};
-        };
-        auto wall_flux = [&](int i, Vec2 outward, float spacing) {
-            FaceFlux f{};
-            if (solid[i] || cells[i].depth <= 0) return f;
-            float h = cells[i].depth, u = dot(cells[i].velocity(), outward);
-            float spd = std::abs(u) + std::sqrt(gravity * h);
-            f.mom_i = outward * (-dt * h * u * (u + spd) / spacing);
-            f.foam_i = dt * std::max(0.f, u) * h / spacing;
-            return f;
-        };
-        auto open_flux = [&](int i, Vec2 outward, float spacing) {
-            FaceFlux f{};
-            if (solid[i] || cells[i].depth <= 0) return f;
-            auto& a = cells[i];
-            float h = a.depth;
-            Vec2 u = a.velocity();
-            float un = std::max(0.f, dot(u, outward));
-            float q_rate = std::max(un, .5f * std::sqrt(gravity * h));
-            float q = std::min(h, dt * h * q_rate / spacing);
-            f.q = q;
-            f.mom_i = u * (-q);
-            f.sed = q * a.suspended / std::max(1e-9f, h);
-            f.foam_i = -q * a.foam;
-            return f;
-        };
-        auto pair_flux = [&](int i, int j, Vec2 normal, float spacing) {
-            FaceFlux f{};
-            if (solid[i] || solid[j]) {
-                if (!solid[i]) {
-                    auto w = wall_flux(i, normal, spacing);
-                    f.mom_i = w.mom_i;
-                    f.foam_i = w.foam_i;
+        const float rain = dt * rain_mm_hr, snow = dt * snow_mm_hr, decay = std::exp(-1.25f * dt);
+        auto advance = [&](int t) {
+            const int x0 = t % across * tile - 1, y0 = t / across * tile - 1;
+            const int last = std::min(tile, cols - x0 - 1), bottom = std::min(tile, rows - y0 - 1);
+            Patch p(*this, x0, y0);
+            Patch::Faces side, faces[tile + 1];
+            for (int y = 0; y <= bottom; ++y) p.flux<true>(y, dt, dy, faces[y]);
+            float lift[p.size], burn[p.size]{}, v[p.size], d[p.size], root[p.size], strain[p.size]{};
+            float snow_gain[p.size], bed_gain[p.size], fastest[p.size]{};
+            std::ranges::fill(lift, 1.f);
+            for (int y = 1; y <= bottom; ++y) {
+                const int row = (y0 + y) * cols + x0;
+                const auto &north = faces[y - 1], &south = faces[y];
+                float *depth = p.depth[y], *mx = p.mx[y], *my = p.my[y], *vx = p.vx[y], *vy = p.vy[y];
+                float *suspended = p.suspended[y], *foam = p.foam[y];
+                p.flux<false>(y, dt, dx, side);
+                for (int x = 1; x <= tile; ++x) {
+                    const int w = x - 1;
+                    foam[x] = foam[x] * depth[x] + side.foam_b[w] + side.foam_a[x] + north.foam_b[x] + south.foam_a[x];
+                    depth[x] = depth[x] + side.water[w] - side.water[x] + north.water[x] - south.water[x];
+                    suspended[x] =
+                        suspended[x] + side.sediment[w] - side.sediment[x] + north.sediment[x] - south.sediment[x];
+                    mx[x] = mx[x] + (side.mx[w] - side.pressure[w]) + (-side.pressure[x] - side.mx[x]) + north.mx[x] -
+                            south.mx[x];
+                    my[x] = my[x] + side.my[w] - side.my[x] + (north.my[x] + north.pressure[x]) +
+                            (south.pressure[x] - south.my[x]);
                 }
-                if (!solid[j]) {
-                    auto w = wall_flux(j, normal * (-1), spacing);
-                    f.mom_j = w.mom_i;
-                    f.foam_j = w.foam_i;
+                for (int x = 1; x <= last; ++x) lift[x] = lift_over(row + x);
+                for (int x = 1; x <= tile; ++x) {
+                    depth[x] = std::max(0.f, depth[x]) + rain * lift[x] / 3600000;
+                    snow_gain[x] = snow * lift[x] / 3600000;
                 }
-                return f;
-            }
-            const auto& a = cells[i];
-            const auto& b = cells[j];
-            if (a.depth + b.depth <= 0) return f;
-            float dz = ground(j) - ground(i);
-            float l = std::max(0.f, a.depth - std::max(dz, 0.f));
-            float h = std::max(0.f, b.depth + std::min(dz, 0.f));
-            Vec2 u = a.velocity(), v = b.velocity();
-            float ul = dot(u, normal), ur = dot(v, normal);
-            float s = std::max(std::abs(ul) + std::sqrt(gravity * l), std::abs(ur) + std::sqrt(gravity * h));
-            float k = .5f * dt / spacing, left = k * l * (ul + s), right = k * h * (ur - s);
-            float q = left + right;
-            Vec2 advected = u * left + v * right;
-            Vec2 pressure = normal * (.5f * k * gravity * (h * h - l * l));
-            f.q = q;
-            f.mom_i = pressure * (-1) - advected;
-            f.mom_j = advected - pressure;
-            const auto& upstream = q >= 0 ? a : b;
-            f.sed = q * upstream.suspended / std::max(1e-9f, upstream.depth);
-            float aerated = q * upstream.foam;
-            float jump = dt * std::max(0.f, ul - ur - .12f) * std::min(1.f, 4 * std::min(h, l)) / spacing;
-            f.foam_i = -aerated + jump * a.depth;
-            f.foam_j = aerated + jump * b.depth;
-            return f;
-        };
-        auto update_range = [&](int begin, int end) {
-            for (int i = begin; i < end; ++i) {
-                auto c = cells[i];
-                if (solid[i]) {
-                    next[i] = c;
-                    continue;
-                }
-                c.foam *= c.depth;
-                int x = i % cols;
-                // West face
-                if (x == 0) {
-                    auto f = open_boundaries ? open_flux(i, {-1, 0}, dx) : wall_flux(i, {-1, 0}, dx);
-                    c.depth -= f.q;
-                    c.momentum += f.mom_i;
-                    c.suspended -= f.sed;
-                    c.foam += f.foam_i;
-                } else {
-                    auto f = pair_flux(i - 1, i, {1, 0}, dx);
-                    c.depth += f.q;
-                    c.momentum += f.mom_j;
-                    c.suspended += f.sed;
-                    c.foam += f.foam_j;
-                }
-                // East face
-                if (x + 1 < cols) {
-                    auto f = pair_flux(i, i + 1, {1, 0}, dx);
-                    c.depth -= f.q;
-                    c.momentum += f.mom_i;
-                    c.suspended -= f.sed;
-                    c.foam += f.foam_i;
-                } else {
-                    auto f = open_boundaries ? open_flux(i, {1, 0}, dx) : wall_flux(i, {1, 0}, dx);
-                    c.depth -= f.q;
-                    c.momentum += f.mom_i;
-                    c.suspended -= f.sed;
-                    c.foam += f.foam_i;
-                }
-                // North face (+Y outward)
-                if (i < cols) {
-                    auto f = open_boundaries ? open_flux(i, {0, 1}, dy) : wall_flux(i, {0, 1}, dy);
-                    c.depth -= f.q;
-                    c.momentum += f.mom_i;
-                    c.suspended -= f.sed;
-                    c.foam += f.foam_i;
-                } else {
-                    auto f = pair_flux(i - cols, i, {0, -1}, dy);
-                    c.depth += f.q;
-                    c.momentum += f.mom_j;
-                    c.suspended += f.sed;
-                    c.foam += f.foam_j;
-                }
-                // South face (-Y outward)
-                if (i + cols < n) {
-                    auto f = pair_flux(i, i + cols, {0, -1}, dy);
-                    c.depth -= f.q;
-                    c.momentum += f.mom_i;
-                    c.suspended -= f.sed;
-                    c.foam += f.foam_i;
-                } else {
-                    auto f = open_boundaries ? open_flux(i, {0, -1}, dy) : wall_flux(i, {0, -1}, dy);
-                    c.depth -= f.q;
-                    c.momentum += f.mom_i;
-                    c.suspended -= f.sed;
-                    c.foam += f.foam_i;
-                }
-                // Orographic precipitation enhancement on windward slopes, rain shadow in lee
-                float oro = 1.f;
-                if (have_air_flow && (rain_mm_hr > 0 || snow_mm_hr > 0)) {
-                    Vec2 p = point(i);
-                    Vec3 u = air->velocity({p.x, p.y, ground(i) + 12.f});
-                    float uh = std::max(2.f, length(Vec2{u.x, u.y}));
-                    oro = clampf(1.f + .6f * (u.z / uh), .45f, 1.85f);
-                }
-                c.depth = std::max(0.f, c.depth) + dt * rain_mm_hr * oro / 3600000;
-                c.snow += dt * snow_mm_hr * oro / 3600000;
-                if (!inflows.empty()) {
-                    Vec2 p = point(i);
-                    for (const auto& in : inflows) {
-                        if (in.depth_m <= 0 || in.radius_m <= 0) continue;
-                        Vec2 dp = p - in.center;
-                        if (dot(dp, dp) <= in.radius_m * in.radius_m) {
-                            float target = in.depth_m;
-                            if (c.depth < target) c.depth = lerpf(c.depth, target, saturate(dt * 4.f));
-                            c.depth = std::max(c.depth, .65f * target);
-                            Vec2 target_mom = in.velocity * c.depth;
-                            float alpha = saturate(dt * 3.f);
-                            c.momentum = c.momentum + (target_mom - c.momentum) * alpha;
-                            if (in.sediment > 0) c.suspended = std::max(c.suspended, in.sediment * c.depth);
-                        }
+                for (const auto& in : inflows)
+                    for (int x = 1; x <= last && tiles[t].fed; ++x) {
+                        if (!reaches(in, row + x)) continue;
+                        float target = in.depth_m, alpha = saturate(dt * 3.f);
+                        if (depth[x] < target) depth[x] = lerpf(depth[x], target, saturate(dt * 4.f));
+                        depth[x] = std::max(depth[x], .65f * target);
+                        mx[x] = lerpf(mx[x], in.velocity.x * depth[x], alpha);
+                        my[x] = lerpf(my[x], in.velocity.y * depth[x], alpha);
+                        if (in.sediment > 0) suspended[x] = std::max(suspended[x], in.sediment * depth[x]);
                     }
+                p.derive_velocity(y);
+                for (int x = 1; x <= tile; ++x) {
+                    v[x] = std::sqrt(vx[x] * vx[x] + vy[x] * vy[x]);
+                    d[x] = std::max(.002f, depth[x]);
+                    root[x] = cube_root(d[x]);
                 }
-                if (c.depth < 1e-5f) {
-                    c.momentum = {};
-                    c.bed_change += c.suspended / (1 - r.porosity);
-                    c.suspended = 0;
-                    c.foam = 0;
-                    next[i] = c;
-                    continue;
+                if (r.consistency != 0)
+                    for (int x = 1; x <= tile; ++x) strain[x] = power(v[x] / d[x], r.exponent);
+                if (!field.burn_severity.empty()) std::copy_n(&field.burn_severity[row + 1], last, burn + 1);
+                for (int x = 1; x <= tile; ++x) {
+                    float shear = 1000 * gravity * r.manning * r.manning * v[x] * v[x] / root[x];
+                    float stress = r.yield_pa + r.consistency * strain[x];
+                    float inertia = 1000 * d[x] * std::max(v[x], 1e-7f);
+                    float slow = std::max(0.f, 1 - dt * stress / inertia) / (1 + dt * shear / inertia);
+                    // Exner exchange uses one signed solid volume for both reservoirs.
+                    float entrain = r.erodibility * std::max(0.f, shear - r.critical_shear_pa * (1 - .8f * burn[x]));
+                    float deposit = r.settling_mps * suspended[x] / d[x];
+                    float exchange = clampf(dt * (entrain - deposit), -suspended[x],
+                                            std::max(0.f, .55f * depth[x] - suspended[x]));
+                    float froth = saturate(foam[x] / depth[x] * decay +
+                                           dt * .12f * std::max(0.f, v[x] / std::sqrt(gravity * d[x]) - .8f));
+                    bool dry = depth[x] < 1e-5f;
+                    bed_gain[x] = (dry ? suspended[x] : -exchange) / (1 - r.porosity);
+                    suspended[x] = dry ? 0.f : suspended[x] + exchange;
+                    mx[x] = dry ? 0.f : mx[x] * slow;
+                    my[x] = dry ? 0.f : my[x] * slow;
+                    foam[x] = dry ? 0.f : froth;
                 }
-                float v = length(c.velocity()), d = std::max(.002f, c.depth);
-                float shear = 1000 * gravity * r.manning * r.manning * v * v / std::cbrt(d);
-                float stress = r.yield_pa + r.consistency * std::pow(v / d, r.exponent);
-                c.momentum *= std::max(0.f, 1 - dt * stress / (1000 * d * std::max(v, 1e-7f))) /
-                              (1 + dt * shear / (1000 * d * std::max(v, 1e-7f)));
-                // Exner exchange uses one signed solid volume for both reservoirs.
-                float burn = field.burn_severity.empty() ? 0 : field.burn_severity[i];
-                float entrain = r.erodibility * std::max(0.f, shear - r.critical_shear_pa * (1 - .8f * burn));
-                float deposit = r.settling_mps * c.suspended / d;
-                float exchange =
-                    clampf(dt * (entrain - deposit), -c.suspended, std::max(0.f, .55f * c.depth - c.suspended));
-                c.suspended += exchange;
-                c.bed_change -= exchange / (1 - r.porosity);
-                c.foam = saturate(c.foam / c.depth * std::exp(-1.25f * dt) +
-                                  dt * .12f * std::max(0.f, v / std::sqrt(gravity * d) - .8f));
-                next[i] = c;
+                // Walls keep their state.
+                for (int x = 1; x <= tile && !p.all_open; ++x)
+                    if (p.kind[y][x] != Patch::Open) {
+                        p.set(y, x, x <= last ? cells[row + x] : HydroCell{});
+                        bed_gain[x] = snow_gain[x] = 0;
+                    }
+                p.derive_velocity(y);
+                for (int x = 1; x <= tile; ++x) fastest[x] = std::max(fastest[x], wave_speed(depth[x], vx[x], vy[x]));
+                for (int x = 1; x <= last; ++x) {
+                    const auto& c = cells[row + x];
+                    next[row + x] = {depth[x], {mx[x], my[x]}, suspended[x], c.bed_change + bed_gain[x], foam[x],
+                                     c.snow + snow_gain[x]};
+                }
             }
+            tiles[t].speed = std::ranges::max(fastest);
+            tiles[t].wet = tiles[t].speed > 0;
         };
-        if (air && n >= 2048)
-            air->parallel_for(n, 256, update_range);
-        else
-            update_range(0, n);
-        if (any_snow && have_air_flow) {
+        // Water crosses at most one cell in this time, so a dry tile among dry neighbours stays dry.
+        work.clear();
+        for (int t = 0; t < int(tiles.size()); ++t) {
+            const int x = t % across, y = t / across;
+            auto& state = tiles[t];
+            state.active = rain_mm_hr > 0 || state.wet || state.fed || (x > 0 && tiles[t - 1].wet) ||
+                           (x + 1 < across && tiles[t + 1].wet) || (y > 0 && tiles[t - across].wet) ||
+                           (y + 1 < down && tiles[t + across].wet);
+            if (state.active || !state.settled) work.push_back(t);
+        }
+        run([&](int t) {
+            if (tiles[t].active)
+                advance(t);
+            else
+                each_cell(t, [&](int i) {
+                    next[i] = cells[i];
+                    if (snowing && !solid[i]) next[i].snow += snow * lift_over(i) / 3600000;
+                });
+            tiles[t].settled = !tiles[t].active && !snowing;
+        });
+        if (drifting) {
             for (int i = 0; i < n; ++i) {
                 if (solid[i] || cells[i].snow <= 0) continue;
-                auto p = point(i);
-                auto u = air->velocity({p.x, p.y, ground(i) + 1.5f});
-                float drift = std::max(0.f, length(Vec2{u.x, u.y}) - 5);
+                auto u = exposure[i].wind;
+                float drift = std::max(0.f, length(u) - 5);
                 if (drift <= 0) continue;
                 int dest = i;
                 if (std::abs(u.x) > std::abs(u.y)) {

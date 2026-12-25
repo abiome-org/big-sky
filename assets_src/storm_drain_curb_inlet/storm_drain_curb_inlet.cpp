@@ -390,7 +390,6 @@ struct Site {
         }
         AttrBakeOptions bake;
         bake.compute_height = false;
-        geom_ops::populate_surface_attrs(out, bake);
         // Tangents follow from the normals where they are absent, and nothing here samples a texture.
         auto pack = [](Mesh& m) {
             m.uvs = {};
@@ -406,6 +405,7 @@ struct Site {
         for (auto& m : out.meshes) pack(m);
         for (auto& p : out.prototypes)
             for (auto& m : p.meshes) pack(m);
+        geom_ops::populate_surface_attrs(out, bake);
         out.estimated_mass_kg = mass;
     }
 };

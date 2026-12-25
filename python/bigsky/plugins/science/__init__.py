@@ -13,7 +13,8 @@ from pathlib import Path
 
 from ... import native
 from ...project import ProjectWorkspace, load_json, save_json
-from . import calibration, fire_truth, grouping, optics, residuals
+
+# Every command registers this plugin, so its numerical modules are imported where they are used.
 
 
 def _tile(value):
@@ -51,6 +52,8 @@ def _truth_dates(truth, source):
 
 
 def _handle_residual(args):
+    from . import residuals
+
     p = ProjectWorkspace(args.directory)
     report = residuals.residual(
         p, args.tile, args.sim, args.sim_cir, source=args.source, ref_tif=args.ref_tif, sim_raw=args.sim_raw
@@ -60,6 +63,8 @@ def _handle_residual(args):
 
 
 def _handle_event(args):
+    from . import calibration, fire_truth, residuals
+
     project = ProjectWorkspace(args.directory)
     folder = project.root / "events"
     if args.action == "ingest-fire":
@@ -292,6 +297,8 @@ class SciencePlugin:
         return {"residual": _handle_residual, "event": _handle_event}
 
     def pre_analyze(self, project, rasters, osm):
+        from . import optics
+
         dark, sensor, edge_count = optics.calibrate(rasters.files["naip"])
         registration = optics.register_buildings(rasters, osm["buildings"])
         return {
@@ -302,6 +309,8 @@ class SciencePlugin:
         }
 
     def post_analyze(self, project, rasters, buildings, photos, profile):
+        from . import grouping
+
         groups = grouping.group_buildings(buildings, photos, project.root)
         grouping.contact_sheets(rasters, buildings, groups, photos)
         profile["groups"] = len(groups)
@@ -309,4 +318,4 @@ class SciencePlugin:
 
 PLUGIN = SciencePlugin()
 
-__all__ = ["PLUGIN", "SciencePlugin", "calibration", "fire_truth", "grouping", "optics", "residuals"]
+__all__ = ["PLUGIN", "SciencePlugin"]

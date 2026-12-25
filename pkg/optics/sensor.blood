@@ -14,7 +14,7 @@ namespace optics
 //  8. Deterministic Philox-4x32-10 Poisson shot + dark current + read + PRNU noise
 //  9. 11..14-bit ADC quantization + clipped fraction / SNR / dynamic range metrics
 // 10. Atmospheric haze compensation (`atcor_strength`) + AgX / Maxar / MaxarPan / Natural
-// 11. Derived CIR false-color, NDVI `[-1, 1]`, SWIR burn/geology, & Inferno LWIR thermal
+// 11. NDVI `[-1, 1]`, plus CIR, SWIR burn/geology, & Inferno LWIR thermal images on request
 // ============================================================================
 
 pub const COLOR_NATURAL: u32 = 0u32
@@ -48,14 +48,14 @@ pub struct SensorOutput {
     pub width: u32
     pub height: u32
     pub rgb_display: Vec<f32>
-    pub cir_display: Vec<f32>
     pub ndvi: Vec<f32>
-    pub swir_falsecolor: Vec<f32>
     pub thermal_k: Vec<f32>
-    pub thermal_rgb: Vec<f32>
     pub clipped_fraction: f32
     pub mean_snr_db: f32
     pub dynamic_range_stops: f32
+    // Source of the false-color composites, which are only computed when asked for
+    priv pixels: Vec<DetectedPixel>
+    priv exposure_gain: f32
 }
 
 // ============================================================================
@@ -257,6 +257,8 @@ priv struct Rgbn4 {
     pub n: f32
 }
 
+priv const RGBN_ZERO: Rgbn4 = Rgbn4 { r: 0.0, g: 0.0, b: 0.0, n: 0.0 }
+
 @inline
 priv fn rgbn_add(a: Rgbn4, b: Rgbn4) -> Rgbn4 {
     Rgbn4 { r: a.r + b.r, g: a.g + b.g, b: a.b + b.b, n: a.n + b.n }
@@ -381,22 +383,18 @@ priv fn convolve_1d_rgbn(
     mut dst: Vec<Rgbn4>,
     guide: [f32],
     use_guide: bool,
-) {
+) needs { std.tasks.Tasks } {
     let radius = weights.len() - 1u64
     let wi = w.to_i64()
     let hi = h.to_i64()
-    let y: u64 = 0u64
-    while y < h {
-        let x: u64 = 0u64
-        while x < w {
+    std.tasks.par_for_chunks_mut(mut dst, w, { y, mut row =>
+        for x in 0..w {
             let idx = y * w + x
             let center = src[idx]
             let acc = rgbn_scale(center, weights[0])
             let g_c: f32 = if use_guide { guide[idx] } else { 0.0 }
 
-            let j: u64 = 1u64
-            while j <= radius {
-                let wj = weights[j]
+            for j in 1..=radius {
                 let ji = j.to_i64()
                 let k0: u64 = if vertical {
                     reflect_idx(y.to_i64() - ji, hi) * w + x
@@ -419,14 +417,11 @@ priv fn convolve_1d_rgbn(
                     let c1 = std.f32.abs(g1 - g_c) / std.f32.max(0.01, g1 + g_c)
                     s1 = rgbn_lerp(s1, center, core.smoothstep_f32(0.005, 0.035, c1))
                 }
-                acc = rgbn_add(acc, rgbn_scale(rgbn_add(s0, s1), wj))
-                j += 1u64
+                acc = rgbn_add(acc, rgbn_scale(rgbn_add(s0, s1), weights[j]))
             }
-            dst[idx] = acc
-            x += 1u64
+            row[x] = acc
         }
-        y += 1u64
-    }
+    })
 }
 
 priv fn run_separable_rgbn(
@@ -437,7 +432,7 @@ priv fn run_separable_rgbn(
     mut tmp: Vec<Rgbn4>,
     guide: [f32],
     use_guide: bool,
-) {
+) needs { std.tasks.Tasks } {
     if weights.len() <= 1u64 {
         return
     }
@@ -542,6 +537,11 @@ pub fn linear_to_srgb_f32(x_in: f32) -> f32 {
     }
 }
 
+@inline
+priv fn linear_to_srgb_vec(c: core.Vec3f) -> core.Vec3f {
+    core.vec3f(linear_to_srgb_f32(c.x), linear_to_srgb_f32(c.y), linear_to_srgb_f32(c.z))
+}
+
 /// Sample crisp Inferno / Ironbow LWIR thermal colormap at normalized `t in [0, 1]`.
 pub fn inferno_color(t_in: f32) -> core.Vec3f {
     let t = core.saturate_f32(t_in)
@@ -613,61 +613,115 @@ priv fn apply_detector_channel(
     }
 }
 
-/// Execute the full Optics & Detector Sim v2 post-processing pipeline on a `RenderFrame`.
-pub fn apply_detector(frame: RenderFrame, spec: DetectorSpec) -> SensorOutput {
+/// One pixel after noise, quantization, and atmospheric haze compensation.
+@derive(Copy)
+priv struct DetectedPixel {
+    pub color: Rgbn4
+    pub temp_k: f32
+    // Luminance before haze compensation and its SNR
+    pub luma: f32
+    pub snr_db: f64
+    pub clipped: bool
+}
+
+@inline
+priv fn put_rgb(mut row: [f32], x: u64, c: core.Vec3f) {
+    row[x * 3u64 + 0u64] = c.x
+    row[x * 3u64 + 1u64] = c.y
+    row[x * 3u64 + 2u64] = c.z
+}
+
+@inline
+priv fn natural_srgb(a: f32, b: f32, c: f32) -> core.Vec3f {
+    linear_to_srgb_vec(tonemap_natural(core.vec3f(a, b, c)))
+}
+
+/// Color-Infrared (CIR) false-color image: (NIR, Red, Green).
+pub fn SensorOutput.cir_display(out: SensorOutput) -> Vec<f32> needs { std.tasks.Tasks } {
+    if out.pixels.is_empty() {
+        return []
+    }
+    let w = out.width.to_u64()
+    let gain = out.exposure_gain
+    let rgb: Vec<f32> = Vec.filled(out.pixels.len() * 3u64, 0.0)
+    std.tasks.par_for_chunks_mut(mut rgb, w * 3u64, { y, mut row =>
+        for x in 0..w {
+            let c = out.pixels[y * w + x].color
+            put_rgb(mut row, x, natural_srgb(c.n * gain, c.r * gain, c.g * gain))
+        }
+    })
+    rgb
+}
+
+/// SWIR burn/geology false-color image: (SWIR2, NIR, Red), taking SWIR2 from the detected `frame`.
+pub fn SensorOutput.swir_falsecolor(out: SensorOutput, frame: RenderFrame) -> Vec<f32> needs { std.tasks.Tasks } {
+    if out.pixels.is_empty() {
+        return []
+    }
+    let w = out.width.to_u64()
+    let gain = out.exposure_gain
+    let rgb: Vec<f32> = Vec.filled(out.pixels.len() * 3u64, 0.0)
+    std.tasks.par_for_chunks_mut(mut rgb, w * 3u64, { y, mut row =>
+        for x in 0..w {
+            let i = y * w + x
+            let c = out.pixels[i].color
+            let swir2 = std.f32.max(0.0, frame.swir2_2200[i])
+            put_rgb(mut row, x, natural_srgb(swir2 * gain, c.n * gain, c.r * gain))
+        }
+    })
+    rgb
+}
+
+/// LWIR brightness temperature colorized over the image's own temperature range.
+pub fn SensorOutput.thermal_rgb(out: SensorOutput) -> Vec<f32> {
+    let min_tk: f32 = 1e30
+    let max_tk: f32 = 0.0
+    for tk in out.thermal_k {
+        if tk > 1.0 {
+            if tk < min_tk { min_tk = tk }
+            if tk > max_tk { max_tk = tk }
+        }
+    }
+    let t_lo = if min_tk < 1e20 { min_tk } else { 260.0 }
+    let t_hi = if max_tk > t_lo + 1.0 { max_tk } else { t_lo + 40.0 }
+    colorize_thermal_inferno(out.thermal_k.view_of(), t_lo, t_hi)
+}
+
+/// Radiance image the detector samples: every spatial stage, up to the optional CFA demosaic.
+priv fn focal_plane_image(frame: RenderFrame, spec: DetectorSpec) -> Vec<Rgbn4> needs { std.tasks.Tasks } {
     let w = frame.width.to_u64()
     let h = frame.height.to_u64()
     let npix = w * h
-    if npix == 0u64 {
-        return SensorOutput {
-            width: frame.width,
-            height: frame.height,
-            rgb_display: [],
-            cir_display: [],
-            ndvi: [],
-            swir_falsecolor: [],
-            thermal_k: [],
-            thermal_rgb: [],
-            clipped_fraction: 0.0,
-            mean_snr_db: 0.0,
-            dynamic_range_stops: 0.0,
-        }
-    }
 
     // 1. Pack RGB + NIR into contiguous Rgbn4 working buffers
-    let buf: Vec<Rgbn4> = Vec.with_capacity(npix)
-    let tmp: Vec<Rgbn4> = Vec.with_capacity(npix)
-    let zero4 = Rgbn4 { r: 0.0, g: 0.0, b: 0.0, n: 0.0 }
-    let i: u64 = 0u64
-    while i < npix {
-        let r = std.f32.max(0.0, frame.rgb_hdr[i * 3u64 + 0u64])
-        let g = std.f32.max(0.0, frame.rgb_hdr[i * 3u64 + 1u64])
-        let b = std.f32.max(0.0, frame.rgb_hdr[i * 3u64 + 2u64])
-        let n = std.f32.max(0.0, frame.nir_850[i])
-        buf.push(Rgbn4 { r: r, g: g, b: b, n: n })
-        tmp.push(zero4)
-        i += 1u64
-    }
+    let buf: Vec<Rgbn4> = Vec.filled(npix, RGBN_ZERO)
+    let tmp: Vec<Rgbn4> = Vec.filled(npix, RGBN_ZERO)
+    std.tasks.par_for_chunks_mut(mut buf, w, { y, mut row =>
+        for x in 0..w {
+            let i = y * w + x
+            row[x] = Rgbn4 {
+                r: std.f32.max(0.0, frame.rgb_hdr[i * 3u64 + 0u64]),
+                g: std.f32.max(0.0, frame.rgb_hdr[i * 3u64 + 1u64]),
+                b: std.f32.max(0.0, frame.rgb_hdr[i * 3u64 + 2u64]),
+                n: std.f32.max(0.0, frame.nir_850[i]),
+            }
+        }
+    })
 
     let empty_guide: Vec<f32> = []
 
     // 2. Atmospheric adjacency diffuse scatter (subtle halo when optics/atmo active)
     let mtf = if spec.mtf_nyquist > 0.0 && spec.mtf_nyquist <= 1.0 { spec.mtf_nyquist } else { 1.0 }
     if mtf < 0.9999 && (frame.path_rgb.x + frame.path_rgb.y + frame.path_rgb.z > 0.01) {
-        let orig: Vec<Rgbn4> = Vec.with_capacity(npix)
-        let k: u64 = 0u64
-        while k < npix {
-            orig.push(buf[k])
-            k += 1u64
-        }
+        let orig = buf.clone()
         let adj_w = build_gaussian_weights(2.5)
         run_separable_rgbn(w, h, adj_w.view_of(), mut buf, mut tmp, empty_guide.view_of(), false)
         let frac: f32 = 0.04
-        let m: u64 = 0u64
-        while m < npix {
-            buf[m] = rgbn_lerp(orig[m], buf[m], frac)
-            m += 1u64
-        }
+        std.tasks.par_for_chunks_mut(mut buf, w, { y, mut row =>
+            for x in 0..w {
+                row[x] = rgbn_lerp(orig[y * w + x], row[x], frac)
+            }
+        })
     }
 
     // 3. Lateral chromatic aberration (radial R outward / B inward shift)
@@ -675,39 +729,24 @@ pub fn apply_detector(frame: RenderFrame, spec: DetectorSpec) -> SensorOutput {
         let cx = 0.5 * (w - 1u64).to_f32()
         let cy = 0.5 * (h - 1u64).to_f32()
         let inv_r = 1.0 / std.f32.max(1.0, std.f32.hypot(cx, cy))
-        let y: u64 = 0u64
-        while y < h {
-            let x: u64 = 0u64
-            while x < w {
-                let idx = y * w + x
+        let src = buf.view_of()
+        std.tasks.par_for_chunks_mut(mut tmp, w, { y, mut row =>
+            for x in 0..w {
                 let dx = x.to_f32() - cx
                 let dy = y.to_f32() - cy
                 let r_norm = std.f32.hypot(dx, dy) * inv_r
                 let shift = spec.chromatic_aberration_px * r_norm * inv_r
-                let sr = sample_rgbn_bilinear(buf.view_of(), w, h, x.to_f32() - dx * shift, y.to_f32() - dy * shift)
-                let sb = sample_rgbn_bilinear(buf.view_of(), w, h, x.to_f32() + dx * shift, y.to_f32() + dy * shift)
-                let cur = buf[idx]
-                tmp[idx] = Rgbn4 { r: sr.r, g: cur.g, b: sb.b, n: cur.n }
-                x += 1u64
+                let sr = sample_rgbn_bilinear(src, w, h, x.to_f32() - dx * shift, y.to_f32() - dy * shift)
+                let sb = sample_rgbn_bilinear(src, w, h, x.to_f32() + dx * shift, y.to_f32() + dy * shift)
+                let cur = src[y * w + x]
+                row[x] = Rgbn4 { r: sr.r, g: cur.g, b: sb.b, n: cur.n }
             }
-            y += 1u64
-        }
-        let k: u64 = 0u64
-        while k < npix {
-            buf[k] = tmp[k]
-            k += 1u64
-        }
+        })
+        std.mem.swap(mut buf, mut tmp)
     }
 
     // Snapshot pre-MTF native buffer for local-range-clamped sharpening
-    let native: Vec<Rgbn4> = Vec.with_capacity(if spec.sharpen_strength > 0.0 { npix } else { 0u64 })
-    if spec.sharpen_strength > 0.0 {
-        let k: u64 = 0u64
-        while k < npix {
-            native.push(buf[k])
-            k += 1u64
-        }
-    }
+    let native: Vec<Rgbn4> = if spec.sharpen_strength > 0.0 { buf.clone() } else { [] }
 
     // 4. Native Nyquist-calibrated optical PSF / MTF convolution
     if mtf < 0.9999 {
@@ -718,17 +757,18 @@ pub fn apply_detector(frame: RenderFrame, spec: DetectorSpec) -> SensorOutput {
     // 5. Guided 4:1 pansharpening (preserves pan-resolved high-frequency edges!)
     if spec.pansharpen_ratio > 1.01 && mtf < 0.9999 {
         let pitch = std.f32.min(16.0, spec.pansharpen_ratio)
-        let guide: Vec<f32> = Vec.with_capacity(npix)
-        let k: u64 = 0u64
-        while k < npix {
-            let s = buf[k]
-            let sr = std.f32.max(0.0, s.r - frame.path_rgb.x)
-            let sg = std.f32.max(0.0, s.g - frame.path_rgb.y)
-            let sb = std.f32.max(0.0, s.b - frame.path_rgb.z)
-            let sn = std.f32.max(0.0, s.n - frame.path_nir)
-            guide.push(0.25 * (sr + sg + sb + sn))
-            k += 1u64
-        }
+        let src = buf.view_of()
+        let guide: Vec<f32> = Vec.filled(npix, 0.0)
+        std.tasks.par_for_chunks_mut(mut guide, w, { y, mut row =>
+            for x in 0..w {
+                let s = src[y * w + x]
+                let sr = std.f32.max(0.0, s.r - frame.path_rgb.x)
+                let sg = std.f32.max(0.0, s.g - frame.path_rgb.y)
+                let sb = std.f32.max(0.0, s.b - frame.path_rgb.z)
+                let sn = std.f32.max(0.0, s.n - frame.path_nir)
+                row[x] = 0.25 * (sr + sg + sb + sn)
+            }
+        })
         let residual = std.f32.min(0.999, mtf / std.f32.pow(mtf, 1.0 / (pitch * pitch)))
         let ms_w = build_mtf_weights(residual, pitch)
         run_separable_rgbn(w, h, ms_w.view_of(), mut buf, mut tmp, guide.view_of(), true)
@@ -736,35 +776,32 @@ pub fn apply_detector(frame: RenderFrame, spec: DetectorSpec) -> SensorOutput {
 
     // 6. Veiling glare / solar flare bloom on high-radiance speculars
     if spec.glare_strength > 1e-4 {
-        let glare_buf: Vec<Rgbn4> = Vec.with_capacity(npix)
-        let k: u64 = 0u64
-        while k < npix {
-            let s = buf[k]
-            let luma = 0.2126 * s.r + 0.7152 * s.g + 0.0722 * s.b
-            if luma > 0.85 {
-                let excess = (luma - 0.85) / std.f32.max(1e-4, luma)
-                glare_buf.push(rgbn_scale(s, excess))
-            } else {
-                glare_buf.push(zero4)
+        let src = buf.view_of()
+        let glare_buf: Vec<Rgbn4> = Vec.filled(npix, RGBN_ZERO)
+        std.tasks.par_for_chunks_mut(mut glare_buf, w, { y, mut row =>
+            for x in 0..w {
+                let s = src[y * w + x]
+                let luma = 0.2126 * s.r + 0.7152 * s.g + 0.0722 * s.b
+                if luma > 0.85 {
+                    row[x] = rgbn_scale(s, (luma - 0.85) / std.f32.max(1e-4, luma))
+                }
             }
-            k += 1u64
-        }
+        })
         let glare_w = build_gaussian_weights(4.0)
         run_separable_rgbn(w, h, glare_w.view_of(), mut glare_buf, mut tmp, empty_guide.view_of(), false)
         let gs = core.clamp_f32(spec.glare_strength, 0.0, 2.0)
-        let m: u64 = 0u64
-        while m < npix {
-            buf[m] = rgbn_add(buf[m], rgbn_scale(glare_buf[m], gs))
-            m += 1u64
-        }
+        std.tasks.par_for_chunks_mut(mut buf, w, { y, mut row =>
+            for x in 0..w {
+                row[x] = rgbn_add(row[x], rgbn_scale(glare_buf[y * w + x], gs))
+            }
+        })
     }
 
     // 7. Local-range-clamped MTF compensation sharpening (no ringing overshoot!)
     if spec.sharpen_strength > 0.0 && native.len() == npix {
-        let y: u64 = 0u64
-        while y < h {
-            let x: u64 = 0u64
-            while x < w {
+        let src = buf.view_of()
+        std.tasks.par_for_chunks_mut(mut tmp, w, { y, mut row =>
+            for x in 0..w {
                 let idx = y * w + x
                 let i_l = if x > 0u64 { idx - 1u64 } else { idx }
                 let i_r = if x + 1u64 < w { idx + 1u64 } else { idx }
@@ -787,8 +824,8 @@ pub fn apply_detector(frame: RenderFrame, spec: DetectorSpec) -> SensorOutput {
                 let hi_b = std.f32.max(nc.b, std.f32.max(std.f32.max(nl.b, nr.b), std.f32.max(nu.b, nd.b)))
                 let hi_n = std.f32.max(nc.n, std.f32.max(std.f32.max(nl.n, nr.n), std.f32.max(nu.n, nd.n)))
 
-                let bc = buf[idx]
-                let nb = rgbn_scale(rgbn_add(rgbn_add(buf[i_l], buf[i_r]), rgbn_add(buf[i_u], buf[i_d])), 0.25)
+                let bc = src[idx]
+                let nb = rgbn_scale(rgbn_add(rgbn_add(src[i_l], src[i_r]), rgbn_add(src[i_u], src[i_d])), 0.25)
                 let surf = Rgbn4 {
                     r: bc.r - frame.path_rgb.x,
                     g: bc.g - frame.path_rgb.y,
@@ -799,52 +836,40 @@ pub fn apply_detector(frame: RenderFrame, spec: DetectorSpec) -> SensorOutput {
                 let detail = 0.2126 * (bc.r - nb.r) + 0.7152 * (bc.g - nb.g) + 0.0722 * (bc.b - nb.b)
                 let sh_gain = core.clamp_f32((spec.sharpen_strength * detail) / std.f32.max(0.01, signal), -0.5, 0.5)
 
-                tmp[idx] = Rgbn4 {
+                row[x] = Rgbn4 {
                     r: core.clamp_f32(bc.r + surf.r * sh_gain, lo_r, hi_r),
                     g: core.clamp_f32(bc.g + surf.g * sh_gain, lo_g, hi_g),
                     b: core.clamp_f32(bc.b + surf.b * sh_gain, lo_b, hi_b),
                     n: core.clamp_f32(bc.n + surf.n * sh_gain, lo_n, hi_n),
                 }
-                x += 1u64
             }
-            y += 1u64
-        }
-        let k: u64 = 0u64
-        while k < npix {
-            buf[k] = tmp[k]
-            k += 1u64
-        }
+        })
+        std.mem.swap(mut buf, mut tmp)
     }
 
     // 8. Optional Bayer RGGB mosaic + bilinear demosaic
     if spec.bayer_cfa != 0u32 && w >= 2u64 && h >= 2u64 {
-        let cfa: Vec<f32> = Vec.with_capacity(npix)
-        let y: u64 = 0u64
-        while y < h {
-            let x: u64 = 0u64
-            while x < w {
-                let s = buf[y * w + x]
+        let src = buf.view_of()
+        let cfa: Vec<f32> = Vec.filled(npix, 0.0)
+        std.tasks.par_for_chunks_mut(mut cfa, w, { y, mut row =>
+            for x in 0..w {
+                let s = src[y * w + x]
                 let xe = (x & 1u64) == 0u64
                 let ye = (y & 1u64) == 0u64
-                let raw = if ye && xe {
+                row[x] = if ye && xe {
                     s.r
                 } else if !ye && !xe {
                     s.b
                 } else {
                     s.g
                 }
-                cfa.push(raw)
-                x += 1u64
             }
-            y += 1u64
-        }
+        })
 
         let wi = w.to_i64()
         let hi = h.to_i64()
-        let dy: u64 = 0u64
-        while dy < h {
-            let dx: u64 = 0u64
-            while dx < w {
+        std.tasks.par_for_chunks_mut(mut buf, w, { dy, mut row =>
+            for dx in 0..w {
                 let idx = dy * w + dx
                 let xm = reflect_idx(dx.to_i64() - 1i64, wi)
                 let xp = reflect_idx(dx.to_i64() + 1i64, wi)
@@ -887,20 +912,36 @@ pub fn apply_detector(frame: RenderFrame, spec: DetectorSpec) -> SensorOutput {
                     g_out = 0.25 * (c_l + c_r + c_u + c_d)
                     b_out = c_c
                 }
-                buf[idx] = Rgbn4 { r: r_out, g: g_out, b: b_out, n: buf[idx].n }
-                dx += 1u64
+                row[dx] = Rgbn4 { r: r_out, g: g_out, b: b_out, n: row[dx].n }
             }
-            dy += 1u64
+        })
+    }
+    buf
+}
+
+/// Execute the full Optics & Detector Sim v2 post-processing pipeline on a `RenderFrame`.
+pub fn apply_detector(frame: RenderFrame, spec: DetectorSpec) -> SensorOutput needs { std.tasks.Tasks } {
+    let w = frame.width.to_u64()
+    let h = frame.height.to_u64()
+    let npix = w * h
+    if npix == 0u64 {
+        return SensorOutput {
+            width: frame.width,
+            height: frame.height,
+            rgb_display: [],
+            ndvi: [],
+            thermal_k: [],
+            clipped_fraction: 0.0,
+            mean_snr_db: 0.0,
+            dynamic_range_stops: 0.0,
+            pixels: [],
+            exposure_gain: 1.0,
         }
     }
 
-    // 9..11. Philox-4x32-10 noise, ADC quantization, atcor, tone mapping, & derived products
-    let rgb_display: Vec<f32> = Vec.with_capacity(npix * 3u64)
-    let cir_display: Vec<f32> = Vec.with_capacity(npix * 3u64)
-    let ndvi: Vec<f32> = Vec.with_capacity(npix)
-    let swir_falsecolor: Vec<f32> = Vec.with_capacity(npix * 3u64)
-    let thermal_k: Vec<f32> = Vec.with_capacity(npix)
+    let buf = focal_plane_image(frame, spec)
 
+    // 9. Philox-4x32-10 noise, ADC quantization, & atmospheric haze compensation
     let k0 = (spec.seed & 0xffffffffu64).to_u32()
     let k1 = (spec.seed >> 32u64).to_u32()
     let prnu_s = std.f32.max(0.0, spec.prnu_sigma)
@@ -918,116 +959,108 @@ pub fn apply_detector(frame: RenderFrame, spec: DetectorSpec) -> SensorOutput {
     let exp_gain = std.f32.exp2(spec.exposure_ev)
     let atcor = core.saturate_f32(spec.atcor_strength) * 0.65
 
+    let noisy = prnu_s > 0.0 || gain > 0.0
+    let blank = DetectedPixel { color: RGBN_ZERO, temp_k: 0.0, luma: 0.0, snr_db: 0.0, clipped: false }
+    let pixels: Vec<DetectedPixel> = Vec.filled(npix, blank)
+    std.tasks.par_for_chunks_mut(mut pixels, w, { y, mut row =>
+        for x in 0..w {
+            let idx = y * w + x
+            let s = buf[idx]
+
+            let shot = RGBN_ZERO
+            let prnu = RGBN_ZERO
+            if noisy {
+                let (rs0, rs1, rs2, rs3) = philox4x32_10(idx.to_u32(), 0x1337u32, x.to_u32(), y.to_u32(), k0, k1)
+                let (rp0, rp1, rp2, rp3) = philox4x32_10(x.to_u32(), y.to_u32(), 0x50F7u32, 0xA5A5u32, k0, k1)
+                let (n_r, n_g) = box_muller_pair(rs0, rs1)
+                let (n_b, n_n) = box_muller_pair(rs2, rs3)
+                let (p_r, p_g) = box_muller_pair(rp0, rp1)
+                let (p_b, p_n) = box_muller_pair(rp2, rp3)
+                shot = Rgbn4 { r: n_r, g: n_g, b: n_b, n: n_n }
+                prnu = Rgbn4 { r: p_r, g: p_g, b: p_b, n: p_n }
+            }
+
+            let (r_det, cl_r) = apply_detector_channel(s.r, prnu_s, gain, read_e, dark_e, levels, shot.r, prnu.r)
+            let (g_det, cl_g) = apply_detector_channel(s.g, prnu_s, gain, read_e, dark_e, levels, shot.g, prnu.g)
+            let (b_det, cl_b) = apply_detector_channel(s.b, prnu_s, gain, read_e, dark_e, levels, shot.b, prnu.b)
+            let (n_det, _cl_n) = apply_detector_channel(s.n, prnu_s, gain, read_e, dark_e, levels, shot.n, prnu.n)
+
+            let luma_lin = 0.2126 * r_det + 0.7152 * g_det + 0.0722 * b_det
+            let snr_db: f64 = 0.0
+            if luma_lin > 1e-5 && gain > 0.0 {
+                let sig_e = luma_lin * gain
+                let noise_e = core.safe_sqrt_f32(sig_e + dark_e + read_e * read_e)
+                let snr_lin = sig_e / std.f32.max(1e-6, noise_e)
+                snr_db = 20.0 * std.f64.log10(std.f64.max(1e-4, snr_lin.to_f64()))
+            }
+
+            // LWIR brightness temperature with subtle NEDT noise when detector noise active
+            let tk_raw = frame.lwir_temp_k[idx]
+            row[x] = DetectedPixel {
+                color: Rgbn4 {
+                    r: std.f32.max(0.0, r_det - atcor * frame.path_rgb.x),
+                    g: std.f32.max(0.0, g_det - atcor * frame.path_rgb.y),
+                    b: std.f32.max(0.0, b_det - atcor * frame.path_rgb.z),
+                    n: std.f32.max(0.0, n_det - atcor * frame.path_nir),
+                },
+                temp_k: if tk_raw > 1.0 && gain > 0.0 { std.f32.max(1.0, tk_raw + 0.06 * shot.n) } else { tk_raw },
+                luma: luma_lin,
+                snr_db: snr_db,
+                clipped: cl_r || cl_g || cl_b,
+            }
+        }
+    })
+
+    // Radiometric SNR & dynamic range statistics, summed in pixel order so the result does not depend
+    // on how the rows were scheduled
     let clipped_count: u64 = 0u64
     let snr_sum_db: f64 = 0.0
     let snr_count: u64 = 0u64
     let min_pos_luma: f32 = 1e30
     let max_pos_luma: f32 = 0.0
-    let min_tk: f32 = 1e30
-    let max_tk: f32 = 0.0
-
-    let y: u64 = 0u64
-    while y < h {
-        let x: u64 = 0u64
-        while x < w {
-            let idx = y * w + x
-            let s = buf[idx]
-
-            let (rs0, rs1, rs2, rs3) = philox4x32_10(idx.to_u32(), 0x1337u32, x.to_u32(), y.to_u32(), k0, k1)
-            let (rp0, rp1, rp2, rp3) = philox4x32_10(x.to_u32(), y.to_u32(), 0x50F7u32, 0xA5A5u32, k0, k1)
-            let (n_r, n_g) = box_muller_pair(rs0, rs1)
-            let (n_b, n_n) = box_muller_pair(rs2, rs3)
-            let (p_r, p_g) = box_muller_pair(rp0, rp1)
-            let (p_b, p_n) = box_muller_pair(rp2, rp3)
-
-            let (r_det, cl_r) = apply_detector_channel(s.r, prnu_s, gain, read_e, dark_e, levels, n_r, p_r)
-            let (g_det, cl_g) = apply_detector_channel(s.g, prnu_s, gain, read_e, dark_e, levels, n_g, p_g)
-            let (b_det, cl_b) = apply_detector_channel(s.b, prnu_s, gain, read_e, dark_e, levels, n_b, p_b)
-            let (n_det, _cl_n) = apply_detector_channel(s.n, prnu_s, gain, read_e, dark_e, levels, n_n, p_n)
-            if cl_r || cl_g || cl_b {
-                clipped_count += 1u64
+    for p in pixels {
+        if p.clipped {
+            clipped_count += 1u64
+        }
+        if p.luma > 1e-5 {
+            if p.luma < min_pos_luma { min_pos_luma = p.luma }
+            if p.luma > max_pos_luma { max_pos_luma = p.luma }
+            if gain > 0.0 {
+                snr_sum_db += p.snr_db
+                snr_count += 1u64
             }
+        }
+    }
 
-            // Radiometric SNR & dynamic range statistics
-            let luma_lin = 0.2126 * r_det + 0.7152 * g_det + 0.0722 * b_det
-            if luma_lin > 1e-5 {
-                if luma_lin < min_pos_luma { min_pos_luma = luma_lin }
-                if luma_lin > max_pos_luma { max_pos_luma = luma_lin }
-                if gain > 0.0 {
-                    let sig_e = luma_lin * gain
-                    let noise_e = core.safe_sqrt_f32(sig_e + dark_e + read_e * read_e)
-                    let snr_lin = sig_e / std.f32.max(1e-6, noise_e)
-                    snr_sum_db += 20.0 * std.f64.log10(std.f64.max(1e-4, snr_lin.to_f64()))
-                    snr_count += 1u64
-                }
-            }
-
-            // Atmospheric path radiance compensation
-            let r_c = std.f32.max(0.0, r_det - atcor * frame.path_rgb.x)
-            let g_c = std.f32.max(0.0, g_det - atcor * frame.path_rgb.y)
-            let b_c = std.f32.max(0.0, b_det - atcor * frame.path_rgb.z)
-            let n_c = std.f32.max(0.0, n_det - atcor * frame.path_nir)
-
-            // Normalized Difference Vegetation Index in [-1, 1] from linear radiometric NIR & Red
-            let ndvi_den = n_c + r_c
-            let ndvi_v = if ndvi_den > 1e-6 {
-                core.clamp_f32((n_c - r_c) / ndvi_den, -1.0, 1.0)
-            } else {
-                0.0
-            }
-            ndvi.push(ndvi_v)
-
-            // RGB display tone mapping + sRGB transfer
-            let col = core.vec3f(r_c * exp_gain, g_c * exp_gain, b_c * exp_gain)
+    // 10. RGB display tone mapping + sRGB transfer
+    let rgb_display: Vec<f32> = Vec.filled(npix * 3u64, 0.0)
+    std.tasks.par_for_chunks_mut(mut rgb_display, w * 3u64, { y, mut row =>
+        for x in 0..w {
+            let c = pixels[y * w + x].color
+            let col = core.vec3f(c.r * exp_gain, c.g * exp_gain, c.b * exp_gain)
             let tm = if spec.color_profile == COLOR_AGX {
                 tonemap_agx(col)
             } else if spec.color_profile == COLOR_MAXAR {
                 tonemap_maxar(col)
             } else if spec.color_profile == COLOR_MAXAR_PAN {
-                let pan = (0.26 * r_c + 0.42 * g_c + 0.14 * b_c + 0.18 * n_c) * exp_gain
+                let pan = (0.26 * c.r + 0.42 * c.g + 0.14 * c.b + 0.18 * c.n) * exp_gain
                 let pv = tonemap_maxar(core.vec3f(pan, pan, pan))
                 core.vec3f(pv.y, pv.y, pv.y)
             } else {
                 tonemap_natural(col)
             }
-            rgb_display.push(linear_to_srgb_f32(tm.x))
-            rgb_display.push(linear_to_srgb_f32(tm.y))
-            rgb_display.push(linear_to_srgb_f32(tm.z))
-
-            // Color-Infrared (CIR) false-color: (NIR, Red, Green)
-            let cir_tm = tonemap_natural(core.vec3f(n_c * exp_gain, r_c * exp_gain, g_c * exp_gain))
-            cir_display.push(linear_to_srgb_f32(cir_tm.x))
-            cir_display.push(linear_to_srgb_f32(cir_tm.y))
-            cir_display.push(linear_to_srgb_f32(cir_tm.z))
-
-            // SWIR burn/geology false-color: (SWIR2, NIR, Red)
-            let sw2 = std.f32.max(0.0, frame.swir2_2200[idx])
-            let sw_tm = tonemap_natural(core.vec3f(sw2 * exp_gain, n_c * exp_gain, r_c * exp_gain))
-            swir_falsecolor.push(linear_to_srgb_f32(sw_tm.x))
-            swir_falsecolor.push(linear_to_srgb_f32(sw_tm.y))
-            swir_falsecolor.push(linear_to_srgb_f32(sw_tm.z))
-
-            // LWIR brightness temperature with subtle NEDT noise when detector noise active
-            let tk_raw = frame.lwir_temp_k[idx]
-            let tk = if tk_raw > 1.0 && gain > 0.0 {
-                std.f32.max(1.0, tk_raw + 0.06 * n_n)
-            } else {
-                tk_raw
-            }
-            thermal_k.push(tk)
-            if tk > 1.0 {
-                if tk < min_tk { min_tk = tk }
-                if tk > max_tk { max_tk = tk }
-            }
-
-            x += 1u64
+            put_rgb(mut row, x, linear_to_srgb_vec(tm))
         }
-        y += 1u64
-    }
+    })
 
-    let t_lo = if min_tk < 1e20 { min_tk } else { 260.0 }
-    let t_hi = if max_tk > t_lo + 1.0 { max_tk } else { t_lo + 40.0 }
-    let thermal_rgb = colorize_thermal_inferno(thermal_k.view_of(), t_lo, t_hi)
+    // 11. Normalized Difference Vegetation Index in [-1, 1] from linear radiometric NIR & Red
+    let ndvi: Vec<f32> = Vec.with_capacity(npix)
+    let thermal_k: Vec<f32> = Vec.with_capacity(npix)
+    for p in pixels {
+        let den = p.color.n + p.color.r
+        ndvi.push(if den > 1e-6 { core.clamp_f32((p.color.n - p.color.r) / den, -1.0, 1.0) } else { 0.0 })
+        thermal_k.push(p.temp_k)
+    }
 
     let clipped_fraction = clipped_count.to_f32() / npix.to_f32()
     let mean_snr_db: f32 = if snr_count > 0u64 {
@@ -1047,13 +1080,12 @@ pub fn apply_detector(frame: RenderFrame, spec: DetectorSpec) -> SensorOutput {
         width: frame.width,
         height: frame.height,
         rgb_display: move rgb_display,
-        cir_display: move cir_display,
         ndvi: move ndvi,
-        swir_falsecolor: move swir_falsecolor,
         thermal_k: move thermal_k,
-        thermal_rgb: move thermal_rgb,
         clipped_fraction: clipped_fraction,
         mean_snr_db: mean_snr_db,
         dynamic_range_stops: dynamic_range_stops,
+        pixels: move pixels,
+        exposure_gain: exp_gain,
     }
 }

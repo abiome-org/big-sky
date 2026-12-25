@@ -708,7 +708,7 @@ struct Bins {
         size_t apronMesh = asset.meshes.size();
         yard();
 
-        geom_ops::populate_surface_attrs(asset);
+        geom_ops::bake_surface_attrs(asset);
         for (size_t b = 0; b < bins.size(); b++)
             colour(asset.meshes[skins[b]], [&](Vec3 p, Vec3 n, SurfaceAttrs &a) { return enamel(bins[b], p, n, a); });
         colour(asset.meshes[lidMesh], [&](Vec3 p, Vec3 n, SurfaceAttrs &a) {

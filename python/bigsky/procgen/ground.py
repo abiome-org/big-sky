@@ -12,7 +12,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy import ndimage
 
-from .geometry import beyond, fractal_noise, polyline_nearest, smoothstep
+from .geometry import beyond, fractal_noise, polyline_nearest, resample, smoothstep
 from .site import Site
 
 GROUND, CLIFF, GRASS, WATER, ROAD, CONCRETE = 1, 2, 3, 4, 5, 14
@@ -234,12 +234,17 @@ def _paving(site: Site) -> tuple[dict[str, np.ndarray], np.ndarray]:
     t = site.terrain
     paving = {name: np.zeros(t.dem.shape) for name in PAVING}
     held = smoothstep(2.5, 0.0, site.road_distance).astype(float)
+    cell = max(t.dx, t.dy)
     for road in site.roads:
         if road.get("surface") == "ground" or road["material"] in ("gravel_road", "sierra_soil"):
             continue
-        d, _, _ = polyline_nearest(road["points_xy"], t.X, t.Y)
+        # Squares around points a metre apart hold every cell the road touches, and the rest of the tile needs no search.
+        half, near = road["width_m"] / 2, np.zeros(t.dem.shape, bool)
+        for x, y in resample(road["points_xy"], 1.0):
+            near[t.window(x, y, half + 0.5 * cell + 0.5)] = True
+        d, _, _ = polyline_nearest(road["points_xy"], t.X[near], t.Y[near])
         share = paving["concrete" if "concrete" in road["material"] else "asphalt"]
-        np.maximum(share, 1 - smoothstep(-0.5, 0.5, (d - road["width_m"] / 2) / max(t.dx, t.dy)), out=share)
+        share[near] = np.maximum(share[near], 1 - smoothstep(-0.5, 0.5, (d - half) / cell))
     paving["asphalt"] *= 1 - paving["concrete"]
     built = [p for p in site.placements if p.variant.asset not in CROPS and p.asset.structure]
     return paving, np.maximum.reduce([held, _footprints(site, built), _fields(site)])

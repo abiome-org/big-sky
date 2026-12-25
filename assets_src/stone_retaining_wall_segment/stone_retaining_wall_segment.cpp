@@ -636,6 +636,7 @@ struct Wall {
         yard(h, 34);
         h.preferred_target_z = .5f * height;
         h.preferred_camera_dist = 10;
+        for (auto& m : out.meshes) trim(m);
         geom_ops::populate_surface_attrs(out);
         double volume = 2 * (half + back) * (height + .34) * thick;
         out.estimated_mass_kg = volume * .84 * 2670;
@@ -645,7 +646,6 @@ struct Wall {
                 a.wear = wear * (.1f + .3f * a.drip_factor);
                 a.moisture = .12f * env.moisture * smoothstep(.5f, 0, a.height_above_ground);
             }
-            trim(m);
         }
     }
 };

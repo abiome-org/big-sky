@@ -1,4 +1,5 @@
 #include "sierra/geom_ops.hpp"
+#include "bake_watch.hpp"
 #include "sierra/ground_gen.hpp"
 
 #include <embree4/rtcore.h>
@@ -12,6 +13,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace sierra::geom_ops {
 namespace {
@@ -993,20 +995,38 @@ struct BakeScene {
     }
 };
 
-bool blocked(RTCScene scene, Vec3 origin, Vec3 dir, float range) {
-    RTCRay ray{};
-    ray.org_x = origin.x;
-    ray.org_y = origin.y;
-    ray.org_z = origin.z;
-    ray.dir_x = dir.x;
-    ray.dir_y = dir.y;
-    ray.dir_z = dir.z;
-    ray.tnear = 1e-5f;
-    ray.tfar = range;
-    ray.mask = ~0u;
-    rtcOccluded1(scene, &ray);
-    return ray.tfar < 0;
-}
+// Up to sixteen occlusion rays, traced together.
+class RayPacket {
+    alignas(64) RTCRay16 rays{};
+    alignas(64) int valid[16]{};
+    int count = 0;
+
+public:
+    void add(Vec3 origin, Vec3 dir, float range) {
+        int i = count++;
+        valid[i] = -1;
+        rays.org_x[i] = origin.x;
+        rays.org_y[i] = origin.y;
+        rays.org_z[i] = origin.z;
+        rays.dir_x[i] = dir.x;
+        rays.dir_y[i] = dir.y;
+        rays.dir_z[i] = dir.z;
+        rays.tnear[i] = 1e-5f;
+        rays.tfar[i] = range;
+        rays.mask[i] = ~0u;
+    }
+    // One bit for each ray that nothing blocks, in the order they were added. Empties the packet.
+    uint32_t trace(RTCScene scene) {
+        uint32_t open = 0;
+        if (count) rtcOccluded16(valid, scene, &rays);
+        for (int i = 0; i < count; ++i) {
+            open |= uint32_t(!(rays.tfar[i] < 0)) << i;
+            valid[i] = 0;
+        }
+        count = 0;
+        return open;
+    }
+};
 
 void bake_rays(std::vector<Mesh>& meshes, RTCScene scene, const AttrBakeOptions& opts) {
     struct Batch {
@@ -1022,6 +1042,7 @@ void bake_rays(std::vector<Mesh>& meshes, RTCScene scene, const AttrBakeOptions&
     int samples = std::max(1, opts.ao_samples);
     std::atomic<size_t> cursor{0};
     auto worker = [&] {
+        RayPacket rays;
         while (true) {
             size_t index = cursor.fetch_add(1, std::memory_order_relaxed);
             if (index >= batches.size()) return;
@@ -1031,20 +1052,35 @@ void bake_rays(std::vector<Mesh>& meshes, RTCScene scene, const AttrBakeOptions&
                 Vec3 n = mesh->normals[i], origin = mesh->positions[i] + n * .00018f;
                 Basis basis = Basis::from_normal(n);
                 float rotation = hash_float(i) * kTwoPi;
+                std::array<Vec3, 16> dirs;
                 int open = 0, sky = 0;
-                for (int k = 0; k < samples; ++k) {
-                    float angle = rotation + k * 2.39996323f, r2 = (k + .5f) / samples;
-                    Vec3 dir{std::sqrt(r2) * std::cos(angle), std::sqrt(r2) * std::sin(angle), std::sqrt(1 - r2)};
-                    if (opts.compute_ao && !blocked(scene, origin, basis.to_world(dir), opts.ao_radius)) ++open;
-                    if (opts.compute_sky_exposure && dot(n, dir) > 0 && !blocked(scene, origin, dir, 1e6f)) ++sky;
+                for (int first = 0; first < samples; first += 16) {
+                    int batch = std::min(16, samples - first);
+                    for (int j = 0; j < batch; ++j) {
+                        int k = first + j;
+                        float angle = rotation + k * 2.39996323f, r2 = (k + .5f) / samples;
+                        dirs[j] = {std::sqrt(r2) * std::cos(angle), std::sqrt(r2) * std::sin(angle), std::sqrt(1 - r2)};
+                    }
+                    if (opts.compute_ao) {
+                        for (int j = 0; j < batch; ++j) rays.add(origin, basis.to_world(dirs[j]), opts.ao_radius);
+                        open += std::popcount(rays.trace(scene));
+                    }
+                    if (opts.compute_sky_exposure) {
+                        for (int j = 0; j < batch; ++j)
+                            if (dot(n, dirs[j]) > 0) rays.add(origin, dirs[j], 1e6f);
+                        sky += std::popcount(rays.trace(scene));
+                    }
                 }
                 if (opts.compute_ao) a.ao = float(open) / samples;
                 if (opts.compute_sky_exposure) {
                     a.sky_exposure = float(sky) / samples;
                     // A vertical rain path feeds streaks down exposed walls.
                     // Ledges interrupt the run and trap wet debris.
-                    float rain = blocked(scene, origin, {0, 0, 1}, 1e6f) ? 0 : 1;
-                    float ledge = blocked(scene, origin, {0, 0, -1}, .35f) ? 1 : 0;
+                    rays.add(origin, {0, 0, 1}, 1e6f);
+                    rays.add(origin, {0, 0, -1}, .35f);
+                    uint32_t clear = rays.trace(scene);
+                    float rain = clear & 1 ? 1 : 0;
+                    float ledge = clear & 2 ? 0 : 1;
                     float wall = 1 - std::abs(n.z);
                     a.drip_factor = saturate(wall * (.45f * rain + .45f * a.sky_exposure + .1f * ledge) +
                                              .22f * (1 - a.ao) * ledge);
@@ -1059,7 +1095,7 @@ void bake_rays(std::vector<Mesh>& meshes, RTCScene scene, const AttrBakeOptions&
 }
 } // namespace
 
-void populate_surface_attrs(AssetGeometry& asset, const AttrBakeOptions& opts) {
+void bake_surface_attrs(AssetGeometry& asset, const AttrBakeOptions& opts) {
     auto prepare = [&](auto& meshes) {
         for (auto& m : meshes) {
             ensure_attrs(m);
@@ -1119,6 +1155,83 @@ void populate_surface_attrs(AssetGeometry& asset, const AttrBakeOptions& opts) {
         if (!p.sub_instances.empty()) bake(p.meshes, p.curves, p.sub_instances);
     bake(asset.meshes, asset.curves, asset.instances);
     if (rtcGetDeviceError(device) != RTC_ERROR_NONE) throw std::runtime_error("Embree surface bake failed");
+}
+
+namespace {
+thread_local bool only_geometry = false;
+thread_local BakeWatch* watch = nullptr;
+
+// Made-up values over the whole range, both ends included. A generator that reads them after all then most likely changes
+// its geometry, and LoadedAssetPlugin::generate notices.
+void make_up_attrs(std::vector<Mesh>& meshes, const AttrBakeOptions& opts) {
+    uint32_t n = 0;
+    auto value = [&] { return saturate(1.2f * hash_float(n++) - .1f); };
+    for (auto& m : meshes)
+        for (auto& a : m.attrs) {
+            if (opts.compute_curvature) a.curvature = 2 * value() - 1;
+            if (opts.compute_ao) a.ao = value();
+            if (opts.compute_sky_exposure) {
+                a.sky_exposure = value();
+                a.drip_factor = value();
+            }
+        }
+}
+} // namespace
+
+GeometryOnlyScope::GeometryOnlyScope(bool active) : outer_(std::exchange(only_geometry, active)) {}
+GeometryOnlyScope::~GeometryOnlyScope() { only_geometry = outer_; }
+
+BakeWatch::BakeWatch() : outer(std::exchange(watch, this)) {}
+BakeWatch::~BakeWatch() { watch = outer; }
+
+uint64_t geometry_hash(const AssetGeometry& asset) {
+    uint64_t hash = 0;
+    auto add = [&](const auto&... arrays) {
+        auto one = [&](const auto& v) {
+            std::string_view bytes(reinterpret_cast<const char*>(v.data()), v.size() * sizeof(v[0]));
+            hash = splitmix64(hash ^ std::hash<std::string_view>{}(bytes));
+        };
+        (one(arrays), ...);
+    };
+    auto values = [&](auto... x) { add(std::array{float(x)...}); };
+    auto surfaces = [&](const auto& meshes, const auto& curves, const auto& groups) {
+        for (auto& m : meshes) {
+            if (m.empty()) continue;
+            add(m.positions, m.normals, m.tangents, m.uvs, m.indices, m.face_materials, m.face_parts, m.vertex_albedo);
+            values(m.default_material, m.default_part, m.double_sided, m.albedo_blend);
+        }
+        for (auto& c : curves) {
+            if (c.empty()) continue;
+            add(c.vertices, c.indices, c.vertex_tints, c.vertex_v);
+            values(int(c.type), c.material, c.part);
+        }
+        for (auto& g : groups) {
+            if (!g.count()) continue;
+            values(g.prototype_index);
+            add(g.transforms);
+            for (auto& s : g.states)
+                values(s.instance_id, s.part_override, s.material_override, s.tint_scale.x, s.tint_scale.y, s.tint_scale.z,
+                       s.nir_scale, s.weathering, s.moisture, s.scorch, s.snow, s.char_temp_k);
+        }
+    };
+    surfaces(asset.meshes, asset.curves, asset.instances);
+    for (size_t i = 0; i < asset.prototypes.size(); ++i) {
+        auto& p = asset.prototypes[i];
+        values(i);
+        surfaces(p.meshes, p.curves, p.sub_instances);
+    }
+    return hash;
+}
+
+void populate_surface_attrs(AssetGeometry& asset, const AttrBakeOptions& opts) {
+    AttrBakeOptions wanted = opts;
+    if (only_geometry) wanted.compute_curvature = wanted.compute_ao = wanted.compute_sky_exposure = false;
+    bake_surface_attrs(asset, wanted);
+    if (!watch) return;
+    if (!watch->geometry) watch->geometry = geometry_hash(asset);
+    if (!only_geometry) return;
+    make_up_attrs(asset.meshes, opts);
+    for (auto& p : asset.prototypes) make_up_attrs(p.meshes, opts);
 }
 
 namespace {

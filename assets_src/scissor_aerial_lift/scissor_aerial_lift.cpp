@@ -633,7 +633,7 @@ struct Machine {
     // The terrain around the pad carries neutral attributes. Ease the baked ones
     // back to neutral so shading is continuous across the rim.
     void bake() {
-        geom_ops::populate_surface_attrs(asset);
+        geom_ops::bake_surface_attrs(asset);
         for (auto& m : asset.meshes)
             if (m.name == "Working surface")
                 for (auto& a : m.attrs) {

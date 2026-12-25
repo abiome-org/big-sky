@@ -45,6 +45,12 @@ sierra procgen --kind forest --biome southern_cypress_swamp --seed 42 --out ./wo
 
 `sierra_tile` automatically meters perspective exposure (`lens.hpp`), loads `build/plugins/science.so` volumetric clouds (unless `SIERRA_NO_PLUGINS=1`), and composites the stitched 8 km `region` backdrop.
 
+Most of a render's cost is compiling the tile. Put several cameras, suns or presets of one tile into one run, with `--next` between their options:
+
+```sh
+./build/sierra_tile --tile tile.json --out renders/noon --sun-elev 60 --next --tile tile.json --out renders/dusk --sun-elev 8
+```
+
 ## Optional `science` plugin commands
 
 When the unified `science` plugin is enabled (default; disable with `SIERRA_NO_PLUGINS=1`), additional analysis and hazard tools are available:

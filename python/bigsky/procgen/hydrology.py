@@ -21,8 +21,8 @@ from scipy.signal import lfilter
 from scipy.spatial import cKDTree
 
 from .contract import HydroBody, HydroContract
-from .erosion import Landscape, at_once, blur, noise
-from .geometry import fractal_noise, lerp, rng_for, smoothstep
+from .erosion import Landscape, blur, noise
+from .geometry import at_once, fractal_noise, lerp, rng_for, smoothstep
 
 G = 9.81
 RIVER_M = 12.0  # a stream this wide is a river

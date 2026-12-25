@@ -888,7 +888,7 @@ struct Greenhouse {
         // Panes are transparent to skylight, so bake exposure without them.
         Mesh panes = std::move(out.meshes.back());
         out.meshes.pop_back();
-        geom_ops::populate_surface_attrs(out);
+        geom_ops::bake_surface_attrs(out);
         out.meshes.push_back(std::move(panes));
         for (auto& m : out.meshes) {
             for (auto& a : m.attrs) {

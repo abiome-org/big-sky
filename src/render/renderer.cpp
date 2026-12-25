@@ -814,7 +814,11 @@ bool save_composite(const std::string& path, const SatelliteImage& image, Channe
 
 } // namespace
 
-RenderResult render_scene(const RenderScene& scene, const CameraSpec& camera, const RenderOptions& opts) {
+SceneCache::SceneCache() = default;
+SceneCache::~SceneCache() = default;
+void SceneCache::clear() { models.reset(); }
+
+RenderResult render_scene(const RenderScene& scene, const CameraSpec& camera, const RenderOptions& opts, SceneCache* cache) {
     using Clock = std::chrono::steady_clock;
     auto start = Clock::now();
     auto elapsed = [&] {
@@ -859,7 +863,14 @@ RenderResult render_scene(const RenderScene& scene, const CameraSpec& camera, co
     if (opts.denoise && opts.spp >= 24) rse.resize(count);
 
     {
-        World world(scene,projection.anchor,opts.measure_visibility);
+        SceneCache single;
+        auto& models = (cache ? cache : &single)->models;
+        // Embree fixes at build time whether a scene can report the instances behind the first hit.
+        if (!models || models->visibility != opts.measure_visibility) {
+            models = std::make_unique<Models>();
+            models->visibility = opts.measure_visibility;
+        }
+        World world(*models,scene,projection.anchor);
         AABB bounds = world.bounds();
         AABB land = bounds;
         land.expand(world.backdrop_bounds());

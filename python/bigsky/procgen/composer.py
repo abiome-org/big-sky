@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import hashlib
 import json
 import math
+import os
+import pickle
 from collections import Counter
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
+import scipy
 
 from .. import native
 from . import biomes
@@ -91,9 +97,43 @@ class Scene:
         return path
 
 
-@lru_cache(maxsize=2)  # a region takes seconds to erode and serves any number of tiles
+KEPT_REGIONS = 8  # on the disk, at about 160 MB each
+# The modules that Region.generate runs, read when this process imports them, so that a region is never taken for the
+# work of code that has changed since.
+_REGION_CODE = hashlib.sha256(f"{np.__version__} {scipy.__version__}".encode())
+for _name in ("contract", "earthwork", "erosion", "geometry", "hydrology", "region", "terrain"):
+    _REGION_CODE.update(Path(__file__).with_name(f"{_name}.py").read_bytes())
+
+
+@lru_cache(maxsize=2)
 def _country(climate: str, seed: int) -> Region:
-    return Region.generate(climate, seed)
+    """The region of a climate and seed, from the user's cache folder if any process has generated it before.
+
+    A region takes seconds to erode and serves any number of tiles.
+    """
+    folder = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "bigsky/regions"
+    path = folder / f"{climate}_{seed}_{_REGION_CODE.hexdigest()[:16]}.pickle"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        file = path.open("a+b")
+    except OSError:  # a sandbox without a writable home
+        return Region.generate(climate, seed)
+    with file:
+        fcntl.flock(file, fcntl.LOCK_EX)  # processes that want the same region wait for the first to make it
+        file.seek(0)
+        try:
+            land = pickle.load(file)
+        except (EOFError, pickle.UnpicklingError):  # new, or cut short by a crash or a full disk
+            land = Region.generate(climate, seed)
+            # A full disk may only show when the last bytes are flushed, so that has to happen inside suppress() too.
+            with contextlib.suppress(OSError), open(file.fileno(), "wb", closefd=False) as out:
+                out.truncate(0)
+                pickle.dump(land, out, pickle.HIGHEST_PROTOCOL)
+    with contextlib.suppress(FileNotFoundError):  # other processes clear the folder too
+        os.utime(path)
+        for old in sorted(folder.glob("*.pickle"), key=lambda p: p.stat().st_mtime)[:-KEPT_REGIONS]:
+            old.unlink()
+    return land
 
 
 def compose_scene(

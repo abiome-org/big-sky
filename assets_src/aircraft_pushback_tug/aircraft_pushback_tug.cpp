@@ -872,7 +872,7 @@ struct Yard {
         AttrBakeOptions bake;
         bake.ao_samples = 20;
         bake.ao_radius = .55f;
-        geom_ops::populate_surface_attrs(out, bake);
+        geom_ops::bake_surface_attrs(out, bake);
         auto age = [&](Mesh& m, float base) {
             for (size_t i = 0; i < m.positions.size(); i++) {
                 Vec3 p = m.positions[i], q = p + drift;
