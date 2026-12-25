@@ -1,6 +1,23 @@
-# Big Sky
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="brand/lockup-horizontal-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="brand/lockup-horizontal.svg">
+    <img src="brand/lockup-horizontal.svg" alt="Big Sky" width="320">
+  </picture>
+</p>
 
-Coupled C++20 multi-physics simulation engine (`sierra_sim` / `sierra_physics`), procedural 3D geospatial asset system, and Embree 4 + OpenImageDenoise 2 multispectral path tracer.
+<p align="center">
+  <strong>Coupled multi-physics geospatial simulation kernel, procedural 3D asset system, and multispectral path tracer.</strong><br>
+  Blood 0.0.19 &middot; C++20 &middot; Embree 4 &amp; OIDN 2 &middot; CUDA / OptiX RT &middot; MIT License
+</p>
+
+<p align="center">
+  <img src="brand/lockup-hero.jpg" alt="Big Sky — Orbital, Street, and Oblique path-traced views" width="100%">
+</p>
+
+---
+
+Big Sky combines a C++20 multi-physics simulation engine (`sierra_sim` / `sierra_physics`), 475 standalone procedural 3D geospatial asset plugins, and a deterministic Blood 0.0.19 simulation kernel with optional CUDA / OptiX hardware ray-tracing and wave-optics camera simulation.
 
 ## Installation
 
@@ -106,6 +123,47 @@ Unbiased multi-scattering volumetric clouds, GPU smoke and flames, physics-backe
 - **C++ plugin:** `plugins/science/science_plugin.cpp` -> `build/plugins/science.so` (auto-discovered, or passed via `--plugin PATH`).
 - **Python plugin:** `python/bigsky/plugins/science/` (registers `sierra residual` and `sierra event` commands and optional `analyze` hooks).
 - Set `SIERRA_NO_PLUGINS=1` to run core-only with zero plugins loaded.
+
+## Blood Simulation Kernel & CUDA / OptiX Backend
+
+The Blood 0.0.19 workspace (`workspace.blood`, packages under `pkg/`) implements a memory-safe, deterministic simulation kernel with C11 interoperability bridges (`c_bridge/`) and an optional CUDA / OptiX hardware ray-tracing backend (`cuda/`):
+
+- **Core, World & Physics (`pkg/core`, `pkg/world`, `pkg/physics`):** Double-precision WGS84/ECEF-ENU geodesy with floating-origin rebasing, 16-band multispectral & Planck thermal radiometry, 12-band material engine, causal surface weathering and DEM earthworks, orbital/flight/racing dynamics, Eulerian air, shallow-water hydro-erosion, wildfire, wind sway, and ray-time motion blur.
+- **Atmosphere & Optics (`pkg/atmo`, `pkg/optics`):** Spherical-shell radiative transfer, multi-scattering Perlin-Worley clouds, cascaded drifting cloud shadow maps, valley mist, wildfire smoke plumes, 80 km curved mountain horizons, wave-optics camera & orbital pushbroom TDI simulation, LiDAR, DVS, and SAR.
+- **Kernel Runtime & Targets (`pkg/kernel`, `python/bigsky/kernel.py`):** Native `bigsky` CLI (`render-sierra`, `render-tile`, `--gpu`, `--ultra`), zero-copy C-ABI shared library (`libbigsky.so` + `bigsky.h`), zero-import WebAssembly build (`bigsky.wasm`), and Python ctypes bindings. See [docs/ARCHITECTURE_KERNEL.md](docs/ARCHITECTURE_KERNEL.md) for the full architecture specification.
+
+```sh
+# Typecheck, test, and build the Blood CLI
+blood check && blood test --all-reaching --release
+blood build --release -o build/bigsky pkg/kernel
+
+# Build C11 bridges and optional CUDA / OptiX backend
+bash c_bridge/build_bridge.sh
+bash c_bridge/build_scene_bridge.sh
+bash cuda/build_cuda.sh
+
+# Render a compiled tile on GPU with extended realism & wave-optics camera
+./build/bigsky render-tile --tile ./workspace/tiles/tile_0_0.json \
+  --views orbital,oblique,street --width 1280 --height 720 --spp 64 --ultra --out renders/tile
+```
+
+## Brand
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="brand/logo-white.svg">
+    <source media="(prefers-color-scheme: light)" srcset="brand/logo.svg">
+    <img src="brand/logo.svg" alt="Big Sky stacked logo" width="220">
+  </picture>
+</p>
+
+| Asset | Light | Dark / Photo | Usage |
+| --- | --- | --- | --- |
+| Horizontal lockup | [`brand/lockup-horizontal.svg`](brand/lockup-horizontal.svg) | [`brand/lockup-horizontal-dark.svg`](brand/lockup-horizontal-dark.svg) | Headers, navigation bars, docs |
+| Stacked logo | [`brand/logo.svg`](brand/logo.svg) | [`brand/logo-white.svg`](brand/logo-white.svg) | Covers, posters, photography overlays |
+| Wordmark | [`brand/wordmark.svg`](brand/wordmark.svg) | [`brand/wordmark-white.svg`](brand/wordmark-white.svg) | Footers, compact typography |
+| Hero banner | — | [`brand/lockup-hero.jpg`](brand/lockup-hero.jpg) | Repository hero / social preview |
+| App icon | [`brand/icon.svg`](brand/icon.svg) | [`brand/icon-16.svg`](brand/icon-16.svg) / [`brand/icon-16.png`](brand/icon-16.png) | 32 px+ icons and 16 px favicons |
 
 ## License
 
