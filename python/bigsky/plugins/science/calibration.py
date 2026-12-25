@@ -2,10 +2,16 @@
 
 import copy
 import math
+import os
 import subprocess
+from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 from itertools import pairwise
+from multiprocessing import get_context, parent_process
+from operator import itemgetter
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Thread
 
 import numpy as np
 import rasterio
@@ -277,14 +283,11 @@ def _waves(dem, ndvi, cfg):
     return slow, fx * factor, fy * factor, energy, head, 1 - m, wx, wy
 
 
-def _travel(dem, ndvi, ignition_rc, cfg):
-    """Directed 16-neighbour travel graph. Spot edges approximate unit-rate firebrands."""
-    slow, ex, ey, energy, head, receptivity, wx, wy = _waves(dem, ndvi, cfg)
+def _ground(dem, ndvi, cfg):
+    """Waves and their directed 16-neighbour travel graph, which spotting does not change."""
+    waves = _waves(dem, ndvi, cfg)
+    slow, ex, ey = waves[:3]
     rows, cols = dem.shape
-    row, col = ignition_rc
-    if not (0 <= row < rows and 0 <= col < cols):
-        raise ValueError("Ignition is outside the project grid")
-    start = row * cols + col
     spacing = cfg["grid_spacing_m"]
     index = np.arange(dem.size, dtype=np.int32).reshape(dem.shape)
     sources, targets, costs = [], [], []
@@ -308,12 +311,27 @@ def _travel(dem, ndvi, ignition_rc, cfg):
             sources.append((i if sign == 1 else j)[valid])
             targets.append((j if sign == 1 else i)[valid])
             costs.append(cost[valid].astype("float32"))
+    graph = sparse.csr_matrix(
+        (np.concatenate(costs), (np.concatenate(sources), np.concatenate(targets))),
+        shape=(dem.size, dem.size),
+    )
+    return waves, graph
 
+
+def _travel(ground, ignition_rc, cfg):
+    """Arrival times and intensities. Spot edges approximate unit-rate firebrands."""
+    (slow, ex, ey, energy, head, receptivity, wx, wy), graph = ground
+    rows, cols = head.shape
+    row, col = ignition_rc
+    if not (0 <= row < rows and 0 <= col < cols):
+        raise ValueError("Ignition is outside the project grid")
+    spacing = cfg["grid_spacing_m"]
+    index = np.arange(head.size, dtype=np.int32).reshape(head.shape)
     if cfg["enable_spotting"] and cfg["spot_probability"] and cfg["wind_speed_mps"]:
         rng = np.random.default_rng(cfg["seed"])
         intensity = energy * head
         chance = cfg["spot_probability"] * np.minimum(intensity / 3500, 1) * 0.035 * spacing**2 / 4
-        y, x = np.nonzero(rng.random(dem.shape) < chance)
+        y, x = np.nonzero(rng.random(head.shape) < chance)
         flame = 0.0775 * intensity[y, x] ** 0.46
         flight = 4 * flame * rng.uniform(0.7, 1.8, y.size) / rng.uniform(1.6, 3.5, y.size)
         distance = np.minimum(300, 0.8 * cfg["wind_speed_mps"] * flight) / spacing
@@ -330,23 +348,20 @@ def _travel(dem, ndvi, ignition_rc, cfg):
         i, j = index[y[keep], x[keep]], index[ty[keep], tx[keep]]
         accept = receptivity.ravel()[j]
         land = (rng.random(j.size) < accept) & np.isfinite(slow.ravel()[j])
-        sources.append(i[land])
-        targets.append(j[land])
-        costs.append(flight[keep][land] + rng.uniform(5, 25, land.sum()) / accept[land])
+        cost = flight[keep][land] + rng.uniform(5, 25, land.sum()) / accept[land]
+        graph = graph + sparse.csr_matrix((cost, (i[land], j[land])), shape=graph.shape)
 
-    graph = sparse.csr_matrix(
-        (np.concatenate(costs), (np.concatenate(sources), np.concatenate(targets))),
-        shape=(dem.size, dem.size),
+    times, parents = sparse.csgraph.dijkstra(
+        graph, indices=row * cols + col, return_predecessors=True
     )
-    times, parents = sparse.csgraph.dijkstra(graph, indices=start, return_predecessors=True)
-    parent = parents.reshape(dem.shape)
+    parent = parents.reshape(head.shape)
     dx = index % cols - parent % cols
     dy = parent // cols - index // cols
     length = np.maximum(1, np.hypot(dx, dy))
     norm = np.hypot(dx / length - ex, dy / length - ey)
     rate = np.divide(1, slow * np.maximum(norm, 1e-8), out=np.zeros_like(head), where=parent >= 0)
     rate[row, col] = head[row, col]
-    times = times.reshape(dem.shape)
+    times = times.reshape(head.shape)
     if head[row, col] == 0:
         times[row, col] = np.inf
     return times, rate * energy
@@ -374,7 +389,7 @@ def simulate_fire(dem, ndvi, ignition_rc, config):
     """Surface-fire approximation returning severity and arrival seconds (-1 outside)."""
     dem, ndvi = _inputs(dem, ndvi)
     cfg = config["wildfire"]
-    return _snapshot(*_travel(dem, ndvi, ignition_rc, cfg), cfg)
+    return _snapshot(*_travel(_ground(dem, ndvi, cfg), ignition_rc, cfg), cfg)
 
 
 def _fit_scale(times, truth, elapsed):
@@ -405,6 +420,32 @@ def _severity_gain(simulated, observed):
             break
         scale = float(np.sum(x[active] * y[active]) / denom)
     return max(0.0, scale)
+
+
+def _fit_spotting(dem, ndvi, ignition_rc, truth, observed, mask, spots, base):
+    """Best loss, config, severity and arrival over the spotting choices for one wind and moisture."""
+    ground = _ground(dem, ndvi, base)
+    best = None
+    for spot in spots:
+        cfg = dict(base, spot_probability=spot)
+        times, intensity = _travel(ground, ignition_rc, cfg)
+        if not np.isfinite(times[truth]).any():
+            continue
+        cfg["spread_scale"] = _fit_scale(times, truth, cfg["elapsed_time_s"])
+        raw, arrival = _snapshot(times, intensity, cfg)
+        cfg["severity_scale"] = _severity_gain(raw[mask], observed[mask])
+        severity = np.minimum(1, raw * cfg["severity_scale"])
+        burned = arrival >= 0
+        iou = (truth & burned).sum() / (truth | burned).sum()
+        loss = 1 - iou + np.sqrt(np.mean((severity[mask] - observed[mask]) ** 2))
+        if best is None or loss < best[0]:
+            best = loss, cfg, severity, arrival
+    return best
+
+
+def _end_with_parent():
+    """Pool workers whose parent is killed would wait for more work forever."""
+    Thread(target=lambda: (parent_process().join(), os._exit(1)), daemon=True).start()
 
 
 def calibrate_wildfire_params(
@@ -449,29 +490,17 @@ def calibrate_wildfire_params(
         if base["wind_speed_mps"] > 0
         else [base["wind_dir_from_deg"]]
     )
-    best = None
-    for wdir in wind_dirs:
-        for water in moisture:
-            for spot in spots:
-                cfg = dict(
-                    base,
-                    wind_dir_from_deg=wdir,
-                    fine_fuel_moisture=water,
-                    spot_probability=spot,
-                    severity_scale=1.0,
-                )
-                times, intensity = _travel(dem, ndvi, ignition_rc, cfg)
-                if not np.isfinite(times[truth]).any():
-                    continue
-                cfg["spread_scale"] = _fit_scale(times, truth, cfg["elapsed_time_s"])
-                raw, arrival = _snapshot(times, intensity, cfg)
-                cfg["severity_scale"] = _severity_gain(raw[mask], observed[mask])
-                severity = np.minimum(1, raw * cfg["severity_scale"])
-                burned = arrival >= 0
-                iou = (truth & burned).sum() / (truth | burned).sum()
-                loss = 1 - iou + np.sqrt(np.mean((severity[mask] - observed[mask]) ** 2))
-                if best is None or loss < best[0]:
-                    best = loss, cfg, severity, arrival
+    choices = [
+        dict(base, wind_dir_from_deg=wdir, fine_fuel_moisture=water, severity_scale=1.0)
+        for wdir in wind_dirs
+        for water in moisture
+    ]
+    fit = partial(_fit_spotting, dem, ndvi, ignition_rc, truth, observed, mask, list(spots))
+    # Processes, because dijkstra holds the GIL for half of the work. Forked, because importing
+    # SciPy in each would take longer than a small fit.
+    workers = min(len(choices), len(os.sched_getaffinity(0)), 8)
+    with ProcessPoolExecutor(workers, get_context("fork"), initializer=_end_with_parent) as pool:
+        best = min(filter(None, pool.map(fit, choices)), key=itemgetter(0), default=None)
     if best is None:
         raise ValueError("No observed pixels reachable from ignition with these fuels")
     _, cfg, severity, arrival = best
@@ -708,21 +737,22 @@ def _evaluation_scenario(scenario):
     return scenario
 
 
-def _run_fields(tile, scenario, folder, timeout=None):
+def _run_fields(tile, scenario, folder, timeout=None, batch=None):
     report = native.simulate(
-        _evaluation_scenario(scenario), folder / "run", tile, export_fields=folder / "fields", timeout=timeout
+        _evaluation_scenario(scenario), folder / "run", tile, export_fields=folder / "fields", timeout=timeout,
+        batch=batch,
     )
     return read_fields(report.fields)
 
 
-def _evaluate(tile, scenario, perimeter_mask, dnbr_severity, truth_bounds=None, timeout=None):
+def _evaluate(tile, scenario, perimeter_mask, dnbr_severity, truth_bounds=None, timeout=None, batch=None):
     perimeter = np.asarray(perimeter_mask, bool)
     observed = np.asarray(dnbr_severity, float)
     _aligned(perimeter, observed)
     if truth_bounds is None:
         truth_bounds = _bounds(load_json(Path(tile))["bounds_xy"])
     with TemporaryDirectory(prefix="sierra_sim_eval_") as folder:
-        summary, sim_bounds, grids = _run_fields(tile, scenario, Path(folder), timeout)
+        summary, sim_bounds, grids = _run_fields(tile, scenario, Path(folder), timeout, batch)
     window, region = _inside(truth_bounds, perimeter.shape, sim_bounds)
     mask, truth = perimeter[window], observed[window]
     severity, arrival = _to_truth(
@@ -1028,7 +1058,9 @@ def calibrate_sierra_sim(
             "spread_scale": round(float(np.clip(spread_scale, *SCALE_RANGE)), 4),
             "severity_scale": round(float(np.clip(severity_scale, *SCALE_RANGE)), 4),
         }
-        metrics, arrays = _evaluate(tile_path, {**base, **params}, perimeter, severity, truth_bounds, timeout)
+        metrics, arrays = _evaluate(
+            tile_path, {**base, **params}, perimeter, severity, truth_bounds, timeout, batch
+        )
         loss = _loss(metrics)
         history.append({**params, "loss": loss, "iou": metrics["iou"], "rmse": metrics["rmse"]})
         return loss, params, metrics, arrays
@@ -1040,32 +1072,33 @@ def calibrate_sierra_sim(
                                    for m in (moisture, 0.6 * moisture, 1.5 * moisture)))
     predictions = []
     probe_candidates = []
-    for wind in winds:
-        for water in moistures:
-            _, params, metrics, arrays = trial(wind, water, PROBE_SPREAD, 1.0)
-            score, gain = _post_gain_score(metrics, arrays, params["severity_scale"])
-            probe_candidates.append((score, params["wind_dir_from_deg"], water, params["spread_scale"], gain))
-            if fit := _fit_probe(arrays, duration_s, PROBE_SPREAD):
-                spread, fit_gain, predicted = fit
-                predictions.append((predicted, params["wind_dir_from_deg"], water, spread, fit_gain))
-    if not predictions:
-        raise ValueError("sierra_sim burned none of the observed perimeter from this ignition")
-    predictions.sort()
-    probe_candidates.sort()
-    shortlist = list(predictions[:3])
-    top_probe = probe_candidates[0]
-    if not any(
-        abs(c[1] - top_probe[1]) < 1e-3 and abs(c[2] - top_probe[2]) < 1e-4 and abs(c[3] - top_probe[3]) < 0.05
-        for c in shortlist
-    ):
-        shortlist.append(top_probe)
-    best = min((trial(*candidate[1:]) for candidate in shortlist), key=lambda r: r[0])
-    loss, params, metrics, arrays = best
-    observed = arrays["perimeter"] & np.isfinite(arrays["truth"])
-    gain = _severity_gain(arrays["severity"][observed], arrays["truth"][observed])
-    if abs(gain - 1) > 0.02:
-        refined = trial(**{**params, "severity_scale": params["severity_scale"] * gain})
-        best = min(best, refined, key=lambda r: r[0])
+    with native.SimBatch() as batch:
+        for wind in winds:
+            for water in moistures:
+                _, params, metrics, arrays = trial(wind, water, PROBE_SPREAD, 1.0)
+                score, gain = _post_gain_score(metrics, arrays, params["severity_scale"])
+                probe_candidates.append((score, params["wind_dir_from_deg"], water, params["spread_scale"], gain))
+                if fit := _fit_probe(arrays, duration_s, PROBE_SPREAD):
+                    spread, fit_gain, predicted = fit
+                    predictions.append((predicted, params["wind_dir_from_deg"], water, spread, fit_gain))
+        if not predictions:
+            raise ValueError("sierra_sim burned none of the observed perimeter from this ignition")
+        predictions.sort()
+        probe_candidates.sort()
+        shortlist = list(predictions[:3])
+        top_probe = probe_candidates[0]
+        if not any(
+            abs(c[1] - top_probe[1]) < 1e-3 and abs(c[2] - top_probe[2]) < 1e-4 and abs(c[3] - top_probe[3]) < 0.05
+            for c in shortlist
+        ):
+            shortlist.append(top_probe)
+        best = min((trial(*candidate[1:]) for candidate in shortlist), key=lambda r: r[0])
+        loss, params, metrics, arrays = best
+        observed = arrays["perimeter"] & np.isfinite(arrays["truth"])
+        gain = _severity_gain(arrays["severity"][observed], arrays["truth"][observed])
+        if abs(gain - 1) > 0.02:
+            refined = trial(**{**params, "severity_scale": params["severity_scale"] * gain})
+            best = min(best, refined, key=lambda r: r[0])
     loss, params, metrics, arrays = best
 
     active = round(duration_s / 2, 3)

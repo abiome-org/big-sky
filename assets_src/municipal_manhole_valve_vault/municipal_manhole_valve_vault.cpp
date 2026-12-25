@@ -776,7 +776,7 @@ struct Vault {
         hint.preferred_camera_dist = 6.2f;
         hint.preferred_target_z = .4f;
 
-        geom_ops::populate_surface_attrs(asset);
+        geom_ops::bake_surface_attrs(asset);
         colour(asset.meshes[concreteMesh], [&](Vec3 p, Vec3 n, SurfaceAttrs &a) {
             float t = fbm(phase + p * 1.9f, 5), fine = fbm(phase + p * 15, 3), run = fbm(phase + Vec3{p.x * 19, p.y * 2, p.z * 2}, 3);
             Vec4 c = Vec4{.27f, .257f, .226f, .3f} * (1 + .3f * t + .26f * fine);

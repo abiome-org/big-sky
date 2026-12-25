@@ -529,15 +529,15 @@ test "detector_mtf_pansharpen_noise_bayer_profiles_and_ndvi" {
         path_rgb: core.vec3f(0.01, 0.015, 0.025), path_nir: 0.005,
     }
 
-    let out_clean = apply_detector(frame, DetectorSpec.clean_reference())
-    let out_maxar = apply_detector(frame, DetectorSpec.satellite_maxar())
-    let out_naip = apply_detector(frame, DetectorSpec.aerial_naip())
-    let out_drone = apply_detector(frame, DetectorSpec.drone_cmos())
+    let out_clean = provide { std.tasks.PoolTasks } { apply_detector(frame, DetectorSpec.clean_reference()) }
+    let out_maxar = provide { std.tasks.PoolTasks } { apply_detector(frame, DetectorSpec.satellite_maxar()) }
+    let out_naip = provide { std.tasks.PoolTasks } { apply_detector(frame, DetectorSpec.aerial_naip()) }
+    let out_drone = provide { std.tasks.PoolTasks } { apply_detector(frame, DetectorSpec.drone_cmos()) }
 
     // MaxarPan grayscale check
     let pan_spec = DetectorSpec.satellite_maxar()
     pan_spec.color_profile = COLOR_MAXAR_PAN
-    let out_pan = apply_detector(frame, pan_spec)
+    let out_pan = provide { std.tasks.PoolTasks } { apply_detector(frame, pan_spec) }
     let p_chk = (10u64 * w.to_u64() + 30u64) * 3u64
     assert std.f32.abs(out_pan.rgb_display[p_chk] - out_pan.rgb_display[p_chk + 1u64]) < 1e-5
     assert std.f32.abs(out_pan.rgb_display[p_chk] - out_pan.rgb_display[p_chk + 2u64]) < 1e-5
@@ -551,6 +551,9 @@ test "detector_mtf_pansharpen_noise_bayer_profiles_and_ndvi" {
     assert c_maxar < c_clean * 0.75
 
     // NDVI is high on vegetation and negative on water
+    let naip_cir = provide { std.tasks.PoolTasks } { out_naip.cir_display() }
+    let maxar_swir = provide { std.tasks.PoolTasks } { out_maxar.swir_falsecolor(frame) }
+    let maxar_thermal = out_maxar.thermal_rgb()
     let veg_idx = 12u64 * w.to_u64() + 36u64
     let wat_idx = 40u64 * w.to_u64() + 40u64
     assert out_clean.ndvi[veg_idx] > 0.65
@@ -558,15 +561,15 @@ test "detector_mtf_pansharpen_noise_bayer_profiles_and_ndvi" {
 
     // Vegetation is red in color-infrared and green to the drone camera and in SWIR false color
     let veg = veg_idx * 3u64
-    assert out_naip.cir_display[veg] > out_naip.cir_display[veg + 1u64] + 0.1
+    assert naip_cir[veg] > naip_cir[veg + 1u64] + 0.1
     assert out_drone.rgb_display[veg + 1u64] > out_drone.rgb_display[veg] + 0.1
-    assert out_maxar.swir_falsecolor[veg + 1u64] > out_maxar.swir_falsecolor[veg] + 0.1
+    assert maxar_swir[veg + 1u64] > maxar_swir[veg] + 0.1
 
     // Water is the coldest surface, so the thermal image shows it darkest
-    assert out_maxar.thermal_rgb[wat_idx * 3u64] + 0.1 < out_maxar.thermal_rgb[veg]
+    assert maxar_thermal[wat_idx * 3u64] + 0.1 < maxar_thermal[veg]
 
     // Deterministic noise & SNR metrics
-    let out_maxar2 = apply_detector(frame, DetectorSpec.satellite_maxar())
+    let out_maxar2 = provide { std.tasks.PoolTasks } { apply_detector(frame, DetectorSpec.satellite_maxar()) }
     assert out_maxar.rgb_display[veg_idx * 3u64] == out_maxar2.rgb_display[veg_idx * 3u64]
     assert out_maxar.mean_snr_db > 10.0 && out_maxar.mean_snr_db < 90.0
     assert out_clean.mean_snr_db > out_maxar.mean_snr_db
@@ -1132,8 +1135,8 @@ test "detector_guided_pansharpen_edge_and_glare_bloom" {
     let spec_noglare = DetectorSpec.clean_reference()
     let spec_glare = DetectorSpec.clean_reference()
     spec_glare.glare_strength = 0.8
-    let out_ng = apply_detector(frame, spec_noglare)
-    let out_gl = apply_detector(frame, spec_glare)
+    let out_ng = provide { std.tasks.PoolTasks } { apply_detector(frame, spec_noglare) }
+    let out_gl = provide { std.tasks.PoolTasks } { apply_detector(frame, spec_glare) }
     let nb_idx = (16u64 * w.to_u64() + 10u64) * 3u64
     assert out_gl.rgb_display[nb_idx] > out_ng.rgb_display[nb_idx] + 0.02
 
@@ -1141,12 +1144,12 @@ test "detector_guided_pansharpen_edge_and_glare_bloom" {
     let spec_native = DetectorSpec.clean_reference()
     spec_native.mtf_nyquist = 0.25
     spec_native.pansharpen_ratio = 1.0
-    let out_native = apply_detector(frame, spec_native)
+    let out_native = provide { std.tasks.PoolTasks } { apply_detector(frame, spec_native) }
 
     let spec_pan = DetectorSpec.clean_reference()
     spec_pan.mtf_nyquist = 0.25
     spec_pan.pansharpen_ratio = 4.0
-    let out_pan = apply_detector(frame, spec_pan)
+    let out_pan = provide { std.tasks.PoolTasks } { apply_detector(frame, spec_pan) }
     let left_edge = (16u64 * w.to_u64() + 15u64) * 3u64
     let right_edge = (16u64 * w.to_u64() + 16u64) * 3u64
     let edge_jump_1x = out_native.rgb_display[right_edge] - out_native.rgb_display[left_edge]

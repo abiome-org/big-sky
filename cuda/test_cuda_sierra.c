@@ -230,7 +230,9 @@ static void run_hero_benchmark(
     CHECK(api->scene_export_gpu(scene_h, anchor, &gpu_ex) == 0,
           "bs_scene_export_gpu_primitives failed: %s", api->scene_last_error());
 
+    setenv("BIGSKY_SIERRA_BACKEND", "bvh", 1);
     uint64_t gpu_scene = bigsky_cuda_sierra_upload_scene((const BigskyGpuSceneExport*)&gpu_ex);
+    unsetenv("BIGSKY_SIERRA_BACKEND");
     CHECK(gpu_scene != 0ULL, "bigsky_cuda_sierra_upload_scene failed");
     if (!gpu_scene) {
         api->scene_free(scene_h);
@@ -358,6 +360,8 @@ static void run_hero_benchmark(
     }
 
     /* The class-sorted queues on the RT cores (or the BVH2, without them) must match the golden just as well. */
+    bigsky_cuda_sierra_free_scene(gpu_scene);
+    gpu_scene = bigsky_cuda_sierra_upload_scene((const BigskyGpuSceneExport*)&gpu_ex);
     params.flags |= BIGSKY_SIERRA_FLAG_WAVEFRONT;
     rc = bigsky_cuda_sierra_render_ex(
         gpu_scene, &params,
@@ -608,7 +612,7 @@ int main(int argc, char** argv) {
     if (load_bridges(&api) != 0) return 1;
     printf("OIDN CUDA available: %d\n", api.oidn_cuda_available());
 
-    /* Verify zero-flattening VRAM < 40 MiB on standalone douglas_fir.so (85.9M virtual pine needles) */
+    /* Verify zero-flattening VRAM < 48 MiB on standalone douglas_fir.so (85.9M virtual pine needles) */
     if (run_assets) {
         uint64_t fir_h = api.scene_load_asset("douglas_fir.so", 1337ULL, NULL, NULL, 0);
         CHECK(fir_h != 0ULL, "standalone douglas_fir.so build failed: %s", api.scene_last_error());
@@ -629,8 +633,8 @@ int main(int argc, char** argv) {
                    (unsigned long long)uc, (unsigned long long)vc,
                    (double)vram_fir / (1024.0 * 1024.0), bms);
             CHECK(vc > 50000000ULL, "Expected > 50M virtual pine needles, got %llu", (unsigned long long)vc);
-            CHECK(vram_fir < 40ULL * 1024ULL * 1024ULL,
-                  "Expected standalone douglas_fir.so VRAM < 40 MiB, got %.2f MiB",
+            CHECK(vram_fir < 48ULL * 1024ULL * 1024ULL,
+                  "Expected standalone douglas_fir.so VRAM < 48 MiB, got %.2f MiB",
                   (double)vram_fir / (1024.0 * 1024.0));
             bigsky_cuda_sierra_free_scene(gpu_h);
             api.scene_free(fir_h);

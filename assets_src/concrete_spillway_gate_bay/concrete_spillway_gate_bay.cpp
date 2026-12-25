@@ -985,7 +985,7 @@ struct Spillway : Yard {
     void complete() {
         for (auto* m : {&cast, &works, &iron, &plant, &guard}) out.meshes.push_back(std::move(*m));
         out.curves.push_back(std::move(ropes));
-        geom_ops::populate_surface_attrs(out);
+        geom_ops::bake_surface_attrs(out);
         part_attrs(.3f);
         for (auto& m : out.meshes) {
             if (m.name == "Mass concrete" || m.name == "Bridge concrete")

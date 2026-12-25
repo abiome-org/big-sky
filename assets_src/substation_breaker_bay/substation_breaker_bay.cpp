@@ -293,7 +293,7 @@ struct Site {
         AttrBakeOptions bake;
         bake.ao_samples = 40;
         bake.ao_radius = 1.1f;
-        geom_ops::populate_surface_attrs(out, bake);
+        geom_ops::bake_surface_attrs(out, bake);
         auto age = [&](Mesh& m, bool local) {
             for (size_t i = 0; i < m.positions.size(); ++i) {
                 Vec3 p = m.positions[i] + offset;

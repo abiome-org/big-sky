@@ -650,6 +650,8 @@ struct Goal {
         out.meshes.push_back(std::move(hard));
         out.meshes.push_back(std::move(figured));
         out.meshes.push_back(std::move(sheet));
+        trim(out.meshes[0]);
+        trim(out.meshes[1]);
         geom_ops::populate_surface_attrs(out);
         for (auto& m : out.meshes) {
             for (auto& a : m.attrs) {
@@ -658,8 +660,6 @@ struct Goal {
                 a.moisture = 0;
             }
         }
-        trim(out.meshes[0]);
-        trim(out.meshes[1]);
         out.estimated_mass_kg = 2 * (mouth + tall) * 3.4 + 4 * mouth * 1.1 + 31;
         auto& h = out.terrain_hint;
         h.preferred_target_z = 1.0f;

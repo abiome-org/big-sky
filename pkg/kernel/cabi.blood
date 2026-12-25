@@ -277,13 +277,13 @@ pub fn bigsky_session_save_png(
     let rc: i32 = provide { std.sys.Host, std.tasks.PoolTasks, CudaBridge } {
         let (frame, out) = s.observe_camera(cam, opts, det, use_gpu != 0u32)
         let write_res: Result<(), std.sys.IoError> = if channel == 1u32 {
-            try optics.save_png_rgb_f32(path_str, width, height, out.cir_display.view_of())
+            try optics.save_png_rgb_f32(path_str, width, height, out.cir_display().view_of())
         } else if channel == 2u32 {
-            try optics.save_png_rgb_f32(path_str, width, height, out.thermal_rgb.view_of())
+            try optics.save_png_rgb_f32(path_str, width, height, out.thermal_rgb().view_of())
         } else if channel == 3u32 {
             try optics.save_ndvi_png(path_str, width, height, out.ndvi.view_of())
         } else if channel == 4u32 {
-            try optics.save_png_rgb_f32(path_str, width, height, out.swir_falsecolor.view_of())
+            try optics.save_png_rgb_f32(path_str, width, height, out.swir_falsecolor(frame).view_of())
         } else if channel == 5u32 {
             try optics.save_semantic_png(path_str, width, height, frame.sem_id.view_of(), s.scene.ontology)
         } else if channel == 6u32 {

@@ -561,7 +561,7 @@ struct Yard {
         AttrBakeOptions bake;
         bake.ao_samples = 24;
         bake.ao_radius = .6f;
-        geom_ops::populate_surface_attrs(out, bake);
+        geom_ops::bake_surface_attrs(out, bake);
         auto pack = [&](Mesh &m) {
             season(m);
             m.positions.shrink_to_fit(), m.normals.shrink_to_fit(), m.tangents.shrink_to_fit(), m.uvs.shrink_to_fit();

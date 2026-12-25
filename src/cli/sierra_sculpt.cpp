@@ -193,6 +193,7 @@ int run(int argc, char** argv) {
         if (asset_path.empty() && (!layer.meshes.empty() || !layer.tubes.empty()))
             throw std::invalid_argument("Mesh and skeleton strokes need --asset");
     }
+    geom_ops::GeometryOnlyScope no_shading(!render);
     AABB bounds;
     if (!asset_path.empty()) {
         asset = load_sculpt_asset(asset_path, seed.child("asset", 0), params);

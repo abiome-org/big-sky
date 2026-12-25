@@ -23,10 +23,15 @@ if [ ! -f "$BUILD_DIR/libsierra_core.so" ]; then
   exit 1
 fi
 
-"$CXX" -std=c++20 -O3 -march=native -fPIC -shared \
+# Compile and link separately, because the compile cache holds objects only.
+CCACHE="$("$ROOT_DIR/scripts/ccache_path.sh")"
+OBJ="$(mktemp --suffix=.o)"
+trap 'rm -f "$OBJ"' EXIT
+CCACHE_BASEDIR="$ROOT_DIR" ${CCACHE:+"$CCACHE"} "$CXX" -std=c++20 -O3 -march=native -fPIC \
   -Wall -Wextra -Wno-unused-parameter \
   -I"$ROOT_DIR/include" \
-  "$SRC" \
+  -c "$SRC" -o "$OBJ"
+"$CXX" -shared "$OBJ" \
   -L"$BUILD_DIR" -lsierra_core \
   -Wl,-rpath,"\$ORIGIN/..:$BUILD_DIR" \
   -o "$OUT"

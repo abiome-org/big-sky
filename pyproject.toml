@@ -26,7 +26,7 @@ include = ["bigsky*"]
 
 [project.optional-dependencies]
 lidar = ["laspy[lazrs]>=2.5", "fsspec[http]>=2024.2"]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "pytest-xdist>=3"]
 
 [tool.setuptools.package-data]
 "bigsky.studio" = ["static/*"]

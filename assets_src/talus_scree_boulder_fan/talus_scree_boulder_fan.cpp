@@ -1,11 +1,10 @@
+#include "sierra/contour.hpp"
 #include "sierra/geom_ops.hpp"
 #include "sierra/plugin.hpp"
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cmath>
-#include <thread>
 
 namespace {
 using namespace sierra;
@@ -28,161 +27,8 @@ struct Plane {
     float distance(Vec3 p) const { return dot(n, p) - d; }
 };
 
-template <class Fn> void parallel(size_t count, const Fn& fn) {
-    std::atomic<size_t> next{0};
-    auto work = [&] {
-        for (size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < count;) fn(i);
-    };
-    std::vector<std::jthread> pool;
-    size_t threads = std::min<size_t>({count, 8, std::max(1u, std::thread::hardware_concurrency())});
-    for (size_t i = 1; i < threads; ++i) pool.emplace_back(work);
-    work();
-}
-
-// Dual contouring of a solid (negative inside). One vertex per cell minimizes
-// the distance to the tangent planes at its edge crossings, so joint corners
-// and bed lips stay sharp at any orientation to the grid. `slack` bounds how
-// far the field departs from a true distance, for skipping empty blocks. Walls
-// stay open where the solid leaves the box, which is always below grade.
-template <class Field> Mesh contour(const Field& field, AABB box, float h, float slack, size_t debris = 0) {
-    constexpr int brick = 8;
-    std::array<int, 3> n, blocks;
-    for (int a = 0; a < 3; ++a) {
-        n[a] = int(std::ceil(box.extent()[a] / h)) + 1;
-        blocks[a] = (n[a] + brick - 1) / brick;
-    }
-    const std::array<uint32_t, 3> stride{1, uint32_t(n[0]), uint32_t(n[0] * n[1])};
-    auto node = [&](uint32_t i) {
-        return box.min + Vec3{float(i % n[0]), float(i / n[0] % n[1]), float(i / stride[2])} * h;
-    };
-    std::vector<float> value(size_t(stride[2]) * n[2]);
-    std::vector<uint8_t> active(size_t(blocks[0]) * blocks[1] * blocks[2]);
-    auto visit = [&](size_t b, auto&& fn) {
-        int x0 = b % blocks[0] * brick, y0 = b / blocks[0] % blocks[1] * brick, z0 = b / blocks[0] / blocks[1] * brick;
-        for (int z = z0; z < std::min(z0 + brick, n[2]); ++z)
-            for (int y = y0; y < std::min(y0 + brick, n[1]); ++y)
-                for (int x = x0; x < std::min(x0 + brick, n[0]); ++x) fn(x, y, z, x + y * stride[1] + z * stride[2]);
-    };
-    parallel(active.size(), [&](size_t b) {
-        Vec3 corner{float(b % blocks[0]), float(b / blocks[0] % blocks[1]), float(b / blocks[0] / blocks[1])};
-        float mid = field(box.min + (corner + Vec3(.5f)) * (brick * h));
-        active[b] = std::abs(mid) < 1.05f * brick * h + slack;
-        visit(b, [&](int, int, int, uint32_t i) { value[i] = active[b] ? field(node(i)) : mid; });
-    });
-
-    struct Crossing {
-        uint32_t at;
-        int axis;
-        Vec3 p, normal;
-    };
-    std::vector<Crossing> hits;
-    for (size_t b = 0; b < active.size(); ++b)
-        visit(b, [&](int x, int y, int z, uint32_t i) {
-            int c[]{x, y, z};
-            for (int a = 0; a < 3; ++a) {
-                int u = (a + 1) % 3, v = (a + 2) % 3;
-                if (c[a] + 1 >= n[a] || !c[u] || !c[v] || c[u] + 1 >= n[u] || c[v] + 1 >= n[v]) continue;
-                if ((value[i] < 0) != (value[i + stride[a]] < 0)) hits.push_back({i, a, {}, {}});
-            }
-        });
-    parallel((hits.size() + 255) / 256, [&](size_t chunk) {
-        for (size_t k = chunk * 256; k < std::min(hits.size(), chunk * 256 + 256); ++k) {
-            auto& hit = hits[k];
-            Vec3 a = node(hit.at), b = node(hit.at + stride[hit.axis]);
-            float fa = value[hit.at], fb = value[hit.at + stride[hit.axis]], f = 0;
-            for (int i = 0; i < 3; ++i) {
-                hit.p = lerp(a, b, clampf(fa / (fa - fb), .02f, .98f));
-                f = field(hit.p);
-                bool low = (f < 0) == (fa < 0);
-                (low ? a : b) = hit.p;
-                (low ? fa : fb) = f;
-            }
-            float e = .3f * h;
-            float x = field(hit.p + Vec3{e, 0, 0}), y = field(hit.p + Vec3{0, e, 0}), z = field(hit.p + Vec3{0, 0, e});
-            hit.normal = normalize(Vec3{x - f, y - f, z - f});
-        }
-    });
-
-    struct Cell {
-        uint32_t at = 0;
-        float count = 0;
-        Vec3 mass, diagonal, off, rhs;
-    };
-    std::vector<int32_t> lookup(value.size(), -1);
-    std::vector<Cell> cells;
-    auto around = [&](const Crossing& hit) {
-        uint32_t u = stride[(hit.axis + 1) % 3], v = stride[(hit.axis + 2) % 3];
-        return std::array<uint32_t, 4>{hit.at - u - v, hit.at - v, hit.at, hit.at - u};
-    };
-    for (auto& hit : hits)
-        for (uint32_t c : around(hit)) {
-            if (lookup[c] < 0) {
-                lookup[c] = cells.size();
-                cells.push_back({});
-                cells.back().at = c;
-            }
-            auto& cell = cells[lookup[c]];
-            Vec3 m = hit.normal, p = hit.p - node(c);
-            cell.count += 1;
-            cell.mass += p;
-            cell.diagonal += m * m;
-            cell.off += Vec3{m.y * m.z, m.z * m.x, m.x * m.y};
-            cell.rhs += m * dot(m, p);
-        }
-    Mesh m;
-    m.positions.reserve(cells.size());
-    for (auto& c : cells) {
-        Vec3 mid = c.mass / c.count;
-        float bias = .035f * c.count;
-        // Regularize toward the mean crossing along directions the planes leave free.
-        Vec3 rx{c.diagonal.x + bias, c.off.z, c.off.y}, ry{c.off.z, c.diagonal.y + bias, c.off.x},
-            rz{c.off.y, c.off.x, c.diagonal.z + bias};
-        Vec3 rhs = c.rhs - Vec3{dot(rx, mid), dot(ry, mid), dot(rz, mid)} + mid * bias;
-        Vec3 yz = cross(ry, rz), zx = cross(rz, rx), xy = cross(rx, ry);
-        Vec3 delta = (yz * rhs.x + zx * rhs.y + xy * rhs.z) / dot(rx, yz);
-        m.positions.push_back(node(c.at) + clamp(mid + delta, 0, h));
-    }
-    m.indices.reserve(6 * hits.size());
-    for (auto& hit : hits) {
-        auto c = around(hit);
-        std::array<uint32_t, 4> q;
-        for (int i = 0; i < 4; ++i) q[i] = lookup[c[i]];
-        if (value[hit.at] >= 0) std::swap(q[1], q[3]);
-        auto& p = m.positions;
-        if (length_sq(p[q[0]] - p[q[2]]) <= length_sq(p[q[1]] - p[q[3]]))
-            m.indices.insert(m.indices.end(), {q[0], q[1], q[2], q[0], q[2], q[3]});
-        else
-            m.indices.insert(m.indices.end(), {q[0], q[1], q[3], q[1], q[2], q[3]});
-    }
-
-    // Noise can sever crumbs from thin edges. Drop pieces under `debris` vertices.
-    std::vector<uint32_t> root(cells.size()), size(cells.size()), remap(cells.size());
-    for (size_t i = 0; i < root.size(); ++i) root[i] = i;
-    auto find = [&](uint32_t i) {
-        while (root[i] != i) i = root[i] = root[root[i]];
-        return i;
-    };
-    for (size_t i = 0; i < m.indices.size(); i += 3)
-        for (int k = 1; k < 3; ++k) root[find(m.indices[i + k])] = find(m.indices[i]);
-    for (size_t i = 0; i < root.size(); ++i) ++size[find(i)];
-    size_t kept = 0;
-    for (size_t i = 0; i < root.size(); ++i)
-        if (size[find(i)] > debris) {
-            remap[i] = kept;
-            m.positions[kept++] = m.positions[i];
-        }
-    std::vector<uint32_t> faces;
-    faces.reserve(m.indices.size());
-    for (size_t i = 0; i < m.indices.size(); i += 3)
-        if (size[find(m.indices[i])] > debris)
-            for (int k = 0; k < 3; ++k) faces.push_back(remap[m.indices[i + k]]);
-    m.indices = std::move(faces);
-    m.positions.resize(kept);
-    m.positions.shrink_to_fit();
-    m.indices.shrink_to_fit();
-    geom_ops::compute_normals(m);
-    return m;
-}
+using geom_ops::contour;
+using geom_ops::parallel;
 
 // Upper envelope of everything placed so far. Falling rocks come to rest on
 // it, and plants root in it.
@@ -577,7 +423,7 @@ struct Site {
         AttrBakeOptions bake;
         bake.ao_samples = 24;
         bake.ao_radius = .6f;
-        geom_ops::populate_surface_attrs(out, bake);
+        geom_ops::bake_surface_attrs(out, bake);
         for (size_t i = clasts; i < out.prototypes.size(); ++i) {
             auto& m = out.prototypes[i].meshes[0];
             Vec3 o = Rng(seed.child("clast", i).child("tone")).unit_sphere() * 23;

@@ -13,8 +13,6 @@ Grids are north-up with square cells. Drainage area is in square metres, and tim
 from __future__ import annotations
 
 import math
-import os
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -27,14 +25,6 @@ from .geometry import fractal_noise, lerp, rng_for, rotate, smoothstep
 M = 0.45  # exponent of drainage area. The exponent of slope is 1, which keeps the implicit step linear
 _STEPS = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
 FALL = 1e-5  # least fall of conditioned ground, in metres per metre
-
-
-def at_once(job, parts) -> list:
-    """``job`` of every part, on several threads. NumPy lets go of the interpreter in the loops that take the time."""
-    parts = list(parts)
-    # The threads end with the call, as a pool left open would hang a process forked from this one.
-    with ThreadPoolExecutor(max(1, min(len(parts), os.process_cpu_count() or 1, 8))) as pool:
-        return list(pool.map(job, parts))
 
 
 # Smooth fields on regular grids ---------------------------------------------------
@@ -745,4 +735,4 @@ def refine(
     return Drainage(out, cell, fixed, bias).fill(out)
 
 
-__all__ = ["CLIMATES", "Climate", "Drainage", "Landscape", "at_once", "blur", "cubic", "direction_bias", "edge", "landscape", "noise", "pits", "refine"]
+__all__ = ["CLIMATES", "Climate", "Drainage", "Landscape", "blur", "cubic", "direction_bias", "edge", "landscape", "noise", "pits", "refine"]

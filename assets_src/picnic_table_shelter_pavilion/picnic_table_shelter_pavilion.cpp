@@ -776,6 +776,7 @@ struct Pavilion {
         hard.name = "Roofing, hardware and furniture";
         out.meshes.push_back(std::move(figured));
         out.meshes.push_back(std::move(hard));
+        for (auto& m : out.meshes) trim(m);
         geom_ops::populate_surface_attrs(out);
         for (auto& m : out.meshes) {
             for (auto& a : m.attrs) {
@@ -783,7 +784,6 @@ struct Pavilion {
                 a.drip_factor *= .5f;
                 a.moisture = .4f * env.moisture * smoothstep(slab - .02f, 0, a.height_above_ground);
             }
-            trim(m);
         }
         double wood = bents * 2 * .19 * .19 * clear + 3 * 2 * rx * .05 + 30 * run * .06 * .14 + 4 * rx * run * .035 + .55;
         out.estimated_mass_kg = 8 * hx * hy * .29 * 2350 / 2 + wood * 520 + 4 * rx * run * 6.5 + 380;
