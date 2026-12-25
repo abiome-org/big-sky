@@ -1,4 +1,5 @@
 #include "world_internal.hpp"
+#include "parallel.hpp"
 
 #include <unordered_set>
 
@@ -737,7 +738,7 @@ class Country {
             if (known)
                 shift.emplace(hole, std::min(cell, 2.f + .002f * hole.perimeter()), apron ? kToneReach : std::min(room, std::max(24 * cell, kToneReach)),
                               [&](Vec2 p) { return reflectance(p, cell) + tone(p) * -1.f; });
-            for (int y = 0; y < s.rows; ++y)
+            parallel_for(s.rows, [&](size_t y) {
                 for (int x = 0; x < s.cols; ++x) {
                     Vec2 p = s.node(x, y);
                     Vec4 a = known && hole.contains(p) ? reflectance(p, cell) : tone(p);
@@ -747,8 +748,9 @@ class Country {
                         float grain = (apron ? .10f : .07f) * fbm({p.x * .13f, p.y * .13f, 9.1f}, 3) * smoothstep(0, 12, hole.distance(p));
                         a = a * (1 + grain);
                     }
-                    r->albedo_rgbnir[size_t(y) * s.cols + x] = bounded(a);
+                    r->albedo_rgbnir[y * s.cols + x] = bounded(a);
                 }
+            });
         }
         if (!mapped) return;
         const int finer = s.level && !apron ? std::clamp(int(std::ceil(cell / 2.5f)), 1, 4) : 1;
@@ -756,10 +758,10 @@ class Country {
         r->landcover_cols = (s.cols - 1) * finer + 1;
         r->landcover.resize(size_t(r->landcover_rows) * r->landcover_cols);
         const float source_cell = (source.max_xy.x - source.min_xy.x) / (source.cols - 1);
-        for (int y = 0; y < r->landcover_rows; ++y)
+        parallel_for(r->landcover_rows, [&](size_t y) {
             for (int x = 0; x < r->landcover_cols; ++x) {
                 Vec2 p{lerpf(s.lo.x, s.hi.x, float(x) / (r->landcover_cols - 1)), lerpf(s.hi.y, s.lo.y, float(y) / (r->landcover_rows - 1))};
-                auto& code = r->landcover[size_t(y) * r->landcover_cols + x];
+                auto& code = r->landcover[y * r->landcover_cols + x];
                 if (hole.contains(p)) {
                     code = landcover(p);
                     continue;
@@ -783,6 +785,7 @@ class Country {
                 // A submerged DEM is the bed, never a second water interface.
                 if (code == 4 && region.water_level_m && s.elevation(p) <= *region.water_level_m + cell) code = 1;
             }
+        });
     }
 
     void mesh(Sheet& s, const Outline& hole) {

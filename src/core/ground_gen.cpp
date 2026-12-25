@@ -1,4 +1,5 @@
 #include "sierra/ground_gen.hpp"
+#include "parallel.hpp"
 
 #include <deque>
 #include <map>
@@ -2227,7 +2228,8 @@ struct Populator {
 
     struct Placement {
         uint32_t prototype;
-        float rank; // The budget keeps the lowest ranks
+        float rank;  // The budget keeps the lowest ranks
+        float girth; // Radius of a shrub or sapling, which stands only where no earlier one crowds it. 0 for the rest
         Mat4 transform;
         InstanceState state;
     };
@@ -2323,7 +2325,7 @@ struct Populator {
             state.part_override = kRoadPart;
             state.instance_id = s.road_instance_id;
         }
-        placed.push_back({prototype, rank, xf, state});
+        placed.push_back({prototype, rank, 0, xf, state});
     }
 
     bool intricate(const GroundSample& s, float size) const {
@@ -2550,7 +2552,7 @@ struct Populator {
                 k = std::min(k, std::max(.55f, (reach + .16f) / (.7f * info.radius)));
             else k = std::min(k, (reach + .03f) / ((woody ? .55f : .8f) * info.radius));
             if (k < (woody ? .62f : .5f)) continue;
-            if (woody && (s.shelter_dist < .22f || crowded(p, k * info.radius))) continue;
+            if (woody && s.shelter_dist < .22f) continue;
             if (!woody && s.shelter_dist < (litter ? -.05f : .04f)) continue;
 
             Vec3 n = normalize(s.normal), h = heading(yaw);
@@ -2576,7 +2578,7 @@ struct Populator {
             state.scorch = info.live ? .8f * smoothstep(.2f, .7f, s.burn) : 0;
             if (litter && !on_track(s)) state.moisture = .3f * saturate(s.moisture);
             uint32_t variant = std::min(info.count - 1, uint32_t(draw * info.count));
-            placed.push_back({info.first + variant, woody ? .15f * rank : .7f * rank, xf, state});
+            placed.push_back({info.first + variant, woody ? .15f * rank : .7f * rank, woody ? k * info.radius : 0, xf, state});
         }
     }
 
@@ -2611,14 +2613,23 @@ GroundPopulation populate_ground(const GroundPalette& palette, const GroundQuery
     Rng origin(q.seed.child("noise"));
     Vec3 direction = origin.unit_sphere();
     Populator engine{palette, q, traits(palette.biome), q.detail_density, cell, direction * 211};
-    engine.placed.reserve(std::min(budget + budget / 4, size_t(4) * cols * rows));
-    for (int y = 0; y < rows; ++y)
+    // Every cell draws from a seed of its own, so rows grow side by side and join in order.
+    std::vector<Populator> cover(rows, engine), plants(rows, engine);
+    parallel_for(rows, [&](size_t y) {
         for (int x = 0; x < cols; ++x)
-            engine.visit(q.min_xy + Vec2{x + .5f, y + .5f} * cell, cell, q.seed.child("cell", uint64_t(y) * cols + x));
-
-    for (int y = 0; y < rows; ++y)
+            cover[y].visit(q.min_xy + Vec2{x + .5f, y + .5f} * cell, cell, q.seed.child("cell", y * cols + x));
+    });
+    // Corners are rounded step by step, so that every compiler puts the plants in the same places.
+    std::vector<float> north;
+    for (int y = 0; y < rows; ++y) north.push_back(y * cell);
+    parallel_for(rows, [&](size_t y) {
         for (int x = 0; x < cols; ++x)
-            engine.plant(q.min_xy + Vec2{float(x), float(y)} * cell, cell, q.seed.child("undergrowth", uint64_t(y) * cols + x));
+            plants[y].plant({std::fma(float(x), cell, q.min_xy.x), q.min_xy.y + north[y]}, cell, q.seed.child("undergrowth", y * cols + x));
+    });
+    for (auto* rows : {&cover, &plants})
+        for (auto& row : *rows)
+            for (auto& p : row.placed)
+                if (!p.girth || !engine.crowded({p.transform.m[3], p.transform.m[7]}, p.girth)) engine.placed.push_back(p);
 
     // Thin evenly across the domain when over budget. Ties go to the earlier placement.
     auto& placed = engine.placed;
