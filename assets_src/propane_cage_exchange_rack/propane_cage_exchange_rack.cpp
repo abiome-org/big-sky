@@ -731,7 +731,7 @@ struct Rack {
         size_t slabMesh = asset.meshes.size();
         site();
 
-        geom_ops::populate_surface_attrs(asset);
+        geom_ops::bake_surface_attrs(asset);
         colour(asset.meshes[frameMesh], [&](Vec3 p, Vec3 n, SurfaceAttrs &a) { return coat({.085f, .125f, .175f, .2f}, p, n, a, 0); });
         colour(asset.meshes[capMesh], [&](Vec3 p, Vec3 n, SurfaceAttrs &a) {
             // Bird lime, dust tide marks and rust at the folded edge.

@@ -2,6 +2,7 @@
 #include "workers.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <stdexcept>
 
@@ -79,14 +80,27 @@ int Grid3::locate(Vec3 p) const {
 struct EulerianFluid3D::Workspace {
     Workers pool;
     std::vector<AirCell> scratch;
-    std::vector<float> pressure, divergence;
+    // Relaxation updates the cells with x + y + z even from those with it odd, and back. Each half is stored
+    // apart so that its cells are contiguous, inside a border of zeros.
+    struct Half {
+        std::vector<float> pressure, divergence, diagonal;
+    };
+    std::array<Half, 2> halves;
+    int line, sheet;
     double time = 0;
 
-    Workspace(size_t n, int threads) : pool(threads), scratch(n), pressure(n), divergence(n) {}
+    Workspace(const Grid3& g, int threads)
+        : pool(threads), scratch(cell_count(g)), line((g.nx + 1) / 2 + 2), sheet(line * (g.ny + 2)) {
+        for (auto& half : halves)
+            for (auto field : {&half.pressure, &half.divergence, &half.diagonal})
+                field->resize(size_t(sheet) * (g.nz + 2));
+    }
+    int index(int x, int y, int z) const { return (z + 1) * sheet + (y + 1) * line + 1 + x / 2; }
+    float pressure(int x, int y, int z) const { return halves[(x + y + z) & 1].pressure[index(x, y, z)]; }
 };
 
 EulerianFluid3D::EulerianFluid3D(Grid3 g, Vec3 v, int threads)
-    : work(std::make_unique<Workspace>(cell_count(g), threads)), grid(std::move(g)), wind(v),
+    : work(std::make_unique<Workspace>(g, threads)), grid(std::move(g)), wind(v),
       cells(size_t(grid.nx) * grid.ny * grid.nz), solid(cells.size(), 0), canopy_drag(cells.size(), 0),
       open_volume(cells.size(), 1) {
     for (auto& c : cells) {
@@ -150,11 +164,6 @@ float EulerianFluid3D::divergence_rms() const {
 void EulerianFluid3D::project(int iterations) {
     const int nx = grid.nx, ny = grid.ny, nz = grid.nz;
     const float dx = grid.dx, inv_dx = 1.f / dx, inv_dx2 = inv_dx * inv_dx;
-    auto& p = work->pressure;
-    auto& div = work->divergence;
-    std::fill(p.begin(), p.end(), 0.f);
-    std::fill(div.begin(), div.end(), 0.f);
-
     for (int i = 0; i < int(cells.size()); ++i)
         if (solid[i]) cells[i].velocity = {};
 
@@ -165,51 +174,54 @@ void EulerianFluid3D::project(int iterations) {
         return .5f * (cells[i].velocity[axis] + cells[j].velocity[axis]);
     };
 
-    for (int z = 0; z < nz; ++z) {
-        float inv_dz = 1.f / grid.dz(z);
-        for (int y = 0; y < ny; ++y)
-            for (int x = 0; x < nx; ++x) {
-                int i = grid.index(x, y, z);
-                if (solid[i]) continue;
-                float ux = (face(i, x + 1, y, z, 0) - face(i, x - 1, y, z, 0)) * inv_dx;
-                float uy = (face(i, x, y + 1, z, 1) - face(i, x, y - 1, z, 1)) * inv_dx;
-                float uz = (face(i, x, y, z + 1, 2) - face(i, x, y, z - 1, 2)) * inv_dz;
-                div[i] = ux + uy + uz;
-            }
-    }
+    parallel_for(nz, 2, [&](int z0, int z1) {
+        for (int z = z0; z < z1; ++z) {
+            const float inv_dz = 1.f / grid.dz(z), inv_dz2 = 1.f / (grid.dz(z) * grid.dz(z));
+            for (int y = 0; y < ny; ++y)
+                for (int x = 0; x < nx; ++x) {
+                    int i = grid.index(x, y, z), k = work->index(x, y, z);
+                    auto& half = work->halves[(x + y + z) & 1];
+                    // An infinite diagonal holds the pressure at zero.
+                    half.pressure[k] = half.divergence[k] = 0;
+                    half.diagonal[k] = INFINITY;
+                    if (solid[i]) continue;
+                    float ux = (face(i, x + 1, y, z, 0) - face(i, x - 1, y, z, 0)) * inv_dx;
+                    float uy = (face(i, x, y + 1, z, 1) - face(i, x, y - 1, z, 1)) * inv_dx;
+                    float uz = (face(i, x, y, z + 1, 2) - face(i, x, y, z - 1, 2)) * inv_dz;
+                    half.divergence[k] = ux + uy + uz;
+                    float diag = 0;
+                    if (x == 0 || !solid[i - 1]) diag += inv_dx2;
+                    if (x + 1 == nx || !solid[i + 1]) diag += inv_dx2;
+                    if (y == 0 || !solid[i - nx]) diag += inv_dx2;
+                    if (y + 1 == ny || !solid[i + nx]) diag += inv_dx2;
+                    if (z == 0 || !solid[i - nx * ny]) diag += inv_dz2;
+                    if (z + 1 == nz || !solid[i + nx * ny]) diag += inv_dz2;
+                    if (diag > 0) half.diagonal[k] = diag;
+                }
+        }
+    });
 
-    for (int it = 0; it < std::max(1, iterations); ++it) {
-        for (int parity = 0; parity < 2; ++parity) {
+    // Walls and the border hold zero pressure, so every cell can take the same sum over its neighbours.
+    const int line = work->line, sheet = work->sheet;
+    for (int it = 0; it < std::max(1, iterations); ++it)
+        for (int parity = 0; parity < 2; ++parity)
             parallel_for(nz, 2, [&](int z0, int z1) {
                 for (int z = z0; z < z1; ++z) {
-                    float inv_dz2 = 1.f / (grid.dz(z) * grid.dz(z));
-                    for (int y = 0; y < ny; ++y)
-                        for (int x = (y + z + parity) & 1; x < nx; x += 2) {
-                            int i = grid.index(x, y, z);
-                            if (solid[i]) continue;
-                            float sum = 0.f, diag = 0.f;
-                            auto add = [&](int xx, int yy, int zz, float w) {
-                                if (xx < 0 || xx >= nx || yy < 0 || yy >= ny || zz < 0 || zz >= nz) {
-                                    diag += w;
-                                    return;
-                                }
-                                int j = grid.index(xx, yy, zz);
-                                if (solid[j]) return;
-                                sum += w * p[j];
-                                diag += w;
-                            };
-                            add(x - 1, y, z, inv_dx2);
-                            add(x + 1, y, z, inv_dx2);
-                            add(x, y - 1, z, inv_dx2);
-                            add(x, y + 1, z, inv_dx2);
-                            add(x, y, z - 1, inv_dz2);
-                            add(x, y, z + 1, inv_dz2);
-                            if (diag > 0.f) p[i] = (sum - div[i]) / diag;
-                        }
+                    const float inv_dz2 = 1.f / (grid.dz(z) * grid.dz(z));
+                    for (int y = 0; y < ny; ++y) {
+                        const int first = (y + z + parity) & 1, count = (nx - first + 1) / 2;
+                        const int row = work->index(0, y, z);
+                        auto& half = work->halves[parity];
+                        float* p = &half.pressure[row];
+                        const float *div = &half.divergence[row], *diag = &half.diagonal[row];
+                        const float *q = &work->halves[!parity].pressure[row], *west = q + first - 1, *east = q + first;
+                        for (int k = 0; k < count; ++k)
+                            p[k] = (inv_dx2 * west[k] + inv_dx2 * east[k] + inv_dx2 * q[k - line] +
+                                    inv_dx2 * q[k + line] + inv_dz2 * q[k - sheet] + inv_dz2 * q[k + sheet] - div[k]) /
+                                   diag[k];
+                    }
                 }
             });
-        }
-    }
 
     auto& updated = work->scratch;
     parallel_for(nz, 2, [&](int z0, int z1) {
@@ -223,12 +235,14 @@ void EulerianFluid3D::project(int iterations) {
                         updated[i].velocity = {};
                         continue;
                     }
+                    const float p = work->pressure(x, y, z);
                     auto corr = [&](int xx, int yy, int zz, int axis, float inv_h, float sign) {
                         if (xx < 0 || xx >= nx || yy < 0 || yy >= ny || zz < 0 || zz >= nz)
-                            return wind[axis] - sign * (0.f - p[i]) * inv_h;
+                            return wind[axis] - sign * (0.f - p) * inv_h;
                         int j = grid.index(xx, yy, zz);
                         if (solid[j]) return 0.f;
-                        return .5f * (cells[i].velocity[axis] + cells[j].velocity[axis]) - sign * (p[j] - p[i]) * inv_h;
+                        return .5f * (cells[i].velocity[axis] + cells[j].velocity[axis]) -
+                               sign * (work->pressure(xx, yy, zz) - p) * inv_h;
                     };
                     updated[i].velocity.x = .5f * (corr(x + 1, y, z, 0, inv_dx, 1.f) + corr(x - 1, y, z, 0, inv_dx, -1.f));
                     updated[i].velocity.y = .5f * (corr(x, y + 1, z, 1, inv_dx, 1.f) + corr(x, y - 1, z, 1, inv_dx, -1.f));

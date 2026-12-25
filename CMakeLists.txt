@@ -47,6 +47,8 @@ set(STB_DIR     "${SIERRA_THIRD_PARTY_DIR}/stb")
 
 message(STATUS "Big Sky third_party: ${SIERRA_THIRD_PARTY_DIR}")
 
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/ccache.cmake")
+
 find_package(Threads REQUIRED)
 
 add_compile_options(
@@ -177,6 +179,8 @@ if(BUILD_TESTING)
     target_link_libraries(test_core PRIVATE sierra_core)
     target_link_libraries(test_render PRIVATE sierra_render)
     target_link_libraries(test_world_dataset PRIVATE sierra_render)
+    target_compile_definitions(test_world_dataset PRIVATE
+        SIERRA_KNOWLEDGE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/knowledge")
     target_link_libraries(test_events_cpp PRIVATE sierra_render)
     target_link_libraries(test_physics PRIVATE sierra_physics)
     add_dependencies(test_render science)

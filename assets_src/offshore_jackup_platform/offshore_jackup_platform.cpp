@@ -1025,7 +1025,7 @@ struct Jackup : Yard {
         for (auto* m : {&plating, &decks, &steel, &lattice, &plant, &house, &guard, &rig}) out.meshes.push_back(std::move(*m));
         out.curves.push_back(std::move(lines));
         out.curves.push_back(std::move(mesh_net));
-        geom_ops::populate_surface_attrs(out);
+        geom_ops::bake_surface_attrs(out);
         part_attrs(.25f);
         for (auto& m : out.meshes) {
             for (auto& a : m.attrs) a.height_above_ground = 2;

@@ -801,7 +801,7 @@ struct RollOff {
         hint.preferred_camera_dist = 10;
         hint.preferred_target_z = .95f;
 
-        geom_ops::populate_surface_attrs(asset);
+        geom_ops::bake_surface_attrs(asset);
         colour(shell.m, [&](Vec3 p, Vec3 n, SurfaceAttrs &a) { return enamel(p, n, a); });
         colour(inner.m, [&](Vec3 p, Vec3, SurfaceAttrs &) {
             float scour = fbm(phase + Vec3{p.x * 1.2f, p.y * 4, p.z * 9}, 4), t = fbm(phase + p * 5, 3);

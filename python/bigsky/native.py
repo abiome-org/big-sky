@@ -7,6 +7,7 @@ lines. Each call returns a report parsed from the tool's own output, and
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import math
@@ -15,6 +16,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -88,23 +90,93 @@ class ToolRun:
     seconds: float
 
 
-def run(name: str, args, *, stdin: str | None = None, timeout: float | None = None) -> ToolRun:
-    """Run a native tool. Failures raise NativeError with the tool's own message."""
-    argv = (str(tool(name)), *map(str, args))
+def _environment() -> dict[str, str]:
     env = os.environ.copy()
     # The tools otherwise read ./knowledge, so results would depend on the caller's folder.
     if not env.get("SIERRA_KNOWLEDGE_DIR") and (knowledge := find_knowledge()):
         env["SIERRA_KNOWLEDGE_DIR"] = str(knowledge)
+    return env
+
+
+def _failure(name: str, stderr: str, status: int) -> NativeError:
+    lines = [line for line in stderr.splitlines() if line.strip()]
+    return NativeError("\n".join(lines[-12:]) or f"{name} exited with status {status}")
+
+
+def run(name: str, args, *, stdin: str | None = None, timeout: float | None = None) -> ToolRun:
+    """Run a native tool. Failures raise NativeError with the tool's own message."""
+    argv = (str(tool(name)), *map(str, args))
+    env = _environment()
     start = time.perf_counter()
     try:
         done = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         raise NativeError(f"{name} did not finish within {timeout:g} s") from None
     if done.returncode:
-        lines = [line for line in done.stderr.splitlines() if line.strip()]
-        message = "\n".join(lines[-12:]) or f"{name} exited with status {done.returncode}"
-        raise NativeError(message)
+        raise _failure(name, done.stderr, done.returncode)
     return ToolRun(name, argv, done.stdout, time.perf_counter() - start)
+
+
+class SimBatch:
+    """Several sierra_sim runs in one process, which compiles a tile once for consecutive runs on it.
+
+    Use it in a ``with`` block and pass it to ``simulate``. The process keeps the compiled tile in memory
+    until the block ends. A run that crashes or exceeds its timeout ends the process early, and the next
+    run starts another.
+    """
+
+    def __enter__(self) -> SimBatch:
+        self._process = None
+        self._stderr = tempfile.TemporaryFile(buffering=0)
+        return self
+
+    def __exit__(self, *_):
+        self._stop()
+        self._stderr.close()
+
+    def _stop(self) -> int | None:
+        process, self._process = self._process, None
+        if process is None:
+            return None
+        process.kill()
+        process.communicate()
+        return process.returncode
+
+    def run(self, args, *, timeout: float | None = None) -> ToolRun:
+        """What ``run("sierra_sim", args, timeout=timeout)`` does, in the shared process."""
+        argv = (str(tool("sierra_sim")), *map(str, args))
+        start = time.perf_counter()
+        # The process shares the offset of this file, so rewinding it empties the log for the new run.
+        self._stderr.seek(0)
+        self._stderr.truncate()
+        if self._process is None:
+            self._process = subprocess.Popen([argv[0], "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                             stderr=self._stderr, text=True, env=_environment())
+        process, output, status = self._process, [], None
+        timer = threading.Timer(timeout, process.kill)
+        if timeout is not None:
+            timer.start()
+        try:
+            with contextlib.suppress(BrokenPipeError):  # Reading finds that the process has ended.
+                process.stdin.write(json.dumps(argv[1:]) + "\n")
+                process.stdin.flush()
+            for line in process.stdout:
+                if line.startswith("\0"):
+                    status = int(line[1:])
+                    break
+                output.append(line)
+        finally:
+            timer.cancel()
+            if status is None:
+                status = self._stop()
+        seconds = time.perf_counter() - start
+        if timeout is not None and seconds >= timeout:
+            self._stop()
+            raise NativeError(f"sierra_sim did not finish within {timeout:g} s")
+        if status:
+            self._stderr.seek(0)
+            raise _failure("sierra_sim", self._stderr.read().decode(errors="replace"), status)
+        return ToolRun("sierra_sim", argv, "".join(output), seconds)
 
 
 @dataclass(frozen=True)
@@ -298,6 +370,14 @@ _BOUNDS = re.compile(rf"^Bounds \[{_NUMBER}, {_NUMBER}, {_NUMBER}\] to \[{_NUMBE
 _TRACE = re.compile(rf"^(\d+) rays, {_NUMBER} ms, EV {_NUMBER}$", re.M)
 
 
+def _printed_bounds(done: ToolRun) -> Bounds:
+    bounds = _BOUNDS.search(done.stdout)
+    if not bounds:
+        raise NativeError(f"Unexpected {done.tool} output:\n{done.stdout}")
+    b = [float(x) for x in bounds.groups()]
+    return Bounds(tuple(b[:3]), tuple(b[3:]))
+
+
 def sculpt(
     source: Source | str,
     *,
@@ -357,11 +437,7 @@ def sculpt(
         args += settings.sculpt_args() + sky_args(atmo_preset, cloud_args)
     done = run("sierra_sculpt", args, timeout=timeout)
     out = done.stdout
-    bounds = _BOUNDS.search(out)
-    if not bounds:
-        raise NativeError(f"Unexpected sierra_sculpt output:\n{out}")
-    b = [float(x) for x in bounds.groups()]
-    report = SculptReport(str(source), Bounds(tuple(b[:3]), tuple(b[3:])), done.seconds,
+    report = SculptReport(str(source), _printed_bounds(done), done.seconds,
                           export=export, render=render, nir=nir, captured_layer=save_layer)
     if m := _ASSET_STATS.search(out):
         report.asset_name = m[1]
@@ -464,6 +540,7 @@ def simulate(
     fps: float = 12,
     export_fields: Path | None = None,
     timeout: float | None = None,
+    batch: SimBatch | None = None,
 ) -> SimReport:
     """Run sierra_sim and record a ``sequence.json`` the viewer and agents can read.
 
@@ -471,7 +548,7 @@ def simulate(
     ``export_fields`` receives the final state's north-up float32 physical
     fields and ``event_summary.json``. Without ``eye`` and ``target`` the
     camera frames the source from the south-east, so tiles with absolute
-    elevations never render underground.
+    elevations never render underground. ``batch`` runs it in a shared process.
     """
     source = Source.parse(source) if source is not None else None
     source_args = _sim_source_args(source)
@@ -481,20 +558,29 @@ def simulate(
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     scenario = dict(scenario)
-    framed = "eye" in scenario or "target" in scenario
-    if not framed and source is not None and renders(scenario):
-        aspect = scenario.get("width", 768) / scenario.get("height", 432)
-        camera = Camera.orbit(scene_bounds(source, layers=layers, seed=scenario.get("seed")), 150, 28,
-                              scenario.get("vfov", 54), aspect)
-        scenario.update(eye=list(camera.position), target=list(camera.look_at))
     scenario_path = out / "scenario.json"
-    save_json(scenario_path, scenario)
     args = [*source_args, "--scenario", scenario_path, "--out", out]
     if export_fields is not None:
         export_fields = Path(export_fields)
         export_fields.mkdir(parents=True, exist_ok=True)
         args += ["--export-fields", export_fields]
-    done = run("sierra_sim", args, timeout=timeout)
+    framed = "eye" in scenario or "target" in scenario
+    frame = not framed and source is not None and renders(scenario)
+    # Framing a tile needs its compiled terrain, which a batch keeps for the run.
+    frame_tile = frame and source.kind == "tile"
+    seconds = 0.0
+    with SimBatch() if frame_tile and batch is None else contextlib.nullcontext(batch) as batch:
+        if frame:
+            if frame_tile:
+                measured = batch.run([*source_args, "--bounds"])
+                bounds, seconds = _printed_bounds(measured), measured.seconds
+            else:
+                bounds = scene_bounds(source, layers=layers, seed=scenario.get("seed"))
+            aspect = scenario.get("width", 768) / scenario.get("height", 432)
+            camera = Camera.orbit(bounds, 150, 28, scenario.get("vfov", 54), aspect)
+            scenario.update(eye=list(camera.position), target=list(camera.look_at))
+        save_json(scenario_path, scenario)
+        done = batch.run(args, timeout=timeout) if batch else run("sierra_sim", args, timeout=timeout)
     telemetry_path = out / f"{scenario.get('telemetry', 'telemetry')}.json"
     telemetry = json.loads(telemetry_path.read_text(encoding="utf8"))
     # sierra_sim names every output of a frame in its own sequence.json.
@@ -508,7 +594,7 @@ def simulate(
         ordered.update(sorted(found.items()))
         frames.append(SimFrame(name, row["time_s"], row, ordered,
                                *(out / folders[k] if k in folders else None for k in FRAME_FOLDERS)))
-    report = SimReport(out, out / "sequence.json", scenario_path, telemetry_path, frames, done.seconds)
+    report = SimReport(out, out / "sequence.json", scenario_path, telemetry_path, frames, seconds + done.seconds)
     if export_fields is not None:
         if not (export_fields / "event_summary.json").is_file():
             raise NativeError(f"sierra_sim wrote no event_summary.json in {export_fields}")

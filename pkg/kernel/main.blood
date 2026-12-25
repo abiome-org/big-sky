@@ -234,19 +234,26 @@ priv fn run_render_cmd(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
     let (frame, out) = sess.observe_camera(cam, opts, det, use_gpu)
     let t2 = std.sys.Clock.now()
 
-    let p_rgb = std.path.join(out_dir, "rgb.png")
-    let p_cir = std.path.join(out_dir, "cir.png")
-    let p_lwir = std.path.join(out_dir, "lwir.png")
-    let p_ndvi = std.path.join(out_dir, "ndvi.png")
-    let p_sem = std.path.join(out_dir, "semantic.png")
-    let p_crit = std.path.join(out_dir, "critique.json")
-
-    optics.save_png_rgb_f32(p_rgb, width, height, out.rgb_display.view_of())?
-    optics.save_png_rgb_f32(p_cir, width, height, out.cir_display.view_of())?
-    optics.save_png_rgb_f32(p_lwir, width, height, out.thermal_rgb.view_of())?
-    optics.save_ndvi_png(p_ndvi, width, height, out.ndvi.view_of())?
-    optics.save_semantic_png(p_sem, width, height, frame.sem_id.view_of(), sess.scene.ontology)?
-    std.sys.write_text(p_crit, sess.last_critique.to_json())?
+    let cir = out.cir_display()
+    let lwir = out.thermal_rgb()
+    let names = ["rgb.png", "cir.png", "lwir.png", "ndvi.png", "semantic.png"]
+    let pngs = std.tasks.par_map_dynamic(names, 1u64, { name =>
+        if name == "rgb.png" {
+            optics.encode_png_rgb_f32(width, height, out.rgb_display.view_of())
+        } else if name == "cir.png" {
+            optics.encode_png_rgb_f32(width, height, cir.view_of())
+        } else if name == "lwir.png" {
+            optics.encode_png_rgb_f32(width, height, lwir.view_of())
+        } else if name == "ndvi.png" {
+            optics.encode_ndvi_png(width, height, out.ndvi.view_of())
+        } else {
+            optics.encode_semantic_png(width, height, frame.sem_id.view_of(), sess.scene.ontology)
+        }
+    })
+    for i in 0..names.len() {
+        std.sys.Fs.write(std.path.join(out_dir, names[i]), pngs[i])?
+    }
+    std.sys.write_text(std.path.join(out_dir, "critique.json"), sess.last_critique.to_json())?
 
     let backend = if use_gpu && gpu_available() { "RTX-CUDA" } else { "CPU-PoolTasks" }
     std.sys.Stdio.write_out(
@@ -389,8 +396,8 @@ priv fn run_orbital_demo_cmd(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.F
     let (_f_nadir, out_nadir) = basin.observe_camera(cam_nadir, opts, det_sat, use_gpu)
     let crit_nadir = basin.last_critique
     optics.save_png_rgb_f32(std.path.join(out_dir, "02_orbital_nadir_rgb.png"), width, height, out_nadir.rgb_display.view_of())?
-    optics.save_png_rgb_f32(std.path.join(out_dir, "02_orbital_nadir_cir.png"), width, height, out_nadir.cir_display.view_of())?
-    optics.save_png_rgb_f32(std.path.join(out_dir, "02_orbital_nadir_lwir.png"), width, height, out_nadir.thermal_rgb.view_of())?
+    optics.save_png_rgb_f32(std.path.join(out_dir, "02_orbital_nadir_cir.png"), width, height, out_nadir.cir_display().view_of())?
+    optics.save_png_rgb_f32(std.path.join(out_dir, "02_orbital_nadir_lwir.png"), width, height, out_nadir.thermal_rgb().view_of())?
     optics.save_ndvi_png(std.path.join(out_dir, "02_orbital_nadir_ndvi.png"), width, height, out_nadir.ndvi.view_of())?
     let t_r2b = std.sys.Clock.now()
     std.sys.Stdio.write_out(

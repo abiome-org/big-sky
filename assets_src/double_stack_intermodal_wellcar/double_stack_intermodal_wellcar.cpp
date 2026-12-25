@@ -981,7 +981,7 @@ struct Railcar {
         if (laid)
             track();
         trucks();
-        geom_ops::populate_surface_attrs(asset);
+        geom_ops::bake_surface_attrs(asset);
         for (auto &m : asset.meshes)
             weather(m, lift, true);
         for (auto &p : asset.prototypes)

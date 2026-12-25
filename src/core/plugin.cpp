@@ -1,4 +1,5 @@
 #include "sierra/plugin.hpp"
+#include "bake_watch.hpp"
 
 #include <cstdlib>
 #include <dlfcn.h>
@@ -60,7 +61,12 @@ AssetPluginInfo LoadedAssetPlugin::info() const {
 
 bool LoadedAssetPlugin::generate(Seed seed, const AssetParams& params, const EnvState& env, AssetGeometry& out) const {
     if (!generate_fn_) return false;
-    return generate_fn_(seed.value, &params, &env, &out);
+    geom_ops::BakeWatch watch;
+    bool ok = generate_fn_(seed.value, &params, &env, &out);
+    if (ok && watch.geometry && watch.geometry != geom_ops::geometry_hash(out))
+        throw std::runtime_error(std::string("Asset ") + info().name +
+                                 " changes its geometry after populate_surface_attrs; it needs bake_surface_attrs");
+    return ok;
 }
 
 // --- Standard runtime extension plugins ---

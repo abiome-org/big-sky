@@ -1,6 +1,5 @@
-"""Run the native renderer per tile and atmosphere. Remap per-view COCO IDs."""
+"""Run the native renderer per tile. Remap per-view COCO IDs."""
 
-import itertools
 import json
 import math
 import os
@@ -92,41 +91,33 @@ def export(project, directory, views, presets, gsd, spp, lens_profile=None, atco
     tmp_coco = out / "coco_annotations.json.tmp"
     with tmp_coco.open("w", encoding="utf8") as annotations:
         coco = CocoWriter(annotations)
-        for index, (tile, preset) in enumerate(itertools.product(paths, presets)):
+        for i, tile in enumerate(paths):
             with TemporaryDirectory(dir=out) as tmp:
-                command = [
-                    str(binary),
-                    "--tile",
-                    str(tile),
-                    "--out",
-                    tmp,
-                    "--dataset",
-                    "--views",
-                    ",".join(views),
-                    "--atmo-preset",
-                    preset,
-                    "--gsd",
-                    str(gsd),
-                    "--spp",
-                    str(spp),
-                ]
-                if atcor is not None:
-                    spec = str(atcor)
-                    command.extend(["--atcor", spec])
-                    if ".." in spec or "," in spec:
-                        base_seed = int(load_json(tile).get("seed", 42))
-                        command.extend(["--seed", str(base_seed + index)])
-                if color_profile is not None:
-                    command.extend(["--color-profile", color_profile])
-                if lens_profile is not None:
-                    command.extend(["--lens-profile", str(lens_profile.resolve(strict=True))])
+                renders = [Path(tmp) / str(j) for j in range(len(presets))]
+                command = [str(binary)]
+                for j, (preset, render) in enumerate(zip(presets, renders)):
+                    # One process renders all presets, so that the tile compiles once.
+                    command.extend(["--next"] if j else [])
+                    command.extend(["--tile", str(tile), "--out", str(render), "--dataset", "--views", ",".join(views)])
+                    command.extend(["--atmo-preset", preset, "--gsd", str(gsd), "--spp", str(spp)])
+                    if atcor is not None:
+                        spec = str(atcor)
+                        command.extend(["--atcor", spec])
+                        if ".." in spec or "," in spec:
+                            base_seed = int(load_json(tile).get("seed", 42))
+                            command.extend(["--seed", str(base_seed + i * len(presets) + j)])
+                    if color_profile is not None:
+                        command.extend(["--color-profile", color_profile])
+                    if lens_profile is not None:
+                        command.extend(["--lens-profile", str(lens_profile.resolve(strict=True))])
                 subprocess.run(command, check=True, env=env, cwd=project.root)
-                for j, view in enumerate(views):
-                    stem = f"{tile.stem}_{view}_{preset}"
-                    labels = Path(tmp) / view if j else Path(tmp)
-                    image_id = len(coco.images) + 1
-                    _, local = _collect(Path(tmp), labels, out, stem, view, image_id)
-                    coco.add(local, image_id)
+                for preset, render in zip(presets, renders):
+                    for j, view in enumerate(views):
+                        stem = f"{tile.stem}_{view}_{preset}"
+                        labels = render / view if j else render
+                        image_id = len(coco.images) + 1
+                        _, local = _collect(render, labels, out, stem, view, image_id)
+                        coco.add(local, image_id)
         coco.finish()
     tmp_coco.replace(out / "coco_annotations.json")
     return out

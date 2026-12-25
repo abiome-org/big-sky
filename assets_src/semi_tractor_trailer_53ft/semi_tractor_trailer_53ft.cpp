@@ -711,7 +711,7 @@ struct Rig {
         });
         std::vector<SurfaceAttrs> kept;
         if (pavement != asset.meshes.end()) kept = pavement->attrs;
-        geom_ops::populate_surface_attrs(asset, bake);
+        geom_ops::bake_surface_attrs(asset, bake);
         Vec3 shift = Rng(seed.child("dust")).unit_sphere() * 17;
         for (auto& m : asset.meshes) {
             if (m.name == "Polished asphalt and bay markings") {

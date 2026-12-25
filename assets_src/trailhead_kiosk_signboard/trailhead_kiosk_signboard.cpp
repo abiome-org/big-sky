@@ -1011,6 +1011,7 @@ struct Kiosk {
         hard.name = "Hardware, lettering and glazing";
         out.meshes.push_back(std::move(figured));
         out.meshes.push_back(std::move(hard));
+        for (auto& m : out.meshes) trim(m);
         geom_ops::populate_surface_attrs(out);
         for (auto& m : out.meshes) {
             for (auto& a : m.attrs) {
@@ -1018,7 +1019,6 @@ struct Kiosk {
                 a.drip_factor *= .4f;
                 a.moisture = 0;
             }
-            trim(m);
         }
         out.estimated_mass_kg = 690;
         auto& h = out.terrain_hint;

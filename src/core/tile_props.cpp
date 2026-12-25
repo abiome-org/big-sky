@@ -763,8 +763,10 @@ void draft_models(Builder& builder, std::span<const Value> props) {
     // model leaves behind would add up to half the size of the scene. Afterwards the limits are those that glibc
     // arrives at by itself once blocks of that size have come and gone.
     mallopt(M_MMAP_THRESHOLD, 128 << 10);
+    const bool geometry_only = geom_ops::GeometryOnlyScope::active();
     parallel_for(work.size(), [&](size_t i) {
         if (failed) return; // the tile stops there, and prop_model builds what it still needs before
+        geom_ops::GeometryOnlyScope scope(geometry_only);
         auto& [recipe, draft] = work[i];
         try {
             *draft = draft_model(recipe);

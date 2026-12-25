@@ -521,7 +521,7 @@ struct Mudflat {
         driftwood();
         AttrBakeOptions bake;
         bake.ao_radius = .8f;
-        geom_ops::populate_surface_attrs(out, bake);
+        geom_ops::bake_surface_attrs(out, bake);
         // Wetness is painted. The library's own ground damp would repeat it by absolute height.
         for (auto& m : out.meshes)
             for (auto& a : m.attrs) a.height_above_ground = 1;

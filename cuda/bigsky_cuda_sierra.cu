@@ -3641,10 +3641,10 @@ struct SierraSceneGpu {
     uint64_t              vertex_count        = 0ULL;
 
     OptixAccel                     optix;
-    bool                           optix_failed = false;
     uint2*                         d_flat_insts = nullptr;
     std::vector<OptixProtoRange>   optix_protos;
-    std::vector<OptixFlatInstance> optix_instances; /* kept until the RT-core structures exist */
+    std::vector<OptixPlacement>    optix_instances; /* these three are kept until the RT-core structures exist */
+    std::vector<OptixPlacement>    optix_children;
     std::vector<uint2>             flat_insts;
 
     HostAabb root_bounds     = HostAabb::empty();
@@ -4221,13 +4221,13 @@ void build_prototype(const HostScene& hs, const MeshMaterials& uses, uint32_t pi
     for (uint32_t mi = gp.mesh_start; mi < gp.mesh_start + gp.mesh_count; ++mi) {
         const HostMesh& hm = hs.meshes[mi];
         const BigskyGpuTileMesh& m = hm.src;
-        if (!with_bvh) {
+        if (!with_bvh && hs.packed) {
             if (m.tri_count)
                 for (uint64_t v = 0; v < m.vert_count; ++v)
                     po.tri_bounds.expand_pt(m.positions[v * 3ULL], m.positions[v * 3ULL + 1ULL], m.positions[v * 3ULL + 2ULL]);
             continue;
         }
-        prims.reserve(prims.size() + (size_t)m.tri_count);
+        if (with_bvh) prims.reserve(prims.size() + (size_t)m.tri_count);
         po.tri_leaves.reserve(po.tri_leaves.size() + (size_t)m.tri_count);
         for (uint64_t t = 0; t < m.tri_count; ++t) {
             HostAabb box = HostAabb::empty();
@@ -4235,7 +4235,7 @@ void build_prototype(const HostScene& hs, const MeshMaterials& uses, uint32_t pi
                 const float* p = m.positions + m.indices[t * 3ULL + k] * 3ULL;
                 box.expand_pt(p[0], p[1], p[2]);
             }
-            prims.push_back(make_sah_prim(box, (uint32_t)po.tri_leaves.size()));
+            if (with_bvh) prims.push_back(make_sah_prim(box, (uint32_t)po.tri_leaves.size()));
             po.tri_bounds.expand(box);
             po.tri_leaves.push_back(make_tri_leaf(hs, hm, uses[mi], t));
             if (!hs.packed) po.tri_meta.push_back({mi, (uint32_t)t});
@@ -4296,6 +4296,44 @@ void build_prototype(const HostScene& hs, const MeshMaterials& uses, uint32_t pi
     po.bounds.expand(po.tri_bounds);
     po.bounds.expand(po.flat_bounds);
     po.bounds.expand(po.round_bounds);
+}
+
+/* Lists the scene's placements for the RT cores. Children flattened into the top structure trace up to a tenth
+ * faster than nested ones, but each of their placements takes 0.3 KB of device memory during the build. A forest
+ * has 50 million. */
+void place_for_optix(const HostScene& hs, SierraSceneGpu* sc) {
+    constexpr uint64_t kMaxFlattened = 1000000u;
+    auto add = [](std::vector<OptixPlacement>& out, const float* xf, uint32_t proto) {
+        OptixPlacement& p = out.emplace_back();
+        memcpy(p.xf, xf, sizeof(p.xf));
+        p.proto = proto;
+    };
+    uint64_t flattened = hs.root_count;
+    for (uint32_t ri = 0; ri < hs.root_count; ++ri) flattened += hs.protos[hs.roots[ri].proto_idx].child_inst_count;
+    const bool nested = flattened > kMaxFlattened;
+    if (nested) {
+        for (uint32_t ci = 0; ci < hs.child_count; ++ci) add(sc->optix_children, hs.children[ci].xf, hs.children[ci].proto_idx);
+        for (uint32_t pi = 0; pi < hs.proto_count; ++pi) {
+            sc->optix_protos[pi].child_start = hs.protos[pi].child_inst_start;
+            sc->optix_protos[pi].child_count = hs.protos[pi].child_inst_count;
+        }
+    }
+    for (uint32_t ri = 0; ri < hs.root_count; ++ri) {
+        const BigskyGpuInstance& r = hs.roots[ri];
+        const BigskyGpuPrototype& gp = hs.protos[r.proto_idx];
+        auto add_top = [&](const float* xf, uint32_t proto, uint32_t child) {
+            const OptixProtoRange& range = sc->optix_protos[proto];
+            if (range.tri_count + range.flat_count + range.round_count + range.child_count == 0u) return;
+            add(sc->optix_instances, xf, proto);
+            sc->flat_insts.push_back(make_uint2(ri, child));
+        };
+        add_top(r.xf, r.proto_idx, 0xffffffffu);
+        for (uint32_t ci = gp.child_inst_start; !nested && ci < gp.child_inst_start + gp.child_inst_count; ++ci) {
+            float xf[16];
+            host_mat4_mul(r.xf, hs.children[ci].xf, xf);
+            add_top(xf, hs.children[ci].proto_idx, ci);
+        }
+    }
 }
 
 /* Everything both upload paths share: materials, primitives, the BVH2 (unless `with_bvh` is off, when only
@@ -4491,26 +4529,7 @@ bool upload_common(const HostScene& hs, const MeshMaterials& uses, const std::ve
     split_instances(hs.roots, hs.root_count, h_rxforms, h_rshades, with_bvh);
     split_instances(hs.children, hs.child_count, h_cxforms, h_cshades, with_bvh);
 
-    /* Nested placements flattened for the RT cores */
-    for (uint32_t ri = 0; ri < hs.root_count; ++ri) {
-        const BigskyGpuInstance& r = hs.roots[ri];
-        const BigskyGpuPrototype& gp = hs.protos[r.proto_idx];
-        auto add = [&](const float* xf, uint32_t proto, uint32_t child) {
-            const OptixProtoRange& range = sc->optix_protos[proto];
-            if (range.tri_count + range.flat_count + range.round_count == 0u) return;
-            OptixFlatInstance fi{};
-            memcpy(fi.xf, xf, sizeof(fi.xf));
-            fi.proto = proto;
-            sc->optix_instances.push_back(fi);
-            sc->flat_insts.push_back(make_uint2(ri, child));
-        };
-        add(r.xf, r.proto_idx, 0xffffffffu);
-        for (uint32_t ci = gp.child_inst_start; ci < gp.child_inst_start + gp.child_inst_count; ++ci) {
-            float xf[16];
-            host_mat4_mul(r.xf, hs.children[ci].xf, xf);
-            add(xf, hs.children[ci].proto_idx, ci);
-        }
-    }
+    if (!with_bvh) place_for_optix(hs, sc);
 
     /* Curves */
     bool any_ctints = false, any_cv = false;
@@ -5003,33 +5022,34 @@ bool build_emitters(const HostScene& hs, const MeshMaterials& uses, const double
         && gpu_alloc_copy(sc->d_emitter_cdf, cdf.data(), cdf.size(), sc->vram_bytes);
 }
 
-/* "optix", "bvh" or "auto" from the environment variable BIGSKY_SIERRA_BACKEND */
-enum class Backend { Auto, Optix, Bvh };
-Backend requested_backend() {
-    const char* v = getenv("BIGSKY_SIERRA_BACKEND");
-    if (v && !strcmp(v, "optix")) return Backend::Optix;
-    if (v && !strcmp(v, "bvh")) return Backend::Bvh;
-    return Backend::Auto;
-}
-
-/* Builds the RT-core structures of a scene on first use. */
-bool ensure_optix(SierraSceneGpu* sc) {
-    if (sc->optix.handle()) return true;
-    if (sc->optix_failed) return false;
+bool build_optix(SierraSceneGpu* sc) {
     std::string why;
-    bool ok = sc->optix.build(sc->optix_protos, sc->optix_instances, sc->d_positions, (uint32_t)sc->vertex_count,
-                              sc->d_tri_leaves, sc->d_flat_accel, sc->d_round_accel, why)
+    bool ok = sc->optix.build(sc->optix_protos, sc->optix_instances, sc->optix_children, sc->d_positions,
+                              (uint32_t)sc->vertex_count, sc->d_tri_leaves, sc->d_flat_accel, sc->d_round_accel, why)
            && gpu_alloc_copy(sc->d_flat_insts, sc->flat_insts.data(), sc->flat_insts.size(), sc->vram_bytes);
     if (!ok) {
-        sc->optix_failed = true;
-        if (getenv("CUDA_SIERRA_PROFILE") || requested_backend() == Backend::Optix)
-            fprintf(stderr, "bigsky_cuda: RT cores unavailable: %s\n", why.c_str());
+        fprintf(stderr, "bigsky_cuda: tracing in software, RT cores unavailable: %s\n", why.c_str());
         return false;
     }
     sc->vram_bytes += sc->optix.bytes();
-    std::vector<OptixFlatInstance>().swap(sc->optix_instances);
+    std::vector<OptixPlacement>().swap(sc->optix_instances);
+    std::vector<OptixPlacement>().swap(sc->optix_children);
     std::vector<uint2>().swap(sc->flat_insts);
     return true;
+}
+
+/* Fills a new scene with fill(scene, with_bvh), for the RT cores or, where they can't trace it, with a BVH2 for
+ * the software traverser. The environment variable BIGSKY_SIERRA_BACKEND=bvh asks for the latter. */
+template <class Fill> SierraSceneGpu* upload_for_backend(Fill&& fill) {
+    const char* backend = getenv("BIGSKY_SIERRA_BACKEND");
+    bool with_bvh = (backend && !strcmp(backend, "bvh")) || !OptixRuntime::get().ok();
+    for (;; with_bvh = true) {
+        SierraSceneGpu* sc = new SierraSceneGpu();
+        if (fill(sc, with_bvh) && (with_bvh || build_optix(sc))) return sc;
+        delete sc;
+        if (with_bvh) return nullptr;
+        (void)cudaGetLastError(); /* or the second attempt would fail on the first one's allocation error */
+    }
 }
 
 uint64_t register_scene(SierraSceneGpu* sc) {
@@ -5296,10 +5316,8 @@ int32_t render_frame(uint64_t gpu_scene, const BigskySierraRenderParams* params,
     std::lock_guard<std::mutex> op_lock(sc->op_mutex);
     ensure_gpu_globals_init();
 
-    const Backend backend = requested_backend();
     const bool sorted = (params->flags & BIGSKY_SIERRA_FLAG_WAVEFRONT) != 0u;
-    const bool use_optix = !sc->has_bvh ||
-        ((backend == Backend::Optix || (backend == Backend::Auto && sorted)) && ensure_optix(sc));
+    const bool use_optix = !sc->has_bvh;
 
     /* 1. Build or reuse cached Sky::Transport + Volumetric Clouds */
     auto t_sky0 = std::chrono::steady_clock::now();
@@ -5498,7 +5516,7 @@ int32_t render_frame(uint64_t gpu_scene, const BigskySierraRenderParams* params,
         launch.ray_orig_skip = w.ray_orig_skip;
         launch.ray_dir_pdf = w.ray_dir_pdf;
         launch.raw_hits = w.raw_hits;
-        rt_failed |= !OptixRuntime::get().launch(kRaygenClosest, launch, n);
+        rt_failed |= !OptixRuntime::get().launch(kRaygenClosest, launch, n, sc->optix.nested());
         host_rays += n;
     };
     /* Visibility of the first n shadow rays, into w.shadow_vis */
@@ -5506,7 +5524,7 @@ int32_t render_frame(uint64_t gpu_scene, const BigskySierraRenderParams* params,
         if (use_optix) {
             launch.shadow_q = w.shadow_q;
             launch.shadow_vis = w.shadow_vis;
-            rt_failed |= !OptixRuntime::get().launch(kRaygenShadow, launch, n);
+            rt_failed |= !OptixRuntime::get().launch(kRaygenShadow, launch, n, sc->optix.nested());
             host_rays += n;
         } else if (use_glass_fallback) {
             wf_shadow_glass_fallback_kernel<<<blocks(n, kBlock), kBlock>>>(w, n);
@@ -5683,7 +5701,7 @@ int32_t render_frame(uint64_t gpu_scene, const BigskySierraRenderParams* params,
                 if (use_optix) {
                     launch.air_q = wf.air_exp_q;
                     launch.air_vis = wf.air_vis;
-                    rt_failed |= !OptixRuntime::get().launch(kRaygenAir, launch, n_air);
+                    rt_failed |= !OptixRuntime::get().launch(kRaygenAir, launch, n_air, sc->optix.nested());
                     host_rays += 2ULL * n_air;
                 } else {
                     wf_air_exp_kernel<<<blocks(n_air, kBlock), kBlock>>>(wf, n_air);
@@ -5944,29 +5962,27 @@ uint64_t bigsky_cuda_sierra_upload_scene(const BigskyGpuSceneExport* ex) {
     hs.curve_verts = ex->total_curve_verts;
     hs.curve_segs = ex->total_curve_segs;
 
-    SierraSceneGpu* sc = new SierraSceneGpu();
     MeshMaterials uses = collect_mesh_materials(hs);
-    std::vector<GpuGlassTri> h_glass_tris;
-    classify_materials(hs, uses, sc, h_glass_tris);
-    uint64_t& vram = sc->vram_bytes;
-    bool ok = upload_common(hs, uses, h_glass_tris, true, sc);
-    ok &= gpu_alloc_copy(sc->d_meshes, h_meshes.data(), h_meshes.size(), vram);
-    ok &= gpu_alloc_copy(sc->d_positions, ex->positions, (size_t)ex->total_mesh_verts * 3u, vram);
-    if (any_normals)  ok &= gpu_alloc_copy(sc->d_normals, ex->normals, (size_t)ex->total_mesh_verts * 3u, vram);
-    if (any_tangents) ok &= gpu_alloc_copy(sc->d_tangents, ex->tangents, (size_t)ex->total_mesh_verts * 3u, vram);
-    if (any_uvs)      ok &= gpu_alloc_copy(sc->d_uvs, ex->uvs, (size_t)ex->total_mesh_verts * 2u, vram);
-    if (any_attrs)    ok &= gpu_alloc_copy(sc->d_attrs, ex->attrs, (size_t)ex->total_mesh_verts * 8u, vram);
-    if (any_valb)     ok &= gpu_alloc_copy(sc->d_vertex_albedo, ex->vertex_albedo, (size_t)ex->total_mesh_verts * 4u, vram);
-    ok &= gpu_alloc_copy(sc->d_tri_face_materials, ex->tri_face_materials, (size_t)ex->total_mesh_tris, vram);
-    ok &= gpu_alloc_copy(sc->d_tri_face_parts, ex->tri_face_parts, (size_t)ex->total_mesh_tris, vram);
-    ok &= gpu_alloc_copy(sc->d_materials, ex->materials, (size_t)ex->material_count, vram);
-    /* This export doesn't say which anchor frames will use. Near the origin is close enough for a guide. */
-    const double origin[3] = {};
-    ok = ok && build_emitters(hs, uses, origin, sc);
-    if (!ok) {
-        delete sc;
-        return 0ULL;
-    }
+    SierraSceneGpu* sc = upload_for_backend([&](SierraSceneGpu* sc, bool with_bvh) {
+        std::vector<GpuGlassTri> h_glass_tris;
+        classify_materials(hs, uses, sc, h_glass_tris);
+        uint64_t& vram = sc->vram_bytes;
+        bool ok = upload_common(hs, uses, h_glass_tris, with_bvh, sc);
+        ok &= gpu_alloc_copy(sc->d_meshes, h_meshes.data(), h_meshes.size(), vram);
+        ok &= gpu_alloc_copy(sc->d_positions, ex->positions, (size_t)ex->total_mesh_verts * 3u, vram);
+        if (any_normals)  ok &= gpu_alloc_copy(sc->d_normals, ex->normals, (size_t)ex->total_mesh_verts * 3u, vram);
+        if (any_tangents) ok &= gpu_alloc_copy(sc->d_tangents, ex->tangents, (size_t)ex->total_mesh_verts * 3u, vram);
+        if (any_uvs)      ok &= gpu_alloc_copy(sc->d_uvs, ex->uvs, (size_t)ex->total_mesh_verts * 2u, vram);
+        if (any_attrs)    ok &= gpu_alloc_copy(sc->d_attrs, ex->attrs, (size_t)ex->total_mesh_verts * 8u, vram);
+        if (any_valb)     ok &= gpu_alloc_copy(sc->d_vertex_albedo, ex->vertex_albedo, (size_t)ex->total_mesh_verts * 4u, vram);
+        ok &= gpu_alloc_copy(sc->d_tri_face_materials, ex->tri_face_materials, (size_t)ex->total_mesh_tris, vram);
+        ok &= gpu_alloc_copy(sc->d_tri_face_parts, ex->tri_face_parts, (size_t)ex->total_mesh_tris, vram);
+        ok &= gpu_alloc_copy(sc->d_materials, ex->materials, (size_t)ex->material_count, vram);
+        /* This export doesn't say which anchor frames will use. Near the origin is close enough for a guide. */
+        const double origin[3] = {};
+        return ok && build_emitters(hs, uses, origin, sc);
+    });
+    if (!sc) return 0ULL;
     sc->last_bvh_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return register_scene(sc);
 }
@@ -6017,10 +6033,7 @@ uint64_t bigsky_cuda_sierra_upload_tile(const BigskyGpuTileExport* ex) {
         h_materials[i].tex_idx = t >= 0 && ex->textures[t].flags ? t : -1;
     }
 
-    SierraSceneGpu* sc = nullptr;
-    bool rt = requested_backend() != Backend::Bvh && OptixRuntime::get().ok();
-    for (;; rt = false) {
-        sc = new SierraSceneGpu();
+    SierraSceneGpu* sc = upload_for_backend([&](SierraSceneGpu* sc, bool with_bvh) {
         sc->packed = 1;
         sc->tile_raster_count = ex->raster_count;
         if (ex->bounds_max[0] > ex->bounds_min[0] && ex->bounds_max[1] > ex->bounds_min[1]) {
@@ -6033,13 +6046,11 @@ uint64_t bigsky_cuda_sierra_upload_tile(const BigskyGpuTileExport* ex) {
         for (const auto& m : h_materials) sc->material_textures.push_back(m.tex_idx);
         std::vector<GpuGlassTri> h_glass_tris;
         classify_materials(hs, uses, sc, h_glass_tris);
-        bool ok = upload_common(hs, uses, h_glass_tris, !rt, sc) && upload_packed(*ex, hs, uses, sc) &&
-                  gpu_alloc_copy(sc->d_materials, h_materials.data(), h_materials.size(), sc->vram_bytes) &&
-                  build_emitters(hs, uses, ex->anchor, sc);
-        if (ok && (!rt || ensure_optix(sc))) break;
-        delete sc;
-        if (!rt) return 0ULL;
-    }
+        return upload_common(hs, uses, h_glass_tris, with_bvh, sc) && upload_packed(*ex, hs, uses, sc) &&
+               gpu_alloc_copy(sc->d_materials, h_materials.data(), h_materials.size(), sc->vram_bytes) &&
+               build_emitters(hs, uses, ex->anchor, sc);
+    });
+    if (!sc) return 0ULL;
     sc->last_bvh_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return register_scene(sc);
 }

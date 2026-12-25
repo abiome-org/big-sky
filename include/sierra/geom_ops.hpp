@@ -129,8 +129,27 @@ std::vector<Vec2> poisson_disk(Seed seed, Vec2 lo, Vec2 hi, float separation);
 // Convert a hierarchical TubeGraph into a continuous displaced mesh (bark, wood, pipes).
 Mesh mesh_tube_graph(const TubeGraph& graph, const TubeMeshOptions& opts, Seed seed);
 
-// Populate geometric weathering attributes (curvature, AO, height_above_ground, sky_exposure).
+// Populate geometric weathering attributes (curvature, AO, height_above_ground, sky_exposure, drip_factor) for shading.
+// An asset generator calls this when its meshes, curves and instances are final, vertex colours included. Nothing but
+// attributes may follow from the result, because a GeometryOnlyScope leaves it out: LoadedAssetPlugin::generate throws
+// if the geometry changes afterwards.
 void populate_surface_attrs(AssetGeometry& asset, const AttrBakeOptions& opts = {});
+
+// The same under any scope, for generators that have geometry or vertex colours to add or change after the bake.
+void bake_surface_attrs(AssetGeometry& asset, const AttrBakeOptions& opts = {});
+
+// While one is active, this thread wants assets for their geometry alone, as for an export. The bake is most of the
+// work of generating an asset, so populate_surface_attrs leaves it out and the attributes have no meaning.
+class GeometryOnlyScope {
+    bool outer_;
+
+public:
+    explicit GeometryOnlyScope(bool active = true);
+    ~GeometryOnlyScope();
+    static bool active();
+    GeometryOnlyScope(const GeometryOnlyScope&) = delete;
+    GeometryOnlyScope& operator=(const GeometryOnlyScope&) = delete;
+};
 
 // Compute bounding box & memory/primitive statistics (including two-level instanced counts).
 AABB compute_mesh_bounds(const Mesh& m);
