@@ -28,11 +28,6 @@ namespace optics
 
 pub const OPTICS_LAYER_VERSION: str = "bigsky-optics-0.1.0"
 
-/// Returns `true` when Layer D (`pkg/optics`) is compiled and linked.
-pub fn optics_pkg_ready() -> bool {
-    true
-}
-
 /// Convenience end-to-end parallel render + Detector Sim v2 pipeline.
 pub fn render_and_detect(
     scene: world.WorldScene,

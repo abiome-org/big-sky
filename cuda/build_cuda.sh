@@ -107,3 +107,8 @@ echo "Running $OPTICS_TEST_BIN..."
 
 echo "Running $SIERRA_TEST_BIN..."
 "$SIERRA_TEST_BIN"
+
+CAUSAL_TEST_BIN="$ROOT/build/test_causal_field"
+echo "Building and running $CAUSAL_TEST_BIN..."
+"$CC_BIN" -std=c11 -O3 -Wall -Wextra -Werror -I"$ROOT/cuda" "$ROOT/cuda/test_causal_field.c" -lm -o "$CAUSAL_TEST_BIN"
+"$CAUSAL_TEST_BIN"

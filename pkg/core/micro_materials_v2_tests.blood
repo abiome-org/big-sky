@@ -5,7 +5,7 @@ namespace core
 //
 // `cuda/test_micro_materials_v2.cu` recomputes `mm_parity_row` on the host and the
 // GPU. Set BIGSKY_PARITY_DIR to an existing directory to export the Blood values:
-//   BIGSKY_PARITY_DIR=/tmp/parity blood test --release -k micro_v2_parity_export
+//   BLOOD_NO_VERDICT_CACHE=1 BIGSKY_PARITY_DIR=/tmp/parity blood test --release -k micro_v2_parity_export
 //   test_micro_materials_v2 /tmp/parity
 // ============================================================================
 

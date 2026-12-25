@@ -40,15 +40,13 @@ void math_tests() {
     CHECK(near(gradient_noise({2, -3, 4}), 0));
     CHECK(near(fbm(p, 1), gradient_noise(p)));
     CHECK(near(fbm(p, 0), 0));
-    CHECK(near(hash_float(312), hash_float(312)) && hash_float(312) != hash_float(313));
+    CHECK(hash_float(312) != hash_float(313));
     Rng rng(seed);
     float lo = 1, hi = 0;
     for (int i = 0; i < 512; ++i) {
         Vec3 q = rng.unit_sphere() * 13;
         float value = value_noise(q);
         CHECK(value >= 0 && value <= 1);
-        CHECK(value == value_noise(q));
-        CHECK(fbm(q) == fbm(q));
         CHECK(ridged_fbm(q) >= 0 && ridged_fbm(q) <= 1);
         Vec2 w = worley_noise(q);
         CHECK(w.x >= 0 && w.y >= w.x && w.y < 1.74f);

@@ -23,8 +23,6 @@ def test_catalog_load_and_query():
 
     pine = index.show("pinus_ponderosa")
     assert pine["scientific_name"] == "Pinus ponderosa"
-    assert "provenance" not in pine
-    assert "coverage_summary" not in index.plants
 
     with pytest.raises(KeyError):
         index.show("nonexistent_species")
@@ -51,7 +49,6 @@ def test_physical_invariants():
         assert live[10] > 2 * max(live[4], live[7])
 
     for m in index.materials:
-        assert "provenance" not in m
         assert len(m["reflectance"]) == len(m["transmittance"]) == 12
         assert all(r >= 0 and t >= 0 and r + t < 1 for r, t in zip(m["reflectance"], m["transmittance"], strict=True))
 

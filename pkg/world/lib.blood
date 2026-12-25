@@ -18,11 +18,6 @@ namespace world
 
 pub const WORLD_LAYER_VERSION: str = "bigsky-world-0.1.0"
 
-/// Returns `true` when Layer B (`pkg/world`) is compiled and linked.
-pub fn world_pkg_ready() -> bool {
-    true
-}
-
 /// Compact scene summary counts for diagnostics, telemetry, and GPU upload sizing.
 @derive(Copy, Show, Default)
 pub struct SceneStats {

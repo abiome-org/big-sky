@@ -38,15 +38,22 @@ std::vector<Vec4> turbulence(Rng rng, int n, float highest, Energy energy) {
     auto cosine = [&](int i) { return wave[size_t(i%n+n)%n]; };
     float norm = std::sqrt(6.f/modes.size());
     parallel(n,[&](int z) {
+        std::vector<float> shifted(n);
         for (const auto& m : modes) {
             float cp = std::cos(m.phase), sp = std::sin(m.phase);
-            for (int y=0; y<n; ++y) for (int x=0; x<n; ++x) {
-                int turn = (m.k[0]*x+m.k[1]*y+m.k[2]*z)%n;
-                float v = cosine(turn)*cp-cosine(turn-n/4)*sp;
-                auto& o = out[(size_t(z)*n+y)*n+x];
-                o.x += m.amplitude.x*v;
-                o.y += m.amplitude.y*v;
-                o.z += m.amplitude.z*v;
+            for (int i=0; i<n; ++i) shifted[i] = cosine(i)*cp-cosine(i-n/4)*sp;
+            int step = (m.k[0]%n+n)%n;
+            for (int y=0; y<n; ++y) {
+                int turn = ((m.k[1]*y+m.k[2]*z)%n+n)%n;
+                for (int x=0; x<n; ++x) {
+                    float v = shifted[turn];
+                    auto& o = out[(size_t(z)*n+y)*n+x];
+                    o.x += m.amplitude.x*v;
+                    o.y += m.amplitude.y*v;
+                    o.z += m.amplitude.z*v;
+                    turn += step;
+                    if (turn>=n) turn -= n;
+                }
             }
         }
     });
