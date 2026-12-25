@@ -36,6 +36,10 @@ uv run --with pytest --with-editable . pytest
 
 ## Coupled Simulation Engine (`sierra_sim`)
 
+<p align="center">
+  <img src="brand/banner-simulation.jpg" alt="Wildfire with GPU smoke and flames, LWIR thermal, riverine flood, and winter blizzard simulations" width="100%">
+</p>
+
 `sierra_sim` (wrapped by `sierra simulate`) is the core simulation and multi-sensor rendering engine, built on `libsierra_physics`:
 
 - **Wildfire:** Rothermel surface/crown spread, slope and fuel moisture response, ballistic firebrand spotting, radiative structure-to-structure ignition, structural timber charring/collapse, and GPU large-eddy smoke and flame simulation.
@@ -60,6 +64,10 @@ sierra simulate scenario.json --source ./workspace/tiles/tile_0_0.json --out ren
 
 ## Real2Sim Tiles & Event Runners
 
+<p align="center">
+  <img src="brand/banner-multispectral.jpg" alt="Synchronized orbital RGB, 850 nm color-infrared, NDVI, and LWIR thermal capture of an active wildfire" width="100%">
+</p>
+
 ```sh
 sierra init-project ./workspace --bbox -105.279,39.996,-105.273,40.001
 sierra ingest ./workspace --sources 3dep,naip,sentinel2,osm
@@ -73,6 +81,10 @@ echo '{"kind":"wildfire","ignition_points":[[-280,-140]],"wind_speed_mps":12,"wi
 ```
 
 ## Procedural scenes
+
+<p align="center">
+  <img src="brand/banner-procgen.jpg" alt="Procedural coastal fishing marina, old-growth redwood forest, and harbour quay scenes" width="100%">
+</p>
 
 ```sh
 sierra procgen --list-presets
@@ -88,6 +100,10 @@ Each invocation with `--out` writes a tile, its rasters and a placement summary.
 to place several tiles in one 8 km watershed.
 
 ## Procedural Assets, Sculpting, Blender Bridge & Viewer
+
+<p align="center">
+  <img src="brand/banner-assets.jpg" alt="Standalone procedural 3D assets: A-frame cabin, diesel-electric locomotive, stone lighthouse, and moored sailboat" width="100%">
+</p>
 
 ```sh
 # Render a standalone procedural 3D asset (hero/oblique/orbital multispectral)
