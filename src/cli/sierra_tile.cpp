@@ -46,7 +46,7 @@ struct Options {
     std::optional<cli::AtcorRange> atcor;
     std::optional<ColorProfile> color_profile;
     std::optional<uint64_t> seed;
-    bool dataset = false, denoise = true, thermal = false;
+    bool dataset = false, denoise = true, gpu_denoise = false, thermal = false;
 
     bool has_event() const { return !event_config.empty() || !event_kind.empty(); }
 };
@@ -152,6 +152,7 @@ void capture(const CompiledTile& t, const Options& opts, const std::string& view
     RenderOptions ro;
     ro.spp = opts.spp;
     ro.denoise = opts.denoise;
+    ro.gpu_denoise = opts.gpu_denoise;
     ro.max_bounces = 4;
     ro.render_nir = orbital;
     ro.render_thermal = opts.thermal;
@@ -253,6 +254,7 @@ constexpr auto usage =
     "  [--sculpt FILE.sierra_sculpt.json] (may be repeated)\n"
     "  [--event wildfire|flood|storm] [--event-config FILE.json] [--event-time SEC]\n"
     "  [--event-export DIR] [--thermal]\n"
+    "  [--gpu-denoise] (on an NVIDIA GPU, faster but not bit-identical to the CPU)\n"
     "Default view is orbital (north-up) at 0.30 m with the NAIP profile.\n"
     "Explicit dimensions without GSD fit the tile.\n"
     "--next starts another render with options of its own. Renders of the same tile compile it once.\n"
@@ -324,6 +326,8 @@ Options parse_options(std::span<char*> args) {
             opts.dataset = true;
         else if (arg == "--no-denoise")
             opts.denoise = false;
+        else if (arg == "--gpu-denoise")
+            opts.gpu_denoise = true;
         else if (arg == "--pass") {
             auto pass = value();
             if (pass == "massing")

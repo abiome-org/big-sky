@@ -70,7 +70,7 @@ class CocoWriter:
         self.stream.write("}\n")
 
 
-def export(project, directory, views, presets, gsd, spp, lens_profile=None, atcor=None, color_profile=None):
+def export(project, directory, views, presets, gsd, spp, lens_profile=None, atcor=None, color_profile=None, gpu_denoise=False):
     if not views or not set(views) <= {"orbital", "oblique", "street"}:
         raise ValueError("Views must be orbital, oblique or street")
     if lens_profile is not None and set(views) == {"orbital"}:
@@ -110,6 +110,8 @@ def export(project, directory, views, presets, gsd, spp, lens_profile=None, atco
                         command.extend(["--color-profile", color_profile])
                     if lens_profile is not None:
                         command.extend(["--lens-profile", str(lens_profile.resolve(strict=True))])
+                    if gpu_denoise:
+                        command.append("--gpu-denoise")
                 subprocess.run(command, check=True, env=env, cwd=project.root)
                 for preset, render in zip(presets, renders):
                     for j, view in enumerate(views):

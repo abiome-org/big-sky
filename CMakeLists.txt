@@ -165,7 +165,8 @@ install(DIRECTORY "${EMBREE_ROOT}/lib/" DESTINATION lib USE_SOURCE_PERMISSIONS F
     PATTERN "libembree4.so*" PATTERN "libtbb*.so*" PATTERN "cmake" EXCLUDE)
 install(DIRECTORY "${OIDN_ROOT}/lib/" DESTINATION lib USE_SOURCE_PERMISSIONS FILES_MATCHING
     PATTERN "libOpenImageDenoise.so*" PATTERN "libOpenImageDenoise_core.so*"
-    PATTERN "libOpenImageDenoise_device_cpu.so*" PATTERN "libtbbbind*.so*" PATTERN "cmake" EXCLUDE)
+    PATTERN "libOpenImageDenoise_device_cpu.so*" PATTERN "libOpenImageDenoise_device_cuda.so*"
+    PATTERN "libtbbbind*.so*" PATTERN "cmake" EXCLUDE)
 
 foreach(dep IN ITEMS EMBREE OIDN)
     install(DIRECTORY "${${dep}_ROOT}/doc/" DESTINATION "share/licenses/bigsky/${dep}"

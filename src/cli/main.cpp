@@ -47,6 +47,7 @@ constexpr const char* usage = R"(Usage: sierra_render --asset FILE.so [--pos X,Y
   --color-profile NAME          Look of satellite displays: natural, maxar or maxar-pan
   --toa                         Disable satellite display stretch and correction
   --nir --aovs --no-denoise --no-terrain
+  --gpu-denoise                 Denoise on an NVIDIA GPU. Faster, but not bit-identical to the CPU
   --param KEY=VALUE             Repeat for numeric or string plugin parameters
   --env age=V,moisture=V,weathering=V,burn=V,snow=V,wind=V,season=V
 Positions and rotations apply to the preceding asset. Parameters and environment
@@ -195,6 +196,7 @@ Settings parse(int argc, char** argv) {
         else if (flag=="--nir") s.options.render_nir = true;
         else if (flag=="--aovs") s.options.render_aovs = true;
         else if (flag=="--no-denoise") s.options.denoise = false;
+        else if (flag=="--gpu-denoise") s.options.gpu_denoise = true;
         else if (flag=="--no-terrain") s.terrain = false;
         else if (flag=="--vignette") vignette = true;
         else if (flag=="--lens-profile") lens = value();

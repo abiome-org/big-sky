@@ -121,7 +121,7 @@ void validate_scenario(const Value& v) {
                        "sun_elevation", "sun_azimuth", "atmosphere", "clouds", "cloud_od", "cloud_base",
                        "cloud_depth", "cloud_scale", "cloud_seed", "cirrus", "fine_fuel_moisture",
                        "live_fuel_moisture", "spot_probability", "enable_spotting", "enable_crown_fire",
-                       "enable_structure_burn", "spread_scale", "severity_scale", "spp", "bounces", "denoise",
+                       "enable_structure_burn", "spread_scale", "severity_scale", "spp", "bounces", "denoise", "gpu_denoise",
                        "exposure", "dt", "frames", "frame", "count", "telemetry", "interval"}, common);
     check_keys(v.object("region"), "region.", {"min", "max"});
     check_keys(v.object("storm"), "storm.", {"kind", "gust_factor", "precip_rate_mm_hr", "lightning_intensity",
@@ -737,6 +737,7 @@ bool simulate(CompiledTile& tile, const Value& v, const fs::path& out, std::stri
     opts.spp = v.get("spp", 8);
     opts.max_bounces = v.get("bounces", 4);
     opts.denoise = v.get("denoise", true);
+    opts.gpu_denoise = v.get("gpu_denoise", false);
     opts.render_aovs = true;
     int frames = v.items("frames").empty() ? v.get("count", 1) : int(v.items("frames").size());
     float dt = v.get("dt", .1f);
@@ -863,7 +864,8 @@ Use frames [{name,advance,render,eye,target,wind,ice_m,thermal,cir,flow}] for ex
 Use view or views (orbital, oblique, street, perspective) globally or per frame. Orbital products
 include RGB, CIR and NDVI. Set gsd (default 0.30 m or fit dimensions), altitude (ASL), sensor_profile
 (naip, satellite, drone), color_profile (natural, maxar, maxar-pan), toa, atcor (fraction or [min,max] range),
-raw_reflectance, dataset and post_fire for each capture.
+raw_reflectance, dataset and post_fire for each capture. Set gpu_denoise to denoise on an NVIDIA GPU,
+which is faster but not bit-identical to the CPU.
 Use clouds, cloud_od, cloud_base, cloud_depth, cloud_scale, cloud_seed and cirrus for weather.
 Fire accepts wind_speed_mps, wind_dir_from_deg, ignition_lines [{points:[[x,y],...],radius}],
 ignition_points [[x,y],...], fine_fuel_moisture, live_fuel_moisture, spot_probability,

@@ -218,6 +218,7 @@ def build_parser():
     dataset.add_argument("--atcor", metavar="FRACTION|MIN..MAX", help="Haze correction fraction or range for orbital views")
     dataset.add_argument("--color-profile", choices=["natural", "maxar", "maxar-pan"], help="Look of orbital views")
     dataset.add_argument("--lens-profile", type=Path, help="Calibration JSON for perspective views")
+    dataset.add_argument("--gpu-denoise", action="store_true", help="Denoise on an NVIDIA GPU, faster but not bit-identical to the CPU")
 
     sculpt = commands.add_parser(
         "sculpt",
@@ -598,6 +599,7 @@ def run(args, plugin_handlers=None):
                 args.lens_profile,
                 args.atcor,
                 args.color_profile,
+                args.gpu_denoise,
             )
         )
 
