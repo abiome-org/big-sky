@@ -112,13 +112,21 @@ add_library(sierra_physics SHARED
 target_link_libraries(sierra_physics PUBLIC sierra_core PRIVATE BigSky::embree4 Threads::Threads)
 set_target_properties(sierra_physics PROPERTIES INSTALL_RPATH "$ORIGIN")
 
+# Deflates PNGs. stb's own compressor cannot end a block on a byte boundary, which joining blocks requires.
+include(FetchContent)
+FetchContent_Declare(miniz URL "https://github.com/richgel999/miniz/releases/download/3.1.2/miniz-3.1.2.zip"
+    URL_HASH "SHA256=f0446d863f9c19926ad9483c523fdc42e42b8d4a6a431d27e09d49c79a140d9a" DOWNLOAD_EXTRACT_TIMESTAMP ON)
+FetchContent_MakeAvailable(miniz)
+
 add_library(sierra_render STATIC
     src/render/atmosphere.cpp
+    src/render/png.cpp
     src/render/renderer.cpp
     src/render/sensor.cpp
     src/render/dataset.cpp
 )
 target_include_directories(sierra_render PRIVATE "${STB_DIR}")
+target_include_directories(sierra_render SYSTEM PRIVATE "${miniz_SOURCE_DIR}")
 target_link_libraries(sierra_render PUBLIC sierra_core PRIVATE BigSky::embree4 BigSky::oidn Threads::Threads)
 
 add_executable(sierra_sim src/cli/sierra_sim.cpp)
@@ -151,6 +159,7 @@ install(TARGETS sierra_core sierra_physics sierra_render EXPORT BigSkyTargets LI
 install(DIRECTORY include/sierra DESTINATION include)
 install(DIRECTORY knowledge/ DESTINATION share/bigsky/knowledge OPTIONAL)
 install(FILES LICENSE DESTINATION share/licenses/bigsky)
+install(FILES "${miniz_SOURCE_DIR}/LICENSE" DESTINATION share/licenses/bigsky/miniz)
 
 install(DIRECTORY "${EMBREE_ROOT}/lib/" DESTINATION lib USE_SOURCE_PERMISSIONS FILES_MATCHING
     PATTERN "libembree4.so*" PATTERN "libtbb*.so*" PATTERN "cmake" EXCLUDE)
