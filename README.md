@@ -2,22 +2,15 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="brand/lockup-horizontal-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="brand/lockup-horizontal.svg">
-    <img src="brand/lockup-horizontal.svg" alt="Big Sky" width="320">
+    <img src="brand/lockup-horizontal.svg" alt="Big Sky" width="300">
   </picture>
 </p>
 
 <p align="center">
-  <strong>Coupled multi-physics geospatial simulation kernel, procedural 3D asset system, and multispectral path tracer.</strong><br>
-  Blood 0.0.19 &middot; C++20 &middot; Embree 4 &amp; OIDN 2 &middot; CUDA / OptiX RT &middot; MIT License
+  <img src="brand/lockup-hero.jpg" alt="Big Sky" width="100%">
 </p>
 
-<p align="center">
-  <img src="brand/lockup-hero.jpg" alt="Big Sky — Orbital, Street, and Oblique path-traced views" width="100%">
-</p>
-
----
-
-Big Sky combines a C++20 multi-physics simulation engine (`sierra_sim` / `sierra_physics`), 475 standalone procedural 3D geospatial asset plugins, and a deterministic Blood 0.0.19 simulation kernel with optional CUDA / OptiX hardware ray-tracing and wave-optics camera simulation.
+Coupled multi-physics geospatial simulation engine (`sierra_sim` / `sierra_physics`), 475 standalone procedural 3D asset plugins, and a deterministic Blood 0.0.19 simulation kernel with Embree 4 / OIDN 2 and CUDA / OptiX multispectral path tracing.
 
 ## Installation
 
