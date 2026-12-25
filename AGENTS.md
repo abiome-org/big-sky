@@ -26,7 +26,7 @@ Big Sky is a C++20 coupled multi-physics simulation (`sierra_sim` / `sierra_phys
 - Fetch dependencies (or let CMake auto-fetch with `-DSIERRA_FETCH_DEPS=ON`): `./scripts/fetch_deps.sh`
 - Build everything (Clang or GCC): `cmake -S . -B build -G Ninja && cmake --build build`
 - Build one asset plugin: `./scripts/build_asset.sh assets_src/<name>/<name>.cpp`
-- Run C++ tests (supports GPU and CPU-only CI; set `SIERRA_REQUIRE_GPU=1` to require Vulkan): `ctest --test-dir build --output-on-failure`
+- Run C++ tests (supports GPU and CPU-only CI; set `SIERRA_REQUIRE_GPU=1` to require Vulkan): `ctest --test-dir build -j 6 --output-on-failure`
 - Run Python tests: `uv run --with pytest --with-editable . pytest`
 
 ## Skills

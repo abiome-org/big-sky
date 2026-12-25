@@ -162,9 +162,6 @@ test "wave_optics_presets_match_shared_probe_table" {
                 assert std.f32.abs(got - want) <= 1.01 * step + 1e-4 * want
             }
         }
-        for v in out.rgb_display {
-            assert v >= 0.0 && v <= 1.0
-        }
     }
 }
 

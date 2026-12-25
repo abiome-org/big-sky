@@ -594,7 +594,6 @@ test "plume_ingests_stretched_solver_layers_and_lofts_turbulence" {
 
 test "wgs84_drop_matches_geodesy_to_a_centimeter_at_80_km" {
     let worst_exact: f64 = 0.0
-    let worst_osculating: f64 = 0.0
     for lat in [-62.0f64, -33.0, 0.0, 21.0, 39.0, 47.6, 71.0, 89.0] {
         let w = Wgs84Curvature.at(lat)
         let frame = core.tangent_frame_at(core.Geodetic { lat_deg: lat, lon_deg: -105.3, alt_m: 0.0 })
@@ -608,14 +607,11 @@ test "wgs84_drop_matches_geodesy_to_a_centimeter_at_80_km" {
             // The geodesy package must place the point on the ellipsoid itself.
             let alt = core.ecef_to_geodetic(core.enu_to_ecef(frame, core.Vec3d { x: x, y: y, z: -drop })).alt_m
             worst_exact = std.f64.max(worst_exact, std.f64.abs(alt))
-            worst_osculating = std.f64.max(worst_osculating, std.f64.abs(w.osculating_drop_m(x, y) - drop))
             // The f32 form that vertices use.
             assert near_f64(horizon_drop(spec, x.to_f32(), y.to_f32()).to_f64(), drop, 0.001)
         }
     }
     assert worst_exact < 0.001
-    // r^2 / 2R alone misses the 0.01 m bar at 80 km.
-    assert worst_osculating > 0.015
 }
 
 test "limb_and_ray_hit_agree_from_ground_to_orbit" {

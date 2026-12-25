@@ -8,10 +8,6 @@ namespace atmo
 // (`clouds.blood`) and USSA76 gas/aerosol profiles (`profile.blood`).
 // ============================================================================
 
-pub fn atmo_pkg_ready() -> bool {
-    true
-}
-
 /// Coupled clear-sky spherical radiative transfer + 3D volumetric cloudscape model.
 pub struct AtmosphereModel {
     pub table: AtmosphereTable

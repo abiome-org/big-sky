@@ -106,7 +106,8 @@ def _around(site: Site, a: Point, b: Point, *, clear: float = 0.6, skip: Sequenc
     nodes = np.array([a, b, *((x, y) for x, y in turns if x0 < x < x1 and y0 < y < y1 and not blocked.contains(Dot(x, y)))])
     i, j = np.triu_indices(len(nodes), 1)
     shapely.prepare(blocked)
-    seen = ~shapely.intersects(shapely.linestrings(np.stack([nodes[i], nodes[j]], axis=1)), blocked)
+    # Shapely uses a prepared geometry only as the first argument.
+    seen = ~shapely.intersects(blocked, shapely.linestrings(np.stack([nodes[i], nodes[j]], axis=1)))
     run = np.hypot(*(nodes[i] - nodes[j]).T)[seen] + 0.4  # a bend costs a little
     graph = sparse.coo_matrix((run, (i[seen], j[seen])), shape=(len(nodes),) * 2).tocsr()
     cost, back = dijkstra(graph, directed=False, indices=0, return_predecessors=True)

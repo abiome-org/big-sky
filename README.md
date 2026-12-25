@@ -28,7 +28,7 @@ export SIERRA_PREFIX=~/.local
 ```sh
 # C++ test suite (runs on GCC & Clang, NVIDIA, AMD, and headless CPU-only CI;
 # set SIERRA_REQUIRE_GPU=1 to fail instead of skipping GPU smoke checks without Vulkan)
-ctest --test-dir build --output-on-failure
+ctest --test-dir build -j 6 --output-on-failure
 
 # Python test suite
 uv run --with pytest --with-editable . pytest

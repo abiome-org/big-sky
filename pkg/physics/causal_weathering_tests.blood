@@ -494,25 +494,3 @@ test "causal_shading_bits_match_cuda_header" {
     // `kParityHash` in cuda/test_causal_field.c.
     assert h == 12978793193146186817
 }
-
-test "causal_bake_timings" {
-    provide { std.sys.Host } {
-        provide { std.tasks.PoolTasks } {
-            for n in [128i32, 256i32] {
-                let terrain = tile_terrain(n)?
-                let urban = tile_urban()
-                let runs: Vec<CausalBakeTimings> = []
-                for _ in 0..9u64 {
-                    runs.push(bake_causal_history(terrain, urban, CausalBakeConfig.temperate_summer(), core.Seed.from_u64(7)).timings)
-                }
-                runs.sort_by({ a, b => if a.total_ms < b.total_ms { .Less } else if a.total_ms > b.total_ms { .Greater } else { .Equal } })
-                let mid = runs[4]
-                std.sys.Stdio.eprintln(
-                    "causal bake ${n}x$n median of 9: ${mid.total_ms} ms (raster ${mid.raster_ms}, hydro ${mid.hydro_ms}, solar ${mid.solar_ms}, traffic ${mid.traffic_ms}); fastest ${runs[0].total_ms}, slowest ${runs[8].total_ms}"
-                )
-                // Loose enough for a loaded or small machine; the printed times are the measurement.
-                assert mid.total_ms < 5000.0
-            }
-        }
-    }
-}

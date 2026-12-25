@@ -246,7 +246,7 @@ All structures crossing Blood (`@repr(C)` + `abi.C`), `c_bridge/`, and `cuda/` a
 ```sh
 # 1. Blood workspace typecheck, unit tests, and lint (Blood 0.0.19)
 export PATH="$HOME/.blood/bin:$PATH"
-blood check && blood test && blood lint
+blood check && blood test --all-reaching --release && blood lint
 
 # 2. Build & verify the 475-asset Sierra C11 Bridge
 bash c_bridge/build_bridge.sh
