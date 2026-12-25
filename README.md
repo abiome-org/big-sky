@@ -32,7 +32,7 @@ export SIERRA_PREFIX=~/.local
 ctest --test-dir build --output-on-failure
 
 # Python test suite
-uv run --with pytest --with-editable . pytest
+uv run --extra dev pytest -n 8
 ```
 
 ## Coupled Simulation Engine (`sierra_sim`)
