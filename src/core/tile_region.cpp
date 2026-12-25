@@ -1455,16 +1455,23 @@ void Country::simplify(Species& species) {
 void Country::choose_species() {
     float sum = 0;
     for (auto& mix : region.tree_mix) sum += mix.share;
-    for (auto& mix : region.tree_mix) {
-        // The stand in the tile usually holds this species already.
+    // The stand in the tile usually holds a species already.
+    auto standing = [&](const RegionTreeMix& mix) {
         std::vector<AssetGeometry*> models;
         for (auto& [_, model] : b.props)
             if (model && model->asset_name == mix.plugin && model->parts.size() == semantic_classes.size() && models.size() < 3) models.push_back(model);
-        for (int variant = int(models.size()); variant < 2; ++variant) {
-            Value v;
-            v.data = Value::Object{{"instance_id", {json::Number{"0"}}}, {"plugin", {mix.plugin}}, {"variant", {json::Number{std::to_string(variant)}}}, {"preserve_parts", {true}}};
-            models.push_back(&prop_model(b, v));
-        }
+        return models;
+    };
+    auto variant_of = [](const RegionTreeMix& mix, size_t variant) {
+        return Value{Value::Object{{"instance_id", {json::Number{"0"}}}, {"plugin", {mix.plugin}}, {"variant", {json::Number{std::to_string(variant)}}}, {"preserve_parts", {true}}}};
+    };
+    std::vector<Value> missing;
+    for (auto& mix : region.tree_mix)
+        for (size_t i = standing(mix).size(); i < 2; ++i) missing.push_back(variant_of(mix, i));
+    draft_models(b, missing);
+    for (auto& mix : region.tree_mix) {
+        auto models = standing(mix);
+        while (models.size() < 2) models.push_back(&prop_model(b, variant_of(mix, models.size())));
         for (auto model : models) {
             Species s;
             s.share = mix.share / sum / float(models.size());

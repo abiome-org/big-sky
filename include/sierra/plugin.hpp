@@ -143,7 +143,8 @@ void clear_plugins();
 
 } // namespace sierra
 
-// Export macro for standalone .so asset generator plugins.
+// Export macro for standalone .so asset generator plugins. A tile runs GENERATE_FUNC on several threads at once, also for
+// models of one plugin, so it must not write to globals or statics.
 #define SIERRA_DEFINE_ASSET(NAME_STR, CAT_STR, DESC_STR, GENERATE_FUNC)                     \
     extern "C" __attribute__((visibility("default")))                                       \
     sierra::AssetPluginInfo sierra_get_asset_info() {                                       \

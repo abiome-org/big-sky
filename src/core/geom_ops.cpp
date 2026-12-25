@@ -1,5 +1,6 @@
 #include "sierra/geom_ops.hpp"
 #include "sierra/ground_gen.hpp"
+#include "parallel.hpp"
 
 #include <embree4/rtcore.h>
 
@@ -1018,44 +1019,34 @@ void bake_rays(std::vector<Mesh>& meshes, RTCScene scene, const AttrBakeOptions&
         for (size_t i = 0; i < m.positions.size(); i += 256)
             batches.push_back({&m, i, std::min(i + 256, m.positions.size())});
     }
-    if (batches.empty()) return;
     int samples = std::max(1, opts.ao_samples);
-    std::atomic<size_t> cursor{0};
-    auto worker = [&] {
-        while (true) {
-            size_t index = cursor.fetch_add(1, std::memory_order_relaxed);
-            if (index >= batches.size()) return;
-            auto [mesh, start, end] = batches[index];
-            for (size_t i = start; i < end; ++i) {
-                auto& a = mesh->attrs[i];
-                Vec3 n = mesh->normals[i], origin = mesh->positions[i] + n * .00018f;
-                Basis basis = Basis::from_normal(n);
-                float rotation = hash_float(i) * kTwoPi;
-                int open = 0, sky = 0;
-                for (int k = 0; k < samples; ++k) {
-                    float angle = rotation + k * 2.39996323f, r2 = (k + .5f) / samples;
-                    Vec3 dir{std::sqrt(r2) * std::cos(angle), std::sqrt(r2) * std::sin(angle), std::sqrt(1 - r2)};
-                    if (opts.compute_ao && !blocked(scene, origin, basis.to_world(dir), opts.ao_radius)) ++open;
-                    if (opts.compute_sky_exposure && dot(n, dir) > 0 && !blocked(scene, origin, dir, 1e6f)) ++sky;
-                }
-                if (opts.compute_ao) a.ao = float(open) / samples;
-                if (opts.compute_sky_exposure) {
-                    a.sky_exposure = float(sky) / samples;
-                    // A vertical rain path feeds streaks down exposed walls.
-                    // Ledges interrupt the run and trap wet debris.
-                    float rain = blocked(scene, origin, {0, 0, 1}, 1e6f) ? 0 : 1;
-                    float ledge = blocked(scene, origin, {0, 0, -1}, .35f) ? 1 : 0;
-                    float wall = 1 - std::abs(n.z);
-                    a.drip_factor = saturate(wall * (.45f * rain + .45f * a.sky_exposure + .1f * ledge) +
-                                             .22f * (1 - a.ao) * ledge);
-                }
+    parallel_for(batches.size(), [&](size_t index) {
+        auto [mesh, start, end] = batches[index];
+        for (size_t i = start; i < end; ++i) {
+            auto& a = mesh->attrs[i];
+            Vec3 n = mesh->normals[i], origin = mesh->positions[i] + n * .00018f;
+            Basis basis = Basis::from_normal(n);
+            float rotation = hash_float(i) * kTwoPi;
+            int open = 0, sky = 0;
+            for (int k = 0; k < samples; ++k) {
+                float angle = rotation + k * 2.39996323f, r2 = (k + .5f) / samples;
+                Vec3 dir{std::sqrt(r2) * std::cos(angle), std::sqrt(r2) * std::sin(angle), std::sqrt(1 - r2)};
+                if (opts.compute_ao && !blocked(scene, origin, basis.to_world(dir), opts.ao_radius)) ++open;
+                if (opts.compute_sky_exposure && dot(n, dir) > 0 && !blocked(scene, origin, dir, 1e6f)) ++sky;
+            }
+            if (opts.compute_ao) a.ao = float(open) / samples;
+            if (opts.compute_sky_exposure) {
+                a.sky_exposure = float(sky) / samples;
+                // A vertical rain path feeds streaks down exposed walls.
+                // Ledges interrupt the run and trap wet debris.
+                float rain = blocked(scene, origin, {0, 0, 1}, 1e6f) ? 0 : 1;
+                float ledge = blocked(scene, origin, {0, 0, -1}, .35f) ? 1 : 0;
+                float wall = 1 - std::abs(n.z);
+                a.drip_factor = saturate(wall * (.45f * rain + .45f * a.sky_exposure + .1f * ledge) +
+                                         .22f * (1 - a.ao) * ledge);
             }
         }
-    };
-    size_t count = std::min<size_t>(batches.size(), std::max(1u, std::thread::hardware_concurrency()));
-    std::vector<std::jthread> pool;
-    for (size_t i = 1; i < count; ++i) pool.emplace_back(worker);
-    worker();
+    });
 }
 } // namespace
 
