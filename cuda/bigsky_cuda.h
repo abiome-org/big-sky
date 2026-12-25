@@ -567,9 +567,7 @@ int32_t bigsky_cuda_sensor_post(
 #define BIGSKY_SIERRA_FLAG_VIGNETTE               (1u << 1)
 #define BIGSKY_SIERRA_FLAG_ORTHOGRAPHIC           (1u << 2)
 #define BIGSKY_SIERRA_FLAG_DISABLE_AIR_EXP        (1u << 3)
-/* Shades in queues sorted by material and traces on the RT cores when the driver offers them.
- * The environment variable BIGSKY_SIERRA_BACKEND (optix, bvh or auto) overrides the choice of
- * traverser. Tiles always use the RT cores if they can. */
+/* Shades in queues sorted by material. */
 #define BIGSKY_SIERRA_FLAG_WAVEFRONT              (1u << 4)
 /* Lets neighbouring pixels share the light that reaches their first surface. DI shares sky light and samples
  * glowing triangles directly; GI shares light bounced off other surfaces. Combine them for both. */
@@ -966,8 +964,9 @@ void bigsky_cuda_sierra_init_params(
     BigskySierraRenderParams* out_params
 );
 
-/* Builds two-level GPU SAH BVHs (triangles + native FlatLinear/RoundBSpline curves,
- * zero flattening!) and uploads the exported scene to GPU VRAM.
+/* Uploads the exported scene to GPU VRAM and builds its acceleration structures (triangles + native
+ * FlatLinear/RoundBSpline curves, zero flattening!): for the RT cores, or a two-level SAH BVH when the
+ * driver doesn't offer them, the scene doesn't fit or the environment variable BIGSKY_SIERRA_BACKEND is "bvh".
  * Returns opaque non-zero handle on success, 0 on failure. */
 uint64_t bigsky_cuda_sierra_upload_scene(
     const BigskyGpuSceneExport* exported_scene
