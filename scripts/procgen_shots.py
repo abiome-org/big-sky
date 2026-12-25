@@ -9,8 +9,8 @@ the same shots can be compared between two versions of a layout. The output fold
 
 Orbital frames lie inside the tile, at 30 to 40 cm a pixel under the sun of a morning pass, in the ``maxar`` colour
 profile. Arguments after ``--`` go to sierra_tile and win over these defaults, for instance ``-- --sun-elev 12
---atmo-preset golden`` or ``-- --color-profile natural``. At most four renders run at once on a machine, whoever starts
-them.
+--atmo-preset golden`` or ``-- --color-profile natural``. One process renders all shots of a run, so the tile
+compiles once. At most four runs render at a time on a machine, whoever starts them.
 """
 
 from __future__ import annotations
@@ -21,11 +21,10 @@ import fcntl
 import json
 import math
 import os
-import shutil
 import sys
+import tempfile
 import time
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -794,9 +793,7 @@ def image_gates(shot: Shot, measured: dict) -> dict:
     return gates
 
 
-def render(shot: Shot, tile: Path, out: Path, options) -> dict:
-    """Render one shot in a slot of its own and measure it."""
-    work = out / f".{shot.name}"
+def arguments(shot: Shot, tile: Path, work: Path, options) -> list:
     args = ["--tile", tile, "--out", work, "--spp", options.spp]
     if shot.eye is None:
         args += ["--views", "orbital", "--gsd", shot.gsd, "--sensor-profile", "naip", "--color-profile", "maxar"]
@@ -808,22 +805,34 @@ def render(shot: Shot, tile: Path, out: Path, options) -> dict:
         pose = [",".join(f"{c:.3f}" for c in p) for p in (shot.eye, shot.look)]
         args += ["--views", "street", "--width", options.width, "--height", options.height, "--dataset",
                  "--cam-pos", pose[0], "--cam-look", pose[1]]  # fmt: skip
-    try:
+    return [*args, *options.native]
+
+
+def render(shots: list[Shot], tile: Path, out: Path, options) -> list[dict]:
+    """Render the shots with one process, which compiles the tile once, and measure them."""
+    with tempfile.TemporaryDirectory(prefix=".shots_", dir=out) as folder:
+        work = {shot.name: Path(folder) / shot.name for shot in shots}
+        args = []
+        for shot in shots:
+            args += ["--next"] * bool(args) + arguments(shot, tile, work[shot.name], options)
         with render_slot():
-            native.run("sierra_tile", [*args, *options.native])
-        report = {**{k: v for k, v in vars(shot).items() if v is not None}, "images": []}
-        if shot.eye is None:
-            for band in ("rgb", "cir", "ndvi"):
-                (work / f"orbital_{band}.png").replace(path := out / f"{shot.name}_{band}.png")
-                report["images"].append(path.name)
-        else:
-            (work / "street_rgb.png").replace(path := out / f"{shot.name}.png")
+            native.run("sierra_tile", args)
+        return [measure(shot, work[shot.name], out) for shot in shots]
+
+
+def measure(shot: Shot, work: Path, out: Path) -> dict:
+    """Move the images of a shot from its work folder to the output folder and measure them."""
+    report = {**{k: v for k, v in vars(shot).items() if v is not None}, "images": []}
+    if shot.eye is None:
+        for band in ("rgb", "cir", "ndvi"):
+            (work / f"orbital_{band}.png").replace(path := out / f"{shot.name}_{band}.png")
             report["images"].append(path.name)
-            farthest = json.loads((work / "manifest.json").read_text(encoding="utf8"))["depth_max_m"]
-            report |= measure_image(path) | {"farthest_surface_m": round(farthest, 1)}
-        return report | {"gates": image_gates(shot, report)}
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
+    else:
+        (work / "street_rgb.png").replace(path := out / f"{shot.name}.png")
+        report["images"].append(path.name)
+        farthest = json.loads((work / "manifest.json").read_text(encoding="utf8"))["depth_max_m"]
+        report |= measure_image(path) | {"farthest_surface_m": round(farthest, 1)}
+    return report | {"gates": image_gates(shot, report)}
 
 
 def tile_gates(survey: Survey) -> dict:
@@ -877,10 +886,9 @@ def main():
 
     report = {"tile": str(options.tile.resolve()), "gates": tile_gates(survey), "shots": []}
     show("tile", report["gates"])
-    with ThreadPoolExecutor(SLOTS) as pool:
-        for shot in pool.map(lambda s: render(s, options.tile, options.out, options), shots):
-            report["shots"].append(shot)
-            show(shot["name"], shot["gates"])
+    for shot in render(shots, options.tile, options.out, options):
+        report["shots"].append(shot)
+        show(shot["name"], shot["gates"])
     panels = [native.Panel(Path(image).stem, options.out / image) for shot in report["shots"] for image in shot["images"]]
     native.contact_sheet(panels, options.out / "contact_sheet.png", title=survey.tile.get("tile_id", options.tile.parent.name), columns=3)
     (options.out / "shots.json").write_text(json.dumps(report, indent=1) + "\n", encoding="utf8")
