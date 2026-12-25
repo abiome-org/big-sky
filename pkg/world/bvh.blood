@@ -130,10 +130,14 @@ priv fn vec3f_axis(v: core.Vec3f, axis: u32) -> f32 {
 }
 
 @inline
+priv fn node_box(n: BvhNode) -> core.Aabbf {
+    core.Aabbf { min: n.min, max: n.max }
+}
+
+@inline
 priv fn tri_bounds(t: TriPrim) -> core.Aabbf {
-    let mn = core.v3f_min(t.v0, core.v3f_min(t.v1, t.v2))
-    let mx = core.v3f_max(t.v0, core.v3f_max(t.v1, t.v2))
-    core.Aabbf { min: mn, max: mx }
+    let b = core.aabbf_expand_point(core.aabbf_empty(), t.v0)
+    core.aabbf_expand_point(core.aabbf_expand_point(b, t.v1), t.v2)
 }
 
 @inline
@@ -837,10 +841,12 @@ pub fn WorldScene.refit_tlas(mut s: WorldScene) {
             s.tlas_nodes[idx].min = b.min
             s.tlas_nodes[idx].max = b.max
         } else {
-            let l = s.tlas_nodes[node.left_first.to_u64()]
-            let r = s.tlas_nodes[node.right_child.to_u64()]
-            s.tlas_nodes[idx].min = core.v3f_min(l.min, r.min)
-            s.tlas_nodes[idx].max = core.v3f_max(l.max, r.max)
+            let b = core.aabbf_expand_box(
+                node_box(s.tlas_nodes[node.left_first.to_u64()]),
+                node_box(s.tlas_nodes[node.right_child.to_u64()]),
+            )
+            s.tlas_nodes[idx].min = b.min
+            s.tlas_nodes[idx].max = b.max
         }
         step += 1u64
     }
