@@ -17,7 +17,7 @@ Big Sky is a C++20 coupled multi-physics simulation (`sierra_sim` / `sierra_phys
 - `c_bridge/` — C11 ABI bridges (`build_bridge.sh`, `build_scene_bridge.sh`) exposing compiled C++ assets, `knowledge/`, and Embree/OIDN to the Blood kernel.
 - `cuda/` — Optional CUDA / OptiX hardware ray-tracing backend (`build_cuda.sh`).
 - `docs/ARCHITECTURE_KERNEL.md` — Full Blood simulation kernel architecture specification.
-- `brand/` — Logos, lockups, wordmarks, icons, and README hero/section banners (see Brand assets below).
+- `brand/` — Logos, lockups, wordmarks, icons, and README hero/section banners.
 
 ## Core conventions
 
@@ -67,14 +67,6 @@ Big Sky is a C++20 coupled multi-physics simulation (`sierra_sim` / `sierra_phys
 - **Runtime & targets (`pkg/kernel`, `python/bigsky/kernel.py`):** Native `bigsky` CLI (`render-sierra`, `render-tile`, `--gpu`, `--ultra`), zero-copy C-ABI shared library (`libbigsky.so` + `bigsky.h`), zero-import WebAssembly build (`bigsky.wasm`), and Python ctypes bindings.
 - **Build & test:** `blood check && blood test --all-reaching --release`; `blood build --release -o build/bigsky pkg/kernel`; `bash c_bridge/build_bridge.sh`; `bash c_bridge/build_scene_bridge.sh`; `bash cuda/build_cuda.sh`.
 - **Example GPU tile render:** `./build/bigsky render-tile --tile ./workspace/tiles/tile_0_0.json --views orbital,oblique,street --width 1280 --height 720 --spp 64 --ultra --out renders/tile`.
-
-## Brand assets
-
-- **Horizontal lockup:** `brand/lockup-horizontal.svg` (light), `brand/lockup-horizontal-dark.svg` (dark/photo) — headers, navigation bars, docs.
-- **Stacked logo:** `brand/logo.svg` (light), `brand/logo-white.svg` (dark/photo) — covers, posters, photography overlays.
-- **Wordmark:** `brand/wordmark.svg` (light), `brand/wordmark-white.svg` (dark/photo) — footers, compact typography.
-- **Hero & section banners:** `brand/lockup-hero.jpg` (hero / social preview), `brand/banner-simulation.jpg`, `brand/banner-multispectral.jpg`, `brand/banner-procgen.jpg`, `brand/banner-assets.jpg`.
-- **App icon:** `brand/icon.svg` (32 px+), `brand/icon-16.svg` / `brand/icon-16.png` (16 px favicons).
 
 ## Skills
 
