@@ -18,7 +18,7 @@ dependencies = [
 sierra = "bigsky.cli:main"
 
 [project.urls]
-Repository = "https://github.com/abiome-org/BigSky"
+Repository = "https://github.com/abiome-org/big-sky"
 
 [tool.setuptools.packages.find]
 where = ["python"]
