@@ -65,6 +65,15 @@ sierra compile ./workspace --tile 0,0
 sierra simulate scenario.json --source ./workspace/tiles/tile_0_0.json --out renders/sim
 ```
 
+To query SoilGrids 2.0 soil traits at native 250 m support for a location in a workspace, ingest them (pass `--soil-dir DIR` for offline upstream GeoTIFFs/VRTs) and ask for the profile:
+
+```sh
+sierra ingest ./workspace --sources soilgrids
+sierra soil ./workspace --lon -105.1024 --lat 39.1006
+```
+
+The profile reports depth-resolved water retention at 33 and 1500 kPa and clay with units, raw values, cell centre and attribution; it is a static soil prediction, not current soil water or live fuel moisture.
+
 You can run the test suites with `ctest --test-dir build -j 6 --output-on-failure` and `uv run --extra dev pytest -n 8 --dist worksteal`. Optional SDK installation, Blood kernel builds, CUDA/OptiX setup, CLI flags, environment variables, and plugin conventions are all documented in [AGENTS.md](AGENTS.md).
 
 ## License

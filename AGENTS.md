@@ -53,7 +53,7 @@ Big Sky is a C++20 coupled multi-physics simulation (`sierra_sim` / `sierra_phys
 
 ## CLI workflows
 
-- **Real2Sim tiles:** `sierra init-project ./workspace --bbox -105.279,39.996,-105.273,40.001`, `sierra ingest ./workspace --sources 3dep,naip,sentinel2,osm`, `sierra analyze ./workspace`, `sierra compile ./workspace --tile 0,0`.
+- **Real2Sim tiles:** `sierra init-project ./workspace --bbox -105.279,39.996,-105.273,40.001`, `sierra ingest ./workspace --sources 3dep,naip,sentinel2,osm`, `sierra analyze ./workspace`, `sierra compile ./workspace --tile 0,0`. Optional `sierra ingest ./workspace --sources soilgrids` loads SoilGrids 2.0 soil traits at native 250 m support (`--soil-dir DIR` for offline upstream files); query them with `sierra soil ./workspace --lon LON --lat LAT`.
 - **Tile hazard events:** `./build/sierra_tile --tile ./workspace/tiles/tile_0_0.json --out renders/fire --views orbital --gsd 0.5 --spp 24 --sensor-profile satellite --atcor 1 --event-config fire.json --dataset` (example config: `{"kind":"wildfire","ignition_points":[[-280,-140]],"wind_speed_mps":12,"wind_dir_from_deg":250,"elapsed_time_s":240}`).
 - **Procedural scenes:** `sierra procgen --list-presets`; `--place <preset>`, `--mode hybrid --camp-type <name> --biome <name>`, `--mode forest --biome <name>`. Each run with `--out` writes a tile, rasters, and a placement summary.
 - **Procgen options & Python API:** `--no-life` omits people and animals, `--no-region` uses local terrain, `--ground-detail-density` scales ground cover. In Python, pass a shared `Region.generate("temperate", 42)` via `region=` to `compose_scene` with `region_center=(x, y)` in metres to place multiple tiles in one 8 km watershed.
