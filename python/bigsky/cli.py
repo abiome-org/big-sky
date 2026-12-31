@@ -182,18 +182,28 @@ def build_parser():
     init.add_argument("--name")
     init.add_argument("--tile-size", type=float, default=512, metavar="METRES")
 
-    fetch = command("ingest", "Download project observations or import a local photo folder.")
+    fetch = command("ingest", "Download or import project observations, photos and soil data.")
     fetch.add_argument(
         "--sources",
         type=_csv,
         default=SOURCES,
-        help=", ".join(SOURCES) + ". Optional regional_dem or lidar (requires bigsky[lidar]).",
+        help=", ".join(SOURCES)
+        + ". Optional soilgrids (or --soil-dir DIR for local upstream files), "
+        "regional_dem or lidar (requires bigsky[lidar]).",
     )
     fetch.add_argument("--street-dir", type=Path, help="Use local photos or GeoJSON for the street source")
     fetch.add_argument("--lidar-dir", type=Path, help="Read georeferenced LAS or LAZ files for the lidar source")
+    fetch.add_argument(
+        "--soil-dir", type=Path, help="Read local upstream SoilGrids GeoTIFFs or VRTs for the soilgrids source"
+    )
 
     analyze_cmd = command("analyze", "Measure structures and vegetation from ingested survey data.")
     analyze_cmd.add_argument("--knowledge-dir", type=Path)
+
+    soil_cmd = command("soil", "Query ingested SoilGrids soil properties at a WGS84 location.")
+    soil_cmd.add_argument("--lon", type=float, required=True, metavar="DEG")
+    soil_cmd.add_argument("--lat", type=float, required=True, metavar="DEG")
+    _json_option(soil_cmd)
 
     apply = command("apply-observations", "Merge assignments by ID or replace surveyed power lines.")
     apply.add_argument("file", type=Path)
@@ -498,6 +508,54 @@ def _view(args):
     serve(args.paths or [Path.cwd()], host=args.host, port=args.port, open_browser=args.open)
 
 
+def _soil_lines(report):
+    from .soil import STAT_ORDER
+
+    loc, cell = report["location"], report["cell"]
+    values = report["values"]
+    lines = [
+        f"SoilGrids cell row {cell['row']}, col {cell['col']} ({cell['support_m']:g} m native support)  |  "
+        f"centre {cell['centre_lon']:.6f}, {cell['centre_lat']:.6f}",
+        f"Location {loc['lon']:.6g}, {loc['lat']:.6g}  |  project xy {loc['project_xy'][0]:.2f}, "
+        f"{loc['project_xy'][1]:.2f} m ({loc['project_crs']})",
+        f"{report['dataset']['credit']}  |  {report['dataset']['license']} "
+        f"{report['dataset']['license_url']}",
+    ]
+    if report.get("no_data"):
+        lines.append("No SoilGrids predictions at this location (native no-data mask).")
+    depths = sorted({tuple(entry["depth_cm"]) for entry in values.values()})
+    for depth in depths:
+        entries = [entry for entry in values.values() if tuple(entry["depth_cm"]) == depth]
+        parts = []
+        for prop in ("clay", "wv0033", "wv1500"):
+            items = sorted(
+                (entry for entry in entries if entry["property"] == prop),
+                key=lambda entry: STAT_ORDER.get(entry["stat"], len(STAT_ORDER)),
+            )
+            if not items:
+                continue
+            mean = next((entry for entry in items if entry["stat"] == "mean"), None)
+
+            def shown(entry):
+                return "no data" if entry["value"] is None else f"{entry['value']:g}"
+
+            if mean is None:
+                text = prop
+            elif mean["value"] is None:
+                text = f"{prop} no data ({mean['units']})"
+            else:
+                text = f"{prop} {shown(mean)} {mean['units']}"
+            quantiles = [entry for entry in items if entry["stat"] != "mean"]
+            if quantiles and not (
+                mean and mean["value"] is None and all(entry["value"] is None for entry in quantiles)
+            ):
+                text += " (" + ", ".join(f"{entry['stat']} {shown(entry)}" for entry in quantiles) + ")"
+            parts.append(text)
+        lines.append(f"{depth[0]}-{depth[1]} cm  " + " | ".join(parts))
+    lines.append(report["dataset"]["note"])
+    return lines
+
+
 def _procgen(args):
     from .procgen import BIOMES, PRESETS, Terrain, compose_scene, render_scene
     from .procgen.sky import TIMES, WEATHER
@@ -570,7 +628,12 @@ def run(args, plugin_handlers=None):
         return
     p = ProjectWorkspace(args.directory)
     if args.command == "ingest":
-        ingest(p, args.sources, args.street_dir, args.lidar_dir)
+        ingest(p, args.sources, args.street_dir, args.lidar_dir, args.soil_dir)
+    elif args.command == "soil":
+        from .soil import profile
+
+        report = profile(p, args.lon, args.lat)
+        _emit(args, report, *_soil_lines(report))
     elif args.command == "analyze":
         from .analysis import analyze
 

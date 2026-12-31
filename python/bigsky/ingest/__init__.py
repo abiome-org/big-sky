@@ -25,12 +25,14 @@ def session():
 SOURCES = ("3dep", "naip", "sentinel2", "osm", "street")
 
 
-def ingest(project, sources=SOURCES, street_dir=None, lidar_dir=None):
+def ingest(project, sources=SOURCES, street_dir=None, lidar_dir=None, soil_dir=None):
     from . import osm, stac, street_level
 
     if lidar_dir and "lidar" not in sources:
         raise ValueError("Include lidar in --sources when specifying --lidar-dir")
-    unknown = set(sources) - set(SOURCES) - {"lidar", "regional_dem"}
+    if soil_dir and "soilgrids" not in sources:
+        raise ValueError("Include soilgrids in --sources when specifying --soil-dir")
+    unknown = set(sources) - set(SOURCES) - {"lidar", "regional_dem", "soilgrids"}
     if unknown:
         raise ValueError(f"Unknown sources: {sorted(unknown)}")
     with session() as client:
@@ -43,6 +45,10 @@ def ingest(project, sources=SOURCES, street_dir=None, lidar_dir=None):
                 from . import lidar
 
                 result = lidar.ingest(project, client, lidar_dir)
+            elif source == "soilgrids":
+                from .. import soil
+
+                result = soil.ingest(project, soil_dir)
             else:
                 result = stac.ingest(project, client, source)
             if (

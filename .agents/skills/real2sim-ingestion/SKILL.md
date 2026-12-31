@@ -17,8 +17,21 @@ sierra compile ./workspace --tile 0,0
 ```
 
 - Project XY coordinates are local metres relative to `project.json`'s UTM origin; DEM Z is absolute metres.
-- Optional sources: `street` (or `--street-dir DIR` for local geotagged photos/GeoJSON), `lidar` (`--lidar-dir DIR`, requires `bigsky[lidar]`), `regional_dem`.
+- Optional sources: `street` (or `--street-dir DIR` for local geotagged photos/GeoJSON), `lidar` (`--lidar-dir DIR`, requires `bigsky[lidar]`), `soilgrids` (or `--soil-dir DIR` for local upstream files), `regional_dem`.
 - Inspect installed plant and material catalogs with `python -m bigsky.knowledge list` and `materials`.
+
+## SoilGrids soil profiles
+
+Load SoilGrids 2.0 soil traits at native 250 m support and query them at a WGS84 location in the project:
+
+```sh
+sierra ingest ./workspace --sources soilgrids --soil-dir ./soilgrids-upstream   # offline upstream GeoTIFFs/VRTs
+sierra ingest ./workspace --sources soilgrids                                  # fetch the verified 19 layers from ISRIC
+sierra soil ./workspace --lon -105.1024 --lat 39.1006
+sierra soil ./workspace --lon -105.1024 --lat 39.1006 --json
+```
+
+`--soil-dir` reads ordinary upstream per-layer files named `<property>_<depth>cm_<stat>.tif` (or `.vrt`): `clay_0-5cm_mean`, `wv0033` and `wv1500` means at `0-5`, `5-15`, `15-30`, `30-60`, `60-100`, `100-200` cm, and `Q0.05`, `Q0.5`, `Q0.95` at `0-5` cm. Ingestion stores the native 250 m stack in `soil/soilgrids.tif` with no spatial resampling; it requires Interrupted Goode Homolosine (WGS84), int16 values, and the `-32768` no-data mask. Reports give water retention in m3/m3 (raw 10-3 cm3/cm3) and clay in g/kg fine earth, with raw integers, per-cell centre and project coordinates, and ISRIC / CC BY 4.0 attribution. In Python, `ProjectWorkspace(root).soil(lon, lat)` returns the same report. These are static soil predictions, not current soil water, field capacity or live fuel moisture.
 
 ## Overrides & dataset export
 

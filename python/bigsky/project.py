@@ -154,6 +154,12 @@ class ProjectWorkspace:
         x, y = self.transformer.transform(lon, lat, errcheck=True)
         return x - self.origin[0], y - self.origin[1]
 
+    def soil(self, lon, lat):
+        """Ingested SoilGrids profile at a WGS84 location, at native 250 m support."""
+        from .soil import profile
+
+        return profile(self, lon, lat)
+
     def utm_bounds(self, bounds):
         w, s, e, n = bounds
         x, y = self.origin
